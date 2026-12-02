@@ -4,6 +4,8 @@ use editor_document::{document, kind_graph, kinds, lowering, scene_sync, workspa
 use flow_graph::flow_edit::Op;
 use rays_editor::workspace;
 
+const PROOF_TAKE: &str = "close/usage-square";
+
 fn load() -> workspace_doc::T {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let path = root.join("sketches/hero_ui.rays");
@@ -27,29 +29,36 @@ fn read(path: &Path) -> Vec<u8> {
     pixels
 }
 
+fn proof_pixels() -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/hero_ui/close-usage-square.png");
+    read(&path)
+}
+
 pub fn named_camera() {
     assert!(crate::common::gpu());
     let ws = load();
     let browser = lowering::of_workspace(&lowering::Options::default(), &ws).unwrap();
     let scene = &browser.scene;
     let names: Vec<_> = scene.iter().filter(|n| n.kind == "camera").map(|n| n.label.as_str()).collect();
-    assert_eq!(names.len(), 14);
+    assert_eq!(names.len(), 19);
     for prefix in ["close", "tele"] {
         for name in ["usage", "usage-square", "permission", "permission-square", "diff", "topology", "sessions"] {
             assert!(names.contains(&format!("{prefix}/{name}").as_str()), "{prefix}/{name}");
         }
     }
-    let id = scene.iter().find(|n| n.label == "tele/usage-square").unwrap().id;
+    for name in ["usage", "permission", "diff", "topology", "sessions"] {
+        assert!(names.contains(&format!("wall/{name}").as_str()), "wall/{name}");
+    }
+    let id = scene.iter().find(|n| n.label == PROOF_TAKE).unwrap().id;
     let (doc, _) = scene_sync::write(None, &browser, document::Level::Scene, &scene_sync::Edit::Camera(Some(id)))
         .unwrap().unwrap();
-    assert_eq!(kind_graph::find(&doc.scene, doc.active_camera.unwrap()).unwrap().label, "tele/usage-square");
-    assert_eq!((doc.root.width, doc.root.height, doc.root.max_spp), (2400, 2400, 16));
+    assert_eq!(kind_graph::find(&doc.scene, doc.active_camera.unwrap()).unwrap().label, PROOF_TAKE);
+    assert_eq!((doc.root.width, doc.root.height, doc.root.max_spp), (2400, 2400, 320));
     let restored = lowering::restore(None, &doc, &document::snapshot(&browser)).unwrap();
-    assert_eq!(kind_graph::find(&restored.scene, restored.active_camera.unwrap()).unwrap().label, "tele/permission");
+    assert_eq!(kind_graph::find(&restored.scene, restored.active_camera.unwrap()).unwrap().label, "wall/permission");
 
     let actual = render(&document::text(&doc).text_ws, None, "named");
-    let proof = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/hero_ui/tele-usage-square.png");
-    let expected = read(&proof);
+    let expected = proof_pixels();
     assert_eq!(actual.len(), expected.len());
     let error = actual.iter().zip(expected).map(|(&a, b)| f64::from(a.abs_diff(b))).sum::<f64>() / actual.len() as f64;
     assert!(error <= 0.65, "render differs from proof: mean channel error {error}");
@@ -64,9 +73,8 @@ pub fn material_edit() {
         input: "strength".into(),
         value,
     }).unwrap();
-    let actual = render(&edited, Some("tele/usage-square"), "material");
-    let proof = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/hero_ui/tele-usage-square.png");
-    let expected = read(&proof);
+    let actual = render(&edited, Some(PROOF_TAKE), "material");
+    let expected = proof_pixels();
     let bright = expected.iter().enumerate().filter(|&(i, &v)| i % 4 != 3 && v > 80).count();
     let darkened = expected.iter().zip(&actual).enumerate()
         .filter(|&(i, (&before, &after))| i % 4 != 3 && before > 80 && after < 32).count();
