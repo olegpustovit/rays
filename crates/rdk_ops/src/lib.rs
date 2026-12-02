@@ -26,6 +26,7 @@ pub(crate) mod ordering;
 pub mod plane_clip;
 pub mod poly_bevel;
 pub mod poly_cut;
+pub mod obj_import;
 pub mod poly_extrude;
 pub mod poly_fill;
 pub mod poly_reduce;

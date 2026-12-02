@@ -1,0 +1,323 @@
+; Procedural city: a Manhattan-like island grows its skyline, step by step, path traced.
+; 1 avenues and streets cut the island into long blocks, 2 each block splits into 20 narrow lots,
+; 3 two cores (midtown, downtown) zone the density and a long park keeps its trees, 4 dense blocks
+; assemble four lots for a tower in one of four styles, 5 every lot rises in a wave from its core,
+; 6 roofs finish with cornices, water tanks and plant rooms, 7 windows and spandrels wrap each floor
+; as it is built, 8 a slow turntable under a long lens shows it off.
+; Each piece is one box in plain arrays turned into two meshes (rough masonry, glossy glass): one program of t.
+; Run:    cargo run -p rays_bin -- sketches/procedural_city.rays
+; Render: rays render sketches/procedural_city.rays -o city.png --frame 540 --samples 64
+(workspace procedural_city
+
+  ; ---- helpers -------------------------------------------------------------------------------------
+
+  ; A bounded integer hash in [0, 1): the same decisions on the CPU and on the device.
+  (defn random-at :context value [(seed : int) (index : int)]
+    (let* [mask 2147483647
+           mixed (int/and (int/xor seed index) mask)
+           first (int/and (int/add (int/mul mixed 1103515245) 12345) mask)
+           second (int/and (int/mul (int/xor first (int/shr first 16)) 1597334677) mask)
+           final (int/xor second (int/shr second 15))]
+      (/ final 2147483648.0)))
+
+  (defn ease :context value [(a : float) (b : float) (x : float)]
+    (let* [u (min 1 (max 0 (/ (- x a) (- b a))))]
+      (* (* u u) (- 3 (* 2 u)))))
+
+  (defn pick3 :context value [(i : int) (a : vec3) (b : vec3) (c : vec3)]
+    (cond (= i 0) a (= i 1) b :else c))
+
+  ; ---- step 1: blocks ------------------------------------------------------------------------------
+  ; 6 blocks between avenues (2.4 long) by 18 between streets (0.6 deep); one unit is about 100 m.
+
+  (defn block-center :context value [(block : int)]
+    [(* (- (mod block 6) 2.5) 2.4) 0 (* (- (int/div block 6) 8.5) 0.6)])
+
+  ; The long park: two blocks wide, five long.
+  (defn central-park :context value [(block : int)]
+    (let* [bx (mod block 6)
+           bz (int/div block 6)]
+      (and (and (>= bx 2) (<= bx 3)) (and (>= bz 12) (<= bz 16)))))
+
+  ; ---- step 2: lots --------------------------------------------------------------------------------
+  ; Lot = block * 20 + row * 10 + column; lots are 0.22 wide and 0.24 deep, back to back.
+
+  (defn lot-center :context value [(lot : int)]
+    (let* [c (block-center (int/div lot 20))
+           row (int/div (mod lot 20) 10)
+           col (mod lot 10)]
+      [(+ c.x (* (- col 4.5) 0.22)) 0 (+ c.z (* (- row 0.5) 0.24))]))
+
+  ; ---- step 3: zoning ------------------------------------------------------------------------------
+
+  (defn density :context value [(p : vec3)]
+    (let* [mx (/ p.x 2.6)
+           mz (/ (+ p.z 0.4) 1.5)
+           dx (/ (- p.x 1.4) 2.2)
+           dz (+ p.z 4.4)]
+      (max (exp (- 0 (+ (* mx mx) (* mz mz)))) (* 0.9 (exp (- 0 (+ (* dx dx) (* dz dz))))))))
+
+  (defn park :context value [(seed : int) (block : int)]
+    (or (central-park block) (< (random-at (int/add seed 101) block) 0.04)))
+
+  ; ---- step 4: towers ------------------------------------------------------------------------------
+  ; Columns 0-2, 3-5 and 6-8 of a block are three tower sites; each assembles its six lots into one
+  ; tower with a chance that rises with density. The site's first lot (row 0) anchors the tower.
+
+  (defn site-tower :context value [(seed : int) (block : int) (site : int)]
+    (let* [c (block-center block)
+           p [(+ c.x (* (- (* 3 site) 3.5) 0.22)) 0 c.z]]
+      (< (random-at (int/add seed (int/add 103 site)) block) (- (* 1.3 (density p)) 0.1))))
+
+  ; 0 fabric lot, 1 tower anchor, 2 covered by a tower, 3 trees.
+  (defn role :context value [(seed : int) (lot : int)]
+    (let* [block (int/div lot 20)
+           row (int/div (mod lot 20) 10)
+           col (mod lot 10)
+           site (int/div col 3)]
+      (cond (park seed block) 3
+            (or (= col 9) (not (site-tower seed block site))) 0
+            (and (= row 0) (= (mod col 3) 0)) 1
+            :else 2)))
+
+  ; 0 glass slab, 1 setback deco with spire, 2 slender glass, 3 masonry podium with a glass shaft.
+  (defn style :context value [(seed : int) (lot : int)]
+    (int (* 4 (random-at (int/add seed 109) lot))))
+
+  ; Final roof height of a lot; fabric snaps to whole 3.5 m floors.
+  (defn lot-height :context value [(seed : int) (lot : int)]
+    (let* [d (density (lot-center lot))
+           r (random-at seed lot)
+           kind (role seed lot)
+           s (style seed lot)
+           tall (* (+ 0.5 (* 3.6 (* d d))) (+ 0.5 (* 1.0 (* r r))))
+           low (* (+ 0.1 (* 0.55 d)) (if (> (random-at (int/add seed 113) lot) 0.88) 2.2 (+ 0.6 (* 0.8 r))))]
+      (cond (= kind 1) (* tall (cond (= s 2) 1.45 (= s 1) 1.1 :else 1))
+            (= kind 0) (* 0.035 (max 2 (floor (/ low 0.035))))
+            :else 0)))
+
+  ; ---- step 5: growth ------------------------------------------------------------------------------
+  ; Each lot starts after its distance from midtown plus a random delay; tall ones take longer.
+
+  (defn built :context value [(seed : int) (lot : int) (clock : float)]
+    (let* [c (lot-center lot)
+           h (lot-height seed lot)
+           start (+ (+ 0.4 (* 0.16 (sqrt (+ (* c.x c.x) (* c.z c.z))))) (* 2.2 (random-at (int/add seed 3) lot)))]
+      (* h (ease start (+ (+ start 0.9) (* 0.5 h)) clock))))
+
+  ; ---- step 6: pieces ------------------------------------------------------------------------------
+  ; Every lot owns six piece slots. A row is [material half-width half-depth] (field 0) or
+  ; [y0 y1 0] (field 1). Materials: 0 masonry, 1 glass, 2 steel mast, 3 timber tank, 4 tree, -1 none.
+
+  (defn piece-row :context value [(kind : int) (s : int) (slot : int) (h : float) (r : float) (field : int)]
+    (let* [none [-1 0 0]
+           row (fn [(m : float) (hw : float) (hd : float) (y0 : float) (y1 : float)]
+                 (if (= field 0) [m hw hd] [y0 y1 0]))]
+      (cond
+        ; fabric: body, cornice, plant room, water tank
+        (= kind 0) (cond (= slot 0) (row 0 0.107 0.117 0 h)
+                         (= slot 1) (row 0 0.113 0.123 (- h 0.012) h)
+                         (= slot 2) (row 0 0.04 0.05 h (+ h 0.025))
+                         (and (= slot 3) (> r 0.45)) (row 3 0.018 0.018 h (+ h 0.05))
+                         :else none)
+        ; glass slab with a plant room
+        (and (= kind 1) (= s 0)) (cond (= slot 0) (row 1 0.3 0.2 0 h)
+                                       (= slot 1) (row 0 0.22 0.14 h (+ h 0.04))
+                                       :else none)
+        ; deco: four setbacks and a spire
+        (and (= kind 1) (= s 1)) (cond (= slot 0) (row 0 0.32 0.23 0 (* 0.42 h))
+                                       (= slot 1) (row 0 0.25 0.18 (* 0.42 h) (* 0.7 h))
+                                       (= slot 2) (row 0 0.17 0.13 (* 0.7 h) (* 0.88 h))
+                                       (= slot 3) (row 0 0.1 0.08 (* 0.88 h) h)
+                                       (and (= slot 4) (> h 1.4)) (row 2 0.012 0.012 h (* 1.25 h))
+                                       :else none)
+        ; slender glass, the tallest with a mast
+        (and (= kind 1) (= s 2)) (cond (= slot 0) (row 1 0.17 0.15 0 h)
+                                       (= slot 1) (row 0 0.13 0.11 h (+ h 0.05))
+                                       (and (= slot 2) (> h 2.2)) (row 2 0.008 0.008 (+ h 0.05) (* 1.15 h))
+                                       :else none)
+        ; masonry podium, glass shaft
+        (= kind 1) (cond (= slot 0) (row 0 0.32 0.23 0 (min h 0.21))
+                         (= slot 1) (row 1 0.22 0.16 0.21 h)
+                         (= slot 2) (row 0 0.16 0.1 h (+ h 0.04))
+                         :else none)
+        ; trees: four canopies per lot
+        (and (= kind 3) (< slot 4)) (row 4 0.035 0.035 0.015 (+ 0.06 (* 0.04 r)))
+        :else none)))
+
+  (defn masonry-color :context value [(seed : int) (lot : int)]
+    (let* [r (random-at (int/add seed 211) lot)
+           v (* 0.08 (random-at (int/add seed 213) lot))]
+      (cond (< r 0.32) [(+ 0.42 v) (+ 0.22 v) (+ 0.16 v)]   ; brick
+            (< r 0.50) [(+ 0.62 v) (+ 0.57 v) (+ 0.49 v)]   ; limestone
+            (< r 0.66) [(+ 0.30 v) (+ 0.23 v) (+ 0.19 v)]   ; brownstone
+            (< r 0.86) [(+ 0.50 v) (+ 0.50 v) (+ 0.48 v)]   ; concrete
+            :else [(+ 0.70 v) (+ 0.66 v) (+ 0.56 v)])))     ; terracotta
+
+  ; The tower anchor's footprint centre sits between its four columns and two rows.
+  (defn footprint-center :context value [(seed : int) (lot : int)]
+    (let* [c (lot-center lot)]
+      (if (= (role seed lot) 1) [(+ c.x 0.22) 0 (+ c.z 0.12)] c)))
+
+  ; `part` 0 the low corner, 1 the size, 2 the colour, 3 [material 0 0].
+  (defn piece :context value [(seed : int) (index : int) (clock : float) (part : int)]
+    (let* [lot (int/div index 6)
+           slot (mod index 6)
+           kind (role seed lot)
+           s (style seed lot)
+           h (lot-height seed lot)
+           b (built seed lot clock)
+           r (random-at (int/add seed (int/mul slot 31)) lot)
+           shape (piece-row kind s slot h r 0)
+           span (piece-row kind s slot h r 1)
+           material (int shape.x)
+           c (footprint-center seed lot)
+           j1 (- (random-at (int/add seed (int/add 401 slot)) lot) 0.5)
+           j2 (- (random-at (int/add seed (int/add 409 slot)) lot) 0.5)
+           ; trees scatter over the lot, tanks and plant rooms sit off centre
+           at (cond (= material 4) [(+ c.x (* j1 0.17)) 0 (+ c.z (* j2 0.19))]
+                    (= material 3) [(+ c.x (* j1 0.12)) 0 (+ c.z (* j2 0.14))]
+                    (and (= kind 0) (= slot 2)) [(+ c.x (* j1 0.06)) 0 (+ c.z (* j2 0.06))]
+                    :else c)
+           ; trees grow in early; buildings only show what is built; roof furniture waits for the roof
+           ready (or (< span.x (- h 0.001)) (>= b (- h 0.001)))
+           top (cond (= material 4) (+ span.x (* (- span.y span.x) (ease 0.3 1.6 (- clock (* 0.8 j1)))))
+                     ready (min span.y (if (>= span.x (- h 0.001)) (* span.y (/ b h)) b))
+                     :else span.x)
+           live (and (>= material 0) (> top span.x))]
+      (cond
+        (= part 3) [(if live material -1) 0 0]
+        (= part 0) [(- at.x shape.y) span.x (- at.z shape.z)]
+        (= part 1) (if live [(* 2 shape.y) (- top span.x) (* 2 shape.z)] [0 0 0])
+        (= material 1) (pick3 (int (* 3 (random-at (int/add seed 217) lot))) [0.10 0.14 0.17] [0.16 0.19 0.19] [0.09 0.13 0.20])
+        (= material 2) [0.80 0.81 0.82]
+        (= material 3) [0.36 0.25 0.17]
+        (= material 4) (pick3 (int (* 3 (+ j1 0.5))) [0.14 0.27 0.10] [0.19 0.32 0.12] [0.11 0.22 0.09])
+        (and (= kind 0) (= slot 1)) (* (masonry-color seed lot) 1.12)
+        (> span.x (- h 0.001)) [0.55 0.55 0.54]
+        ; towers are clad in stone: limestone, granite grey, dark granite
+        (= kind 1) (pick3 (int (* 3 (random-at (int/add seed 219) lot))) [0.60 0.56 0.49] [0.44 0.44 0.45] [0.20 0.20 0.22])
+        :else (masonry-color seed lot))))
+
+  ; ---- step 7: floors ------------------------------------------------------------------------------
+  ; Up to 16 floor lines per lot on its main body: dark windows on masonry, pale spandrels on glass.
+  ; Lines sit just proud of the wall and only appear once their floor is built.
+
+  (defn band :context value [(seed : int) (index : int) (clock : float) (part : int)]
+    (let* [lot (int/div index 16)
+           j (mod index 16)
+           kind (role seed lot)
+           s (style seed lot)
+           h (lot-height seed lot)
+           body (if (and (= kind 1) (= s 3)) 1 0)
+           shape (piece-row kind s body h 0 0)
+           span (piece-row kind s body h 0 1)
+           glass (= (int shape.x) 1)
+           count (min 16 (max 1 (floor (/ (- span.y span.x) (if glass 0.105 0.035)))))
+           pitch (/ (- span.y span.x) count)
+           bottom (+ span.x (* pitch (+ j (if glass 0.92 0.32))))
+           top (+ bottom (* pitch (if glass 0.08 0.34)))
+           c (footprint-center seed lot)
+           hw (+ shape.y 0.0025)
+           hd (+ shape.z 0.0025)
+           shown (and (and (< kind 2) (or (= (int shape.x) 0) glass))
+                      (and (< j count) (<= top (built seed lot clock))))]
+      (cond
+        (= part 3) [(if shown (if glass 0 1) -1) 0 0]
+        (= part 0) [(- c.x hw) bottom (- c.z hd)]
+        (= part 1) (if shown [(* 2 hw) (- top bottom) (* 2 hd)] [0 0 0])
+        glass [0.58 0.6 0.62]
+        ; window glass reads as a darker, cooler shade of its wall
+        :else (* (masonry-color seed lot) [0.3 0.34 0.4]))))
+
+  ; ---- boxes to a mesh -----------------------------------------------------------------------------
+
+  (defn box-mesh :context sop [(lows : (array vec3)) (sizes : (array vec3)) (colors : (array vec3)) (keep : (array int))]
+    (let* [directions (list [1 0 0] [-1 0 0] [0 1 0] [0 -1 0] [0 0 1] [0 0 -1])
+           corners (list [1 0 0] [1 1 0] [1 1 1] [1 0 1]
+                         [0 0 1] [0 1 1] [0 1 0] [0 0 0]
+                         [0 1 1] [1 1 1] [1 1 0] [0 1 0]
+                         [0 0 0] [1 0 0] [1 0 1] [0 0 1]
+                         [1 0 1] [1 1 1] [0 1 1] [0 0 1]
+                         [0 0 0] [0 1 0] [1 1 0] [1 0 0])
+           ; Unbuilt boxes have no volume: drop them, a flat face cannot be triangulated.
+           live (array/compact (map (fn [(index : int)]
+                                      (let* [size (array/nth sizes index)]
+                                        (if (and (= (array/nth keep index) 1) (> (* (* size.x size.y) size.z) 0)) 1 0)))
+                                    (array/range (array/count sizes) :type int)))
+           count (array/count live)
+           vertices (array/range (* count 24) :type int)
+           positions (map (fn [(vertex : int)]
+                            (let* [box (array/nth live (int/div vertex 24))]
+                              (+ (array/nth lows box) (* (nth corners (mod vertex 24)) (array/nth sizes box))))) vertices)
+           normals (map (fn [(vertex : int)] (nth directions (int/div (mod vertex 24) 4))) vertices)
+           tints (map (fn [(vertex : int)] (array/nth colors (array/nth live (int/div vertex 24)))) vertices)
+           mesh (sop/mesh :points (exact positions) :vertex_points (exact vertices)
+                          :primitive_offsets (exact (map (fn [(face : int)] (* face 4)) (array/range (+ (* count 6) 1) :type int)))
+                          :kinds (exact (array/int (* count 6) 0)))
+           shaded (sop/with_attr mesh "N" (exact normals) :owner "point" :type vec3)]
+      (sop/with_attr shaded "Cd" (exact tints) :owner "point" :type vec3)))
+
+  ; ---- the city ------------------------------------------------------------------------------------
+
+  (graph city :context sop [(seed : int 11) (tempo : float 1) (spin : float 0.035)]
+    (let* [clock (* t tempo)
+           pieces (array/range (* 2160 6) :type int)
+           bands (array/range (* 2160 16) :type int)
+           lows (array/concat (map (fn [(i : int)] (piece seed i clock 0)) pieces)
+                              (map (fn [(i : int)] (band seed i clock 0)) bands))
+           sizes (array/concat (map (fn [(i : int)] (piece seed i clock 1)) pieces)
+                               (map (fn [(i : int)] (band seed i clock 1)) bands))
+           colors (array/concat (map (fn [(i : int)] (piece seed i clock 2)) pieces)
+                                (map (fn [(i : int)] (band seed i clock 2)) bands))
+           kinds (array/concat (map (fn [(i : int)] (let* [k (piece seed i clock 3)] (int k.x))) pieces)
+                               (map (fn [(i : int)] (let* [k (band seed i clock 3)] (int k.x))) bands))
+           rough (box-mesh lows sizes colors (map (fn [(k : int)] (if (or (= k 0) (>= k 2)) 1 0)) kinds))
+           glossy (box-mesh lows sizes colors (map (fn [(k : int)] (if (= k 1) 1 0)) kinds))]
+      (sop/transform (sop/merge (sop/material rough :material "masonry" :roughness 0.85)
+                                (sop/material glossy :material "glass" :roughness 0.04))
+                     :rotate [0 (* spin t) 0])))
+
+  ; One box through the same mesher, so every merged mesh shares one attribute schema.
+  (defn slab :context sop [(low : vec3) (size : vec3) (color : vec3)]
+    (let* [one (array/range 1 :type int)]
+      (box-mesh (map (fn [(i : int)] low) one) (map (fn [(i : int)] size) one)
+                (map (fn [(i : int)] color) one) (array/int 1 1))))
+
+  (graph land :context sop [(spin : float 0.035)]
+    (let* [pads (map (fn [(block : int)] (block-center block)) (array/range 108 :type int))]
+      (sop/merge
+        (sop/transform
+          (sop/merge
+            (sop/material (slab [-7.3 -0.3 -5.5] [14.6 0.3 11] [0.13 0.13 0.14])
+                          :material "asphalt" :roughness 0.9)
+            ; sidewalks under every block, and the long park's lawn across its streets
+            (sop/material (box-mesh (map (fn [(c : vec3)] [(- c.x 1.12) 0 (- c.z 0.25)]) pads)
+                                    (map (fn [(c : vec3)] [2.24 0.006 0.5]) pads)
+                                    (map (fn [(c : vec3)] [0.4 0.4 0.39]) pads)
+                                    (array/int 108 1))
+                          :material "pavement" :roughness 0.9)
+            (sop/material (slab [-2.3 0 1.55] [4.6 0.009 2.9] [0.17 0.29 0.11])
+                          :material "lawn" :roughness 0.95))
+          :rotate [0 (* spin t) 0])
+        (sop/material (slab [-200 -0.3 -200] [400 0.1 400] [0.02 0.05 0.07])
+                      :material "water" :roughness 0.03))))
+
+  ; ---- step 8: show it off -----------------------------------------------------------------------
+  ; Scene fields are static, so the island turns under a fixed long-lens drone camera.
+
+  (graph grade :context material
+    (material/film :exposure -1.1 :bloom 0.08 :bloom_threshold 0.8 :bloom_sigma 0.004 :grain 0.01))
+
+  (graph scene :context scene
+    (let* [city (scene/geometry (ref city) :name "City")
+           land (scene/geometry (ref land) :name "Land")
+           camera (scene/camera :name "Drone" :eye [10.5 2.9 -16.5] :target [0.2 1.25 -1.0] :fov 0.34)
+           ; a low warm sun rakes shadows down the streets
+           sun (scene/light :name "Sun" :shape "Directional" :translate [-8 4.5 -6] :target [0 0 0]
+                            :color "#ffd2a0" :intensity 9)]
+      (scene/root (scene/merge city land camera sun) camera (ref grade)
+                  :renderer "Path traced" :bounces 4 :width 1280 :height 720 :max_spp 128)))
+
+  (graph settings :context settings
+    (settings/config :title "Procedural city" :width 1280 :height 720 :seed 11)))

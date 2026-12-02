@@ -19,6 +19,7 @@ fn build_all() -> Vec<Factory> {
         sop_topology::facet::factory(),
         sop_topology::remesh::factory(),
         sop_topology::poly_extrude::factory(),
+        sop_topology::file::factory(),
         sop_topology::poly_fill::factory(),
         sop_topology::join_curves::factory(),
         sop_topology::boolean_fracture::factory(),

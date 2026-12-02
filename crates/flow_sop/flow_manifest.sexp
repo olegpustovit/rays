@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "845130035370f4c21d4fbcebc5c79d9c")
+  (digest "c43aa2b34df4447e4de229348b3a9322")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -248,6 +248,9 @@
         (field "group" "Primitive group" (folder) (text) (text "") (primary false) (vec3))
         (field "split_edges" "Split edge group" (folder) (text) (text "") (primary false) (vec3))
         (field "distance" "Distance" (folder) (float (soft -10 10) (hard nil nil)) (float 0.1) (primary false) (vec3) (unit "m"))
+        (field "distance_attribute" "Distance scale attribute" (folder) (text) (text "") (primary false) (vec3))
+        (field "inset" "Inset" (folder) (float (soft -1 1) (hard nil nil)) (float 0) (primary false) (vec3) (unit "m"))
+        (field "clamp_inset" "Clamp inset" (folder) (bool) (bool true) (primary false) (vec3))
         (field "divide" "Divide into" (folder) (choice "Individual elements" "Connected components") (choice "Individual elements") (primary false) (vec3))
         (field "divisions" "Divisions" (folder) (int (soft 1 64) (hard 1 nil)) (int 1) (primary false) (vec3))
         (field "output_front" "Output front" (folder "Output") (bool) (bool true) (primary false) (vec3))
@@ -260,6 +263,17 @@
         (field "back_boundary_group" "Back boundary group" (folder "Groups") (text) (text "") (primary false) (vec3)))
       (outputs (output "geo" geometry))
       (facts (cook-mode duplicate-input 0) (elementwise none) (reads "*") (writes "*") (topology changed) (exact true)))
+    (kind "sop/file"
+      (key "file")
+      (operation "file")
+      (label "File")
+      (description "Import polygons, UVs, normals and groups from a Wavefront OBJ file.")
+      (category "Import")
+      (slots)
+      (fields
+        (field "path" "Path" (folder) (text) (text "") (primary false) (vec3)))
+      (outputs (output "geo" geometry))
+      (facts (cook-mode generator) (elementwise none) (reads "*") (writes "*") (topology changed) (exact true)))
     (kind "sop/poly_fill"
       (key "poly_fill")
       (operation "poly_fill")

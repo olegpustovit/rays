@@ -196,6 +196,33 @@ fn simplify(
     }
 }
 
+/// Removes zero-width spikes from a closed loop of corners: an unselected edge whose two faces both
+/// joined the component (three of four lot lines around a grid point dissolved) is walked out and
+/// straight back (points p, q, p). Unlike a keyhole bridge it encloses nothing, so it goes: q and the
+/// second p leave, repeatedly, around the loop.
+fn drop_spikes(view: &topology::view::View, corners: &[i64]) -> Vec<i64> {
+    let point = |corner: i64| view.vertex_points[corner as usize];
+    let mut loop_: Vec<i64> = corners.to_vec();
+    let mut at = 0usize;
+    let mut stable = 0usize;
+    while loop_.len() > 3 && stable < loop_.len() {
+        let n = loop_.len();
+        let (before, here, after) = (at % n, (at + 1) % n, (at + 2) % n);
+        if point(loop_[before]) == point(loop_[after]) {
+            // drop `here` and `after`, keeping `before`
+            let (first, second) = if here < after { (after, here) } else { (here, after) };
+            loop_.remove(first);
+            loop_.remove(second);
+            at = at.saturating_sub(2);
+            stable = 0;
+        } else {
+            at = (at + 1) % n;
+            stable += 1;
+        }
+    }
+    loop_
+}
+
 fn rotate(value: &[i64], at: usize) -> Vec<i64> {
     (0..value.len()).map(|index| value[(at + index) % value.len()]).collect()
 }
@@ -514,10 +541,11 @@ fn dissolve(params: &Params, geometry_value: &geometry::T) -> Result<geometry::T
                     loops.push(corners.clone());
                 }
                 let emit = |corners: &[i64], output: &mut output::T| -> Result<(), error::T> {
+                    let corners = drop_spikes(&view, corners);
                     let corners = if params.remove_inline_points {
-                        simplify(cancel_value, tolerance, &affected_points, true, &positions, &view, corners)?
+                        simplify(cancel_value, tolerance, &affected_points, true, &positions, &view, &corners)?
                     } else {
-                        corners.to_vec()
+                        corners
                     };
                     output::add(output, root as i64, PrimitiveKind::Polygon, &corners, &view.vertex_points);
                     Ok(())
@@ -817,6 +845,25 @@ mod tests {
             assert!((length - 1.0).abs() < 1e-12);
             assert!((v.x[point] - 1.0).abs() > 1e-12 || v.y[point].abs() > 1e-12 || v.z[point].abs() > 1e-12);
         }
+    }
+
+    /// Three of the four edges around a 2 x 2 grid's middle point dissolve: the fourth would dangle into
+    /// the merged face as a spike (non-simple, so it cannot triangulate). It goes with the spike.
+    #[test]
+    fn dangling_edge_leaves_no_spike() {
+        let source = grid(2, 2, 2.0, true);
+        let positions = packed::float3::view::view(geometry::positions(&source)).unwrap();
+        let middle = (0..positions.x.len()).find(|&p| positions.x[p].abs() < 1e-9 && positions.y[p].abs() < 1e-9).unwrap() as i64;
+        // the four grid neighbours of the middle sit one unit away; keep the edge to one of them
+        let kept = (0..positions.x.len() as i64)
+            .find(|&p| (positions.x[p as usize].hypot(positions.y[p as usize]) - 1.0).abs() < 1e-9)
+            .unwrap();
+        let cut = edge_group_where(&source, "cut", &move |_, a, b| (a == middle || b == middle) && a != kept && b != kept);
+        let out = run(&Params { edges: Some(cut), ..params() }, &source).unwrap();
+        let view = topology::view::view(geometry::topology(&out)).unwrap();
+        assert_eq!((geometry::primitive_count(&out), geometry::vertex_count(&out)), (1, 8), "the 2 x 2 outline, no spike: {:?}", view.vertex_points);
+        // unused points are compacted, so the middle's leaving shows as one point fewer
+        assert_eq!(geometry::point_count(&out), 8, "the middle point left with its spike");
     }
 
     #[test]

@@ -224,6 +224,10 @@ pub fn traced_scene(meshes: &MeshCache, scene: &d3::Scene3) -> Result<Traced, St
     walk::iter_batches(
         &mut |drawing, transforms| {
             let Ok(placed) = &mut result else { return };
+            // an empty geometry (a time-driven network before anything exists) draws nothing
+            if rays::mesh::index_count(&drawing.mesh) == 0 {
+                return;
+            }
             let step = (|| -> Result<(mat4::T, p::Mesh), String> {
                 let texture_id = |tex: &d3::Texture| rays::texture::private::identity(&tex.value);
                 let key = drawing.texture.as_ref().map(texture_id);

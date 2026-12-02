@@ -97,7 +97,10 @@ fn lisp_source_merge_domains_inputs_and_cancellation() {
     for(attribute,geometries)in cases{
         let originals=geometries.iter().map(geometry_bytes).collect::<Vec<_>>();
         let run=|name:&str,base|mesh_merge::run(&mesh_merge::RunParams{cancel:None,grain:None,source_attribute:Some(name.into()),source_base:Some(base)},&geometries);
-        let expected=run(tag,0).and_then(|tagged|run(attribute,10).and_then(|named|{
+        // merge unions attribute schemas; inputs that only partly carry the provenance tag are still refused
+        let has_tag=|g:&geo::T|geo::find_attribute(Owner::Primitive,tag,g).is_some();
+        let mixed=attribute!=tag&&geometries.iter().any(has_tag)&&geometries.iter().any(|g|!has_tag(g));
+        let expected=if mixed{Err(rdk_core::error::new("merge",rdk_core::error::Code::SchemaMismatch,"mixed provenance".into()))}else{run(tag,0)}.and_then(|tagged|run(attribute,10).and_then(|named|{
             match geo::find_attribute(Owner::Primitive,attribute,&named){
                 Some(values)if geo::find_attribute(Owner::Primitive,attribute,&tagged).is_none()=>geo::with_attribute(values,&tagged),
                 _=>Ok(tagged)

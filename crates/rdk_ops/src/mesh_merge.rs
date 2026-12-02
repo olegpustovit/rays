@@ -1,4 +1,5 @@
-//! Concatenate geometries with matching attribute schemas. Group schemas are unioned in first-seen
+//! Concatenate geometries over the union of their attribute schemas (an input lacking a float or int
+//! attribute contributes zeros; one name and owner with two types fails). Group schemas are unioned in first-seen
 //! order; a missing group contributes no members. Detail attributes still require an explicit merge
 //! policy.
 //!
@@ -145,6 +146,32 @@ fn concatenate_attribute(template: &attribute::T, attributes: &[attribute::T]) -
 
 use rdk_core::geometry::group_count as owner_count;
 
+fn attribute_group_owner(owner: attribute::Owner) -> group::Owner {
+    match owner {
+        attribute::Owner::Point => group::Owner::Point,
+        attribute::Owner::Vertex => group::Owner::Vertex,
+        _ => group::Owner::Primitive,
+    }
+}
+
+/// `template`'s attribute over `count` elements of an input that lacks it: its default, as in Houdini
+/// (one for colour, alpha and scales, so an uncoloured input stays white; zero otherwise).
+fn zeros(template: &attribute::T, count: i64) -> Result<attribute::T, error::T> {
+    use attribute::Storage;
+    let n = count.max(0) as usize;
+    let one = matches!(attribute::name(template), "Cd" | "Alpha" | "pscale" | "scale");
+    let storage = match attribute::view::storage(template).map_err(lift)? {
+        Storage::Int(_) => Storage::Int(Arc::new(vec![i64::from(one); n])),
+        float @ (Storage::Float(_) | Storage::Float2(_) | Storage::Float3(_) | Storage::Float4(_)) => {
+            let planes = attribute::float_planes(float).map_err(lift)?.expect("a float-kind storage has planes").len();
+            attribute::of_float_planes(float, vec![vec![if one { 1.0 } else { 0.0 }; n]; planes]).map_err(lift)?
+        }
+        // ponytail: text and ragged arrays have no fill yet; add an empty fill when a network needs it
+        _ => return Err(fail(&format!("sop/merge: input lacks {} attribute \"{}\" and it has no zero fill", attribute::kind_name(template), attribute::name(template)))),
+    };
+    attribute::create_owned(attribute::name(template), attribute::owner(template), storage).map_err(lift)
+}
+
 /// Members of a group in its preferred (ordered, else ascending) order.
 fn members_preferred(value: &group::T) -> Vec<i64> {
     match group::ordered_elements(value) {
@@ -163,7 +190,20 @@ fn merge_plain(
     let Some(first) = geometries.first() else {
         return empty_points();
     };
-    let first_attributes = geometry::attributes(first);
+    // The union of the inputs' attributes, first appearance first (Houdini's Merge): an input lacking one
+    // contributes zeros. The same name and owner with another type is still a mismatch.
+    let mut first_attributes: Vec<attribute::T> = Vec::new();
+    for item in geometries {
+        for candidate in geometry::attributes(item) {
+            let same_slot = |existing: &attribute::T| attribute::owner(existing) == attribute::owner(&candidate) && attribute::name(existing) == attribute::name(&candidate);
+            match first_attributes.iter().find(|existing| same_slot(existing)) {
+                Some(existing) if !same_attribute_schema(existing, &candidate) => return Err(mismatch()),
+                Some(_) => {}
+                None => first_attributes.push(candidate),
+            }
+        }
+    }
+    let _ = first;
     let mut groups: Vec<group::T> = Vec::new();
     let mut edge_groups: Vec<edge_group::T> = Vec::new();
     for item in geometries {
@@ -177,14 +217,6 @@ fn merge_plain(
                 edge_groups.push(candidate);
             }
         }
-    }
-    let exact_schema = |item: &geometry::T| {
-        let attributes = geometry::attributes(item);
-        attributes.len() == first_attributes.len()
-            && first_attributes.iter().all(|template| find_matching(template, item).is_some())
-    };
-    if !geometries.iter().all(exact_schema) {
-        return Err(fail("sop/merge: attribute schemas must match exactly"));
     }
     if first_attributes.iter().any(|item| attribute::owner(item) == attribute::Owner::Detail) {
         return Err(fail("sop/merge: detail attributes need an explicit merge policy"));
@@ -218,8 +250,13 @@ fn merge_plain(
         topology::view::create_validated_owned(point_count, vertex_points, primitive_offsets, primitive_kinds).map_err(lift)?;
     let mut attributes = Vec::new();
     for template in &first_attributes {
-        let values: Vec<attribute::T> =
-            geometries.iter().map(|item| find_matching(template, item).ok_or_else(mismatch)).collect::<Result<_, error::T>>()?;
+        let values: Vec<attribute::T> = geometries
+            .iter()
+            .map(|item| match find_matching(template, item) {
+                Some(found) => Ok(found),
+                None => zeros(template, owner_count(item, attribute_group_owner(attribute::owner(template)))),
+            })
+            .collect::<Result<_, error::T>>()?;
         attributes.push(concatenate_attribute(template, &values)?);
     }
     let mut merged_groups = Vec::new();
@@ -472,17 +509,31 @@ mod tests {
     }
 
     #[test]
-    fn schema_mismatch_and_empty() {
+    fn missing_attributes_fill_with_zeros_and_conflicts_fail() {
         let mut inputs = pair();
         inputs[1] = polyline(&[(10., 0., 0.), (12., 0., 0.)]);
+        let merged = run(&params(None, None), &inputs).unwrap();
+        match attribute::view::storage(&geometry::find_attribute(attribute::Owner::Point, "weight", &merged).unwrap()).unwrap() {
+            attribute::Storage::Float(values) => assert_eq!(values[..], [0., 1., 0., 0.]),
+            _ => panic!("weight storage"),
+        }
+        let colour = attribute::create_owned("Cd", attribute::Owner::Point, attribute::Storage::Float(Arc::new(vec![0.5, 0.5]))).unwrap();
+        let tinted = geometry::with_attribute(colour, &inputs[0]).unwrap();
+        let white = run(&params(None, None), &[tinted, inputs[1].clone()]).unwrap();
+        match attribute::view::storage(&geometry::find_attribute(attribute::Owner::Point, "Cd", &white).unwrap()).unwrap() {
+            attribute::Storage::Float(values) => assert_eq!(values[..], [0.5, 0.5, 1., 1.], "an uncoloured input stays white"),
+            _ => panic!("Cd storage"),
+        }
+        let flipped = run(&params(None, None), &[inputs[1].clone(), inputs[0].clone()]).unwrap();
+        assert!(geometry::find_attribute(attribute::Owner::Point, "weight", &flipped).is_some(), "a later input's attribute joins");
+        let other = attribute::create_owned("weight", attribute::Owner::Point, attribute::Storage::Int(Arc::new(vec![1, 2]))).unwrap();
+        inputs[1] = geometry::with_attribute(other, &inputs[1]).unwrap();
         match run(&params(None, None), &inputs) {
-            Err(failure) => {
-                assert_eq!(error::code(&failure), Code::SchemaMismatch);
-                assert_eq!(error::message(&failure), "sop/merge: attribute schemas must match exactly");
-            }
-            Ok(_) => panic!("expected schema mismatch"),
+            Err(failure) => assert_eq!(error::code(&failure), Code::SchemaMismatch),
+            Ok(_) => panic!("expected a type conflict"),
         }
         let empty = run(&params(None, None), &[]).unwrap();
         assert_eq!(geometry::point_count(&empty), 0);
     }
+
 }

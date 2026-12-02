@@ -370,6 +370,9 @@ pub mod poly_extrude {
             text("group", "Primitive group", "", ""),
             text("split_edges", "Split edge group", "", ""),
             Spec { unit: Some("m"), ..float("distance", "Distance", "", 0.1, (-10., 10.), (None, None)) },
+            text("distance_attribute", "Distance scale attribute", "", ""),
+            Spec { unit: Some("m"), ..float("inset", "Inset", "", 0., (-1., 1.), (None, None)) },
+            toggle("clamp_inset", "Clamp inset", "", true),
             choice("divide", "Divide into", "", DIVIDE.kind(), DIVIDE.at(0)),
             int("divisions", "Divisions", "", 1, (1, 64), Some(1)),
             toggle("output_front", "Output front", "Output", true),
@@ -387,6 +390,9 @@ pub mod poly_extrude {
         let p_group = vs(values, "group");
         let p_split_edges = vs(values, "split_edges");
         let p_distance = vf(values, "distance");
+        let p_distance_attribute = vs(values, "distance_attribute");
+        let p_inset = vf(values, "inset");
+        let p_clamp_inset = vb(values, "clamp_inset");
         let p_divide = DIVIDE.of(&values["divide"]);
         let p_divisions = vi(values, "divisions");
         let p_output_front = vb(values, "output_front");
@@ -399,6 +405,7 @@ pub mod poly_extrude {
         let p_back_boundary_group = vs(values, "back_boundary_group");
         let group = support::optional_text(&p_group);
         let split_edges = support::optional_text(&p_split_edges);
+        let distance_attribute = support::optional_text(&p_distance_attribute);
         let (front_group, back_group, side_group) = (
             support::optional_text(&p_front_group),
             support::optional_text(&p_back_group),
@@ -434,9 +441,57 @@ pub mod poly_extrude {
                         front_boundary_group: front_boundary_group.clone(),
                         back_boundary_group: back_boundary_group.clone(),
                         distance: p_distance,
+                        distance_attribute: distance_attribute.clone(),
+                        inset: p_inset,
+                        clamp_inset: p_clamp_inset,
                     },
                     geometry,
                 ))
+            }),
+        ))
+    }
+
+    pub fn factory() -> Factory {
+        decl::native(&META, specs(), operator)
+    }
+}
+
+// ---------------------------------------------------------------- File
+
+/// Wavefront OBJ import: polygons, vertex "uv" and "N", one primitive group per `g`/`o` name and per
+/// `usemtl` material ("mtl_" prefixed). A relative path resolves against the working directory, as
+/// `image/load` does. ponytail: OBJ only and read on every cook of a changed path; add glTF or an mtime
+/// key when a sketch needs them.
+pub mod file {
+    use super::*;
+
+    pub const META: Meta = Meta {
+        description: "Import polygons, UVs, normals and groups from a Wavefront OBJ file.", key: "file",
+        label: "File",
+        category: "Import",
+        inputs: 0,
+        ..decl::META
+    };
+
+    pub fn specs() -> Vec<Spec> {
+        vec![text("path", "Path", "", "")]
+    }
+
+    pub fn operator(label: &str, values: &decl::Values<'_>, _inputs: &[Option<node::T>]) -> Result<node::T, String> {
+        let path = vs(values, "path");
+        Ok(make(
+            label,
+            "file",
+            1,
+            CookMode::Generator,
+            vec![],
+            Arc::new(move |_, _| {
+                if path.trim().is_empty() {
+                    return Err(support::diagnostic("missing_file", "sop/file needs a path"));
+                }
+                let text = std::fs::read_to_string(path.trim())
+                    .map_err(|e| support::diagnostic("missing_file", &format!("sop/file could not read {}: {e}", rdk_core::attribute::quote(path.trim()))))?;
+                done(rdk_ops::obj_import::parse(&text))
             }),
         ))
     }

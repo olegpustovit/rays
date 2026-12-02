@@ -32,6 +32,13 @@ pub struct Params {
     pub front_boundary_group: Option<String>,
     pub back_boundary_group: Option<String>,
     pub distance: f64,
+    /// A primitive float attribute that scales `distance` per face (Houdini's distance scale).
+    pub distance_attribute: Option<String>,
+    /// Offsets the front's edges inward by this distance in each face's plane, mitred at the corners.
+    pub inset: f64,
+    /// Limit each face's inset to its area over perimeter (its inradius for a regular face, at most half
+    /// that otherwise), so a thin face shrinks to a sliver instead of turning inside out.
+    pub clamp_inset: bool,
 }
 
 impl Params {
@@ -53,6 +60,9 @@ impl Params {
             front_boundary_group: None,
             back_boundary_group: None,
             distance,
+            distance_attribute: None,
+            inset: 0.,
+            clamp_inset: true,
         }
     }
 }
@@ -289,6 +299,27 @@ fn run_default(
     geometry::create(output_positions, output_topology, Some(attributes), Some(groups), Some(edge_groups))
 }
 
+/// The mitred offset that moves corner `b` (between `a` and `c`) so both its edges shift inward by
+/// `inset` in the plane of a face with `normal` (vertex order counter-clockwise about it).
+fn corner_inset(normal: (f64, f64, f64), a: (f64, f64, f64), b: (f64, f64, f64), c: (f64, f64, f64), inset: f64) -> Option<(f64, f64, f64)> {
+    let sub = |p: (f64, f64, f64), q: (f64, f64, f64)| (p.0 - q.0, p.1 - q.1, p.2 - q.2);
+    let cross = |p: (f64, f64, f64), q: (f64, f64, f64)| (p.1 * q.2 - p.2 * q.1, p.2 * q.0 - p.0 * q.2, p.0 * q.1 - p.1 * q.0);
+    let unit = |p: (f64, f64, f64)| {
+        let l = (p.0 * p.0 + p.1 * p.1 + p.2 * p.2).sqrt();
+        (l > 1e-12 && l.is_finite()).then(|| (p.0 / l, p.1 / l, p.2 / l))
+    };
+    let n = unit(normal)?;
+    let inward_a = unit(cross(n, sub(b, a)))?;
+    let inward_c = unit(cross(n, sub(c, b)))?;
+    let bend = 1. + inward_a.0 * inward_c.0 + inward_a.1 * inward_c.1 + inward_a.2 * inward_c.2;
+    // a hairpin corner (edges folding back) has no finite mitre
+    if bend < 1e-6 {
+        return None;
+    }
+    let k = inset / bend;
+    Some(((inward_a.0 + inward_c.0) * k, (inward_a.1 + inward_c.1) * k, (inward_a.2 + inward_c.2) * k))
+}
+
 fn pair_find(table: &HashMap<(i64, i64), usize>, component: i64, point: i64) -> Result<usize, error::T> {
     table
         .get(&(component, point))
@@ -312,6 +343,25 @@ fn run_general(
     if !distance.is_finite() {
         return Err(fail("sop/poly_extrude: distance must be finite"));
     }
+    let inset = params.inset;
+    if !inset.is_finite() {
+        return Err(fail("sop/poly_extrude: inset must be finite"));
+    }
+    if inset != 0. && divide != Divide::ExtrudeIndividual {
+        // ponytail: inset is per face; connected components would need boundary-only offsets of shared points.
+        return Err(make(Code::InvalidArgument, "sop/poly_extrude: inset needs Divide into Individual elements"));
+    }
+    let distance_scale: Option<Vec<f64>> = match &params.distance_attribute {
+        None => None,
+        Some(name) => match geometry::find_attribute(attribute::Owner::Primitive, name, geometry_value) {
+            None => return Err(fail(&format!("sop/poly_extrude: primitive distance attribute \"{name}\" is missing"))),
+            Some(found) => match attribute::view::storage(&found)? {
+                attribute::Storage::Float(values) if values.iter().all(|v| v.is_finite()) => Some(values.to_vec()),
+                attribute::Storage::Float(_) => return Err(fail(&format!("sop/poly_extrude: distance attribute \"{name}\" is not finite"))),
+                _ => return Err(fail(&format!("sop/poly_extrude: distance attribute \"{name}\" must be a float"))),
+            },
+        },
+    };
     let source_topology = geometry::topology(geometry_value);
     match &params.primitives {
         Some(selection) if group::owner(selection) != group::Owner::Primitive => {
@@ -353,7 +403,14 @@ fn run_general(
         .collect();
     let selected_count = selected.iter().filter(|&&value| value).count();
     if selected_count == 0 {
-        return Ok(geometry_value.clone());
+        // Nothing to extrude still yields the named output groups, empty, so downstream nodes find them.
+        let primitives = geometry::primitive_count(geometry_value);
+        let mut output = geometry_value.clone();
+        for name in [&params.front_group, &params.back_group, &params.side_group].into_iter().flatten() {
+            let empty = group::init(None, group::Owner::Primitive, name, primitives, &|_| Ok(false))?;
+            output = geometry::with_group(empty, &output)?;
+        }
+        return Ok(output);
     }
     let (face_nx, face_ny, face_nz) = face_normals::compute(
         cancel_ref,
@@ -510,6 +567,11 @@ fn run_general(
     let mut direction_x = vec![0.0f64; association_count];
     let mut direction_y = vec![0.0f64; association_count];
     let mut direction_z = vec![0.0f64; association_count];
+    let positions = packed::float3::view::view(geometry::positions(geometry_value))?;
+    // Per association: the mean distance scale of its faces, and its inset offset (one face when inset).
+    let mut scale_sum = vec![0.0f64; association_count];
+    let mut scale_count = vec![0u32; association_count];
+    let mut inset_offset = vec![(0.0f64, 0.0f64, 0.0f64); if inset != 0. { association_count } else { 0 }];
     if need_new_points {
         for primitive in 0..source_primitives {
             cancel::poll(cancel_ref, primitive as i64, 4_095)?;
@@ -517,12 +579,45 @@ fn run_general(
                 let component = primitive_component[primitive];
                 let first = topology_view.primitive_offsets[primitive] as usize;
                 let last = topology_view.primitive_offsets[primitive + 1] as usize;
+                let count = last - first;
+                let face_inset = if inset != 0. && params.clamp_inset {
+                    let at = |v: usize| {
+                        let p = topology_view.vertex_points[first + v] as usize;
+                        (positions.x[p], positions.y[p], positions.z[p])
+                    };
+                    let (mut nx, mut ny, mut nz, mut perimeter) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                    for local in 0..count {
+                        let (a, b) = (at(local), at((local + 1) % count));
+                        nx += (a.1 - b.1) * (a.2 + b.2);
+                        ny += (a.2 - b.2) * (a.0 + b.0);
+                        nz += (a.0 - b.0) * (a.1 + b.1);
+                        perimeter += ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2) + (b.2 - a.2).powi(2)).sqrt();
+                    }
+                    let area = 0.5 * (nx * nx + ny * ny + nz * nz).sqrt();
+                    let limit = if perimeter > 0. { area / perimeter } else { 0. };
+                    inset.signum() * inset.abs().min(limit)
+                } else {
+                    inset
+                };
                 for vertex in first..last {
                     let point = i64::from(topology_view.vertex_points[vertex]);
                     let association = pair_find(&association_table, component, point)?;
                     direction_x[association] += face_nx[primitive];
                     direction_y[association] += face_ny[primitive];
                     direction_z[association] += face_nz[primitive];
+                    scale_sum[association] += distance_scale.as_ref().map_or(1., |s| s[primitive]);
+                    scale_count[association] += 1;
+                    if inset != 0. {
+                        let at = |v: usize| {
+                            let p = topology_view.vertex_points[first + v] as usize;
+                            (positions.x[p], positions.y[p], positions.z[p])
+                        };
+                        let local = vertex - first;
+                        let normal = (face_nx[primitive], face_ny[primitive], face_nz[primitive]);
+                        inset_offset[association] =
+                            corner_inset(normal, at((local + count - 1) % count), at(local), at((local + 1) % count), face_inset)
+                                .ok_or_else(|| fail(&format!("sop/poly_extrude: primitive {primitive} has a degenerate corner for inset")))?;
+                    }
                 }
             }
         }
@@ -587,7 +682,6 @@ fn run_general(
     let output_points = source_points + if need_new_points { association_count * divisions_u } else { 0 };
     let output_primitives = base_primitives + front_primitives + side_primitives;
     let output_vertices = base_vertices + front_vertices + side_vertices;
-    let positions = packed::float3::view::view(geometry::positions(geometry_value))?;
     let (mut px, mut py, mut pz) = (vec![0.0f64; output_points], vec![0.0f64; output_points], vec![0.0f64; output_points]);
     let mut point_map = vec![0i64; output_points];
     for point in 0..source_points {
@@ -614,9 +708,11 @@ fn run_general(
                 let layer = local % divisions_u + 1;
                 let point = association_sources[association] as usize;
                 let t = layer as f64 / divisions as f64;
-                px[slot] = positions.x[point] + distance * t * direction_x[association];
-                py[slot] = positions.y[point] + distance * t * direction_y[association];
-                pz[slot] = positions.z[point] + distance * t * direction_z[association];
+                let reach = distance * t * scale_sum[association] / f64::from(scale_count[association].max(1));
+                let (ix, iy, iz) = inset_offset.get(association).map_or((0., 0., 0.), |&(x, y, z)| (x * t, y * t, z * t));
+                px[slot] = positions.x[point] + reach * direction_x[association] + ix;
+                py[slot] = positions.y[point] + reach * direction_y[association] + iy;
+                pz[slot] = positions.z[point] + reach * direction_z[association] + iz;
                 point_map[slot] = point as i64;
             }
             Ok(())
@@ -898,6 +994,8 @@ pub fn run(params: &Params, geometry_value: &geometry::T) -> Result<geometry::T,
         && params.side_group.is_none()
         && params.front_boundary_group.is_none()
         && params.back_boundary_group.is_none()
+        && params.distance_attribute.is_none()
+        && params.inset == 0.
     {
         run_default(cancel_ref, grain, params.distance, geometry_value)
     } else {
@@ -977,6 +1075,65 @@ mod tests {
         let mut p = Params::new(1.0);
         p.divide = Divide::ExtrudeConnectedComponents;
         expect_code(run(&p, &non_manifold), Code::InvalidGeometry);
+    }
+
+    /// A floor-plan city in miniature: two unit lots rise by their own `height`, and the second's front
+    /// steps in by the inset, walls parallel to the lot.
+    #[test]
+    fn distance_attribute_and_inset_build_setbacks() {
+        let lots = polygons(
+            vec![0.0, 1.0, 1.0, 0.0, 2.0, 3.0, 3.0, 2.0],
+            vec![0.0; 8],
+            vec![0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0],
+            &[vec![0, 3, 2, 1], vec![4, 7, 6, 5]],
+        );
+        let height = attribute::create_owned("height", attribute::Owner::Primitive, attribute::Storage::Float(Arc::new(vec![1.0, 3.0]))).unwrap();
+        let lots = geometry::with_attribute(height, &lots).unwrap();
+        let mut p = Params::new(0.5);
+        p.distance_attribute = Some("height".into());
+        p.inset = 0.25;
+        p.front_group = Some("roof".into());
+        let out = run(&p, &lots).unwrap();
+        let roof = geometry::find_group(group::Owner::Primitive, "roof", &out).unwrap();
+        let view = topo(&out);
+        let positions = packed::float3::view::view(geometry::positions(&out)).unwrap();
+        let mut tops = Vec::new();
+        for primitive in 0..geometry::primitive_count(&out) as usize {
+            if !group::mem(primitive as i64, &roof) {
+                continue;
+            }
+            let (first, last) = (view.primitive_offsets[primitive] as usize, view.primitive_offsets[primitive + 1] as usize);
+            let points: Vec<usize> = (first..last).map(|v| view.vertex_points[v] as usize).collect();
+            let xs: Vec<f64> = points.iter().map(|&q| positions.x[q]).collect();
+            let zs: Vec<f64> = points.iter().map(|&q| positions.z[q]).collect();
+            tops.push((positions.y[points[0]], xs.iter().cloned().fold(f64::MAX, f64::min), xs.iter().cloned().fold(f64::MIN, f64::max), zs.iter().cloned().fold(f64::MAX, f64::min)));
+        }
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert_eq!(tops.len(), 2);
+        assert!(close(tops[0].0, 0.5) && close(tops[1].0, 1.5), "heights follow the attribute: {tops:?}");
+        assert!(close(tops[0].1, 0.25) && close(tops[0].2, 0.75) && close(tops[0].3, 0.25), "inset shrinks the roof: {tops:?}");
+        assert!(close(tops[1].1, 2.25) && close(tops[1].2, 2.75), "inset is per face: {tops:?}");
+        p.divide = Divide::ExtrudeConnectedComponents;
+        expect_code(run(&p, &lots), Code::InvalidArgument);
+        // a thin face clamps its inset to area / perimeter instead of folding over
+        let sliver = polygons(vec![0.0, 1.0, 1.0, 0.0], vec![0.0; 4], vec![0.0, 0.0, 0.02, 0.02], &[vec![0, 3, 2, 1]]);
+        let mut thin = Params::new(0.1);
+        thin.inset = 0.05;
+        thin.front_group = Some("front".into());
+        let out = run(&thin, &sliver).unwrap();
+        let positions = packed::float3::view::view(geometry::positions(&out)).unwrap();
+        let limit = 0.02 / 2.04;
+        assert!(positions.z.iter().all(|&z| (-1e-9..=0.02 + 1e-9).contains(&z)), "front stays inside the sliver");
+        assert!(positions.z.iter().any(|&z| (z - limit).abs() < 1e-9), "inset clamps to area / perimeter");
+        thin.clamp_inset = false;
+        let folded = run(&thin, &sliver).unwrap();
+        assert!(packed::float3::view::view(geometry::positions(&folded)).unwrap().z.iter().any(|&z| z > 0.03), "unclamped folds over");
+        // an empty selection still names its outputs
+        p.divide = Divide::ExtrudeIndividual;
+        p.primitives = Some(group::init(None, group::Owner::Primitive, "none", 2, &|_| Ok(false)).unwrap());
+        let unchanged = run(&p, &lots).unwrap();
+        assert_eq!(geometry::primitive_count(&unchanged), 2);
+        assert_eq!(cardinality(&unchanged, "roof"), 0);
     }
 
     #[test]

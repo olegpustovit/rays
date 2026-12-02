@@ -1,0 +1,224 @@
+; Procedural city, built the Houdini way: one SOP network over a lot grid, not stamped boxes.
+;  1 lots      a grid of 22 x 24 m lots; a wrangle groups the avenue and street rows; blast them
+;  2 parcels   random interior lot lines dissolve, so neighbours merge into wider or L-shaped parcels
+;  3 zoning    a wrangle writes per-parcel attributes: body, shaft, crown and spire heights, colour,
+;              cladding; heights fall off from two cores and grow in over time
+;  4 massing   attribute-driven poly_extrude stacks: body, setback (inset), shaft, setback, crown,
+;              then a tapered spire (inset and distance in one extrude)
+;  5 roofs     every roof insets and drops into a parapet; some carry an inset plant room
+;  6 windows   every wall floor (the extrude divisions) insets and recesses into a window
+;  7 parks     park parcels become lawns; trees scatter over them and copy to the points
+; Run:    cargo run -p rays_bin -- sketches/procedural_city_sop.rays
+; Render: rays render sketches/procedural_city_sop.rays -o city.png --frame 540 --samples 64
+(workspace procedural_city_sop
+
+  ; ---- wrangles: the VEX of this network -------------------------------------------------------------
+
+  ; A bounded integer hash in [0, 1).
+  (defn random-at :context value [(seed : int) (index : int)]
+    (let* [mask 2147483647
+           mixed (int/and (int/xor seed index) mask)
+           first (int/and (int/add (int/mul mixed 1103515245) 12345) mask)
+           second (int/and (int/mul (int/xor first (int/shr first 16)) 1597334677) mask)
+           final (int/xor second (int/shr second 15))]
+      (/ final 2147483648.0)))
+
+  (defn ease :context value [(a : float) (b : float) (x : float)]
+    (let* [u (min 1 (max 0 (/ (- x a) (- b a))))]
+      (* (* u u) (- 3 (* 2 u)))))
+
+  (defn density :context value [(p : vec3)]
+    (let* [mx (/ p.x 2.6)
+           mz (/ (+ p.z 0.4) 1.5)
+           dx (/ (- p.x 1.4) 2.2)
+           dz (+ p.z 4.4)]
+      (max (exp (- 0 (+ (* mx mx) (* mz mz)))) (* 0.9 (exp (- 0 (+ (* dx dx) (* dz dz))))))))
+
+  ; Group primitives of `within` whose float attribute exceeds `above`.
+  (defn select :context sop [(geo : geometry) (name : text) (within : text) (attribute : text) (above : float)]
+    (let* [mask (sop/group geo :name within :owner "primitive")
+           amounts (sop/attr geo attribute :owner "primitive" :type float)]
+      (sop/with_group geo (exact (map (fn [(i : int)] (if (and (= (array/nth mask i) 1) (> (array/nth amounts i) above)) 1 0))
+                                      (array/range (array/count amounts) :type int)))
+                      :name name :owner "primitive")))
+
+  (defn with-float :context sop [(geo : geometry) (name : text) (amounts : (array float))]
+    (sop/with_attr geo name (exact amounts) :owner "primitive" :type float))
+
+  ; Group primitives in either of two groups.
+  (defn either :context sop [(geo : geometry) (name : text) (a : text) (b : text)]
+    (let* [ma (sop/group geo :name a :owner "primitive")
+           mb (sop/group geo :name b :owner "primitive")]
+      (sop/with_group geo (exact (map (fn [(i : int)] (if (or (= (array/nth ma i) 1) (= (array/nth mb i) 1)) 1 0))
+                                      (array/range (array/count ma) :type int)))
+                      :name name :owner "primitive")))
+
+  ; ---- 1 lots and 2 parcels ----------------------------------------------------------------------------
+  ; 66 x 54 lots: every 11th column is an avenue and every 3rd row a street, so blocks are 10 x 2 lots.
+
+  (graph parcels :context sop [(seed : int 11) (merge : float 0.35)]
+    (let* [grid (sop/grid :connectivity "Quads" :columns 66 :rows 54 :width 14.52 :height 12.96)
+           streets (sop/with_group grid
+                     (exact (map (fn [(i : int)]
+                                   (if (or (= (mod (mod i 66) 11) 10) (= (mod (int/div i 66) 3) 2)) 1 0))
+                                 (array/range (sop/count grid "primitives") :type int)))
+                     :name "streets" :owner "primitive")]
+      (-> (sop/blast streets :group "streets" :compact_points true)
+          (sop/group_edges :name "lot_lines" :incidence "Manifold")
+          (sop/group_random :owner "Edges" :name "merged" :probability merge :seed seed
+                            :base "lot_lines")
+          (sop/dissolve :group "merged"))))
+
+  ; ---- 3 zoning ----------------------------------------------------------------------------------------
+
+  (graph zoning :context sop [(seed : int 11) (tempo : float 1)]
+    (let* [lots (sop/measure (ref parcels) :kind "Area" :attribute "area")
+           areas (sop/attr lots "area" :owner "primitive" :type float)
+           centers (sop/attr (sop/extract_centroid lots :run_over "Primitives") "P")
+           count (array/count centers)
+           ids (array/range count :type int)
+           clock (* t tempo)
+           ; the long park and a few pocket parks
+           park (fn [(i : int)]
+                  (let* [c (array/nth centers i)]
+                    (or (and (and (> c.x -2.4) (< c.x 2.4)) (and (> c.z 1.45) (< c.z 4.4)))
+                        (< (random-at (int/add seed 5) i) 0.025))))
+           final (fn [(i : int)]
+                   (let* [d (density (array/nth centers i))
+                          r (random-at seed i)
+                          ; towers need an assembled parcel: two lots or more
+                          tower (and (> (abs (array/nth areas i)) 0.09)
+                                     (< (random-at (int/add seed 7) i) (- (* 1.6 d) 0.2)))]
+                     (cond (park i) 0
+                           tower (* (+ 0.6 (* 2.8 (* d d))) (+ 0.5 (* r r)))
+                           ; fabric: walk-ups, with one parcel in eight a mid-rise
+                           (> (random-at (int/add seed 13) i) 0.88) (* (+ 0.2 (* 0.5 d)) (+ 0.8 r))
+                           :else (* (+ 0.07 (* 0.45 d)) (+ 0.6 (* 0.9 r))))))
+           grown (fn [(i : int)]
+                   (let* [c (array/nth centers i)
+                          h (final i)
+                          start (+ (+ 0.4 (* 0.16 (sqrt (+ (* c.x c.x) (* c.z c.z))))) (* 2.2 (random-at (int/add seed 3) i)))]
+                     (* h (ease start (+ (+ start 0.9) (* 0.5 h)) clock))))
+           ; towers split their height: body (podium) to 0.38, shaft to 0.82, crown to 1, spire above
+           body (fn [(i : int)] (let* [h (final i) g (grown i)] (if (> h 0.6) (min g (* 0.18 h)) g)))
+           shaft (fn [(i : int)] (let* [h (final i) g (grown i)] (if (> h 0.6) (max 0 (- (min g (* 0.8 h)) (* 0.18 h))) 0)))
+           crown (fn [(i : int)] (let* [h (final i) g (grown i)] (if (> h 0.6) (max 0 (- g (* 0.8 h))) 0)))
+           spire (fn [(i : int)] (let* [h (final i) g (grown i)] (if (and (and (> h 2.0) (< (random-at (int/add seed 19) i) 0.35)) (>= g h)) (* 0.16 h) 0)))
+           stone (fn [(i : int)]
+                   (let* [r (random-at (int/add seed 211) i)
+                          v (* 0.08 (random-at (int/add seed 213) i))]
+                     (cond (< r 0.3) [(+ 0.42 v) (+ 0.22 v) (+ 0.16 v)]
+                           (< r 0.5) [(+ 0.62 v) (+ 0.57 v) (+ 0.49 v)]
+                           (< r 0.65) [(+ 0.30 v) (+ 0.23 v) (+ 0.19 v)]
+                           (< r 0.85) [(+ 0.50 v) (+ 0.50 v) (+ 0.48 v)]
+                           :else [(+ 0.70 v) (+ 0.66 v) (+ 0.56 v)])))
+           zoned (-> lots
+                     (with-float "body" (map body ids))
+                     (with-float "shaft" (map shaft ids))
+                     (with-float "crown" (map crown ids))
+                     (with-float "spire" (map spire ids))
+                     ; glass towers: about half the towers clad their shaft in glass
+                     (with-float "glassy" (map (fn [(i : int)] (if (< (random-at (int/add seed 17) i) 0.5) 1.0 0.0)) ids))
+                     (with-float "park" (map (fn [(i : int)] (if (park i) 1.0 0.0)) ids))
+                     (sop/with_attr "Cd" (exact (map stone ids)) :owner "primitive" :type vec3))]
+      (-> zoned
+          (sop/with_group (exact (map (fn [(i : int)] 1) ids)) :name "all" :owner "primitive")
+          (select "built" "all" "body" 0.004)
+          (select "low" "built" "body" -1)
+          (select "high" "built" "body" 0.16)
+          (select "parks" "all" "park" 0.5))))
+
+  ; ---- 4 massing, 5 roofs, 6 windows -------------------------------------------------------------------
+
+  (graph city :context sop [(spin : float 0.035) (window : float 0.0032)]
+    (let* [lots (ref zoning)
+           ; bodies: low-rise in 3 floors, taller podiums in 8, with the lot faces as their footprint
+           low (-> (sop/blast lots :group "built" :selected false :compact_points true)
+                   (sop/group_combine :owner "Primitives" :name "low_only" :base_pattern "low"
+                                      :steps "subtract\thigh\tfalse"))
+           bodies (-> low
+                      (sop/poly_extrude :group "low_only" :distance 1 :distance_attribute "body" :divisions 3
+                                        :output_back false :front_group "roof_low" :side_group "walls_low")
+                      (sop/poly_extrude :group "high" :distance 1 :distance_attribute "body" :divisions 8
+                                        :output_back false :front_group "roof_high" :side_group "walls_high"))
+           ; towers: set back, rise a shaft, set back, crown, then taper into a spire
+           towers (-> bodies
+                      (select "podium_top" "roof_high" "shaft" 0.004)
+                      (sop/poly_extrude :group "podium_top" :distance 0 :inset 0.03
+                                        :output_back false :front_group "ledge1" :side_group "terrace1")
+                      (sop/poly_extrude :group "ledge1" :distance 1 :distance_attribute "shaft" :divisions 22
+                                        :output_back false :front_group "roof_shaft" :side_group "walls_shaft")
+                      (select "shaft_top" "roof_shaft" "crown" 0.004)
+                      (sop/poly_extrude :group "shaft_top" :distance 0 :inset 0.022
+                                        :output_back false :front_group "ledge2" :side_group "terrace2")
+                      (sop/poly_extrude :group "ledge2" :distance 1 :distance_attribute "crown" :divisions 6
+                                        :output_back false :front_group "roof_crown" :side_group "walls_crown")
+                      (select "crown_top" "roof_crown" "spire" 0.004)
+                      (sop/poly_extrude :group "crown_top" :distance 1 :distance_attribute "spire" :inset 0.03
+                                        :output_back false :front_group "spire_tip" :side_group "spire_sides"))
+           ; roofs: the final tops of every stack (a top that rose further is no longer a top)
+           roofs (-> towers
+                     (sop/group_combine :owner "Primitives" :name "roofs" :base_pattern "roof_low"
+                                        :steps "union\troof_high\tfalse\nsubtract\tpodium_top\tfalse\nunion\troof_shaft\tfalse\nsubtract\tshaft_top\tfalse\nunion\troof_crown\tfalse\nsubtract\tcrown_top\tfalse")
+                     (sop/poly_extrude :group "roofs" :distance 0 :inset 0.007
+                                       :output_back false :front_group "roof_in" :side_group "parapet_top")
+                     (sop/poly_extrude :group "roof_in" :distance -0.008
+                                       :output_back false :front_group "deck" :side_group "parapet_in")
+                     (sop/group_random :owner "Primitives" :name "plant" :probability 0.35 :seed 41
+                                       :base "deck")
+                     (sop/poly_extrude :group "plant" :distance 0 :inset 0.035
+                                       :output_back false :front_group "plant_base")
+                     (sop/poly_extrude :group "plant_base" :distance 0.022
+                                       :output_back false :front_group "plant_roof" :side_group "plant_sides"))
+           ; windows: every wall floor insets and steps back into glass
+           walls (sop/group_combine roofs :owner "Primitives" :name "walls" :base_pattern "walls_*")
+           glass_walls (select walls "glass_walls" "walls_shaft" "glassy" 0.5)
+           glazed (sop/poly_extrude glass_walls :group "walls" :distance (- 0 window) :inset window
+                                    :output_back false :front_group "windows" :side_group "reveals")]
+      (-> glazed
+          (sop/material :material "masonry" :roughness 0.85)
+          (sop/material :group "glass_walls" :material "curtain" :color [0.16 0.2 0.22] :roughness 0.12)
+          (sop/material :group "windows" :material "glass" :color [0.05 0.07 0.09] :roughness 0.05)
+          (sop/material :group "deck" :material "roof" :color [0.34 0.34 0.33] :roughness 0.9)
+          (sop/material :group "plant_roof" :material "plant" :color [0.55 0.55 0.54] :roughness 0.6)
+          (sop/material :group "spire_sides" :material "steel" :color [0.78 0.79 0.8] :roughness 0.25)
+          (sop/transform :rotate [0 (* spin t) 0]))))
+
+  ; ---- 7 parks -----------------------------------------------------------------------------------------
+
+  (graph parks :context sop [(spin : float 0.035) (trees : int 2600)]
+    (let* [lawns (sop/blast (ref zoning) :group "parks" :selected false :compact_points true)
+           canopy (sop/transform (sop/platonic :kind "Icosahedron" :radius 0.03 :normals "Point") :scale [1 0.8 1])
+           points (-> (sop/scatter lawns :count trees :seed 7)
+                      (sop/attribute_randomize :name "pscale" :seed 9 :a_w 0.55 :b_w 1.35))]
+      (-> (sop/merge (sop/material (sop/poly_extrude lawns :distance 0.004 :output_back false)
+                                   :material "lawn" :color [0.17 0.29 0.11] :roughness 0.95)
+                     (sop/material (sop/transform (sop/copy_to_points canopy points) :translate [0 0.03 0])
+                                   :material "trees" :color [0.12 0.24 0.09] :roughness 0.9))
+          (sop/transform :rotate [0 (* spin t) 0]))))
+
+  (graph land :context sop [(spin : float 0.035)]
+    (sop/merge
+      (sop/material (sop/set_color (sop/transform (sop/box :size [14.9 0.3 13.3] :center [0 -0.15 0]) :rotate [0 (* spin t) 0]) :color "#212124")
+                    :material "asphalt" :color [0.13 0.13 0.14] :roughness 0.9)
+      (sop/material (sop/box :size [400 0.1 400] :center [0 -0.25 0])
+                    :material "water" :color [0.02 0.05 0.07] :roughness 0.03)))
+
+  ; ---- show it off -------------------------------------------------------------------------------------
+  ; Scene fields are static, so the island turns under a fixed long-lens drone camera.
+
+  (graph grade :context material
+    (material/film :exposure -1.1 :bloom 0.08 :bloom_threshold 0.8 :bloom_sigma 0.004 :grain 0.01))
+
+  (graph scene :context scene
+    (let* [city (scene/geometry (ref city) :name "City")
+           parks (scene/geometry (ref parks) :name "Parks")
+           land (scene/geometry (ref land) :name "Land")
+           camera (scene/camera :name "Drone" :eye [10.5 2.9 -16.5] :target [0.2 1.75 -1.0] :fov 0.42)
+           sun (scene/light :name "Sun" :shape "Directional" :translate [-8 4.5 -6] :target [0 0 0]
+                            :color "#ffd2a0" :intensity 9)]
+      (scene/root (scene/merge city parks land camera sun) camera (ref grade)
+                  :renderer "Path traced" :bounces 4 :width 1280 :height 720 :max_spp 128)))
+
+  (graph settings :context settings
+    (settings/config :title "Procedural city (SOP network)" :width 1280 :height 720 :seed 11)))
