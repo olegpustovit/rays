@@ -915,6 +915,8 @@ fn misc_value_ops()->Vec<Op>{
     ops.push(with_defaults(mk("exact",context::value(),signature(vec![("value",Ty::Any)],vec![],None,vec![]),exact_out,Arc::new(|_,node,a|{let v=a.get_arg("value")?;if value::ty_of(v)==ty::image(){node("exact",a)}else{Ok(v.clone())}})),"Convert"));
     ops
 }
+/// material/film's tone curves, by the index the path tracer's film grade reads.
+pub const FILM_TONEMAPS:[&str;5]=["ACES","AgX","Filmic","Reinhard","Linear"];
 fn panel_ops()->Vec<Op>{
     let panel=ty::panel();let scene=ty::scene();let drawing=named_ty("drawing");let mut ops=Vec::new();
     let curve:Body=Arc::new(|_,node,a|node("sop/curve",a));
@@ -922,9 +924,11 @@ fn panel_ops()->Vec<Op>{
     ops.push(structure_op("sop/point_list",context::sop(),vec![("geometry",ty::geometry())],vec![],None,vec![("key",Ty::Text)],list(Ty::Vec3),false,"SOP"));
     ops.push(structure_op("sop/piece_list",context::sop(),vec![("geometry",ty::geometry())],vec![],None,vec![("key",Ty::Text)],list(ty::geometry()),false,"SOP"));
     ops.push(structure_op("scene/merge",context::scene(),vec![],vec![],Some(("scene",scene.clone())),vec![],scene.clone(),true,"Scene"));
-    ops.push(structure_op("material/film",context::material(),vec![],vec![],None,vec![
-        ("exposure",Ty::Float),("bloom",Ty::Float),("bloom_threshold",Ty::Float),
-        ("bloom_sigma",Ty::Float),("grain",Ty::Float)],ty::material(),false,"Film grade"));
+    let mut film=structure_op("material/film",context::material(),vec![],vec![],None,vec![
+        ("exposure",Ty::Float),("tonemap",Ty::Text),("contrast",Ty::Float),("saturation",Ty::Float),("vignette",Ty::Float),("tint",Ty::Vec3),
+        ("bloom",Ty::Float),("bloom_threshold",Ty::Float),("bloom_sigma",Ty::Float),("grain",Ty::Float)],ty::material(),false,"Film grade");
+    film.choices=vec![("tonemap".into(),FILM_TONEMAPS.iter().map(|s|(*s).into()).collect())];
+    film.check=Arc::new(|a|one_of(a,"tonemap","A film's tonemap",&FILM_TONEMAPS.iter().map(|s|(*s).into()).collect::<Vec<_>>()));ops.push(film);
     ops.push(structure_op("material/standard",context::material(),vec![],vec![],None,vec![("name",Ty::Text),("color",Ty::Color),("roughness",Ty::Float),("emission",Ty::Color),("texture",named_ty("image"))],ty::material(),false,"Material"));
     ops.push(structure_op("world/none",context::world(),vec![],vec![],None,vec![],ty::world(),false,"World"));
     ops.push(structure_op("ui/workspace",context::editor(),vec![("root",panel.clone())],vec![],None,vec![("effects",Ty::Any)],ty::editor(),false,"Editor"));

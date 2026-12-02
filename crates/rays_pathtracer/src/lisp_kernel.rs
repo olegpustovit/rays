@@ -54,6 +54,11 @@ pub fn uniforms() -> Vec<(&'static str, Ty)> {
         ("sunrad", Ty::Vec3),
         ("sunpdf", Ty::Float),
         ("exposure", Ty::Float),
+        ("grade", Ty::Int),
+        ("contrast", Ty::Float),
+        ("saturation", Ty::Float),
+        ("vignette", Ty::Float),
+        ("tint", Ty::Vec3),
         ("count", Ty::Float),
         ("spherebase", Ty::Int),
         ("strandbase", Ty::Int),
@@ -212,13 +217,13 @@ pub fn text(f: &Facts, preview_set: bool) -> String {
         vec![
             kernel(default, "preview", format!("(preview-pixel v pc {clear} {args} geo pgeo pcol order pixel)")),
             kernel(default, "preview-geometry", "(primary-geo v pixel)".to_string()),
-            kernel(default, "preview-resolve", format!("(resolve-pixel pcol geo order pixel width height exposure {clear})")),
+            kernel(default, "preview-resolve", format!("(resolve-pixel pcol geo order pixel width height exposure {clear} grade contrast saturation vignette tint)")),
         ]
     } else {
         vec![
             kernel("(pixel : int) (slot : int)", "trace", format!("(accumulate-pixel u lo hi {clear} {args} accum slot pixel)")),
             kernel(default, "geometry", "(primary-geo u pixel)".to_string()),
-            kernel(default, "resolve", format!("(resolve-accum (array/nth accum (array/nth order pixel)) exposure {clear} count)")),
+            kernel(default, "resolve", format!("(resolve-accum (array/nth accum (array/nth order pixel)) exposure {clear} count grade contrast saturation vignette tint pixel width height)")),
         ]
     };
     let declarations: Vec<String> = uniforms().into_iter().chain(tables()).map(|(name, _)| format!("{name} (pt/{name})")).collect();
@@ -684,4 +689,38 @@ fn cpu_run(facts: &Facts, checked: &mut Option<w::Workspace>, words: Vec<(String
 /// cache back needs the memory layer out of the way.
 pub fn forget_memory_cache() {
     FRONTS.with(|f| f.borrow_mut().clear());
+}
+
+/// film-grade (resolve_preview.rays) on the CPU, for its regression: each case is a linear pixel and its
+/// `grade contrast saturation vignette`, at pixel 0 (a corner) of a 4 x 4 film, untinted.
+pub fn film_grade_cpu(cases: &[([f64; 3], i64, f64, f64, f64)]) -> Result<Vec<[f64; 3]>, String> {
+    let lets: Vec<String> = cases
+        .iter()
+        .enumerate()
+        .map(|(n, (c, grade, contrast, saturation, vignette))| {
+            format!("c{n} (film-grade [{:?} {:?} {:?}] {grade} {contrast:?} {saturation:?} {vignette:?} [1. 1. 1.] 0 4 4)", c[0], c[1], c[2])
+        })
+        .collect();
+    let text = format!("(workspace pt {SOURCE} (graph g :context value (let* [{}] 0.0)))", lets.join(" "));
+    let run = move || -> Result<Vec<[f64; 3]>, String> {
+        let forms = syntax::parse(&text).map_err(|d| rays_diagnostic::to_string(&d))?;
+        let ws = match w::check(&ops(), false, true, None, &catalog(), &forms) {
+            (Some(ws), ds) if ds.is_empty() => ws,
+            (_, ds) => return Err(diagnostics(&ds)),
+        };
+        let evaluated = e::r#static(&ws, true, None).map_err(|d| rays_diagnostic::to_string(&d))?;
+        (0..lets.len())
+            .map(|n| {
+                let path = vec!["g".to_string(), format!("c{n}")];
+                match evaluated.records.iter().find(|(p, _)| *p == path).and_then(|(_, l)| l.first()) {
+                    Some((_, Value::Vec3(r, g, b))) => Ok([*r, *g, *b]),
+                    other => Err(format!("film-grade case {n}: {other:?}")),
+                }
+            })
+            .collect()
+    };
+    match std::thread::Builder::new().stack_size(BIG_STACK).spawn(run).expect("front-end thread").join() {
+        Ok(r) => r,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }

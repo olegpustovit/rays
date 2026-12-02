@@ -206,6 +206,7 @@ pub struct PathTracer {
     pub spp: i64,
     pub bounces: i64,
     pub exposure: f64,
+    pub grade: Grade,
     pub round_samples: i64,
     pub profile: bool,
     pub panel_count: i64,
@@ -493,12 +494,30 @@ pub fn available() -> Option<String> {
     }
 }
 
+/// The film grade the resolves apply to the exposed linear film (film-grade in resolve_preview.rays).
+/// `tonemap`: 0 ACES, 1 AgX, 2 Filmic, 3 Reinhard, 4 Linear. The default is ACES alone, the neutral film.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grade {
+    pub tonemap: i64,
+    pub contrast: f64,
+    pub saturation: f64,
+    pub vignette: f64,
+    pub tint: [f64; 3],
+}
+
+impl Default for Grade {
+    fn default() -> Grade {
+        Grade { tonemap: 0, contrast: 1., saturation: 1., vignette: 0., tint: [1.; 3] }
+    }
+}
+
 /// The optional arguments of `create`.
 #[derive(Clone, Debug, Default)]
 pub struct CreateOptions {
     pub spp: Option<i64>,
     pub bounces: Option<i64>,
     pub exposure: Option<f64>,
+    pub grade: Grade,
     /// the number of probe rays per camera-visible shading point for round-corner materials (default 4);
     /// secondary bounces use a quarter
     pub round_samples: Option<i64>,
@@ -582,6 +601,7 @@ fn create_tracer(o: &CreateOptions, width: i64, height: i64, scene_: &Scene) -> 
             spp,
             bounces,
             exposure: o.exposure.unwrap_or(1.),
+            grade: o.grade,
             round_samples: o.round_samples.unwrap_or(4),
             profile: o.profile.unwrap_or(false),
             panel_count: scene_.environment.panels.len() as i64,
@@ -700,7 +720,10 @@ fn publish(t: &mut PathTracer, p: &Pending) -> Result<(), String> {
     }
     let output = live_film(t).outputs[p.slot].clone();
     if t.shared_film {
-        runtime_resources::image::replace_gpu(&t.resource, &output).map_err(|e| resources_err(&e))?;
+        // at the film's own size: after a resize the image still holds the previous picture's
+        let shown = output.clone();
+        runtime_resources::image::replace_gpu_source(&t.resource, t.width, t.height, Rc::new(move || Some(shown.clone())))
+            .map_err(|e| resources_err(&e))?;
         t.published = Some(p.slot);
         // the image has left a released film's output
         if let Some(shown) = t.shown.take() {
@@ -1128,17 +1151,20 @@ pub fn try_resize(t: &mut PathTracer, width: i64, height: i64) -> Result<bool, S
     Ok(true)
 }
 
+/// The image keeps showing the last published picture, at its old size, until the new film publishes
+/// its first frame: an interactive resize (half size while moving) never flashes an empty viewport.
 fn resize_film(t: &mut PathTracer, width: i64, height: i64) -> Result<(), String> {
-    let pixels = vec![0u8; (width * height * 4) as usize];
-    // The image stops sampling the old film before that film is destroyed.
-    runtime_resources::image::replace(&t.resource, width, height, &pixels).map_err(|e| resources_err(&e))?;
+    let keep = if t.shared_film { t.published.take() } else { None };
     if let Some(f) = &t.film {
-        destroy_film(None, f);
+        // the published output is what the image samples (shared film); a read-back image owns its pixels
+        destroy_film(keep, f);
+        if let Some(slot) = keep {
+            if let Some(previous) = t.shown.replace(f.outputs[slot].clone()) {
+                let _ = b::destroy_texture(&previous);
+            }
+        }
     }
     t.film = None;
-    if let Some(shown) = t.shown.take() {
-        let _ = b::destroy_texture(&shown);
-    }
     t.published = None;
     t.width = width;
     t.height = height;
@@ -1325,6 +1351,12 @@ fn lisp_words(t: &PathTracer, camera: &Camera, fov: f64, lo: i64, hi: i64) -> Ve
             Some(baked) => t.exposure * 2f64.powf(baked.exposure),
             None => t.exposure,
         }]),
+        // 0: the neutral film, ACES alone, exactly as before grades existed
+        ("grade", vec![if t.grade == Grade::default() { 0. } else { (t.grade.tonemap + 1) as f64 }]),
+        ("contrast", vec![t.grade.contrast]),
+        ("saturation", vec![t.grade.saturation]),
+        ("vignette", vec![t.grade.vignette]),
+        ("tint", t.grade.tint.to_vec()),
         ("count", vec![((t.frame + 1) * t.spp) as f64]),
         ("spherebase", vec![t.gpu.tables.sphere_base as f64]),
         ("strandbase", vec![t.gpu.tables.triangle_ids as f64]),
@@ -1704,6 +1736,7 @@ pub mod private {
 
     pub use crate::lisp_kernel::CACHE_DIR as kernel_cache;
     pub use crate::lisp_kernel::forget_memory_cache;
+    pub use crate::lisp_kernel::film_grade_cpu;
 
     /// What the tracer's device has allocated, for its tests.
     pub fn device_bytes(t: &PathTracer) -> i64 {

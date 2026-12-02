@@ -944,6 +944,18 @@ fn root_settings_and_camera() {
         &format!("a root edit did not reach the text: {}", source(&edited)),
     );
     check(open_text(&source(&edited)).root == edited.root, "a root edit did not round-trip Save");
+    // a film's tone curve and grade; a contrast out of range is refused
+    let film = |grade: &str| format!(
+        "(workspace studio (graph g :context sop (sop/box)) (graph grade :context material (material/film {grade}))
+          (graph scene :context scene (scene/root (scene/geometry (ref g) :name \"body\") :film (ref grade))))"
+    );
+    let graded = open_text(&film(":tonemap \"Filmic\" :contrast 1.5 :vignette 0.25 :tint [1.2 1 0.8]")).root.film;
+    check(
+        graded == root::Film { tonemap: 2, contrast: 1.5, vignette: 0.25, tint: [1.2, 1., 0.8], ..root::Film::default() },
+        &format!("the film grade was not read: {graded:?}"),
+    );
+    let options = Options { factories: Some(factories()), ..Options::default() };
+    check(lowering::of_workspace(&options, &ws_of_text(&film(":contrast 5"))).is_err(), "a film contrast of 5 was accepted");
     // Raster -> Wireframe -> Raster (the default: the keyword goes) displays what a fresh lowering does
     let plain = open_text(
         r#"(workspace studio

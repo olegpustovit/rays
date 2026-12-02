@@ -1,6 +1,11 @@
 use editor_document::objects::root::Film;
 use rays::image::{self, Image};
 
+/// The tracer's part of the film: its tone curve and linear grade, applied before quantisation.
+pub fn tracer_grade(film: Film) -> rays_pathtracer::rays_pathtracer::Grade {
+    rays_pathtracer::rays_pathtracer::Grade { tonemap: film.tonemap, contrast: film.contrast, saturation: film.saturation, vignette: film.vignette, tint: film.tint }
+}
+
 pub fn enabled(film: Film) -> bool {
     film.bloom > 0. || film.grain > 0.
 }

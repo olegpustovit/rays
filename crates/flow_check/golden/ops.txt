@@ -175,7 +175,7 @@ sop/curve|sop|Math|scalar|pos=points:list:vec3|opt=|rest=-|kw=closed:bool,filled
 sop/point_list|sop|Math|structfalse|pos=geometry:geometry|opt=|rest=-|kw=key:text|choices=|any=false|live=false|ar=false|pk=false
 sop/piece_list|sop|Math|structfalse|pos=geometry:geometry|opt=|rest=-|kw=key:text|choices=|any=false|live=false|ar=false|pk=false
 scene/merge|scene|Math|structtrue|pos=|opt=|rest=scene:scene|kw=|choices=|any=false|live=false|ar=false|pk=false
-material/film|material|Math|structfalse|pos=|opt=|rest=-|kw=exposure:float,bloom:float,bloom_threshold:float,bloom_sigma:float,grain:float|choices=|any=false|live=false|ar=false|pk=false
+material/film|material|Math|structfalse|pos=|opt=|rest=-|kw=exposure:float,tonemap:text,contrast:float,saturation:float,vignette:float,tint:vec3,bloom:float,bloom_threshold:float,bloom_sigma:float,grain:float|choices=tonemap=ACES/AgX/Filmic/Reinhard/Linear|any=false|live=false|ar=false|pk=false
 material/standard|material|Math|structfalse|pos=|opt=|rest=-|kw=name:text,color:color,roughness:float,emission:color,texture:image|choices=|any=false|live=false|ar=false|pk=false
 world/none|world|Math|structfalse|pos=|opt=|rest=-|kw=|choices=|any=false|live=false|ar=false|pk=false
 ui/workspace|editor|Math|structfalse|pos=root:panel|opt=|rest=-|kw=effects:any|choices=|any=false|live=false|ar=false|pk=false

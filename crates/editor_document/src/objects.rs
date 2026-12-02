@@ -229,13 +229,26 @@ pub mod root {
         }
     }
 
-    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    /// `tonemap` indexes `flow_check::op::FILM_TONEMAPS` (0 ACES); contrast, saturation, vignette and tint
+    /// grade the linear film before it (the path tracer's film-grade).
+    #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Film {
         pub exposure: f64,
+        pub tonemap: i64,
+        pub contrast: f64,
+        pub saturation: f64,
+        pub vignette: f64,
+        pub tint: [f64; 3],
         pub bloom: f64,
         pub bloom_threshold: f64,
         pub bloom_sigma: f64,
         pub grain: f64,
+    }
+
+    impl Default for Film {
+        fn default() -> Film {
+            Film { exposure: 0., tonemap: 0, contrast: 1., saturation: 1., vignette: 0., tint: [1.; 3], bloom: 0., bloom_threshold: 0.5, bloom_sigma: 0.002, grain: 0. }
+        }
     }
 
     #[derive(Clone, Debug, PartialEq)]

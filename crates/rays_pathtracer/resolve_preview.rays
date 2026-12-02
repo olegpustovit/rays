@@ -3,8 +3,50 @@
 ; [order[p]] (the tracer stores them in its dispatch's tiled order).
 (defn aces-gamma :context value [(c : float)]
   (pow (min 1. (max 0. (/ (* c (+ (* 2.51 c) 0.03)) (+ (* c (+ (* 2.43 c) 0.59)) 0.14)))) (/ 1. 2.2)))
+; The film grade: [c], an exposed linear pixel [i] of a [w] x [h] film, to display [0, 1] RGB. Grade 0 is the
+; neutral film, ACES alone, which the resolves call directly. Otherwise, in linear: [tint]; [vignette] as
+; 1 - vignette * r^2 (r the distance from the centre, 1 at a corner); [saturation] about Rec.709 luminance;
+; [contrast] as a power about mid grey 0.18. Then [grade]'s curve, 1 ACES, 2 AgX (Sobotka's base: inset, log2
+; over -12.47..4.03 EV, sigmoid fit, outset; display-encoded already), 3 Filmic (Hable, bias 2, white 11.2),
+; 4 Reinhard (extended, on luminance, white 4), 5 Linear; and gamma 2.2.
+(defn unit :context value [(c : float)] (min 1. (max 0. c)))
+(defn gamma :context value [(c : float)] (pow (unit c) (/ 1. 2.2)))
+(defn grey-power :context value [(x : float) (k : float)] (if (> x 0.) (* 0.18 (pow (/ x 0.18) k)) 0.))
+(defn hable :context value [(x : float)]
+  (- (/ (+ (* x (+ (* 0.15 x) 0.05)) 0.004) (+ (* x (+ (* 0.15 x) 0.5)) 0.06)) (/ 0.02 0.3)))
+(defn agx-curve :context value [(c : float)]
+  (let* [x (/ (+ (min 4.026069 (max -12.47393 (* (log (max c 0.0000000001)) 1.4426950408889634))) 12.47393) 16.499999)
+         x2 (* x x) x4 (* x2 x2)]
+    (- (+ (* 0.1191 x) (+ (* 0.4298 x2) (+ (* 31.96 x4) (* 15.5 (* x4 x2)))))
+       (+ 0.00232 (+ (* 6.868 (* x2 x)) (* 40.14 (* x4 x)))))))
+(defn film-grade :context value
+  [(c : vec3) (grade : int) (contrast : float) (saturation : float) (vignette : float) (tint : vec3) (i : int) (w : int) (h : int)]
+  (let* [u (- (/ (* 2. (+ (float (int/mod i w)) 0.5)) (float w)) 1.)
+         v (- (/ (* 2. (+ (float (int/div i w)) 0.5)) (float h)) 1.)
+         lin (* [(* c.x tint.x) (* c.y tint.y) (* c.z tint.z)] (- 1. (* vignette (* 0.5 (+ (* u u) (* v v))))))
+         l (dot lin [0.2126 0.7152 0.0722])
+         s (+ [l l l] (* (- lin [l l l]) saturation))
+         k [(grey-power s.x contrast) (grey-power s.y contrast) (grey-power s.z contrast)]]
+    (if (int/eq grade 2)
+      (let* [a [(agx-curve (dot k [0.842479062253094 0.0784335999999992 0.0792237451477643]))
+                (agx-curve (dot k [0.0423282422610123 0.878468636469772 0.0791661274605434]))
+                (agx-curve (dot k [0.0423756549057051 0.0784336 0.879142973793104]))]]
+        [(unit (dot a [1.19687900512017 -0.0980208811401368 -0.0990297440797205]))
+         (unit (dot a [-0.0528968517574562 1.15190312990417 -0.0989611768448433]))
+         (unit (dot a [-0.0529716355144438 -0.0980434501171241 1.15107367264116]))])
+      (if (int/eq grade 3)
+        (let* [white (hable 11.2)]
+          [(gamma (/ (hable (* 2. k.x)) white)) (gamma (/ (hable (* 2. k.y)) white)) (gamma (/ (hable (* 2. k.z)) white))])
+        (if (int/eq grade 4)
+          (let* [lk (max (dot k [0.2126 0.7152 0.0722]) 0.)
+                 f (/ (+ 1. (/ lk 16.)) (+ 1. lk))]
+            [(gamma (* k.x f)) (gamma (* k.y f)) (gamma (* k.z f))])
+          (if (int/eq grade 5)
+            [(gamma k.x) (gamma k.y) (gamma k.z)]
+            [(aces-gamma k.x) (aces-gamma k.y) (aces-gamma k.z)]))))))
 (defn resolve-pixel :context value
-  [(color : (array vec4)) (geom : (array vec4)) (order : (array int)) (i : int) (w : int) (h : int) (exposure : float) (clear : bool)]
+  [(color : (array vec4)) (geom : (array vec4)) (order : (array int)) (i : int) (w : int) (h : int) (exposure : float) (clear : bool)
+   (grade : int) (contrast : float) (saturation : float) (vignette : float) (tint : vec3)]
   (let* [x (int/mod i w) y (int/div i w)
          at (array/nth order i)
          center (array/nth geom at)
@@ -21,6 +63,8 @@
                       c (array/nth color j)
                       wt (if (or (int/eq dx 0) (int/eq dy 0)) 0.5 0.25)]
                  (if near {:r (+ s.r (* c.x wt)) :g (+ s.g (* c.y wt)) :b (+ s.b (* c.z wt)) :w (+ s.w wt)} s)))]
-    [(aces-gamma (* (/ acc.r acc.w) exposure)) (aces-gamma (* (/ acc.g acc.w) exposure))
-     (aces-gamma (* (/ acc.b acc.w) exposure)) (if (and clear (<= center.w 0.)) 0. 1.)]))
+    (let* [r (* (/ acc.r acc.w) exposure) g (* (/ acc.g acc.w) exposure) b (* (/ acc.b acc.w) exposure)
+           d (if (int/eq grade 0) [(aces-gamma r) (aces-gamma g) (aces-gamma b)]
+               (film-grade [r g b] grade contrast saturation vignette tint i w h))]
+      [d.x d.y d.z (if (and clear (<= center.w 0.)) 0. 1.)])))
 ; GPU and Metal semantics are checked by the resolve conformance suite.

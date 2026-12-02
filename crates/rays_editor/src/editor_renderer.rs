@@ -487,7 +487,7 @@ fn settle(state: &State, plan: &Plan, is_chosen: bool, meshes: &mut MeshCache) -
                     Some(tracer) => tracer.clone(),
                     None => {
                         let first = mesh_.as_ref().map(|(_, first)| first.clone()).ok_or_else(|| "Path tracing needs a scene mesh.".to_string())?;
-                        let options = p::CreateOptions { bounces: Some(setting.bounces), round_samples: Some(setting.round_samples), exposure: Some(2f64.powf(setting.film.exposure)), ..p::CreateOptions::default() };
+                        let options = p::CreateOptions { bounces: Some(setting.bounces), round_samples: Some(setting.round_samples), exposure: Some(2f64.powf(setting.film.exposure)), grade: crate::film_grade::tracer_grade(setting.film), ..p::CreateOptions::default() };
                         let scene_ = p::Scene {
                             objects: vec![first],
                             spheres: Vec::new(),

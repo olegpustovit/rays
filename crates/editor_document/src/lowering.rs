@@ -554,8 +554,31 @@ fn film_of(args: &Record) -> R<root::Film> {
             })
         } else { Ok(default) }
     };
+    let tonemap = match film.fields.get_str("tonemap") {
+        None => 0,
+        Some(E::Text(name)) => match flow_check::op::FILM_TONEMAPS.iter().position(|t| t.as_bytes() == &name[..]) {
+            Some(i) => i as i64,
+            None => return Err(diag("E_RANGE", &format!("Film tonemap is {}.", flow_check::op::FILM_TONEMAPS.join(", ")))),
+        },
+        Some(_) => return Err(diag("E_LOWER", "Film tonemap expects text.")),
+    };
+    let tint = match film.fields.get_str("tint") {
+        None => [1.; 3],
+        Some(value) => {
+            let (r, g, b) = flow_syntax::value::comps(value)?;
+            if ![r, g, b].iter().all(|c| (0. ..=4.).contains(c)) {
+                return Err(diag("E_RANGE", "Film tint must be in [0, 4] in each channel."));
+            }
+            [r, g, b]
+        }
+    };
     Ok(root::Film {
         exposure: number("exposure", 0., -16., 16.)?,
+        tonemap,
+        contrast: number("contrast", 1., 0., 4.)?,
+        saturation: number("saturation", 1., 0., 4.)?,
+        vignette: number("vignette", 0., 0., 1.)?,
+        tint,
         bloom: number("bloom", 0., 0., 4.)?,
         bloom_threshold: number("bloom_threshold", 0.5, 0., 1.)?,
         bloom_sigma: number("bloom_sigma", 0.002, 0., 0.1)?,

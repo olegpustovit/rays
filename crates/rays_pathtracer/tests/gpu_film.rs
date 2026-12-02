@@ -89,8 +89,12 @@ fn film() {
     pt::frame(&mut tracer, &camera);
     assert_eq!(pt::pixels(&tracer).len(), 32 * 24 * 4);
     // what a rest gives back at a real size: 116 of the film's 120 bytes a pixel (shrunk from 960x540)
+    let small = pt::pixels(&tracer);
     get(p::resize(&mut tracer, 320, 180));
+    // the viewport never blanks: the last picture stays until the new film publishes
+    assert!(pt::pixels(&tracer) == small, "a resize kept showing the old picture");
     pt::frame(&mut tracer, &camera);
+    assert_eq!(pt::pixels(&tracer).len(), 320 * 180 * 4);
     let before = p::private::device_bytes(&tracer);
     get(p::release_film(&mut tracer));
     // Release drops the owners; settle deferred native destruction before measuring residency.
@@ -111,4 +115,35 @@ fn film() {
     println!("GPU film: exact standalone/shared/Canvas bytes, direct texture, readback, zero live delta");
 }
 
-pub const CASES: &[(&str, fn())] = &[("film", film)];
+/// The film grade's curves (film-grade, on the CPU): ACES graded neutrally is the neutral film; every curve
+/// keeps 0 at black, rises monotonically within [0, 1]; AgX and Filmic roll 16x mid grey off below white;
+/// saturation 0 is grey, vignette darkens a corner, contrast darkens below mid grey.
+fn film_grade() {
+    let aces = |c: f64| (c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14)).clamp(0., 1.).powf(1. / 2.2);
+    let ramp = [0., 0.01, 0.05, 0.18, 0.5, 1., 2., 2.88, 4., 8., 16., 64.];
+    for tonemap in 1..=5 {
+        let out = get(p::private::film_grade_cpu(&ramp.iter().map(|x| ([*x; 3], tonemap, 1., 1., 0.)).collect::<Vec<_>>()));
+        let ys: Vec<f64> = out.iter().map(|c| c[0]).collect();
+        assert!(ys[0] < 1e-3, "tonemap {tonemap} maps 0 to {}", ys[0]);
+        assert!(ys.windows(2).all(|w| w[1] >= w[0]), "tonemap {tonemap} is not monotonic: {ys:?}");
+        assert!(out.iter().all(|c| c.iter().all(|v| (0. ..=1.).contains(v))), "tonemap {tonemap} leaves [0, 1]");
+        if tonemap == 1 {
+            assert!(ramp.iter().zip(&ys).all(|(x, y)| (aces(*x) - y).abs() < 1e-9), "graded ACES differs: {ys:?}");
+        }
+        if tonemap == 2 || tonemap == 3 {
+            assert!(ys[7] < 0.99 && ys[7] > 0.7, "tonemap {tonemap}: 16x mid grey at {}", ys[7]);
+        }
+    }
+    let warm = [0.5, 0.1, 0.05];
+    let [grey, neutral, vignetted, harder] = get(p::private::film_grade_cpu(&[
+        (warm, 1, 1., 0., 0.),
+        (warm, 1, 1., 1., 0.),
+        (warm, 1, 1., 1., 0.5),
+        ([0.05; 3], 1, 2., 1., 0.),
+    ]))[..] else { unreachable!() };
+    assert!((grey[0] - grey[1]).abs() < 1e-9 && (grey[1] - grey[2]).abs() < 1e-9, "saturation 0: {grey:?}");
+    assert!(neutral.iter().zip(warm).all(|(y, x)| (aces(x) - y).abs() < 1e-9), "contrast 1, saturation 1, vignette 0: {neutral:?}");
+    assert!(vignetted[0] < neutral[0] && harder[0] < aces(0.05));
+}
+
+pub const CASES: &[(&str, fn())] = &[("film", film), ("film_grade", film_grade)];

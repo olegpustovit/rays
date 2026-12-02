@@ -363,11 +363,16 @@
              fresh [s.sum.x s.sum.y s.sum.z (if transparent s.cov (float u.spp))]]
         (if (int/eq u.frame 0) fresh (+ fresh a)))
       a)))
-; The film's RGBA: the mean sample tone-mapped, alpha the covered fraction of [count] samples when transparent.
-(defn resolve-accum :context value [(p : vec4) (exposure : float) (transparent : bool) (count : float)]
-  (let* [w (max p.w 1.)]
-    [(aces-gamma (* (/ p.x w) exposure)) (aces-gamma (* (/ p.y w) exposure)) (aces-gamma (* (/ p.z w) exposure))
-     (if transparent (min 1. (max 0. (/ p.w count))) 1.)]))
+; The film's RGBA: the mean sample graded (film-grade, pixel [i] of a [width] x [height] film), alpha the covered
+; fraction of [count] samples when transparent.
+(defn resolve-accum :context value
+  [(p : vec4) (exposure : float) (transparent : bool) (count : float)
+   (grade : int) (contrast : float) (saturation : float) (vignette : float) (tint : vec3) (i : int) (width : int) (height : int)]
+  (let* [w (max p.w 1.)
+         r (* (/ p.x w) exposure) g (* (/ p.y w) exposure) b (* (/ p.z w) exposure)
+         d (if (int/eq grade 0) [(aces-gamma r) (aces-gamma g) (aces-gamma b)]
+             (film-grade [r g b] grade contrast saturation vignette tint i width height))]
+    [d.x d.y d.z (if transparent (min 1. (max 0. (/ p.w count))) 1.)]))
 ; A preview frame: one centre sample of direct light, blended with the last frame where this pixel's hit lands
 ; on the previous camera's film at a matching depth and normal; w is the history length, capped at twelve.
 ; [geo] is this frame's primary-geo, [pgeo] and [pcol] the previous frame's, or the accumulation film (its
