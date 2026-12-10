@@ -522,6 +522,7 @@ fn world_of(baked: &world::Baked, sun: Option<(mat4::T, String)>) -> Rc<World> {
             texture: maps.specular.clone(),
             environment: Some(maps.camera.clone()),
             sun_shadow: sun.as_ref().map(|s| s.1.clone()),
+            volume_light: None,
         }),
         camera_map,
         lights,

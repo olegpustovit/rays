@@ -11,6 +11,9 @@ pub const SCENE3_POINTS: &str = include_str!("../../../fixtures/shaders/renderer
 pub const SCENE3_TEXTURED: &str = include_str!("../../../fixtures/shaders/renderer/scene3_textured.metal");
 pub const SCENE3_WORLD: &str = include_str!("../../../fixtures/shaders/renderer/scene3_world.metal");
 pub const SCENE3_SUN_DEPTH: &str = include_str!("../../../fixtures/shaders/renderer/scene3_sun_depth.metal");
+pub const SCENE3_VOLUME: &str = include_str!("../shaders/volume.metal");
+pub const SCENE3_VOLUME_DEPTH: &str = include_str!("../shaders/volume_depth.metal");
+pub const VOLUME_LIGHT: &str = include_str!("../shaders/volume_light.metal");
 
 /// Vulkan's stages (``).
 pub mod spirv {
@@ -34,4 +37,9 @@ pub mod spirv {
     pub const GEOMETRY_FRAG: &[u8] = include_bytes!("../../../fixtures/shaders/renderer/geometry.frag.spv");
     pub const QUAD_VERT: &[u8] = include_bytes!("../../../fixtures/shaders/renderer/quad.vert.spv");
     pub const QUAD_FRAG: &[u8] = include_bytes!("../../../fixtures/shaders/renderer/quad.frag.spv");
+    pub const SCENE3_VOLUME_VERT: &[u8] = include_bytes!("../shaders/volume.vert.spv");
+    pub const SCENE3_VOLUME_FRAG: &[u8] = include_bytes!("../shaders/volume.frag.spv");
+    pub const SCENE3_VOLUME_DEPTH_VERT: &[u8] = include_bytes!("../shaders/volume_depth.vert.spv");
+    pub const SCENE3_VOLUME_DEPTH_FRAG: &[u8] = include_bytes!("../shaders/volume_depth.frag.spv");
+    pub const VOLUME_LIGHT_COMP: &[u8] = include_bytes!("../shaders/volume_light.comp.spv");
 }

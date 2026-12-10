@@ -35,7 +35,7 @@ fn prepared_scene3_validation_and_ownership() {
     assert!(Rc::ptr_eq(&prepared.entries[0].draw.mesh.indices, &first.draw.mesh.indices));
     assert!(Rc::ptr_eq(prepared.entries[0].draw.state.transform_uniforms.as_ref().unwrap(), first.draw.state.transform_uniforms.as_ref().unwrap()));
     let texture = Rc::new(SampledTexture { key: "prepared-texture".into(), levels: Rc::new(vec![TextureLevel { width: 1, height: 1, bytes: new_bytes(vec![255; 4]) }]), gpu: None, sampler: SamplerDescriptor { label: None, min_filter: SamplerFilter::Nearest, mag_filter: SamplerFilter::Nearest, mip_filter: MipFilter::NoMip, address_u: SamplerAddress::ClampToEdge, address_v: SamplerAddress::ClampToEdge, lod_min: 0., lod_max: 0., max_anisotropy: 1 } });
-    let auxiliary = Rc::new(AuxiliaryResource { key: "prepared-world".into(), buffer: new_bytes(vec![0; 84]), texture: (*texture).clone(), environment: Some((*texture).clone()), sun_shadow: None });
+    let auxiliary = Rc::new(AuxiliaryResource { key: "prepared-world".into(), buffer: new_bytes(vec![0; 84]), texture: (*texture).clone(), environment: Some((*texture).clone()), sun_shadow: None, volume_light: None });
     for family in [Scene3, Scene3Points, Scene3Textured, Scene3World] {
         let mut e = entry(); e.family = family;
         if family == Scene3Points { e.draw.mesh.primitive = Primitive::PointList; }
@@ -73,6 +73,29 @@ fn prepared_scene3_validation_and_ownership() {
         let mut e = entry(); e.draw.state.depth_clear = value; invalid(e);
     }
     for depth in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.01] { assert!(matches!(prepare_scene3((0., 0., 0., 1.), depth, std::slice::from_ref(&first)), Err(e) if e.kind == ErrorKind::InvalidArgument)); }
+    // Scene3Volume requires 12-byte positions, no vertex_attributes, atlas texture, VolumeLightSpec, and VOLUME_UNIFORM_BYTES.
+    let vol_tex = Rc::new(SampledTexture { key: "vol-atlas".into(), levels: Rc::new(vec![TextureLevel { width: 2, height: 2, bytes: new_bytes(vec![0; 32]) }]), gpu: None, sampler: SamplerDescriptor { label: None, min_filter: SamplerFilter::Linear, mag_filter: SamplerFilter::Linear, mip_filter: MipFilter::NoMip, address_u: SamplerAddress::ClampToEdge, address_v: SamplerAddress::ClampToEdge, lod_min: 0., lod_max: 0., max_anisotropy: 1 } });
+    let vol_aux = Rc::new(AuxiliaryResource { key: "vol-density".into(), buffer: new_bytes(vec![0; 32]), texture: (*vol_tex).clone(), environment: None, sun_shadow: None, volume_light: Some(VolumeLightSpec { key: "vol-light:1".into(), voxel_count: 8, light_count: 1 }) });
+    let vol_draw = SampledDraw {
+        ui: None,
+        family: Scene3Volume,
+        blend: Blend::Multiply,
+        texture: Some(vol_tex.clone()),
+        auxiliary: Some(vol_aux.clone()),
+        vertex_attributes: None,
+        samples: 1,
+        draw: GeometryDraw {
+            mesh: Mesh { key: MeshKey::Host("volume:box".into()), vertices: new_bytes(vec![0; 8 * 12]), shared_vertices: None, vertex_count: 8, indices: new_bytes(vec![0; 36 * 4]), index_count: 36, primitive: Primitive::TriangleList },
+            state: State { viewport: (0, 0, 16, 16), scissor: (0, 0, 16, 16), cull: Cull::CullFront, depth_compare: Comparison::Always, depth_write: false, depth_load: Load::Clear, depth_clear: 1., transform_uniforms: Some(new_bytes(vec![0; VOLUME_UNIFORM_BYTES])) },
+        },
+    };
+    assert!(prepare_scene3((0., 0., 0., 1.), 1., &[Rc::new(vol_draw.clone())]).is_ok());
+    let mut bad_vol = vol_draw.clone();
+    bad_vol.draw.state.transform_uniforms = Some(new_bytes(vec![0; 64]));
+    invalid(bad_vol);
+    let mut bad_vol = vol_draw;
+    bad_vol.vertex_attributes = Some(("attr".into(), new_bytes(vec![0; 8 * 12])));
+    invalid(bad_vol);
 }
 
 #[test]
