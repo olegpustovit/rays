@@ -507,12 +507,22 @@ fn refined_ink_node_projects_and_cooks_both_output_grids() {
     for graph in &lowered.graphs {
         let node = sop::edit_graph::compile_node(&graph.network.geometry, graph.root.unwrap()).unwrap();
         for domains in [1, 8] {
-            let output = cook_volume(domains, &node);
-            if graph.name == "flow" {
-                assert_eq!(volume::find(&output, "velocity").unwrap().values.as_slice(), &[0.0; 3]);
-            } else {
-                assert_eq!(volume::find(&output, "density").unwrap().values.as_slice(), &[3.0; 8]);
+            let mut session = new_session(8, 1 << 20);
+            for (frame, epoch, density) in [(0, 0, 3.0), (1, 0, 4.0), (1, 0, 4.0), (0, 1, 3.0)] {
+                let ctx = sop::context::create(sop::context::Options {
+                    domains: Some(domains), frame: Some(frame), state_epoch: Some(epoch),
+                    ..Default::default()
+                }).unwrap();
+                let result = sop::session::cook(&mut session, None, &ctx, &node)
+                    .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+                let output = payload::volume(&result.payload).unwrap();
+                if graph.name == "flow" {
+                    assert_eq!(volume::find(&output, "velocity").unwrap().values.as_slice(), &[0.0; 3]);
+                } else {
+                    assert_eq!(volume::find(&output, "density").unwrap().values.as_slice(), &[density; 8]);
+                }
             }
+            sop::session::close(&mut session);
         }
     }
 }
