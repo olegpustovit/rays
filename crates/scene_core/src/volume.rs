@@ -390,6 +390,25 @@ pub fn brick_maxima(resolution: [i64; 3], texels: &[u8]) -> Vec<f32> {
     out
 }
 
+/// Cell-space box `[lo, hi]` covering every brick whose density maximum is positive
+/// (`brick_maxima` pairs), or `None` when no brick holds density. Outside it every sample reads
+/// zero density, so a march can start and end at its faces.
+pub fn occupied_cells(resolution: [i64; 3], bricks: &[f32]) -> Option<([i64; 3], [i64; 3])> {
+    let [bx, by, _] = brick_counts(resolution);
+    let mut found: Option<([i64; 3], [i64; 3])> = None;
+    for (n, pair) in bricks.chunks(2).enumerate() {
+        if pair[0] > 0.0 {
+            let b = [n as i64 % bx, n as i64 / bx % by, n as i64 / (bx * by)];
+            let (lo, hi) = found.get_or_insert((b, b));
+            for a in 0..3 {
+                lo[a] = lo[a].min(b[a]);
+                hi[a] = hi[a].max(b[a]);
+            }
+        }
+    }
+    found.map(|(lo, hi)| (lo.map(|b| b * BRICK), [0, 1, 2].map(|a| ((hi[a] + 1) * BRICK).min(resolution[a]))))
+}
+
 /// CPU reference of hardware trilinear 3D `Rgba16Float` sampling (`gpu/sample_3d`) with
 /// normalized coordinates clamped to `[0.5 / n, 1 - 0.5 / n]` per axis.
 pub fn sample_rgba16f_3d(resolution: [i64; 3], bytes: &[u8], origin: vec3::T, size: vec3::T, p: vec3::T) -> (f64, f64) {
@@ -1002,6 +1021,8 @@ mod tests {
         let brick = |i: usize, j: usize, k: usize| bricks[2 * (i + 3 * (j + 2 * k))];
         assert!(brick(0, 0, 1) > 0.0 && brick(1, 0, 1) > 0.0);
         assert!(bricks[1] < 0.0 && bricks[2 * 6 + 1] > 0.0, "temperature maxima of bricks 0,0,0 and 0,0,1");
+        assert_eq!(occupied_cells(res, &bricks), Some(([0, 0, 8], [16, 8, 16])), "bricks x 0..1, y 0, z 1");
+        assert_eq!(occupied_cells(res, &vec![0.0; bricks.len()]), None);
         for (i, j, k) in [(2, 0, 1), (0, 1, 1), (0, 0, 0), (0, 0, 2)] {
             assert_eq!(brick(i, j, k), 0.0, "brick {i},{j},{k}");
         }

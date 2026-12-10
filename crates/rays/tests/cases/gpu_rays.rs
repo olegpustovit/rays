@@ -577,6 +577,16 @@ fn gpu_rays_volume_sphere_golden() {
     if count != 0 {
         failures.push(format!("sphere vs CPU reference: {count} pixels past 3/255 (max {worst})"));
     }
+    // A camera orbit re-sends no volume data: the 3D texture, the brick table and the light bake
+    // stay cached (only the per-view uniforms change).
+    let before = stats(&canvas_).uploaded_bytes;
+    let orbit = camera::orthographic(2.4, vec3::create(-0.5, 0.2, 3.), vec3::zero()).expect("camera");
+    let s = d3::create(Some(vec![sphere_frame().2]), Some(ambient), None, None, vec![d3::volume(Some(sphere_frame().1), sphere)]).expect("scene");
+    render(&canvas_, None, &[scene::clear(bg), scene::view3d(None, &orbit, s)]);
+    let delta = stats(&canvas_).uploaded_bytes - before;
+    if delta >= 16384 {
+        failures.push(format!("camera orbit re-uploaded {delta} bytes"));
+    }
     let _ = canvas::destroy(&canvas_);
     assert!(failures.is_empty(), "volume sphere: {}", failures.join("; "));
     assert_eq!(live_handles(), baseline, "volume golden live-handle delta");

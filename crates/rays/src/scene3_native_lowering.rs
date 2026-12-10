@@ -1202,6 +1202,8 @@ struct PackedVolumeAssets {
     density_key: String,
     /// `volume::brick_maxima` (2 words a brick), then the f32 density (the light kernel's input).
     bricks_density_f32: Bytes,
+    /// `volume::occupied_cells`: where a march can find density.
+    occupied: Option<([i64; 3], [i64; 3])>,
     box_mesh: se::Mesh,
 }
 
@@ -1298,6 +1300,7 @@ fn volume_assets_of(v: &volume::Volume) -> Result<Rc<PackedVolumeAssets>, Error>
         texture_3d,
         density_key: format!("volume:density:{id}"),
         bricks_density_f32: new_bytes(density_bytes),
+        occupied: volume::occupied_cells(res, &brick_table),
         box_mesh: pack_volume_box(volume::origin(v), volume::size(v)),
     });
     if let Some(context) = &cache {
@@ -1695,13 +1698,24 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
                     return;
                 }
             };
-            let (trans_u, light_count) = match volume_uniforms(cam, viewport, scene, world.as_deref(), vd, has_opaque, 1.0) {
+            let (mut trans_u, light_count) = match volume_uniforms(cam, viewport, scene, world.as_deref(), vd, has_opaque, 1.0) {
                 Ok(pair) => pair,
                 Err(e) => {
                     failure = Some(e);
                     return;
                 }
             };
+            // Words 115..121: the cells a march can find density in (volume::occupied_cells) and
+            // whether to clamp to them; temperature emission or a negative threshold can light
+            // cells without density, so those march the whole box.
+            let emission = &vd.medium.emission;
+            let lights_empty = emission.scale > 0.0 && (volume::temperature(&vd.volume).is_some() || emission.threshold < 0.0);
+            let (lo, hi) = assets.occupied.unwrap_or(([1, 1, 1], [0, 0, 0]));
+            for axis in 0..3 {
+                put32(&mut trans_u, 115 + axis, lo[axis] as f64);
+                put32(&mut trans_u, 118 + axis, hi[axis] as f64);
+            }
+            put32(&mut trans_u, 121, if lights_empty { 0.0 } else { 1.0 });
             let light_key = volume_light_cache_key(&assets.density_key, &trans_u, light_count);
             let fallback_depth = WHITE.with(|t| (**t).clone());
             let auxiliary = Rc::new(AuxiliaryResource {

@@ -201,19 +201,35 @@
                 :phase-g (array/nth params 71) :ambient (* (at3 params 96) 0.07957747154594767)
                 :ray-dir-w ray-dir-w :has-temp has-temp
                 :only-trans (and (> pass-mode 0.5) (< pass-mode 1.5)) :light-count light-count}
-             ; Samples stay on the lattice t-near + (k + jitter) dt-local. A sample in a brick whose
-             ; apron maxima hold no density (and no emission) adds nothing, and neither does any
-             ; later sample before the ray leaves that brick, so k jumps past the brick's exit.
-             ; The march ends at the last step or once every channel's transmittance is below 0.01.
-             marched (iterate steps {:k 0. :l [0. 0. 0.] :t [1. 1. 1.] :done false}
+             ; Samples stay on the lattice t-near + (k + jitter) dt-local. Samples outside the cells
+             ; that hold density (words 115..120, when word 121 is set) read zero, so k runs only
+             ; over the lattice points inside them. A sample in a brick whose apron maxima hold no
+             ; density (and no emission) adds nothing, and neither does any later sample before
+             ; the ray leaves that brick, so k jumps past the brick's exit. The march ends at the
+             ; range's end or once every channel's transmittance is below 0.01.
+             range (if (> (array/nth params 121) 0.5)
+                     (let* [lo (at3 params 115) hi (at3 params 118)
+                            ex (slab-axis ou.x du.x lo.x hi.x)
+                            ey (slab-axis ou.y du.y lo.y hi.y)
+                            ez (slab-axis ou.z du.z lo.z hi.z)
+                            ta (max ex.x (max ey.x ez.x))
+                            tb (min ex.y (min ey.y ez.y))]
+                       (if (< ta tb)
+                         [(max 0. (ceil (- (/ (- ta t-near) dt-local) (+ jitter 0.001))))
+                          (min steps-f (+ (floor (+ (- (/ (- tb t-near) dt-local) jitter) 0.001)) 1.))]
+                         [0. 0.]))
+                     [0. steps-f])
+             marched (iterate steps {:k range.x :l [0. 0. 0.] :t [1. 1. 1.] :done (>= range.x range.y)}
                        (fn [acc]
                          (let* [tm (+ t-near (* (+ acc.k jitter) dt-local))
                                 u (fma3 [tm tm tm] du ou)
                                 b [(brick-axis u.x counts.x) (brick-axis u.y counts.y) (brick-axis u.z counts.z)]
                                 at (int/mul (int (fma (fma b.z counts.y b.y) counts.x b.x)) 2)
-                                occupied (or (> (array/nth bricks at) 0.)
-                                             (and (> emit-scale 0.)
-                                                  (> (if has-temp (array/nth bricks (int/add at 1)) 0.) emit-thresh)))
+                                ; The first pass runs even for an empty range: sample only inside it.
+                                occupied (and (< acc.k range.y)
+                                              (or (> (array/nth bricks at) 0.)
+                                                  (and (> emit-scale 0.)
+                                                       (> (if has-temp (array/nth bricks (int/add at 1)) 0.) emit-thresh))))
                                 next (if occupied
                                        (let* [wt (* tm world-per-local)]
                                          (march-sample params m acc.l acc.t u (fma3 [wt wt wt] ray-dir-w near-w) dt-world))
@@ -226,7 +242,7 @@
                                                                (axis-exit ou.z du.z inv-du.z lo.z)))]
                                            (max (+ acc.k 1.) (ceil (- (/ (- exit t-near) dt-local) (+ jitter 0.001))))))]
                            {:k k-next :l next.l :t next.t
-                            :done (or (>= k-next steps-f)
+                            :done (or (>= k-next range.y)
                                       (and (< next.t.x 0.01) (and (< next.t.y 0.01) (< next.t.z 0.01))))}))
                        :until (fn [prev next] next.done))
              t-avg (/ (+ (+ marched.t.x marched.t.y) marched.t.z) 3.)
