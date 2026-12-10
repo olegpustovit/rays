@@ -93,4 +93,31 @@ mod test_volume_shaders {
             );
         }
     }
+
+    /// The names in every OpEntryPoint of a SPIR-V module (opcode 15: model, id, literal name).
+    fn entry_names(bytes: &[u8]) -> Vec<String> {
+        let words: Vec<u32> = bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let (mut at, mut names) = (5, Vec::new());
+        while at < words.len() {
+            let (count, opcode) = ((words[at] >> 16) as usize, words[at] & 0xffff);
+            if count == 0 {
+                break;
+            }
+            if opcode == 15 {
+                let name: Vec<u8> = words[at + 3..at + count].iter().flat_map(|w| w.to_le_bytes()).take_while(|b| *b != 0).collect();
+                names.push(String::from_utf8(name).expect("utf8 entry name"));
+            }
+            at += count;
+        }
+        names
+    }
+
+    /// Vulkan finds the light kernel only under the name the SPIR-V module declares; asking for
+    /// "volume_light" made the first volume frame fail library creation on the RTX.
+    #[test]
+    fn volume_light_entry_matches_printed_modules() {
+        let entry = crate::renderer_pipeline::volume_light_entry("vulkan");
+        assert_eq!(entry_names(spirv::VOLUME_LIGHT_COMP), vec![entry.to_owned()]);
+        assert!(VOLUME_LIGHT.contains(&format!("kernel void {}", crate::renderer_pipeline::volume_light_entry("metal"))));
+    }
 }
