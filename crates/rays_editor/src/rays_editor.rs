@@ -626,6 +626,14 @@ pub mod workspace {
         format!("{stem}_{frame:04}.{extension}")
     }
 
+    static RENDER_TARGETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Canvases and path tracers `render_scene_frames` made so far: one each for a whole sequence (each
+    /// holds compiled pipelines and baked World maps that a per-frame target would rebuild).
+    pub fn render_targets_created() -> usize {
+        RENDER_TARGETS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Render `frames` consecutive frames from `frame` in one cook session (stateful solvers step once
     /// per frame), path traced or, with `raster`, through the viewport's raster renderer.
     #[allow(clippy::too_many_arguments)]
@@ -694,6 +702,9 @@ pub mod workspace {
             // ponytail: frames before the first output are cooked even for stateless scenes; skip them when the
             // cook reports no carried state, if long seeks on static scenes become slow.
             let first = frame;
+            let mut raster_canvas: Option<rays::canvas::Canvas> = None;
+            let mut tracer_slot: Option<trace::PathTracer> = None;
+            let rendered = (|| -> Result<(), Diagnostic> {
             for frame in 0..first + frames {
             if frame != crate::timeline::frame(&editor.core.timeline) {
                 let core = Rc::make_mut(&mut editor.core);
@@ -717,11 +728,20 @@ pub mod workspace {
                 .ok_or_else(|| fail(camera.map_or_else(|| "Scene needs a camera.".into(), |name| format!("Scene has no camera named {name:?}."))))?;
             let scene = editor.rendered.as_ref().ok_or_else(|| fail("Scene has no cooked geometry.".into()))?;
             if raster {
-                // The viewport's raster renderer over the whole frame (volumes, lights, world).
-                let canvas = rays::canvas::create(width, height).map_err(fail)?;
+                // The viewport's raster renderer over the whole frame (volumes, lights, world). One
+                // canvas serves the sequence: it holds the renderer, its pipelines and the baked world
+                // maps, which a canvas per frame would rebuild for every frame written.
+                let canvas = match &raster_canvas {
+                    Some(canvas) => canvas.clone(),
+                    None => {
+                        let made = rays::canvas::create(width, height).map_err(fail)?;
+                        RENDER_TARGETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        raster_canvas = Some(made.clone());
+                        made
+                    }
+                };
                 let view = rays::scene::view3d(Some((0, 0, width, height)), &camera, scene.clone());
-                let result = rays::canvas::render(Some(1), &canvas, &[view]).and_then(|()| rays::canvas::save_png(&canvas, path));
-                result.and(rays::canvas::destroy(&canvas)).map_err(fail)?;
+                rays::canvas::render(Some(1), &canvas, &[view]).and_then(|()| rays::canvas::save_png(&canvas, path)).map_err(fail)?;
                 continue;
             }
             let (_, mesh, first, volume) = crate::editor_renderer::traced_scene(&crate::editor_renderer::empty_meshes(), scene).map_err(fail)?;
@@ -737,27 +757,43 @@ pub mod workspace {
                 lights: walk::lights(scene).iter().map(trace::light_of).collect(),
                 environment: trace::Environment { sky: trace::Linear_color::rgb(0.51, 0.57, 0.67), ground: trace::Linear_color::rgb(0.31, 0.31, 0.31), panels: vec![] },
             };
-            let mut tracer = trace::create(&options, width, height, &scene_input).map_err(fail)?;
+            // One tracer serves the sequence: creating it compiles its kernels, so each written frame
+            // only installs its geometry, lights, World and medium and restarts accumulation.
+            if tracer_slot.is_none() {
+                tracer_slot = Some(trace::create(&options, width, height, &scene_input).map_err(fail)?);
+                RENDER_TARGETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let tracer = tracer_slot.as_mut().expect("tracer");
             let result = (|| {
-                trace::set_volume(&mut tracer, volume.as_ref())?;
-                trace::replace_mesh(&mut tracer, &mesh)?;
-                trace::set_world(&mut tracer, walk::world(scene).as_ref())?;
+                trace::set_volume(tracer, volume.as_ref())?;
+                trace::replace_mesh(tracer, &mesh)?;
+                trace::set_lights(tracer, &scene_input.lights)?;
+                trace::set_world(tracer, walk::world(scene).as_ref())?;
+                trace::reset(tracer);
                 let report = std::env::var_os("RAYS_RENDER_PROGRESS").is_some();
                 let mut progress = -1;
-                while trace::samples(&tracer) < samples {
-                    trace::render(&mut tracer, &camera)?;
-                    trace::flush(&mut tracer)?;
+                while trace::samples(tracer) < samples {
+                    trace::render(tracer, &camera)?;
+                    trace::flush(tracer)?;
                     if report {
-                        let percent = 100 * trace::samples(&tracer) / samples;
+                        let percent = 100 * trace::samples(tracer) / samples;
                         if percent / 5 != progress {
                             progress = percent / 5;
                             eprintln!("RAYS_PROGRESS {percent}");
                         }
                     }
                 }
-                let canvas = rays::canvas::create(width, height)?;
+                let canvas = match &raster_canvas {
+                    Some(canvas) => canvas.clone(),
+                    None => {
+                        let made = rays::canvas::create(width, height)?;
+                        RENDER_TARGETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        raster_canvas = Some(made.clone());
+                        made
+                    }
+                };
                 let result = (|| {
-                    let raw = trace::image(&tracer);
+                    let raw = trace::image(tracer);
                     let grade = core.doc.root.film;
                     let pixels = if crate::film_grade::enabled(grade) {
                         crate::film_grade::apply(&raw, grade, None)?
@@ -768,12 +804,15 @@ pub mod workspace {
                     rays::canvas::render(Some(1), &canvas, &[film])?;
                     rays::canvas::save_png(&canvas, path)
                 })();
-                result.and(rays::canvas::destroy(&canvas))
+                result
             })();
-            trace::destroy(&mut tracer);
             result.map_err(fail)?;
             }
             Ok(())
+            })();
+            if let Some(mut tracer) = tracer_slot.take() { trace::destroy(&mut tracer); }
+            let closed = raster_canvas.take().map_or(Ok(()), |canvas| rays::canvas::destroy(&canvas)).map_err(fail);
+            rendered.and(closed)
         })();
         editor_loop::close(&editor);
         result
