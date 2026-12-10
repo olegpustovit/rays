@@ -132,3 +132,55 @@
                   :density (map (fn [(q : vec3)] (dot q [1.0 1.0 1.0])) dye)}})
       (error "E_VOLUME" "Refined ink needs equal bounds and integer dye refinement of 2 to 4 on each axis."))
       (error "E_VOLUME" "Ink state and source grids must have one value per cell."))))
+
+; A closed-box particle step, with cubic velocity samples at the start and RK2 midpoint.
+(defn ink_advect_particles :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
+   (points : (array vec3)) (dt : float)]
+  (let* [nv (ink_float_index_grid v)]
+    (if (and (= (array/count v.velocity) nv) (and (>= dt 0.0) (< dt Infinity)))
+      (let* [hi (+ v.origin v.size) clamp (fn [(p : vec3)] (min hi (max v.origin p)))]
+        (map (fn [(p : vec3)]
+          (if (volume_finite p)
+            (let* [start (clamp p) a (fluid_cubic_sampler vec3 v v.velocity start)
+                   mid (clamp (+ start (* (* 0.5 dt) a)))
+                   b (fluid_cubic_sampler vec3 v v.velocity mid)]
+              (clamp (+ start (* dt b))))
+            (error "E_VOLUME" "Ink particle positions must be finite."))) points))
+      (error "E_VOLUME" "Particle advection needs a full velocity grid and a finite nonnegative timestep."))))
+
+; Sort by cell with original particle index as the tie break. Only integer counts scatter.
+; Concentrations gather each sorted segment in order and divide its mass by the cell volume.
+(defn ink_bin_particles :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (points : (array vec3)) (mass : (array vec3))]
+  (let* [n (array/count points) cells (ink_float_index_grid s)]
+    (if (= n (array/count mass))
+      (let* [h (fluid_spacing s)
+             cell (exact (map (fn [(p : vec3)]
+                    (if (volume_finite p)
+                      (let* [u (/ (min s.size (max [0.0 0.0 0.0] (- p s.origin))) h)]
+                        (grid_index s (floor u.x) (floor u.y) (floor u.z)))
+                      (error "E_VOLUME" "Ink particle positions must be finite."))) points))
+             order (array/grade cell)
+             counts (array/scatter_add cell (array/int n 1) cells)
+             offsets (array/scan_sum counts)
+             ordered (exact (map (fn [(i : int)]
+                       (let* [d (array/nth mass i)]
+                         (if (and (volume_finite d) (and (>= d.x 0.0) (and (>= d.y 0.0) (>= d.z 0.0))))
+                           d
+                           (error "E_VOLUME" "Ink particle masses must be finite and nonnegative.")))) order))
+             summed (array/segment_sum ordered offsets)
+             cell_volume (* h.x (* h.y h.z))]
+        (map (fn [(d : vec3)] (/ d cell_volume)) summed))
+      (error "E_VOLUME" "Each ink particle needs one three-channel mass."))))
+
+(defn ink_particles_step :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)}) (s : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (points : (array vec3)) (mass : (array vec3)) (dt : float)]
+  (if (and (equal? v.origin s.origin) (equal? v.size s.size))
+    (let* [advanced (ink_advect_particles v points dt)
+           dye (ink_bin_particles s advanced mass)]
+      {:points advanced
+       :volume {:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size :dye dye
+                :density (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) dye)}})
+    (error "E_VOLUME" "Ink velocity and particle deposition grids must share bounds.")))

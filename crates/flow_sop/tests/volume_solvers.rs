@@ -252,3 +252,41 @@ fn refined_ink_budget_and_index_refusal_need_no_large_arrays() {
     session::close(&mut session);
     assert_eq!(error.code, "E_GPU_FLOAT_RANGE");
 }
+
+#[test]
+fn ink_particles_advect_then_gather_cells_in_particle_order() {
+    let rows = probe(
+        "(let* [s (volume_shape [4 2 1] [0 0 0] [4 2 1])
+         v (volume_shape [2 2 1] s.origin s.size)
+         flow (assoc v :velocity (array/vec3 (grid_count v) [scale 0 0]))
+         ids (array/range 6 :type int)
+         points (map (fn [(i : int)]
+                  (case i 0 [1.7 0.5 0.5] 1 [0.25 0.5 0.5] 2 [1.5 0.5 0.5]
+                          3 [1.8 0.5 0.5] 4 [4 0.5 0.5] :else [3.75 0.5 0.5])) ids)
+         mass (map (fn [(i : int)]
+                (case i 0 [1e16 2 1] 1 [5 3 1] 2 [1 4 3] 3 [1 8 2] 4 [7 1 5] :else [9 1 4])) ids)
+         step (ink_particles_step flow s points mass 0.5)
+         empty (array/vec3 0)]
+      (array/concat (exact step.points)
+        (array/concat (exact step.volume.dye) (exact (ink_bin_particles s empty empty)))))",
+    );
+    let (positions, grids) = rows.split_at(6);
+    assert_eq!(positions[1], (0.75, 0.5, 0.5));
+    assert_eq!(positions[2], (2.0, 0.5, 0.5));
+    assert_eq!(positions[5], (4.0, 0.5, 0.5));
+    let (dye, empty) = grids.split_at(8);
+    assert_eq!(
+        dye,
+        &[
+            (5.0, 3.0, 1.0),
+            (0.0, 0.0, 0.0),
+            (1e16, 14.0, 6.0),
+            (16.0, 2.0, 9.0),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+        ]
+    );
+    assert_eq!(empty, &[(0.0, 0.0, 0.0); 8]);
+}
