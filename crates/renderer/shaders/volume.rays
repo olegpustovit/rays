@@ -1,16 +1,14 @@
 ; The raster volume pipelines: Scene3Volume (back-face ray marcher over a 3D Rgba16Float
-; texture via gpu/sample_3d and a precomputed light volume) and Scene3VolumeDepth (24-bit
-; camera depth prepass for opaque occlusion).
+; texture via gpu/sample_3d, skipping empty bricks, lit from a baked light texture) and
+; Scene3VolumeDepth (24-bit camera depth prepass for opaque occlusion).
 ;
-; ponytail: scene depth is read from a 24-bit RGBA8 prepass (texture 5) because OGPU currently
+; ponytail: scene depth is read from a 24-bit RGBA8 prepass (texture 6) because OGPU currently
 ; marks Depth32Float attachments attachment-only; switch to direct depth sampling once lifted.
 
 (defn dot3 :context value [(a : vec3) (b : vec3)] (fma a.z b.z (fma a.y b.y (* a.x b.x))))
 (defn len3 :context value [(v : vec3)] (sqrt (dot3 v v)))
 (defn unit3 :context value [(v : vec3)] (* v (rsqrt (max (dot3 v v) 1e-24))))
 (defn neg3 :context value [(v : vec3)] (* v -1.))
-(defn cross3 :context value [(a : vec3) (b : vec3)]
-  [(fma a.y b.z (* -1. (* a.z b.y))) (fma a.z b.x (* -1. (* a.x b.z))) (fma a.x b.y (* -1. (* a.y b.x)))])
 (defn fma3 :context value [(b : vec3) (c : vec3) (a : vec3)]
   [(fma b.x c.x a.x) (fma b.y c.y a.y) (fma b.z c.z a.z)])
 (defn at3 :context value [(p : (array float)) (k : int)]
@@ -63,91 +61,10 @@
          local [(array/nth vertices at) (array/nth vertices (int/add at 1)) (array/nth vertices (int/add at 2)) 1.]]
     {:position (transform params 0 local)}))
 
-(defn attenuate :context value [(l : (array float)) (k : int) (d : float)]
-  (fma (* (array/nth l (int/add k 2)) d) d (fma (array/nth l (int/add k 1)) d (array/nth l k))))
-
-; Evaluates light at [base] (20 floats, matching scene.rays) at world position [world].
-(defn volume-light-eval :context value [(l : (array float)) (base : int) (world : vec3)]
-  (let* [kind (array/nth l base) strength (array/nth l (int/add base 8)) origin (at3 l (int/add base 1))]
-    (cond
-      (< kind 0.5) {:direction (unit3 (neg3 origin)) :strength strength}
-      (< kind 2.5)
-        (let* [delta (- origin world) distance (len3 delta)
-               direction (if (> distance 0.) (/ delta distance) [0. 0. 0.])
-               attenuation (attenuate l (int/add base (if (< kind 1.5) 9 15)) distance)
-               falloff (if (> attenuation 0.) (/ strength attenuation) 0.)
-               cosine (dot3 (neg3 direction) (unit3 (at3 l (int/add base 9))))]
-          {:direction direction
-           :strength (if (>= kind 1.5)
-                       (* falloff (if (< cosine (array/nth l (int/add base 13))) 0. (pow (max cosine 0.) (array/nth l (int/add base 14)))))
-                       falloff)})
-      (< kind 3.5)
-        (let* [axis (unit3 (at3 l (int/add base 9)))
-               reference (if (< (abs axis.z) 0.999) [0. 0. 1.] [0. 1. 0.])
-               u (unit3 (cross3 reference axis)) w (cross3 axis u)
-               side (let* [s (int (round (sqrt (array/nth l (int/add base 14)))))] (if (int/lt s 1) 1 s))
-               cells (float (int/mul side side))
-               area (fold [rows {:weighted [0. 0. 0.] :total 0.}] [row (range side)]
-                     (fold [acc rows] [column (range side)]
-                       (let* [a (- (/ (+ (float column) 0.5) (float side)) 0.5)
-                              b (- (/ (+ (float row) 0.5) (float side)) 0.5)
-                              sa (* a (array/nth l (int/add base 12))) sb (* b (array/nth l (int/add base 13)))
-                              delta (- (fma3 [sb sb sb] w (fma3 [sa sa sa] u origin)) world)
-                              distance (len3 delta)]
-                         (if (> distance 0.)
-                           (let* [ray (/ delta distance) facing (max (dot3 axis (neg3 ray)) 0.)
-                                  attenuation (attenuate l (int/add base 15) distance)
-                                  weight (if (> attenuation 0.) (/ (* strength facing) (* cells attenuation)) 0.)]
-                             {:weighted (fma3 ray [weight weight weight] acc.weighted) :total (+ acc.total weight)})
-                           acc))))]
-          {:direction (if (> (len3 area.weighted) 0.) (unit3 area.weighted) [0. 0. 0.]) :strength area.total})
-      :else
-        (let* [u (at3 l (int/add base 9)) w (at3 l (int/add base 12)) axis (at3 l (int/add base 15))
-               area (fold [rows {:weighted [0. 0. 0.] :total 0.}] [row (range 2)]
-                      (fold [acc rows] [column (range 2)]
-                        (let* [a (- (float column) 0.5) b (- (float row) 0.5)
-                               delta (- (fma3 [b b b] w (fma3 [a a a] u origin)) world)
-                               d2 (dot3 delta delta)]
-                          (if (> d2 0.)
-                            (let* [ray (* delta (rsqrt d2))
-                                   weight (/ (* strength (max (dot3 axis (neg3 ray)) 0.)) (* 4. d2))]
-                              {:weighted (fma3 ray [weight weight weight] acc.weighted) :total (+ acc.total weight)})
-                            acc))))]
-          {:direction (if (> (len3 area.weighted) 0.) (unit3 area.weighted) [0. 0. 0.]) :strength area.total}))))
-
 (defn hg-phase :context value [(cos-theta : float) (g : float)]
   (let* [g2 (* g g)
          denom (max (- (+ 1. g2) (* (* 2. g) cos-theta)) 1e-6)]
     (/ (- 1. g2) (* (* 12.566370614359172 denom) (sqrt denom)))))
-
-; Clamp normalized 3D texture coordinate to [0.5/n, 1 - 0.5/n] per axis (specification/volume.md §3).
-(defn clamp-axis-uvw :context value [(coord : float) (lo : float) (extent : float) (n : float)]
-  (let* [half-texel (/ 0.5 n)
-         u (/ (- coord lo) extent)]
-    (min (max u half-texel) (- 1. half-texel))))
-
-; Sample 3D Rgba16Float volume texture (texture 3, sampler 4) at local position p via gpu/sample_3d.
-(defn sample-volume-3d :context value [(params : (array float)) (p : vec3)]
-  (let* [origin (at3 params 64) size (at3 params 68)
-         uvw [(clamp-axis-uvw p.x origin.x size.x (array/nth params 72))
-              (clamp-axis-uvw p.y origin.y size.y (array/nth params 73))
-              (clamp-axis-uvw p.z origin.z size.z (array/nth params 74))]
-         s (gpu/sample_3d 4 uvw)]
-    [s.x s.y]))
-
-(defn lerp3 :context value [(a : vec3) (b : vec3) (w : float)]
-  (fma3 [w w w] (- b a) a))
-
-; Light li's baked radiance at local position p: one filtered tap of texture 7, the light's z
-; range clamped to its own texel centres so the filter never mixes two lights.
-(defn sample-light :context value [(params : (array float)) (li : int) (layers : float) (p : vec3)]
-  (let* [origin (at3 params 64) size (at3 params 68)
-         nz (array/nth params 113)
-         z (min (max (* (/ (- p.z origin.z) size.z) nz) 0.5) (- nz 0.5))
-         s (gpu/sample_3d 7 [(clamp-axis-uvw p.x origin.x size.x (array/nth params 111))
-                             (clamp-axis-uvw p.y origin.y size.y (array/nth params 112))
-                             (/ (fma (float li) nz z) (* nz layers))])]
-    (xyz s)))
 
 ; Slab ray-AABB intersection in local space: returns [t-near t-far].
 (defn slab-axis :context value [(o : float) (d : float) (lo : float) (hi : float)]
