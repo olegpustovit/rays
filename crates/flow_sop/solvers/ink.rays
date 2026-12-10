@@ -1,0 +1,234 @@
+; A donor-cell update uses the same transport at both cells sharing a face.
+; ponytail: first-order transport keeps each dye channel conservative and positive. Upgrade to
+; a flux-limited higher-order update when coarse-grid diffusion obscures the ink filaments.
+(defn ink_transport :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (dye : (array vec3)) (flux : (array vec3)) (dt : float)]
+  (let* [h (fluid_spacing s)
+         outgoing (fluid_map_cells s (fn [(c : int)]
+                    (let* [hi (/ (array/nth flux c) h) lo (/ (fluid_face_lower s flux c) h)]
+                      (dot (- (max hi [0 0 0]) (min lo [0 0 0])) [1 1 1]))))
+         rate (reduce (fn [(a : float) (b : float)] (max a b)) 0.0 (exact outgoing))
+         steps (max 1 (ceil (* dt rate)))
+         ratio (/ (/ dt (float steps)) h)]
+    (iterate steps dye (fn [(g : (array vec3))]
+      (fluid_map_cells s (fn [(c : int)]
+        (let* [dc (array/nth g c) hi (* ratio (array/nth flux c)) lo (* ratio (fluid_face_lower s flux c))
+               transfer (fn [(v : float) (a : vec3) (b : vec3)] (* v (if (> v 0.0) a b)))
+               at (fn [(i : int) (j : int) (k : int)] (array/nth g (fluid_neighbour s c i j k)))]
+          (+ (+ dc (- (transfer lo.x (at -1 0 0) dc) (transfer hi.x dc (at 1 0 0))))
+             (+ (- (transfer lo.y (at 0 -1 0) dc) (transfer hi.y dc (at 0 1 0)))
+                (- (transfer lo.z (at 0 0 -1) dc) (transfer hi.z dc (at 0 0 1))))))))))))
+
+(defn ink_project_flux :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
+   (force : (array vec3)) (dye : (array vec3))
+   (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
+  (let* [faces (fluid_faces v solid) masked (fluid_has_solids solid)
+         adv (fluid_advect_vec3 v v.velocity v.velocity solid masked dt tier_b)
+         forced (fluid_map_cells v (fn [(c : int)]
+                  (+ (array/nth adv c) (* dt (+ (array/nth force c)
+                    [0.0 (* (- 0.0 weight) (dot (array/nth dye c) [1.0 1.0 1.0])) 0.0])))))]
+    (fluid_project_step v masked faces (fluid_at_faces v forced faces) sweeps tier_b)))
+
+; One step on a shared velocity/dye shape. Three independently transported concentrations are
+; packed in :dye. :density is their sum, for consumers of a scalar extinction field.
+; Use nonnegative dt and dye rates. Positive weight makes the dye sink along -Y.
+(defn ink_solve :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3) :dye (array vec3)})
+   (source : {:velocity (array vec3) :dye (array vec3)})
+   (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
+  (let* [flux (ink_project_flux v source.velocity v.dye solid dt weight sweeps tier_b)
+         transported (ink_transport v v.dye flux dt)
+         dye (fluid_map_cells v (fn [(c : int)]
+               (if (< (array/nth solid c) 0.5)
+                 (+ (array/nth transported c) (* dt (array/nth source.dye c))) [0.0 0.0 0.0])))]
+    {:nx v.nx :ny v.ny :nz v.nz :origin v.origin :size v.size
+     :velocity (fluid_at_centres v flux) :dye dye
+     :density (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) dye)}))
+
+; Aligned block average. A buoyancy cell sees the mass per unit volume of all its fine cells.
+(defn ink_restrict_dye :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (d : {:nx int :ny int :nz int :origin vec3 :size vec3 :dye (array vec3)})]
+  (let* [rx (int/div d.nx s.nx) ry (int/div d.ny s.ny) rz (int/div d.nz s.nz)
+         count (int/mul rx (int/mul ry rz))]
+    (fluid_map_cells s (fn [(c : int)]
+      (let* [x (int/mul rx (int/mod c s.nx)) y (int/mul ry (int/mod (int/div c s.nx) s.ny))
+             z (int/mul rz (int/div c (int/mul s.nx s.ny)))
+             block (iterate count {:index 0 :total [0.0 0.0 0.0]} (fn [a]
+                      (let* [i (int/add x (int/mod a.index rx)) j (int/add y (int/mod (int/div a.index rx) ry))
+                             k (int/add z (int/div a.index (int/mul rx ry)))]
+                        {:index (int/add a.index 1) :total (+ a.total (array/nth d.dye (grid_index d i j k)))})))]
+        (/ block.total (float count)))))))
+
+; Repair numerical mass drift independently per channel. Pull toward old values only in
+; cells with capacity in the required direction, so the repair stays between old and advected.
+; ponytail: global repair is for an unobstructed closed box. Use a flux limiter before supporting
+; internal walls or open boundaries, where a global correction can move dye between regions.
+(defn ink_rebalance :context value [(old : (array vec3)) (advected : (array vec3))]
+  (let* [zero [0.0 0.0 0.0] delta (exact (map - old advected))
+         net (reduce + zero delta)
+         up (reduce (fn [(a : vec3) (x : vec3)] (+ a (max x zero))) zero delta)
+         down (reduce (fn [(a : vec3) (x : vec3)] (+ a (min x zero))) zero delta)
+         add (min [1.0 1.0 1.0] (/ (max net zero) up))
+         remove (min [1.0 1.0 1.0] (/ (min net zero) down))]
+    (map (fn [(a : vec3) (x : vec3)] (+ a (+ (* add (max x zero)) (* remove (min x zero))))) advected delta)))
+
+(defn ink_positive_grid :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})]
+  (and (> s.nx 0) (and (> s.ny 0) (> s.nz 0))))
+
+; Divide the budget before multiplying dimensions, so an oversized grid cannot wrap.
+(defn ink_cells_fit :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (limit : int)]
+  (<= s.nx (int/div (int/div limit s.ny) s.nz)))
+
+; Proposal section 5.6 persistent half-float working set, in bytes. No grid is allocated.
+; 20 bytes per coarse cell and two half-floats per fine cell per channel.
+(defn ink_half_budget :context value [(v : {:nx int :ny int :nz int :origin vec3 :size vec3}) (d : {:nx int :ny int :nz int :origin vec3 :size vec3}) (channels : int)]
+  (if (and (and (ink_positive_grid v) (ink_positive_grid d)) (and (>= channels 1) (<= channels 3)))
+    (let* [limit 4611686018427387903 bytes_per_dye (int/mul 4 channels)]
+      (if (ink_cells_fit v (int/div limit 20))
+        (let* [flow_bytes (int/mul (grid_count v) 20)]
+          (if (ink_cells_fit d (int/div (int/sub limit flow_bytes) bytes_per_dye))
+            (let* [dye_bytes (int/mul (grid_count d) bytes_per_dye)]
+              {:velocity_bytes flow_bytes :dye_bytes dye_bytes :total_bytes (int/add flow_bytes dye_bytes)})
+            (error "E_ARRAY_MEMORY" "Ink working set exceeds the integer byte-count range.")))
+        (error "E_ARRAY_MEMORY" "Ink working set exceeds the integer byte-count range.")))
+    (error "E_VOLUME" "Ink budget needs positive grid dimensions and one to three dye channels.")))
+
+; Until the packed path carries cell indices as integers between regions, refuse oversized
+; solver grids before constructing any ranges, even when the caller uses the CPU reference.
+(defn ink_float_index_grid :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})]
+  (if (ink_positive_grid s)
+    (if (ink_cells_fit s 16777216)
+      (grid_count s)
+      (error "E_GPU_FLOAT_RANGE" "Ink grids require at most 16777216 cells with float32 index transport."))
+    (error "E_VOLUME" "Ink grid dimensions must be positive.")))
+
+; Refined state is two aligned V0 records, returned as :flow and :volume for the next step.
+; The fine volume holds dye and scalar density. The coarse flow holds centre velocity.
+(defn ink_refined_solve :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
+   (d : {:nx int :ny int :nz int :origin vec3 :size vec3 :dye (array vec3)})
+   (source : {:velocity (array vec3) :dye (array vec3)})
+   (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
+  (let* [nv (ink_float_index_grid v) nd (ink_float_index_grid d)
+         aligned (fn [(coarse : int) (fine : int)]
+                   (let* [ratio (int/div fine coarse)]
+                     (and (and (>= ratio 2) (<= ratio 4)) (= (int/mod fine coarse) 0))))]
+    (if (and (and (= (array/count v.velocity) nv) (= (array/count source.velocity) nv))
+             (and (= (array/count d.dye) nd) (= (array/count source.dye) nd)))
+      (if (and (and (equal? v.origin d.origin) (equal? v.size d.size))
+               (and (aligned v.nx d.nx) (and (aligned v.ny d.ny) (aligned v.nz d.nz))))
+      (let* [coarse_solid (array/float nv 0.0)
+             coarse_dye (ink_restrict_dye v d)
+             flux (ink_project_flux v source.velocity coarse_dye coarse_solid dt weight sweeps tier_b)
+             velocity (fluid_at_centres v flux)
+             fine_velocity (grid_map d (fn [(p : vec3)] (fluid_cubic_sampler vec3 v velocity p)))
+             advected (fluid_transport vec3 volume_sample_vec3 [0.0 0.0 0.0] d d.dye
+                        fine_velocity (array/float 0) false dt true false)
+             conserved (ink_rebalance d.dye advected)
+             dye (map (fn [(q : vec3) (rate : vec3)] (+ q (* dt rate))) conserved source.dye)]
+        {:flow {:nx v.nx :ny v.ny :nz v.nz :origin v.origin :size v.size :velocity velocity}
+         :volume {:nx d.nx :ny d.ny :nz d.nz :origin d.origin :size d.size :dye dye
+                  :density (map (fn [(q : vec3)] (dot q [1.0 1.0 1.0])) dye)}})
+      (error "E_VOLUME" "Refined ink needs equal bounds and integer dye refinement of 2 to 4 on each axis."))
+      (error "E_VOLUME" "Ink state and source grids must have one value per cell."))))
+
+; A closed-box particle step, with cubic velocity samples at the start and RK2 midpoint.
+(defn ink_advect_particles :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
+   (points : (array vec3)) (dt : float)]
+  (let* [nv (ink_float_index_grid v)]
+    (if (and (= (array/count v.velocity) nv) (and (>= dt 0.0) (< dt Infinity)))
+      (let* [hi (+ v.origin v.size) clamp (fn [(p : vec3)] (min hi (max v.origin p)))]
+        (map (fn [(p : vec3)]
+          (if (volume_finite p)
+            (let* [start (clamp p) a (fluid_cubic_sampler vec3 v v.velocity start)
+                   mid (clamp (+ start (* (* 0.5 dt) a)))
+                   b (fluid_cubic_sampler vec3 v v.velocity mid)]
+              (clamp (+ start (* dt b))))
+            (error "E_VOLUME" "Ink particle positions must be finite."))) points))
+      (error "E_VOLUME" "Particle advection needs a full velocity grid and a finite nonnegative timestep."))))
+
+; Sort by cell with original particle index as the tie break. Only integer counts scatter.
+; Concentrations gather each sorted segment in order and divide its mass by the cell volume.
+(defn ink_bin_particles :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (points : (array vec3)) (mass : (array vec3))]
+  (let* [n (array/count points) cells (ink_float_index_grid s)]
+    (if (= n (array/count mass))
+      (let* [h (fluid_spacing s)
+             cell (exact (map (fn [(p : vec3)]
+                    (if (volume_finite p)
+                      (let* [u (/ (min s.size (max [0.0 0.0 0.0] (- p s.origin))) h)]
+                        (grid_index s (floor u.x) (floor u.y) (floor u.z)))
+                      (error "E_VOLUME" "Ink particle positions must be finite."))) points))
+             order (array/grade cell)
+             counts (array/scatter_add cell (array/int n 1) cells)
+             offsets (array/scan_sum counts)
+             ordered (exact (map (fn [(i : int)]
+                       (let* [d (array/nth mass i)]
+                         (if (and (volume_finite d) (and (>= d.x 0.0) (and (>= d.y 0.0) (>= d.z 0.0))))
+                           d
+                           (error "E_VOLUME" "Ink particle masses must be finite and nonnegative.")))) order))
+             summed (array/segment_sum ordered offsets)
+             cell_volume (* h.x (* h.y h.z))]
+        (map (fn [(d : vec3)] (/ d cell_volume)) summed))
+      (error "E_VOLUME" "Each ink particle needs one three-channel mass."))))
+
+(defn ink_particles_step :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)}) (s : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (points : (array vec3)) (mass : (array vec3)) (dt : float)]
+  (if (and (equal? v.origin s.origin) (equal? v.size s.size))
+    (let* [advanced (ink_advect_particles v points dt)
+           dye (ink_bin_particles s advanced mass)]
+      {:points advanced
+       :volume {:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size :dye dye
+                :density (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) dye)}})
+    (error "E_VOLUME" "Ink velocity and particle deposition grids must share bounds.")))
+
+; Brick and local IDs are x-fastest. Edge bricks are padded with zero concentrations.
+(defn ink_brick_grid :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})]
+  (volume_shape [(float (int/div (int/add s.nx 7) 8)) (float (int/div (int/add s.ny 7) 8))
+                 (float (int/div (int/add s.nz 7) 8))] [0 0 0] [1 1 1]))
+
+(defn ink_brick_address :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (b : {:nx int :ny int :nz int :origin vec3 :size vec3}) (i : int)]
+  (let* [x (int/mod i s.nx) y (int/mod (int/div i s.nx) s.ny) z (int/div i (int/mul s.nx s.ny))]
+    {:brick (grid_index b (int/div x 8) (int/div y 8) (int/div z 8))
+     :slot (int/add (int/mod x 8) (int/mul 8 (int/add (int/mod y 8) (int/mul 8 (int/mod z 8)))))}))
+
+; ponytail: rebuild the active list from dense data for this reference. A sparse solver should
+; grow it by candidate neighbour bricks and transport directly into the active bricks.
+(defn ink_pack_sparse_dye :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (dye : (array vec3))]
+  (let* [n (ink_float_index_grid s)]
+    (if (= (array/count dye) n)
+      (let* [b (ink_brick_grid s)
+             flags (exact (map (fn [(d : vec3)] (if (equal? d [0.0 0.0 0.0]) 0 1)) dye))
+             cells (array/compact flags)
+             keys (exact (map (fn [(i : int)] (get (ink_brick_address s b i) :brick)) cells))
+             counts (array/scatter_add keys (array/int (array/count cells) 1) (grid_count b))
+             active (array/compact (exact (map (fn [(count : int)] (if (> count 0) 1 0)) counts)))
+             nb (array/count active)]
+        (if (<= nb 32768)
+          {:active active
+           :tiles (map (fn [(i : int)]
+                    (let* [key (array/nth active (int/div i 512)) local (int/mod i 512)
+                           x (int/add (int/mul 8 (int/mod key b.nx)) (int/mod local 8))
+                           y (int/add (int/mul 8 (int/mod (int/div key b.nx) b.ny)) (int/mod (int/div local 8) 8))
+                           z (int/add (int/mul 8 (int/div key (int/mul b.nx b.ny))) (int/div local 64))]
+                      (if (and (< x s.nx) (and (< y s.ny) (< z s.nz)))
+                        (array/nth dye (grid_index s x y z)) [0.0 0.0 0.0])))
+                   (array/range (int/mul nb 512) :type int))}
+          (error "E_GPU_FLOAT_RANGE" "Padded ink bricks exceed the float32 index range.")))
+      (error "E_VOLUME" "Sparse ink input must have one concentration per cell."))))
+
+; Query linear cell IDs from a packed sparse dye grid without building a dense grid.
+(defn ink_sparse_dye_at :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (dye : {:active (array int) :tiles (array vec3)}) (cells : (array int))]
+  (let* [n (ink_float_index_grid s) b (ink_brick_grid s)
+         keys (exact (map (fn [(i : int)]
+                  (if (and (>= i 0) (< i n))
+                    (get (ink_brick_address s b i) :brick)
+                    (error "E_VOLUME" "Sparse ink query is outside its grid."))) cells))
+         runs (array/index_of (exact dye.active) keys)]
+    (map (fn [(i : int) (run : int)]
+      (if (< run 0) [0.0 0.0 0.0]
+        (array/nth dye.tiles (int/add (int/mul run 512) (get (ink_brick_address s b i) :slot))))) cells runs)))

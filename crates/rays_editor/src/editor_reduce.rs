@@ -1447,9 +1447,14 @@ pub fn reduce(gpu: Option<&flow_ir::flow_ir::gpu::Config>, pump: Option<&dyn Fn(
         let volatile = flow_sop::lower::is_volatile(&doc.workspace.lowered);
         cook::set_volatile(&previous_cook, Arc::new(move |id| volatile(id) || roots.contains(&id)));
     }
+    let view = (&*value2).into();
+    let volume_selection = scope_changes.iter().any(|change| matches!(change, scope::Change::Selected))
+        && matches!(scope::selected(pane_view(&view)), [one] if pane_laid(&view).is_some_and(|k|
+            k.targets.iter().any(|(path, _, volume)| *volume && path == one)));
     let skip_cook = Arc::ptr_eq(&doc, &previous_doc)
         && same_viewed
         && !effects.cook
+        && !volume_selection
         && frame_request.is_none()
         && cook::can_reuse(&previous_cook, &mut value2.live_frame, &timeline, &timeline_changes);
     let (cooked_opt, lit_cache) = if skip_cook {
@@ -1459,8 +1464,12 @@ pub fn reduce(gpu: Option<&flow_ir::flow_ir::gpu::Config>, pump: Option<&dyn Fn(
             Some(k) if !k.targets.is_empty() && scope_name(&(&*value2).into()).is_some() => {
                 let view = pane_view(&(&*value2).into());
                 let mut shown = rays_graph::scope_frame::inspect::footer_paths(view);
-                shown.extend(scope::selected(view).iter().cloned());
-                k.targets.iter().filter_map(|(path, target)| if shown.contains(path) { Some(*target) } else { None }).collect()
+                let selected = scope::selected(view);
+                shown.extend(selected.iter().cloned());
+                // Only request the volume being previewed, ahead of the optional footer budget.
+                let volume = k.targets.iter().find(|(path, _, volume)| *volume && matches!(selected, [one] if one == path));
+                volume.into_iter().map(|(_, target, _)| *target)
+                    .chain(k.targets.iter().filter_map(|(path, target, volume)| (!*volume && shown.contains(path)).then_some(*target))).collect()
             }
             _ => Vec::new(),
         };

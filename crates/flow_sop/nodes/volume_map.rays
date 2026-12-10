@@ -1,0 +1,16 @@
+; Transform a scalar volume grid pointwise with a function of world position and cell value.
+(defnode sop/volume_map :label "Volume Map" :category ["Volume"] :output volume
+  :validate (not (text/blank? grid))
+  :code "E_PARAM" :message "sop/volume_map: grid name cannot be blank"
+  :description "Transform a scalar volume grid using a function of world position and cell value."
+  [(volume : volume)
+   (function : (fn [vec3 float] float) :keyword true)
+   (grid : text "density" :label "Grid" :primary true)
+   (output_grid : text "" :label "Output grid")]
+  (let* [shape (sop/volume_shape volume)
+         src (sop/volume_grid volume grid :type "float")
+         dst (if (text/blank? output_grid) grid output_grid)
+         mapped (exact (map (fn [(i : int) (v : float)] (function (grid_position shape i) v))
+                            (array/range (grid_count shape) :type int)
+                            src))]
+    (sop/volume_with_grid volume dst mapped)))

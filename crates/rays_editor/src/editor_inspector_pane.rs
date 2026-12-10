@@ -111,6 +111,7 @@ pub fn inspect_panel<'a>(
             Level::Inside(id) => (1, id),
         };
         (value.revs, cook_rev, preview_key, inspector_visible, window, bounds, scope_active, value.live_cook).hash(h);
+        if let Some(preview) = value.pane.volume_preview.get() { preview.borrow().revision.hash(h); }
         (level_key, &pane(value).shown, selected_ids, selection_.primary, scope_view.selected.as_slice(), value.carry.is_some()).hash(h);
     });
     let cacheable = value.revs.panel.is_some() && value.carry.is_none();

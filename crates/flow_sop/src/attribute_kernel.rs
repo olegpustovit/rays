@@ -73,7 +73,7 @@ struct Seen {
 pub fn sources(value: &Value) -> Vec<i64> {
     fn visit(value: &Value, seen: &mut Seen, ids: &mut Vec<i64>) {
         match value {
-            Value::Deferred(t, id) if ty::is_geometry(t) => ids.push(*id),
+            Value::Deferred(t, id) if ty::is_geometry(t) || ty::is_volume(t) => ids.push(*id),
             Value::Residual(r) => {
                 if seen.residuals.insert(r.0) {
                     if let Some(bindings) = E::residual::residual_bindings(*r) {
@@ -2145,15 +2145,14 @@ struct Kernel {
 
 impl Kernel {
 
-    fn cook(&self, node_id: i64, context: &context::T, geometries: &[geometry::T]) -> Result<node::GeometryCooked, Diagnostic> {
-        let geo: GeometryLookup = {
-            let gs = Arc::new(geometries.to_vec());
-            let sources = self.sources.clone();
-            Arc::new(move |id| sources.iter().position(|s| *s == id).map(|i| gs[i].clone()))
-        };
+    fn cook(&self, node_id: i64, context: &context::T, payloads: &[sop::payload::T]) -> Result<node::Cooked, Diagnostic> {
+        let target_geometry = if payloads.is_empty() { None } else { Some(sop::payload::geometry(&payloads[0])?) };
+        let geo: GeometryLookup = crate::volume_kernel::geometry_lookup(payloads, &self.sources);
+        let vol: crate::volume_kernel::VolumeLookup = crate::volume_kernel::lookup(payloads, &self.sources);
+        let all_geometries_host = payloads.iter().filter_map(|p| sop::payload::geometry(p).ok()).all(|g| geometry::releasers(&g).is_empty());
         let resolver: flow_ir::core_exec::ResolveFn = {
-            let (g, c) = (geo.clone(), context.clone());
-            crate::lisp_node::resolver(Arc::new(move |v| resolve(Some(&c), &g, v)))
+            let (g, vl, c) = (geo.clone(), vol.clone(), context.clone());
+            crate::lisp_node::resolver(Arc::new(move |v| crate::volume_kernel::resolve(&vl, v).unwrap_or_else(|| resolve(Some(&c), &g, v))))
         };
         let live = context::input(context).clone();
         // the site and count a measured decision asked about, and when it left this cook to the CPU
@@ -2170,9 +2169,9 @@ impl Kernel {
             }),
         };
         let attempt = || -> Result<geometry::T, Diagnostic> {
-            if geometries.is_empty() {
+            let Some(ref target) = target_geometry else {
                 return err("E_DATA_SOURCE", "Attribute write needs geometry.");
-            }
+            };
             if context::cancelled(context) {
                 return cancelled_err();
             }
@@ -2182,7 +2181,7 @@ impl Kernel {
             let mut writes: Vec<(String, String, String)> = self.prior.iter().enumerate().map(|(i, (n, k, _))| (format!("w{i}").into(), n.clone(), k.clone())).collect();
             writes.push(("values".into(), self.name.clone(), self.kind.clone()));
             let write = |install: &dyn Fn(&str, &str, &str, &geometry::T) -> Result<geometry::T, Diagnostic>| -> Result<geometry::T, Diagnostic> {
-                let mut g = geometries[0].clone();
+                let mut g = target.clone();
                 for (key, n, k) in &writes {
                     g = install(key, n, k, &g)?;
                 }
@@ -2194,7 +2193,7 @@ impl Kernel {
                 let device: Option<Vec<(Symbol, gpu::Planes)>> = if self.reference || self.elems.is_some() || context::device_refused(context, node_id) {
                     None
                 } else {
-                    let resident: Option<Arc<dyn Fn(&Value) -> Option<(Value, i64)> + Send + Sync>> = if geometries.iter().all(|g| geometry::releasers(g).is_empty()) {
+                    let resident: Option<Arc<dyn Fn(&Value) -> Option<(Value, i64)> + Send + Sync>> = if all_geometries_host {
                         None
                     } else {
                         let g = geo.clone();
@@ -2202,11 +2201,11 @@ impl Kernel {
                     };
                     // a display borrows only a mesh resident whole: positions held already or written
                     // here, with this write's other outputs
-                    let whole = float3::resident(geometry::positions(&geometries[0])) || name == "P" || self.prior.iter().any(|(n, _, _)| n == "P");
+                    let whole = float3::resident(geometry::positions(target)) || name == "P" || self.prior.iter().any(|(n, _, _)| n == "P");
                     // the CPU route leaves a host or mixed mesh, which the display converts and uploads
                     let cpu_penalty = match (context::cpu_consumers(context, node_id), &self.gpu) {
                         (Some(0), Some(gpu)) if gpu.backend.is_some() && whole => {
-                            let g = &geometries[0];
+                            let g = target;
                             let floats = geometry::point_count(g) * 9 + geometry::primitive_count(g) * 6;
                             let (host, _) = display_sink::rates(&gpu.evidence);
                             if host < f64::INFINITY { host * floats as f64 } else { cost::readback(Some(gpu), floats, 1) }
@@ -2244,7 +2243,7 @@ impl Kernel {
                         state: self.state.clone(),
                         resolve: Some(resolver.clone()),
                         resident,
-                        expected_count: Some(owner_count(&geometries[0], owner) as i64),
+                        expected_count: Some(owner_count(target, owner) as i64),
                         cpu_consumers: match context::cpu_consumers(context, node_id) {
                             // beside host positions the written field is read back to be drawn
                             Some(0) if !whole => Some(1),
@@ -2306,7 +2305,7 @@ impl Kernel {
                 ..Default::default()
             };
             if !guarded {
-                return Ok(geometries[0].clone());
+                return Ok(target.clone());
             }
             if !self.prior.is_empty() {
                 let program = self.program.clone()?;
@@ -2349,7 +2348,7 @@ impl Kernel {
                         if context::cancelled(context) {
                             cancelled_err()
                         } else {
-                            write_selected(grain, owner, kind, name, values, selection, default, &geometries[0])
+                            write_selected(grain, owner, kind, name, values, selection, default, target)
                         }
                     }
                     _ => err("E_ATTR_SELECTION", "Selected writes require both selection and default."),
@@ -2358,13 +2357,13 @@ impl Kernel {
             if let Some(g) = lone()? {
                 return Ok(g);
             }
-            let borrowed = write_source(&*geo, owner, kind, name, &self.values, &geometries[0])?;
+            let borrowed = write_source(&*geo, owner, kind, name, &self.values, target)?;
             let direct = match borrowed {
                 Some(g) => Some(g),
                 None if self.reference => None,
-                None => match write_constant(self.state.as_ref(), self.elems.as_deref(), &resolver, owner, kind, name, self.constant.as_ref(), &geometries[0], &live)? {
+                None => match write_constant(self.state.as_ref(), self.elems.as_deref(), &resolver, owner, kind, name, self.constant.as_ref(), target, &live)? {
                     Some(g) => Some(g),
-                    None => write_planes(self.state.as_ref(), self.elems.as_deref(), self.gpu.as_ref(), self.strict, &resolver, &geo, owner, kind, name, &program, &geometries[0], &live)?,
+                    None => write_planes(self.state.as_ref(), self.elems.as_deref(), self.gpu.as_ref(), self.strict, &resolver, &geo, owner, kind, name, &program, target, &live)?,
                 },
             };
             if context::cancelled(context) {
@@ -2378,7 +2377,7 @@ impl Kernel {
                 return cancelled_err();
             }
             let owned: Vec<&str> = self.owned_fields.iter().map(|name| name.as_str()).collect();
-            write_storage(&owned, grain, owner, kind, name, &values, &geometries[0])
+            write_storage(&owned, grain, owner, kind, name, &values, target)
         };
         let expired: Arc<dyn Fn() -> bool + Send + Sync> = {
             let (probe, clock) = (probe.clone(), self.clock.clone());
@@ -2406,7 +2405,7 @@ impl Kernel {
             display_sink::observe_cpu_write(&evidence, &site, count, (self.clock)() - began);
         }
         let result = if self.deletes.is_empty() { result } else { result.and_then(|g| delete_after(&self.deletes, context::cancel_token(context), &g)) };
-        result.map(|geometry| node::GeometryCooked { geometry, instances: None })
+        result.map(|geometry| node::Cooked { payload: sop::payload::T::Geometry(geometry), instances: None })
     }
 }
 
@@ -2515,7 +2514,7 @@ pub fn node(clock: Option<Arc<dyn Fn() -> f64 + Send + Sync>>, o: &NodeOptions, 
         constant,
         selected_constant,
     });
-    let made = build::make_geometry(
+    let made = build::make(
         build::Args {
             label: Some(format!("Write {name}")),
             parameters,
@@ -2525,7 +2524,7 @@ pub fn node(clock: Option<Arc<dyn Fn() -> f64 + Send + Sync>>, o: &NodeOptions, 
             ..build::args("flow.with_attr")
         },
         None,
-        Arc::new(move |node_id, context, geometries| kernel.cook(node_id, context, geometries)),
+        Arc::new(move |node_id, context, payloads| kernel.cook(node_id, context, payloads)),
     );
     // a write that reads no attribute and deletes none carries its input's storage through unread
     let mut facts: Facts = node::facts(&made).clone();

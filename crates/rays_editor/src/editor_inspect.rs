@@ -21,7 +21,7 @@ use flow_syntax::lisp;
 use flow_syntax::syntax::{self as s, Node as SNode, Syntax};
 use flow_syntax::ty::{self, Ty};
 use param::{FieldView, FloatRange, Impact, IntRange, KindView, Value};
-use pxui::ui::{HeadAction, Rect, Ui};
+use pxui::ui::{HeadAction, Ui};
 use rays_graph::scope_state::Change as ScopeChange;
 use rays_shell::inspector as insp;
 use sop::edit_graph;
@@ -1584,10 +1584,7 @@ pub fn workspace_inspector<'a>(value: &ModelView<'a>, ui: &mut Ui, width: f32, p
         let bx = ui.node("image-thumbnail", pxui::Node::DEFAULT.w(pxui::ui::Size::Px(width)).h(pxui::ui::Size::Px(height)));
         // no image until a frame has run and the GPU device is known: ask for the next frame, which shows it
         match rays_shell::host::image(&image) {
-            Some(image) => ui.canvas(&bx, move |paint, Rect { x, y, w: bw, h: bh }| {
-                let scale = (bw / w as f32).min(bh / h as f32);
-                let _ = paint.image(pxui::Rect::new(x, y, w as f32 * scale, h as f32 * scale), &image, &pxui::ImageStyle::DEFAULT);
-            }),
+            Some(image) => ui.canvas(&bx, move |paint, rect| crate::editor_volume::paint_image(paint, rect, w as f32, h as f32, &image)),
             None if !rays_shell::host::ready() => ui.request_frame(),
             None => {}
         }
@@ -1721,6 +1718,7 @@ pub fn workspace_inspector<'a>(value: &ModelView<'a>, ui: &mut Ui, width: f32, p
     let mut requests: Vec<Change> = Vec::new();
     let mut picks: Vec<ScopeChange> = Vec::new();
     pxui::ext::inspector_body(ui, &mut |ui| {
+        if p::is_volume(&n.ty) { crate::editor_volume::inspect(value, ui, width, path); }
         zone_says(ui, width, &zone_text, &n);
         readout_rows(ui, n, value, &footer, &readouts, width, zone_text.is_some());
         let hoist: Vec<Change> = if footer.invariant && pxui::ext::inspector_button(ui, "ws-hoist", "Move out of the loop") {

@@ -343,6 +343,12 @@ pub struct ChainCache {
     chains: Option<Rc<Chains>>,
 }
 
+/// A preview provided by the host. The painter holds the texture alive while a card is retained.
+pub struct VolumeCard {
+    pub path: Path,
+    pub paint: Box<dyn Fn(&mut pxui::Paint, pxui::Rect)>,
+}
+
 #[derive(Clone)]
 pub struct Pane {
     pub x: i64,
@@ -358,6 +364,7 @@ pub struct Pane {
     /// macro calls whose expansion panel is open, and its step
     pub lens: Vec<(Path, i64)>,
     pub records: Option<Rc<RefCell<Probe>>>,
+    pub volume_card: Option<Rc<VolumeCard>>,
     /// the iterating zones around each node
     pub chains: Rc<HashMap<Path, Vec<Path>>>,
     /// a wired row (node, row index) whose one source can fold into it: that node
@@ -477,6 +484,7 @@ pub fn same_but_arguments(a: &Pane, b: &Pane) -> bool {
         && a.theme == b.theme && a.key == b.key && Rc::ptr_eq(&a.saved, &b.saved) && a.records.is_some() == b.records.is_some() && a.cook == b.cook
         && Rc::ptr_eq(&a.chains, &b.chains) && Rc::ptr_eq(&a.folds, &b.folds) && Rc::ptr_eq(&a.counts, &b.counts)
         && a.lens == b.lens && a.display == b.display && content_drag(&a.drag) == content_drag(&b.drag) && a.switches == b.switches
+        && a.volume_card.as_ref().map(Rc::as_ptr) == b.volume_card.as_ref().map(Rc::as_ptr)
         && a.carry_lit == b.carry_lit && a.carry_hot == b.carry_hot && a.failed == b.failed && a.hinting == b.hinting && a.back == b.back
 }
 
@@ -560,6 +568,7 @@ pub fn create(width: Option<i64>, height: Option<i64>) -> Pane {
         saved: Rc::new(Nothing),
         lens: Vec::new(),
         records: None,
+        volume_card: None,
         chains: Rc::new(HashMap::new()),
         folds: Rc::new(HashMap::new()),
         counts: Rc::new(HashMap::new()),

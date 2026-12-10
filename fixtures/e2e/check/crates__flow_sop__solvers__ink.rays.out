@@ -1,0 +1,35 @@
+exit 1
+File "crates/flow_sop/solvers/ink.rays", line 4, characters 0-34:
+Error [E_NAME]: Invalid, reserved or duplicate name: ink_transport.
+File "crates/flow_sop/solvers/ink.rays", line 22, characters 0-37:
+Error [E_NAME]: Invalid, reserved or duplicate name: ink_project_flux.
+File "crates/flow_sop/solvers/ink.rays", line 36, characters 0-30:
+Error [E_NAME]: Invalid, reserved or duplicate name: ink_solve.
+File "crates/flow_sop/solvers/ink.rays", line 50, characters 0-37:
+Error [E_NAME]: Invalid, reserved or duplicate name: ink_restrict_dye.
+File "crates/flow_sop/solvers/ink.rays", line 67, characters 0-83:
+Error [E_NAME]: Invalid, reserved or duplicate name: ink_rebalance.
+File "crates/flow_sop/solvers/ink.rays", line 76, characters 0-96:
+Error [E_NAME]: Invalid, reserved or duplicate name: ink_positive_grid.
+File "crates/flow_sop/solvers/ink.rays", line 80, characters 0-106:
+Error [E_NAME]: Invalid, reserved or duplicate name: ink_cells_fit.
+File "crates/flow_sop/solvers/ink.rays", line 85, characters 0-167:
+Error [E_NAME]: Invalid, reserved or duplicate name: ink_half_budget.
+File "crates/flow_sop/solvers/ink.rays", line 99, characters 0-99:
+Error [E_NAME]: Invalid, reserved or duplicate name: ink_float_index_grid.
+File "crates/flow_sop/solvers/ink.rays", line 108, characters 0-38:
+Error [E_NAME]: Invalid, reserved or duplicate name: ink_refined_solve.
+File "crates/flow_sop/solvers/ink.rays", line 137, characters 0-41:
+Error [E_NAME]: Invalid, reserved or duplicate name: ink_advect_particles.
+File "crates/flow_sop/solvers/ink.rays", line 154, characters 0-38:
+Error [E_NAME]: Invalid, reserved or duplicate name: ink_bin_particles.
+File "crates/flow_sop/solvers/ink.rays", line 177, characters 0-39:
+Error [E_NAME]: Invalid, reserved or duplicate name: ink_particles_step.
+File "crates/flow_sop/solvers/ink.rays", line 189, characters 0-93:
+Error [E_NAME]: Invalid, reserved or duplicate name: ink_brick_grid.
+File "crates/flow_sop/solvers/ink.rays", line 193, characters 0-162:
+Error [E_NAME]: Invalid, reserved or duplicate name: ink_brick_address.
+File "crates/flow_sop/solvers/ink.rays", line 200, characters 0-119:
+Error [E_NAME]: Invalid, reserved or duplicate name: ink_pack_sparse_dye.
+File "crates/flow_sop/solvers/ink.rays", line 224, characters 0-38:
+Error [E_NAME]: Invalid, reserved or duplicate name: ink_sparse_dye_at.

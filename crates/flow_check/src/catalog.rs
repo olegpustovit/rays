@@ -272,7 +272,7 @@ fn type_name(form: &Syntax) -> Result<String, Diagnostic> {
 fn port_type(form: &Syntax) -> Result<PortType, Diagnostic> {
     match type_name(form)?.as_str() {
         "geometry" => Ok(PortType::Geometry), "float" => Ok(PortType::Float), "int" => Ok(PortType::Int),
-        "bool" => Ok(PortType::Bool), "vec3" => Ok(PortType::Vec3), "image" => Ok(PortType::Image),
+        "bool" => Ok(PortType::Bool), "vec3" => Ok(PortType::Vec3), "image" => Ok(PortType::Image), "volume" => Ok(PortType::Volume),
         name => match ty::of_string(name) {
             Some(Ty::Fn(Some(signature))) => Ok(PortType::Fn(*signature)),
             _ => Err(bad(form, "Unknown port type in Flow manifest")),
@@ -378,6 +378,9 @@ fn kind(form: &Syntax) -> Result<Kind, Diagnostic> {
             }),
             Some(Slot { required: true, rest: false, ty: Some(Ty::Named(ty_name)), .. }) if ty_name == "image" => keyword_parameters.push(Parameter {
                 name: name.clone(), label: name.clone(), ty: Some(PortType::Image), fields: Vec::new(), folder: Vec::new(), primary: true, unit: None,
+            }),
+            Some(Slot { required: true, rest: false, ty: Some(Ty::Named(ty_name)), .. }) if ty_name == "volume" => keyword_parameters.push(Parameter {
+                name: name.clone(), label: name.clone(), ty: Some(PortType::Volume), fields: Vec::new(), folder: Vec::new(), primary: true, unit: None,
             }),
             _ => return Err(bad(form, "Keyword inputs must name required slots")),
         }
@@ -744,7 +747,11 @@ mod test_catalog {
         let mut image = field; image.ty = Some(PortType::Image);
         assert!(check(&image, PortType::Image).is_empty());
         assert_eq!(check(&size(), PortType::Image), vec!["E_TYPE"]);
-        for target in [PortType::Image, PortType::Fn(signature)] {
+        let mut volume = image.clone(); volume.ty = Some(PortType::Volume);
+        assert!(check(&volume, PortType::Volume).is_empty());
+        assert_eq!(check(&volume, PortType::Geometry), vec!["E_TYPE"]);
+        assert_eq!(check(&size(), PortType::Volume), vec!["E_TYPE"]);
+        for target in [PortType::Image, PortType::Volume, PortType::Fn(signature)] {
             assert!(port_type::coerce(&target, port_type::PortValue::Float(1.)).is_err());
         }
     }

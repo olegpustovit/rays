@@ -133,7 +133,8 @@ pub fn node(state: Option<&e::State>, t: &T) -> node::T {
             if context::cancelled(ctx) {
                 return Err(flow_syntax::value::fail("E_CANCELLED", "Image kernel cancelled."));
             }
-            let resolve: packed::Resolve = crate::lisp_node::resolver(Arc::new(move |v| attribute_kernel::resolve(None, &lookup, v)));
+            let volumes = crate::volume_kernel::lookup(payloads, &sources);
+            let resolve: packed::Resolve = crate::lisp_node::resolver(Arc::new(move |v| crate::volume_kernel::resolve(&volumes, v).unwrap_or_else(|| attribute_kernel::resolve(None, &lookup, v))));
             let options = packed::ForceOptions { state: state.clone(), resolve: Some(resolve), ..Default::default() };
             match packed::force(&packed, context::input(ctx), &options)? {
                 Value::Floats(4, rgba) => {

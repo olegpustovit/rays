@@ -117,7 +117,7 @@ fn render(factory: &Factory) -> String {
         })
         .collect();
     format!(
-        "(kind {} (key {}) (operation {}) (label {}) (description {}) (category {}) (slots {}) (fields {}) (outputs (output \"geo\" geometry)) {})",
+        "(kind {} (key {}) (operation {}) (label {}) (description {}) (category {}) (slots {}) (fields {}) (outputs {}) {})",
         quoted(&format!("sop/{key}")),
         quoted(key),
         quoted(edit_graph::factory_operation(factory)),
@@ -126,6 +126,10 @@ fn render(factory: &Factory) -> String {
         edit_graph::factory_category(factory).iter().map(|c| quoted(c)).collect::<Vec<_>>().join(" "),
         slots.join(" "),
         fields.join(" "),
+        match edit_graph::factory_output(factory) {
+            Some("volume") => "(output \"vol\" volume)",
+            _ => "(output \"geo\" geometry)",
+        },
         render_facts(edit_graph::factory_facts(factory)),
     )
 }

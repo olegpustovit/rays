@@ -42,6 +42,7 @@ pub mod transform_ops;
 pub mod triangulate;
 pub mod triangulate2d;
 pub mod uv_ops;
+pub mod volume_raster;
 pub(crate) mod uv_parameterize;
 
 pub use rdk_geom::{deletion, dissolve, edge_collapse, fuse_reduce, fuse_rules};

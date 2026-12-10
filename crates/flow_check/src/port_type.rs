@@ -10,6 +10,7 @@ pub enum PortType {
     Bool,
     Vec3,
     Image,
+    Volume,
     Fn(FnSignature),
 }
 
@@ -29,6 +30,7 @@ pub fn name(ty: &PortType) -> String {
         PortType::Bool => "Bool".into(),
         PortType::Vec3 => "Vec3".into(),
         PortType::Image => "Image".into(),
+        PortType::Volume => "Volume".into(),
         PortType::Fn(signature) => ty::to_string(&Ty::Fn(Some(Box::new(signature.clone())))),
     }
 }
@@ -55,11 +57,12 @@ pub fn can_connect(source: &PortType, target: &PortType) -> bool {
     match (source, target) {
         (PortType::Geometry, PortType::Geometry)
         | (PortType::Vec3, PortType::Vec3)
-        | (PortType::Image, PortType::Image) => true,
+        | (PortType::Image, PortType::Image)
+        | (PortType::Volume, PortType::Volume) => true,
         (PortType::Fn(source), PortType::Fn(target)) => {
             source.params == target.params && ty::fits(&source.result, &target.result)
         }
-        (PortType::Image | PortType::Fn(_), _) | (_, PortType::Image | PortType::Fn(_)) => false,
+        (PortType::Image | PortType::Volume | PortType::Fn(_), _) | (_, PortType::Image | PortType::Volume | PortType::Fn(_)) => false,
         (PortType::Geometry, _) | (_, PortType::Geometry) | (PortType::Vec3, _) => false,
         (PortType::Float, PortType::Int) => false,
         (PortType::Float | PortType::Int | PortType::Bool,
@@ -92,7 +95,7 @@ pub fn coerce(target: &PortType, value: PortValue) -> Result<PortValue, Diagnost
         PortType::Int => {
             Ok(PortValue::Int(number as i64))
         }
-        PortType::Geometry | PortType::Image | PortType::Fn(_) => {
+        PortType::Geometry | PortType::Image | PortType::Volume | PortType::Fn(_) => {
             Err(error(format!("Cannot drive {} with {}", name(target), name(&source))))
         }
     }
@@ -114,6 +117,11 @@ mod tests {
     fn scalar_broadcast_and_non_numeric_connections() {
         assert_eq!(coerce(&PortType::Vec3, PortValue::Bool(true)), Ok(PortValue::Vec3(1.0, 1.0, 1.0)));
         assert!(!can_connect(&PortType::Image, &PortType::Float));
+        assert!(can_connect(&PortType::Volume, &PortType::Volume));
+        assert!(!can_connect(&PortType::Volume, &PortType::Geometry));
+        assert!(!can_connect(&PortType::Volume, &PortType::Image));
+        assert!(!can_connect(&PortType::Volume, &PortType::Float));
+        assert_eq!(name(&PortType::Volume), "Volume");
         assert_eq!(of_field_kind(&KindView::Text), None);
     }
 }
