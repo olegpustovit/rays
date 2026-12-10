@@ -100,9 +100,10 @@ pub fn names() -> Vec<(String, Ty)> {
     result
 }
 
-pub fn is_geometry(ty: &Ty) -> bool { *ty == geometry() }
-pub fn is_volume(ty: &Ty) -> bool { *ty == volume() }
-pub fn is_cooked(ty: &Ty) -> bool { *ty == geometry() || *ty == image() || *ty == volume() }
+// Compared by name, not against geometry()/volume(): those allocate, and the graph's hover paints call these per port.
+pub fn is_geometry(ty: &Ty) -> bool { matches!(ty, Ty::Named(n) if n == "geometry") }
+pub fn is_volume(ty: &Ty) -> bool { matches!(ty, Ty::Named(n) if n == "volume") }
+pub fn is_cooked(ty: &Ty) -> bool { matches!(ty, Ty::Named(n) if n == "geometry" || n == "image" || n == "volume") }
 
 pub fn shape(ty: &Ty) -> bool {
     match ty {
