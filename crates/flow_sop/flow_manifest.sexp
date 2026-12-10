@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "dc730cfe87008879f10eb4adbce2e759")
+  (digest "1f56250aca523ef92f832f049fdfa023")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -3821,6 +3821,39 @@
         (field "min_value" "Min value" (folder) (float (soft -10 10) (hard nil nil)) (float 0) (primary false) (vec3))
         (field "max_value" "Max value" (folder) (float (soft -10 10) (hard nil nil)) (float 1) (primary false) (vec3)))
       (outputs (output "image" image))
+      (body lisp)
+      (calls))
+    (kind "sop/ink_solve"
+      (key "ink_solve")
+      (operation "ink_solve")
+      (label "Ink Solve")
+      (description "Step an ink field `steps` times. The volume's velocity and dye grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles. The output adds density, the dye channel sum.")
+      (category "Volume" "Solver")
+      (slots (slot "volume" required volume) (slot "source" required volume))
+      (fields
+        (field "steps" "Steps" (folder) (int (soft 0 1000) (hard 0 nil)) (int 1) (primary true) (vec3))
+        (field "dt" "Time step" (folder) (float (soft 0 1) (hard 0 nil)) (float 0.04) (primary false) (vec3) (unit "s"))
+        (field "weight" "Dye weight" (folder) (float (soft -10 10) (hard nil nil)) (float 1) (primary false) (vec3))
+        (field "sweeps" "Pressure sweeps" (folder) (int (soft 1 400) (hard 1 nil)) (int 40) (primary false) (vec3))
+        (field "tier_b" "Multigrid" (folder) (bool) (bool false) (primary false) (vec3)))
+      (outputs (output "vol" volume))
+      (body lisp)
+      (calls))
+    (kind "sop/smoke_solve"
+      (key "smoke_solve")
+      (operation "smoke_solve")
+      (label "Smoke Solve")
+      (description "Step a smoke field `steps` times. The volume's velocity, density and temperature grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles.")
+      (category "Volume" "Solver")
+      (slots (slot "volume" required volume) (slot "source" required volume))
+      (fields
+        (field "steps" "Steps" (folder) (int (soft 0 1000) (hard 0 nil)) (int 1) (primary true) (vec3))
+        (field "dt" "Time step" (folder) (float (soft 0 1) (hard 0 nil)) (float 0.04) (primary false) (vec3) (unit "s"))
+        (field "buoyancy" "Buoyancy" (folder) (float (soft -10 10) (hard nil nil)) (float 1) (primary false) (vec3))
+        (field "confinement" "Confinement" (folder) (float (soft 0 10) (hard nil nil)) (float 0) (primary false) (vec3))
+        (field "sweeps" "Pressure sweeps" (folder) (int (soft 1 400) (hard 1 nil)) (int 40) (primary false) (vec3))
+        (field "tier_b" "Multigrid" (folder) (bool) (bool false) (primary false) (vec3)))
+      (outputs (output "vol" volume))
       (body lisp)
       (calls))
     (kind "scene/geometry"

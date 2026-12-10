@@ -326,3 +326,60 @@ fn sop_iso_surface_accepts_volume_grid_directly_and_via_volume_field() {
         assert!((r - 0.6).abs() < 0.12, "vertex {i} radius {r} far from 0.6");
     }
 }
+
+fn grid_bits(v: &volume::T, grids: &[&str]) -> Vec<u64> {
+    grids.iter().flat_map(|g| volume::find(v, g).unwrap_or_else(|| panic!("grid {g}")).values.iter().map(|x| x.to_bits())).collect()
+}
+
+#[test]
+fn smoke_and_ink_solve_nodes_match_direct_solver_steps() {
+    // A 4x4x4 box with a warm, dense, swirling seed and constant emission: two node steps are two solver calls.
+    let source = r#"(workspace solve_nodes
+      (defn seed_box :context value []
+        (let* [s (volume_shape [4 4 4] [0 0 0] [1 1 1])
+               vel (exact (grid_map s (fn [(p : vec3)] [(- p.y 0.5) (- 0.5 p.x) (* 0.25 p.z)])))
+               warm (exact (grid_map s (fn [(p : vec3)] (if (< p.y 0.5) 1.0 0.0))))]
+          {:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size :velocity vel :density warm :temperature warm
+           :dye (exact (grid_map s (fn [(p : vec3)] [p.x p.y p.z])))}))
+      (defn rate_box :context value []
+        (let* [s (volume_shape [4 4 4] [0 0 0] [1 1 1])]
+          {:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
+           :velocity (exact (grid_map s (fn [(p : vec3)] [0.0 (* 0.5 p.x) 0.0])))
+           :density (exact (grid_map s (fn [(p : vec3)] (if (< p.x 0.5) 2.0 0.0))))
+           :temperature (exact (grid_map s (fn [(p : vec3)] (if (< p.x 0.5) 1.0 0.0))))
+           :dye (exact (grid_map s (fn [(p : vec3)] (if (< p.z 0.5) [1.0 0.0 0.0] [0.0 0.0 0.0]))))}))
+      (graph smoke1 :context sop
+        (sop/smoke_solve (sop/volume_pack (seed_box)) (sop/volume_pack (rate_box)) :steps 1 :dt 0.05 :buoyancy 2.0 :confinement 0.5 :sweeps 4))
+      (graph smoke2 :context sop
+        (sop/smoke_solve (sop/volume_pack (seed_box)) (sop/volume_pack (rate_box)) :steps 2 :dt 0.05 :buoyancy 2.0 :confinement 0.5 :sweeps 4))
+      (graph ink1 :context sop
+        (sop/ink_solve (sop/volume_pack (seed_box)) (sop/volume_pack (rate_box)) :steps 1 :dt 0.05 :weight 1.5 :sweeps 4))
+      (graph ink2 :context sop
+        (sop/ink_solve (sop/volume_pack (seed_box)) (sop/volume_pack (rate_box)) :steps 2 :dt 0.05 :weight 1.5 :sweeps 4))
+      (graph smoke_direct :context sop
+        (let* [b (seed_box) r (rate_box)
+               v {:nx b.nx :ny b.ny :nz b.nz :origin b.origin :size b.size :velocity b.velocity :density b.density :temperature b.temperature}
+               src {:velocity r.velocity :density r.density :temperature r.temperature}
+               solid (exact (grid_map b (fn [(p : vec3)] 0.0)))]
+          (sop/volume_pack (exact (smoke_solve (exact (smoke_solve v src solid 0.05 2.0 0.5 4 false)) src solid 0.05 2.0 0.5 4 false)))))
+      (graph ink_direct :context sop
+        (let* [b (seed_box) r (rate_box)
+               v {:nx b.nx :ny b.ny :nz b.nz :origin b.origin :size b.size :velocity b.velocity :dye b.dye
+                  :density (exact (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) b.dye))}
+               src {:velocity r.velocity :dye r.dye}
+               solid (exact (grid_map b (fn [(p : vec3)] 0.0)))]
+          (sop/volume_pack (exact (ink_solve (exact (ink_solve v src solid 0.05 1.5 4 false)) src solid 0.05 1.5 4 false))))))"#;
+    let lowered = crate::lower::workspace(None, Vec::new(), crate::lower::Options::default(), &parse(source))
+        .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+    let cook = |graph: &str, domains: i64| {
+        let g = lowered.graphs.iter().find(|g| g.name == graph).unwrap();
+        cook_volume(domains, &sop::edit_graph::compile_node(&g.network.geometry, g.root.unwrap()).unwrap())
+    };
+    for (node, grids) in [("smoke", &["velocity", "density", "temperature"][..]), ("ink", &["velocity", "dye", "density"][..])] {
+        let expected = grid_bits(&cook(&format!("{node}_direct"), 1), grids);
+        assert_ne!(grid_bits(&cook(&format!("{node}1"), 1), grids), expected, "{node}: one step equals two");
+        for domains in [1, 8] {
+            assert_eq!(grid_bits(&cook(&format!("{node}2"), domains), grids), expected, "{node} at {domains} domains");
+        }
+    }
+}

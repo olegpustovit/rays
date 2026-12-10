@@ -2,13 +2,11 @@ use flow_sop::lisp_sop::workspace_node_result;
 use rdk_core::packed::float3;
 use sop::{context, payload, session};
 
-const FLUID: &str = include_str!("../solvers/fluid.rays");
-const SMOKE: &str = include_str!("../solvers/smoke.rays");
-const INK: &str = include_str!("../solvers/ink.rays");
+// The solver sources (crates/flow_sop/solvers) are in the embedded node library.
 
 fn probe_node(body: &str) -> sop::node::T {
     let source = format!(
-        "(workspace solver_probe {FLUID} {SMOKE} {INK}
+        "(workspace solver_probe
            (defnode sop/solver_probe [(scale : float 1.0)]
              (sop/mesh :points (exact {body}) :vertex_points (array/int 0)
                :primitive_offsets (array/int 1 0) :kinds (array/int 0 0)))

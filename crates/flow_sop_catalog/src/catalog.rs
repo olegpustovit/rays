@@ -1,7 +1,7 @@
 // b0: warm incremental smoke (shared target/, dev profile)
 //! adapt native factories and embedded Lisp declarations to the
 //! context-generic Flow checker/printer descriptor, and check workspaces with the embedded node
-//! library in scope. The library is `crates/flow_sop/nodes/*.rays`, read in place with `include_str!`
+//! library in scope. The library is `crates/flow_sop/nodes/*.rays` then `crates/flow_sop/solvers/*.rays`, read in place with `include_str!`
 //! and sorted by file name (as ``); each form's id range is fixed by its place in
 //! the whole library.
 use flow_check::catalog::{self as flow_catalog, Catalog, Kind, Parameter, Slot};
@@ -145,7 +145,7 @@ fn size(form: &Syntax) -> i64 {
 }
 
 
-const NODE_FILES: [(&str, &str); 137] = [
+const NODE_FILES: [(&str, &str); 142] = [
     ("attr_from_image.rays", include_str!("../../flow_sop/nodes/attr_from_image.rays")),
     ("attribute_blur.rays", include_str!("../../flow_sop/nodes/attribute_blur.rays")),
     ("attribute_composite.rays", include_str!("../../flow_sop/nodes/attribute_composite.rays")),
@@ -283,6 +283,12 @@ const NODE_FILES: [(&str, &str); 137] = [
     ("volume_mix.rays", include_str!("../../flow_sop/nodes/volume_mix.rays")),
     ("volume_resample.rays", include_str!("../../flow_sop/nodes/volume_resample.rays")),
     ("volume_slice.rays", include_str!("../../flow_sop/nodes/volume_slice.rays")),
+    ("volume_solve_ink.rays", include_str!("../../flow_sop/nodes/volume_solve_ink.rays")),
+    ("volume_solve_smoke.rays", include_str!("../../flow_sop/nodes/volume_solve_smoke.rays")),
+    // The V3 solver library (crates/flow_sop/solvers), after the nodes so their ids keep their places.
+    ("solvers/fluid.rays", include_str!("../../flow_sop/solvers/fluid.rays")),
+    ("solvers/ink.rays", include_str!("../../flow_sop/solvers/ink.rays")),
+    ("solvers/smoke.rays", include_str!("../../flow_sop/solvers/smoke.rays")),
 ];
 
 struct Library {
@@ -1003,7 +1009,9 @@ mod tests {
             .expect("nodes directory")
             .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
             .collect();
-        on_disk.sort();
+        on_disk.extend(std::fs::read_dir(format!("{}/../solvers", nodes_dir())).expect("solvers directory")
+            .map(|entry| format!("solvers/{}", entry.expect("entry").file_name().to_string_lossy())));
+        on_disk.sort_by_key(|name| (name.starts_with("solvers/"), name.clone()));
         let listed: Vec<String> = NODE_FILES.iter().map(|(name, _)| (*name).to_owned()).collect();
         assert_eq!(listed, on_disk);
     }
