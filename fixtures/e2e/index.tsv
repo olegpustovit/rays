@@ -156,13 +156,17 @@ crates/flow_sop/solvers/fluid.rays	1	0
 crates/flow_sop/solvers/ink.rays	1	0
 crates/flow_sop/solvers/smoke.rays	1	0
 crates/rays_bin/src/empty.rays	0	0
+crates/rays_editor/tests/fixtures/scene_volume.rays	0	0
 crates/rays_pathtracer/pathtrace.rays	1	0
 crates/rays_pathtracer/pathtrace_helpers.rays	0	0
 crates/rays_pathtracer/resolve_preview.rays	0	0
+crates/rays_pathtracer/volume_transport.rays	1	0
 crates/renderer/shaders/image.rays	0	0
 crates/renderer/shaders/marks.rays	0	0
 crates/renderer/shaders/scene.rays	0	0
 crates/renderer/shaders/ui.rays	0	0
+crates/renderer/shaders/volume.rays	0	0
+crates/renderer/shaders/volume_light.rays	0	0
 crates/web_export/src/empty.rays	0	0
 sketches/audio.rays	0	0
 sketches/basic.rays	0	0

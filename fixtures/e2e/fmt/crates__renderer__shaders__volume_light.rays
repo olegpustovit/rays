@@ -1,0 +1,169 @@
+; Light-volume compute kernel (proposal section 6.3): one thread per voxel marches toward each
+; active light (up to 16) and stores per-channel transmittance (Tr, Tg, Tb) at
+; (light_index * voxel_count + id) * 3.
+;
+; Buffer 0: params (same 448-float layout as volume.rays).
+; Buffer 1: density (nx * ny * nz floats, x fastest).
+; Buffer 2: out (max(light_count, 1) * nx * ny * nz * 3 floats, writable).
+(defn dot3 :context value [(a : vec3) (b : vec3)]
+  (fma a.z b.z (fma a.y b.y (* a.x b.x))))
+
+(defn len3 :context value [(v : vec3)]
+  (sqrt (dot3 v v)))
+
+(defn unit3 :context value [(v : vec3)]
+  (* v (rsqrt (max (dot3 v v) 1e-24))))
+
+(defn neg3 :context value [(v : vec3)]
+  (* v -1.0))
+
+(defn fma3 :context value [(b : vec3) (c : vec3) (a : vec3)]
+  [(fma b.x c.x a.x) (fma b.y c.y a.y) (fma b.z c.z a.z)])
+
+(defn at3 :context value [(p : (array float)) (k : int)]
+  [(array/nth p k) (array/nth p (int/add k 1)) (array/nth p (int/add k 2))])
+
+(defn xyz :context value [(v : vec4)]
+  [v.x v.y v.z])
+
+(defn row :context value [(m : (array float)) (base : int) (v : vec4)]
+  (fma v.w
+       (array/nth m (int/add base 3))
+       (fma v.z
+            (array/nth m (int/add base 2))
+            (fma v.y (array/nth m (int/add base 1)) (* v.x (array/nth m base))))))
+
+(defn transform :context value [(m : (array float)) (base : int) (v : vec4)]
+  [(row m base v) (row m (int/add base 4) v) (row m (int/add base 8) v) (row m (int/add base 12) v)])
+
+(defn transform-point :context value [(m : (array float)) (base : int) (p : vec3)]
+  (let* [v (transform m base [p.x p.y p.z 1.0])]
+    (if (> (abs v.w) 1e-12) (/ (xyz v) v.w) (xyz v))))
+
+(defn transform-dir :context value [(m : (array float)) (base : int) (d : vec3)]
+  (xyz (transform m base [d.x d.y d.z 0.0])))
+
+(defn slab-axis :context value [(o : float) (d : float) (lo : float) (hi : float)]
+  (if (< (abs d) 1e-12)
+      (if (and (>= o lo) (<= o hi)) [-1e30 1e30] [1.0 -1.0])
+      (let* [inv (/ 1.0 d)
+             t0 (* (- lo o) inv)
+             t1 (* (- hi o) inv)]
+        (if (<= t0 t1) [t0 t1] [t1 t0]))))
+
+(defn grid-at :context value [(g : (array float)) (nx : int) (ny : int) (i : int) (j : int) (k : int)]
+  (array/nth g (int/add i (int/mul nx (int/add j (int/mul ny k))))))
+
+(defn lerp1 :context value [(a : float) (b : float) (w : float)]
+  (fma w (- b a) a))
+
+; Trilinear sample of the float density buffer (specification/volume.md §3).
+(defn sample-density :context value [(params : (array float)) (g : (array float)) (p : vec3)]
+  (let* [origin (at3 params 64)
+         size (at3 params 68)
+         nx-f (array/nth params 72)
+         ny-f (array/nth params 73)
+         nz-f (array/nth params 74)
+         nx (int nx-f)
+         ny (int ny-f)
+         nz (int nz-f)
+         ux (min (max (- (/ (* (- p.x origin.x) nx-f) size.x) 0.5) 0.0)
+                 (- nx-f 1.0))
+         uy (min (max (- (/ (* (- p.y origin.y) ny-f) size.y) 0.5) 0.0)
+                 (- ny-f 1.0))
+         uz (min (max (- (/ (* (- p.z origin.z) nz-f) size.z) 0.5) 0.0)
+                 (- nz-f 1.0))
+         i0 (int (floor ux))
+         j0 (int (floor uy))
+         k0 (int (floor uz))
+         i1 (let* [n (int/add i0 1)] (if (int/lt n nx) n (int/sub nx 1)))
+         j1 (let* [n (int/add j0 1)] (if (int/lt n ny) n (int/sub ny 1)))
+         k1 (let* [n (int/add k0 1)] (if (int/lt n nz) n (int/sub nz 1)))
+         tx (- ux (float i0))
+         ty (- uy (float j0))
+         tz (- uz (float k0))
+         y0 (lerp1 (lerp1 (grid-at g nx ny i0 j0 k0) (grid-at g nx ny i1 j0 k0) tx)
+                   (lerp1 (grid-at g nx ny i0 j1 k0) (grid-at g nx ny i1 j1 k0) tx)
+                   ty)
+         y1 (lerp1 (lerp1 (grid-at g nx ny i0 j0 k1) (grid-at g nx ny i1 j0 k1) tx)
+                   (lerp1 (grid-at g nx ny i0 j1 k1) (grid-at g nx ny i1 j1 k1) tx)
+                   ty)]
+    (lerp1 y0 y1 tz)))
+
+(defn volume-light :context value [(id : int) (params : (array float)) (density : (array float)) (out : (array float)) (group-size : int)]
+  (let* [nx-f (array/nth params 72)
+         ny-f (array/nth params 73)
+         nz-f (array/nth params 74)
+         nx (int nx-f)
+         ny (int ny-f)
+         nz (int nz-f)
+         count (int/mul nx (int/mul ny nz))]
+    (if (int/lt id count)
+        (let* [i (int/mod id nx)
+               j (int/mod (int/div id nx) ny)
+               k (int/div id (int/mul nx ny))
+               origin (at3 params 64)
+               size (at3 params 68)
+               bmax (+ origin size)
+               p-local [(+ origin.x (* (+ (float i) 0.5) (/ size.x nx-f))) (+ origin.y (* (+ (float j) 0.5) (/ size.y ny-f))) (+ origin.z (* (+ (float k) 0.5) (/ size.z nz-f)))]
+               p-world (transform-point params 16 p-local)
+               density-scale (array/nth params 67)
+               sigma-t (+ (at3 params 76) (at3 params 80))
+               steps (let* [s (int (array/nth params 83))]
+                       (if (int/lt s 1) 1 (if (int/gt s 256) 256 s)))
+               light-count (let* [c (int (array/nth params 75))]
+                             (if (int/lt c 0) 0 (if (int/gt c 16) 16 c)))]
+          (if (int/eq light-count 0)
+              (let* [at (int/mul id 3)]
+                (-> out
+                    (gpu/store at 1.0)
+                    (int/add (gpu/store out (int/add at 1) 1.0))
+                    (int/add (gpu/store out (int/add at 2) 1.0))))
+              (fold [done 0]
+                    [li (range light-count)]
+                (let* [base (int/add 128 (int/mul li 20))
+                       kind (array/nth params base)
+                       l-orig (at3 params (int/add base 1))
+                       delta (- l-orig p-world)
+                       dist-w (if (< kind 0.5) 1e30 (len3 delta))
+                       dir-w (if (< kind 0.5)
+                                 (unit3 (neg3 l-orig))
+                                 (if (> dist-w 1e-12)
+                                     (/ delta dist-w)
+                                     [0.0 0.0 0.0]))
+                       dir-l-raw (transform-dir params 32 dir-w)
+                       raw-len (len3 dir-l-raw)
+                       dir-l (if (> raw-len 1e-12)
+                                 (/ dir-l-raw raw-len)
+                                 [0.0 1.0 0.0])
+                       world-per-local (if (> raw-len 1e-12) (/ 1.0 raw-len) 1.0)
+                       sx (slab-axis p-local.x dir-l.x origin.x bmax.x)
+                       sy (slab-axis p-local.y dir-l.y origin.y bmax.y)
+                       sz (slab-axis p-local.z dir-l.z origin.z bmax.z)
+                       t-exit (min sx.y (min sy.y sz.y))
+                       max-local (if (< dist-w 1e29) (* dist-w raw-len) 1e30)
+                       t-max (min (max t-exit 0.0) max-local)
+                       optical (if (and (> raw-len 1e-12) (> t-max 0.0))
+                                   (let* [dt (/ t-max (float steps))]
+                                     (fold [opt 0.0]
+                                           [s (range steps)]
+                                       (let* [tm (* (+ (float s) 0.5) dt)
+                                              sp (fma3 [tm tm tm] dir-l p-local)
+                                              rho (* (max (sample-density params density sp) 0.0)
+                                                     density-scale)]
+                                         (+ opt (* (* rho dt) world-per-local)))))
+                                   0.0)
+                       at (-> li
+                              (int/mul count)
+                              (int/add id)
+                              (int/mul 3))]
+                  (int/add done
+                           (-> out
+                               (gpu/store at (exp (* (* -1.0 optical) sigma-t.x)))
+                               (int/add (gpu/store out
+                                                   (int/add at 1)
+                                                   (exp (* (* -1.0 optical) sigma-t.y))))
+                               (int/add (gpu/store out
+                                                   (int/add at 2)
+                                                   (exp (* (* -1.0 optical) sigma-t.z))))))))))
+        0)))

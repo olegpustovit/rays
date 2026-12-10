@@ -1,0 +1,393 @@
+; The raster volume pipelines: Scene3Volume (back-face ray marcher over a 3D Rgba16Float
+; texture via gpu/sample_3d and a precomputed light volume) and Scene3VolumeDepth (24-bit
+; camera depth prepass for opaque occlusion).
+;
+; ponytail: scene depth is read from a 24-bit RGBA8 prepass (texture 5) because OGPU currently
+; marks Depth32Float attachments attachment-only; switch to direct depth sampling once lifted.
+(defn dot3 :context value [(a : vec3) (b : vec3)]
+  (fma a.z b.z (fma a.y b.y (* a.x b.x))))
+
+(defn len3 :context value [(v : vec3)]
+  (sqrt (dot3 v v)))
+
+(defn unit3 :context value [(v : vec3)]
+  (* v (rsqrt (max (dot3 v v) 1e-24))))
+
+(defn neg3 :context value [(v : vec3)]
+  (* v -1.0))
+
+(defn cross3 :context value [(a : vec3) (b : vec3)]
+  [(fma a.y b.z (* -1.0 (* a.z b.y))) (fma a.z b.x (* -1.0 (* a.x b.z))) (fma a.x b.y (* -1.0 (* a.y b.x)))])
+
+(defn fma3 :context value [(b : vec3) (c : vec3) (a : vec3)]
+  [(fma b.x c.x a.x) (fma b.y c.y a.y) (fma b.z c.z a.z)])
+
+(defn at3 :context value [(p : (array float)) (k : int)]
+  [(array/nth p k) (array/nth p (int/add k 1)) (array/nth p (int/add k 2))])
+
+(defn xyz :context value [(v : vec4)]
+  [v.x v.y v.z])
+
+(defn row :context value [(m : (array float)) (base : int) (v : vec4)]
+  (fma v.w
+       (array/nth m (int/add base 3))
+       (fma v.z
+            (array/nth m (int/add base 2))
+            (fma v.y (array/nth m (int/add base 1)) (* v.x (array/nth m base))))))
+
+(defn transform :context value [(m : (array float)) (base : int) (v : vec4)]
+  [(row m base v) (row m (int/add base 4) v) (row m (int/add base 8) v) (row m (int/add base 12) v)])
+
+(defn transform-point :context value [(m : (array float)) (base : int) (p : vec3)]
+  (let* [v (transform m base [p.x p.y p.z 1.0])]
+    (if (> (abs v.w) 1e-12) (/ (xyz v) v.w) (xyz v))))
+
+(defn transform-dir :context value [(m : (array float)) (base : int) (d : vec3)]
+  (xyz (transform m base [d.x d.y d.z 0.0])))
+
+(defn fract1 :context value [(x : float)]
+  (- x (floor x)))
+
+; ---- Scene3VolumeDepth: 24-bit camera depth of opaque Scene3 draws ----
+; Reads the opaque draw's existing vertex buffer 0, surface 1 (MVP at 0..15, packed flag 79,
+; instanced flag 83), and instances 2 (48 floats per instance, MVP at base..base+15).
+(defn volume-depth-vertex :context value [(vid : int) (input : (array float)) (surface : (array float)) (instances : (array float))]
+  (let* [at (int/mul vid (if (> (array/nth surface 79) 0.5) 3 6))
+         local [(array/nth input at) (array/nth input (int/add at 1)) (array/nth input (int/add at 2)) 1.0]
+         base (int/mul (gpu/instance_id) 48)
+         clip (if (> (array/nth surface 83) 0.5)
+                  (transform instances base local)
+                  (transform surface 0 local))]
+    {:position clip}))
+
+(defn byte-at :context value [(d : int) (k : int)]
+  (/ (float (int/and (int/shr d k) 255)) 255.0))
+
+(defn volume-depth-fragment :context value []
+  (let* [d (int (fma (min (max (gpu/depth) 0.0) 1.0) 16777215.0 0.5))]
+    [(byte-at d 16) (byte-at d 8) (byte-at d 0) 1.0]))
+
+(defn decode-depth :context value [(c : vec4)]
+  (let* [b [(float (round (* c.x 255.0))) (float (round (* c.y 255.0))) (float (round (* c.z 255.0)))]]
+    (/ (+ (fma b.x 65536.0 (* b.y 256.0)) b.z) 16777215.0)))
+
+; ---- Scene3Volume: back-face ray marcher ----
+; Buffer 0: 8 box corners in local space (3 floats each).
+; Buffer 1: params (128-float header + up to 16 lights x 20 floats = 448 floats).
+; Buffer 2: light-vol (light_count * nx * ny * nz * 3 floats of per-channel transmittance).
+; Texture 3 (sampler 4): 3D Rgba16Float volume texture (R = density, G = temperature).
+; Texture 5: 24-bit RGBA8 scene depth texture (read by texel).
+(defn volume-vertex :context value [(vid : int) (vertices : (array float)) (params : (array float))]
+  (let* [at (int/mul vid 3)
+         local [(array/nth vertices at) (array/nth vertices (int/add at 1)) (array/nth vertices (int/add at 2)) 1.0]]
+    {:position (transform params 0 local)}))
+
+(defn attenuate :context value [(l : (array float)) (k : int) (d : float)]
+  (fma (* (array/nth l (int/add k 2)) d)
+       d
+       (fma (array/nth l (int/add k 1)) d (array/nth l k))))
+
+; Evaluates light at [base] (20 floats, matching scene.rays) at world position [world].
+(defn volume-light-eval :context value [(l : (array float)) (base : int) (world : vec3)]
+  (let* [kind (array/nth l base)
+         strength (array/nth l (int/add base 8))
+         origin (at3 l (int/add base 1))]
+    (cond
+      (< kind 0.5) {:direction (unit3 (neg3 origin)) :strength strength}
+      (< kind 2.5) (let* [delta (- origin world)
+                          distance (len3 delta)
+                          direction (if (> distance 0.0)
+                                        (/ delta distance)
+                                        [0.0 0.0 0.0])
+                          attenuation (attenuate l
+                                                 (int/add base (if (< kind 1.5) 9 15))
+                                                 distance)
+                          falloff (if (> attenuation 0.0)
+                                      (/ strength attenuation)
+                                      0.0)
+                          cosine (dot3 (neg3 direction)
+                                       (unit3 (at3 l (int/add base 9))))]
+                     {:direction direction
+                      :strength (if (>= kind 1.5)
+                                    (* falloff
+                                       (if (< cosine (array/nth l (int/add base 13)))
+                                           0.0
+                                           (pow (max cosine 0.0)
+                                                (array/nth l (int/add base 14)))))
+                                    falloff)})
+      (< kind 3.5) (let* [axis (unit3 (at3 l (int/add base 9)))
+                          reference (if (< (abs axis.z) 0.999)
+                                        [0.0 0.0 1.0]
+                                        [0.0 1.0 0.0])
+                          u (unit3 (cross3 reference axis))
+                          w (cross3 axis u)
+                          side (let* [s (int (round (sqrt (array/nth l (int/add base 14)))))]
+                                 (if (int/lt s 1) 1 s))
+                          cells (float (int/mul side side))
+                          area (fold [rows {:weighted [0.0 0.0 0.0] :total 0.0}]
+                                     [row (range side)]
+                                 (fold [acc rows]
+                                       [column (range side)]
+                                   (let* [a (- (/ (+ (float column) 0.5) (float side))
+                                               0.5)
+                                          b (- (/ (+ (float row) 0.5) (float side)) 0.5)
+                                          sa (* a (array/nth l (int/add base 12)))
+                                          sb (* b (array/nth l (int/add base 13)))
+                                          delta (- (fma3 [sb sb sb]
+                                                         w
+                                                         (fma3 [sa sa sa] u origin))
+                                                   world)
+                                          distance (len3 delta)]
+                                     (if (> distance 0.0)
+                                         (let* [ray (/ delta distance)
+                                                facing (max (dot3 axis (neg3 ray)) 0.0)
+                                                attenuation (attenuate l (int/add base 15) distance)
+                                                weight (if (> attenuation 0.0)
+                                                           (/ (* strength facing)
+                                                              (* cells attenuation))
+                                                           0.0)]
+                                           {:weighted (fma3 ray
+                                                            [weight weight weight]
+                                                            acc.weighted)
+                                            :total (+ acc.total weight)})
+                                         acc))))]
+                     {:direction (if (> (len3 area.weighted) 0.0)
+                                     (unit3 area.weighted)
+                                     [0.0 0.0 0.0])
+                      :strength area.total})
+      :else (let* [u (at3 l (int/add base 9))
+                   w (at3 l (int/add base 12))
+                   axis (at3 l (int/add base 15))
+                   area (fold [rows {:weighted [0.0 0.0 0.0] :total 0.0}]
+                              [row (range 2)]
+                          (fold [acc rows]
+                                [column (range 2)]
+                            (let* [a (- (float column) 0.5)
+                                   b (- (float row) 0.5)
+                                   delta (- (fma3 [b b b] w (fma3 [a a a] u origin))
+                                            world)
+                                   d2 (dot3 delta delta)]
+                              (if (> d2 0.0)
+                                  (let* [ray (* delta (rsqrt d2))
+                                         weight (/ (* strength
+                                                      (max (dot3 axis (neg3 ray)) 0.0))
+                                                   (* 4.0 d2))]
+                                    {:weighted (fma3 ray
+                                                     [weight weight weight]
+                                                     acc.weighted)
+                                     :total (+ acc.total weight)})
+                                  acc))))]
+              {:direction (if (> (len3 area.weighted) 0.0)
+                              (unit3 area.weighted)
+                              [0.0 0.0 0.0])
+               :strength area.total}))))
+
+(defn hg-phase :context value [(cos-theta : float) (g : float)]
+  (let* [g2 (* g g)
+         denom (max (- (+ 1.0 g2) (* (* 2.0 g) cos-theta)) 1e-6)]
+    (/ (- 1.0 g2) (* (* 12.566370614359172 denom) (sqrt denom)))))
+
+; Clamp normalized 3D texture coordinate to [0.5/n, 1 - 0.5/n] per axis (specification/volume.md §3).
+(defn clamp-axis-uvw :context value [(coord : float) (lo : float) (extent : float) (n : float)]
+  (let* [half-texel (/ 0.5 n)
+         u (/ (- coord lo) extent)]
+    (min (max u half-texel) (- 1.0 half-texel))))
+
+; Sample 3D Rgba16Float volume texture (texture 3, sampler 4) at local position p via gpu/sample_3d.
+(defn sample-volume-3d :context value [(params : (array float)) (p : vec3)]
+  (let* [origin (at3 params 64)
+         size (at3 params 68)
+         uvw [(clamp-axis-uvw p.x origin.x size.x (array/nth params 72)) (clamp-axis-uvw p.y origin.y size.y (array/nth params 73)) (clamp-axis-uvw p.z origin.z size.z (array/nth params 74))]
+         s (gpu/sample_3d 3 uvw)]
+    [s.x s.y]))
+
+; Trilinear lookup of per-channel light transmittance (Tr, Tg, Tb) in light-vol buffer.
+(defn light-cell :context value [(lv : (array float)) (base : int) (nx : int) (ny : int) (i : int) (j : int) (k : int)]
+  (let* [at (int/add base
+                     (int/mul (int/add i (int/mul nx (int/add j (int/mul ny k)))) 3))]
+    [(array/nth lv at) (array/nth lv (int/add at 1)) (array/nth lv (int/add at 2))]))
+
+(defn lerp3 :context value [(a : vec3) (b : vec3) (w : float)]
+  (fma3 [w w w] (- b a) a))
+
+(defn sample-light-vol :context value [(params : (array float)) (lv : (array float)) (light-idx : int) (p : vec3)]
+  (let* [origin (at3 params 64)
+         size (at3 params 68)
+         nx-f (array/nth params 72)
+         ny-f (array/nth params 73)
+         nz-f (array/nth params 74)
+         nx (int nx-f)
+         ny (int ny-f)
+         nz (int nz-f)
+         base (int/mul (int/mul light-idx (int/mul nx (int/mul ny nz))) 3)
+         ux (min (max (- (/ (* (- p.x origin.x) nx-f) size.x) 0.5) 0.0)
+                 (- nx-f 1.0))
+         uy (min (max (- (/ (* (- p.y origin.y) ny-f) size.y) 0.5) 0.0)
+                 (- ny-f 1.0))
+         uz (min (max (- (/ (* (- p.z origin.z) nz-f) size.z) 0.5) 0.0)
+                 (- nz-f 1.0))
+         i0 (int (floor ux))
+         j0 (int (floor uy))
+         k0 (int (floor uz))
+         i1 (let* [n (int/add i0 1)] (if (int/lt n nx) n (int/sub nx 1)))
+         j1 (let* [n (int/add j0 1)] (if (int/lt n ny) n (int/sub ny 1)))
+         k1 (let* [n (int/add k0 1)] (if (int/lt n nz) n (int/sub nz 1)))
+         tx (- ux (float i0))
+         ty (- uy (float j0))
+         tz (- uz (float k0))
+         c00 (lerp3 (light-cell lv base nx ny i0 j0 k0)
+                    (light-cell lv base nx ny i1 j0 k0)
+                    tx)
+         c10 (lerp3 (light-cell lv base nx ny i0 j1 k0)
+                    (light-cell lv base nx ny i1 j1 k0)
+                    tx)
+         c01 (lerp3 (light-cell lv base nx ny i0 j0 k1)
+                    (light-cell lv base nx ny i1 j0 k1)
+                    tx)
+         c11 (lerp3 (light-cell lv base nx ny i0 j1 k1)
+                    (light-cell lv base nx ny i1 j1 k1)
+                    tx)]
+    (lerp3 (lerp3 c00 c10 ty) (lerp3 c01 c11 ty) tz)))
+
+; Slab ray-AABB intersection in local space: returns [t-near t-far].
+(defn slab-axis :context value [(o : float) (d : float) (lo : float) (hi : float)]
+  (if (< (abs d) 1e-12)
+      (if (and (>= o lo) (<= o hi)) [-1e30 1e30] [1.0 -1.0])
+      (let* [inv (/ 1.0 d)
+             t0 (* (- lo o) inv)
+             t1 (* (- hi o) inv)]
+        (if (<= t0 t1) [t0 t1] [t1 t0]))))
+
+(defn integrate-step-channel :context value [(s : float) (sigma-t : float) (dt : float)]
+  (let* [tau (* sigma-t dt)
+         step-t (exp (* -1.0 tau))
+         s-int (if (> tau 1e-5)
+                   (/ (* s (- 1.0 step-t)) sigma-t)
+                   (* (* s dt) (- 1.0 (* 0.5 tau))))]
+    [s-int step-t]))
+
+(defn aces-channel :context value [(x : float)]
+  (let* [m (/ (* x (fma 2.51 x 0.03)) (fma x (fma 2.43 x 0.59) 0.14))]
+    (pow (min (max m 0.0) 1.0) 0.45454543828964233)))
+
+(defn volume-fragment :context value [(params : (array float)) (light-vol : (array float))]
+  (let* [fx (gpu/fragment_x)
+         fy (gpu/fragment_y)
+         vx (array/nth params 103)
+         vy (array/nth params 104)
+         vw (max (array/nth params 105) 1.0)
+         vh (max (array/nth params 106) 1.0)
+         ndc-x (- (* (/ (- fx vx) vw) 2.0) 1.0)
+         ndc-y (- 1.0 (* (/ (- fy vy) vh) 2.0))
+         near-w (transform-point params 48 [ndc-x ndc-y 0.0])
+         far-w (transform-point params 48 [ndc-x ndc-y 1.0])
+         ray-dir-w (unit3 (- far-w near-w))
+         max-dist-w (if (> (array/nth params 90) 0.5)
+                        (let* [dw (max (- (array/nth params 107) 1.0) 0.0)
+                               dh (max (- (array/nth params 108) 1.0) 0.0)
+                               qx (min (max (floor fx) 0.0) dw)
+                               qy (min (max (floor fy) 0.0) dh)
+                               d (decode-depth (gpu/read 5 [qx qy]))]
+                          (if (< d 0.999999)
+                              (let* [hit-w (transform-point params 48 [ndc-x ndc-y d])]
+                                (max (dot3 (- hit-w near-w) ray-dir-w) 0.0))
+                              1e30))
+                        1e30)
+         origin-l (transform-point params 32 near-w)
+         dir-l-raw (transform-dir params 32 ray-dir-w)
+         raw-len (len3 dir-l-raw)
+         dir-l (if (> raw-len 1e-12) (/ dir-l-raw raw-len) [0.0 0.0 -1.0])
+         world-per-local (if (> raw-len 1e-12) (/ 1.0 raw-len) 1.0)
+         bmin (at3 params 64)
+         bmax (+ bmin (at3 params 68))
+         sx (slab-axis origin-l.x dir-l.x bmin.x bmax.x)
+         sy (slab-axis origin-l.y dir-l.y bmin.y bmax.y)
+         sz (slab-axis origin-l.z dir-l.z bmin.z bmax.z)
+         t-near (max (max sx.x (max sy.x sz.x)) 0.0)
+         max-local (if (< max-dist-w 1e29) (* max-dist-w raw-len) 1e30)
+         t-far (min (min sx.y (min sy.y sz.y)) max-local)
+         pass-mode (array/nth params 89)]
+    (if (<= t-far t-near)
+        (if (and (> pass-mode 0.5) (< pass-mode 1.5))
+            [1.0 1.0 1.0 0.0]
+            [0.0 0.0 0.0 0.0])
+        (let* [steps (let* [s (int (array/nth params 79))]
+                       (if (int/lt s 1) 1 (if (int/gt s 512) 512 s)))
+               dt-local (/ (- t-far t-near) (float steps))
+               dt-world (* dt-local world-per-local)
+               jitter (if (> (array/nth params 91) 0.5)
+                          (fract1 (* 52.9829189
+                                     (fract1 (+ (* 0.06711056 fx) (* 0.00583715 fy)))))
+                          0.5)
+               density-scale (array/nth params 67)
+               absorption (at3 params 76)
+               scattering (at3 params 80)
+               sigma-t-unit (+ absorption scattering)
+               phase-g (array/nth params 71)
+               emit-color (at3 params 84)
+               emit-scale (array/nth params 87)
+               emit-thresh (array/nth params 88)
+               has-temp (> (array/nth params 95) 0.5)
+               ambient (* (at3 params 96) 0.07957747154594767)
+               light-count (let* [c (int (array/nth params 75))]
+                             (if (int/lt c 0) 0 (if (int/gt c 16) 16 c)))
+               only-trans (and (> pass-mode 0.5) (< pass-mode 1.5))
+               marched (fold [acc {:l [0.0 0.0 0.0] :t [1.0 1.0 1.0]}]
+                             [step (range steps)]
+                         (if (and (< acc.t.x 0.01)
+                                  (and (< acc.t.y 0.01) (< acc.t.z 0.01)))
+                             acc
+                             (let* [tm (+ t-near
+                                          (* (+ (float step) jitter) dt-local))
+                                    p-local (fma3 [tm tm tm] dir-l origin-l)
+                                    sample (sample-volume-3d params p-local)
+                                    rho (* (max sample.x 0.0) density-scale)
+                                    emit-t (if (> emit-scale 0.0)
+                                               (* (max (- (if has-temp sample.y rho) emit-thresh)
+                                                       0.0)
+                                                  emit-scale)
+                                               0.0)]
+                               (if (and (<= rho 0.0) (<= emit-t 0.0))
+                                   acc
+                                   (let* [st (* sigma-t-unit rho)]
+                                     (if only-trans
+                                         {:l acc.l
+                                          :t [(* acc.t.x (exp (* (* -1.0 st.x) dt-world))) (* acc.t.y (exp (* (* -1.0 st.y) dt-world))) (* acc.t.z (exp (* (* -1.0 st.z) dt-world)))]}
+                                         (let* [ss (* scattering rho)
+                                                p-world (transform-point params 16 p-local)
+                                                scatter (fold [s-acc ambient]
+                                                              [li (range light-count)]
+                                                          (let* [base (int/add 128 (int/mul li 20))
+                                                                 lv (volume-light-eval params base p-world)
+                                                                 tint (at3 params (int/add base 4))
+                                                                 phase (hg-phase (dot3 ray-dir-w lv.direction)
+                                                                                 phase-g)
+                                                                 lt (sample-light-vol params
+                                                                                      light-vol
+                                                                                      li
+                                                                                      p-local)
+                                                                 w (* lv.strength phase)]
+                                                            (fma3 (* tint lt) [w w w] s-acc)))
+                                                source (+ (* emit-color emit-t) (* ss scatter))
+                                                ir (integrate-step-channel source.x
+                                                       st.x
+                                                       dt-world)
+                                                ig (integrate-step-channel source.y
+                                                       st.y
+                                                       dt-world)
+                                                ib (integrate-step-channel source.z
+                                                       st.z
+                                                       dt-world)]
+                                           {:l [(fma acc.t.x ir.x acc.l.x) (fma acc.t.y ig.x acc.l.y) (fma acc.t.z ib.x acc.l.z)]
+                                            :t [(* acc.t.x ir.y) (* acc.t.y ig.y) (* acc.t.z ib.y)]})))))))
+               t-avg (/ (+ (+ marched.t.x marched.t.y) marched.t.z) 3.0)
+               alpha (min (max (- 1.0 t-avg) 0.0) 1.0)
+               rad (if (> (array/nth params 109) 0.5)
+                       (let* [exp-s (array/nth params 110)]
+                         [(aces-channel (* marched.l.x exp-s)) (aces-channel (* marched.l.y exp-s)) (aces-channel (* marched.l.z exp-s))])
+                       marched.l)]
+          (cond
+            only-trans [marched.t.x marched.t.y marched.t.z alpha]
+            (> pass-mode 1.5) [rad.x rad.y rad.z 0.0]
+            :else (let* [inv-a (if (> alpha 1e-5) (/ 1.0 alpha) 0.0)]
+                    [(* rad.x inv-a) (* rad.y inv-a) (* rad.z inv-a) alpha]))))))
