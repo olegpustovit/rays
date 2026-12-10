@@ -145,6 +145,35 @@ fn adaptive_red_black_cycle_improves_on_the_fixed_jacobi_cycle() {
 }
 
 #[test]
+fn adaptive_cycle_accepts_frame_dependent_pressure_inputs() {
+    let root = probe_node(
+        "(let* [s (volume_shape [8 2 1] [0 0 0] [8 2 1])
+                n (grid_count s)
+                faces (fluid_faces s (array/float n 0.0))
+                gain (+ scale (sop/context_frame))
+                rhs (grid_map s (fn [(p : vec3)] (* gain (- p.x 4.0))))
+                pressure (fluid_vcycle s faces rhs)]
+          (array/vec3 1 [(array/nth pressure 0) 0.0 0.0]))",
+    );
+    let mut session = session::create(64, 64 * 1024 * 1024).unwrap();
+    let mut sample = |frame| {
+        let ctx = context::create(context::Options {
+            frame: Some(frame),
+            domains: Some(1),
+            ..Default::default()
+        }).unwrap();
+        let result = session::cook(&mut session, None, &ctx, &root)
+            .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+        let geometry = payload::geometry(&result.payload).unwrap();
+        float3::get(rdk_core::geometry::positions(&geometry), 0).unwrap().0
+    };
+    let first = sample(0);
+    assert_ne!(first, 0.0);
+    assert_eq!(sample(1), 2.0 * first);
+    session::close(&mut session);
+}
+
+#[test]
 fn smoke_emits_and_maccormack_clamps_a_translated_step() {
     let rows = probe(
         "(let* [s (volume_shape [8 4 4] [0 0 0] [1 1 1]) n (grid_count s)
@@ -334,4 +363,53 @@ fn sparse_ink_matches_dense_across_an_inactive_and_partial_edge_brick() {
     let (sparse, dense) = fields.split_at(fields.len() / 2);
     assert_eq!(sparse, dense);
     assert_eq!(dense.len(), 80);
+}
+
+
+#[test]
+fn smoke_cpu_step_timing() {
+    if std::env::var("RAYS_BENCH").as_deref() != Ok("1") {
+        return;
+    }
+    let size: u32 = std::env::var("RAYS_BENCH_SIZE").unwrap_or_else(|_| "64".into()).parse().unwrap();
+    let body = format!(
+        "(let* [s (volume_shape [{size} {size} {size}] [0 0 0] [1 1 1])
+                n (grid_count s) zero (array/float n 0.0)
+                gain (+ scale (* 0.01 (sop/context_frame)))
+                drift (grid_map s (fn [(p : vec3)] [(* gain (- p.y 0.5)) (- 0.5 p.x) 0.0]))
+                plume (grid_map s (fn [(p : vec3)] (if (< p.y 0.25) (* gain p.x) 0.0)))
+                seed (assoc (assoc (assoc s :velocity drift) :density plume) :temperature plume)
+                source {{:velocity (array/vec3 n [0 0 0]) :density plume :temperature plume}}
+                step (smoke_solve seed source zero 0.025 0.2 0.1 40 true)]
+            (array/vec3 1 [(array/nth step.density (int/div {size} 2))
+                           (array/nth step.temperature (int/div {size} 2)) 0.0]))"
+    );
+    let root = probe_node(&body);
+    let mut session = session::create(64, 64 * 1024 * 1024).unwrap();
+    let mut run = |frame| {
+        let ctx = context::create(context::Options {
+            frame: Some(frame),
+            domains: Some(8),
+            ..Default::default()
+        }).unwrap();
+        let start = std::time::Instant::now();
+        let result = session::cook(&mut session, None, &ctx, &root)
+            .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+        let elapsed = start.elapsed().as_secs_f64() * 1_000.0;
+        let geometry = payload::geometry(&result.payload).unwrap();
+        let point = float3::get(rdk_core::geometry::positions(&geometry), 0).unwrap();
+        (elapsed, point.0.to_bits())
+    };
+    let (_, mut previous) = run(0);
+    let mut samples = Vec::new();
+    for frame in 1..=20 {
+        let (elapsed, value) = run(frame);
+        assert_ne!(value, previous, "the smoke step must see a fresh input");
+        samples.push(elapsed);
+        previous = value;
+    }
+    session::close(&mut session);
+    samples.sort_by(f64::total_cmp);
+    let median = (samples[9] + samples[10]) / 2.0;
+    println!("CPU smoke {size}³, 8 domains, 20 cooks: median {median:.3} ms, p90 {:.3} ms", samples[17]);
 }

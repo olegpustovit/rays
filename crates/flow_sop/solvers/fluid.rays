@@ -246,13 +246,36 @@
    (solid : (array float)) (masked : bool) (dt : float) (tier_b : bool)]
   (fluid_transport vec3 volume_sample_vec3 [0.0 0.0 0.0] s g velocity solid masked dt tier_b tier_b))
 
+(defn fluid_residual_cell :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float)) (p : (array float)) (c : int)]
+  (let* [w (fluid_pressure_weights s faces c) pc (array/nth p c) centre [pc pc pc]]
+    (- (array/nth rhs c)
+       (+ (dot w.lo (- (fluid_pressure_side s p c -1) centre))
+          (dot w.hi (- (fluid_pressure_side s p c 1) centre))))))
+
 (defn fluid_residual :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float)) (p : (array float))]
-  (fluid_map_cells s (fn [(c : int)]
-    (let* [w (fluid_pressure_weights s faces c) pc (array/nth p c) centre [pc pc pc]]
-      (- (array/nth rhs c)
-         (+ (dot w.lo (- (fluid_pressure_side s p c -1) centre))
-            (dot w.hi (- (fluid_pressure_side s p c 1) centre))))))))
+  (fluid_map_cells s (fn [(c : int)] (fluid_residual_cell s faces rhs p c))))
+
+; Each coarse cell gathers its own fine residuals. The residual grid never needs storage.
+(defn fluid_restrict_residual :context value
+  [(fine : {:nx int :ny int :nz int :origin vec3 :size vec3}) (coarse : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (faces : (array vec3)) (rhs : (array float)) (p : (array float))]
+  (let* [rx (int/div fine.nx coarse.nx) ry (int/div fine.ny coarse.ny) rz (int/div fine.nz coarse.nz)
+         plane (int/mul rx ry) count (int/mul plane rz)]
+    (fluid_map_cells coarse (fn [(c : int)]
+      (let* [row (int/div c coarse.nx)
+             x (int/mul rx (int/mod c coarse.nx))
+             y (int/mul ry (int/mod row coarse.ny))
+             z (int/mul rz (int/div row coarse.ny))
+             block (iterate count {:index 0 :sum 0.0} (fn [a]
+                     (let* [i (int/add x (int/mod a.index rx))
+                            j (int/add y (int/mod (int/div a.index rx) ry))
+                            k (int/add z (int/div a.index plane))
+                            cell (grid_index fine i j k)]
+                       {:index (int/add a.index 1)
+                        :sum (+ a.sum (fluid_residual_cell fine faces rhs p cell))})))]
+        (/ block.sum (float count)))))))
 
 ; An axis with odd length stays intact so restriction averages complete aggregates.
 (defn fluid_coarsen_axis :context value [(n : int)]
@@ -267,38 +290,49 @@
 (defn fluid_transfer :context value [(from : {:nx int :ny int :nz int :origin vec3 :size vec3}) (to : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array float))]
   (grid_map to (fn [(p : vec3)] (volume_sample from g p))))
 
-; Keep up to six fine levels alive while solving the coarsest grid. The stack
-; contains grid references, so pushing and popping a level do not copy grids.
-; ponytail: extend the stack if supported velocity grids grow beyond 256³.
+; Keep the pre-smoothed fine grid alive while solving its coarse correction.
+(defn fluid_vcycle_descend :context value [(level : {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :faces (array vec3) :rhs (array float) :pressure (array float)})]
+  (let* [shape level.shape coarse (fluid_coarsen shape)]
+    (if (or (<= (max shape.nx (max shape.ny shape.nz)) 4)
+            (= (grid_count coarse) (grid_count shape)))
+      {:fine level :coarse level :active false}
+      (let* [pre (fluid_relax shape level.faces level.rhs level.pressure 1 0)
+             zero (array/float (grid_count coarse) 0.0)]
+        {:fine {:shape shape :faces level.faces :rhs level.rhs :pressure pre}
+         :coarse {:shape coarse :faces (fluid_faces coarse zero)
+                  :rhs (fluid_restrict_residual shape coarse level.faces level.rhs pre) :pressure zero}
+         :active true}))))
+
+(defn fluid_vcycle_ascend :context value
+  [(fine : {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :faces (array vec3) :rhs (array float) :pressure (array float)}) (coarse : {:nx int :ny int :nz int :origin vec3 :size vec3}) (p : (array float)) (active : bool)]
+  (if active
+    (let* [shape fine.shape
+           corrected (fluid_map_cells shape (fn [(i : int)]
+                       (+ (array/nth fine.pressure i)
+                          (volume_sample coarse p (grid_position shape i)))))]
+      (fluid_relax shape fine.faces fine.rhs corrected 3 1))
+    p))
+
+; Each transfer is guarded by the runtime dimensions. Six transfers take 256³ down to 4³.
+; ponytail: add more levels if supported velocity grids grow beyond 256³.
 (defn fluid_vcycle :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float))]
-  (let* [zero (array/float (grid_count s) 0.0)
-         fine {:shape s :faces faces :rhs rhs :pressure zero}
-         history {:a fine :b fine :c fine :d fine :e fine :f fine}
-         down (iterate 6 {:level fine :history history :depth 0} (fn [st]
-                (let* [level st.level shape level.shape coarse (fluid_coarsen shape) h st.history]
-                  (if (or (<= (max shape.nx (max shape.ny shape.nz)) 4)
-                          (= (grid_count coarse) (grid_count shape)))
-                    st
-                    (let* [pre (fluid_relax shape level.faces level.rhs level.pressure 1 0)
-                           residual (fluid_residual shape level.faces level.rhs pre)
-                           coarse_zero (array/float (grid_count coarse) 0.0)]
-                      {:depth (int/add st.depth 1)
-                       :level {:shape coarse :faces (fluid_faces coarse coarse_zero)
-                               :rhs (fluid_transfer shape coarse residual) :pressure coarse_zero}
-                       :history {:a (assoc level :pressure pre) :b h.a :c h.b :d h.c :e h.d :f h.e}}))))
-                :until (fn [prev next] (= prev.depth next.depth)))
-         coarsest down.level
-         p (fluid_relax coarsest.shape coarsest.faces coarsest.rhs coarsest.pressure 8 0)
-         up (iterate down.depth {:shape coarsest.shape :pressure p :history down.history} (fn [st]
-              (let* [h st.history level h.a shape level.shape
-                     corrected (fluid_map_cells shape (fn [(i : int)]
-                                 (+ (array/nth level.pressure i)
-                                    (volume_sample st.shape st.pressure (grid_position shape i)))))]
-                {:shape shape
-                 :pressure (fluid_relax shape level.faces level.rhs corrected 3 1)
-                 :history {:a h.b :b h.c :c h.d :d h.e :e h.f :f h.f}})))]
-    up.pressure))
+  (let* [fine {:shape s :faces faces :rhs rhs :pressure (array/float (grid_count s) 0.0)}
+         level1 (fluid_vcycle_descend fine)
+         level2 (fluid_vcycle_descend level1.coarse)
+         level3 (fluid_vcycle_descend level2.coarse)
+         level4 (fluid_vcycle_descend level3.coarse)
+         level5 (fluid_vcycle_descend level4.coarse)
+         level6 (fluid_vcycle_descend level5.coarse)
+         coarse level6.coarse
+         base (fluid_relax coarse.shape coarse.faces coarse.rhs coarse.pressure 8 0)
+         p6 (fluid_vcycle_ascend level6.fine (get level6.coarse :shape) base level6.active)
+         p5 (fluid_vcycle_ascend level5.fine (get level5.coarse :shape) p6 level5.active)
+         p4 (fluid_vcycle_ascend level4.fine (get level4.coarse :shape) p5 level4.active)
+         p3 (fluid_vcycle_ascend level3.fine (get level3.coarse :shape) p4 level3.active)
+         p2 (fluid_vcycle_ascend level2.fine (get level2.coarse :shape) p3 level2.active)
+         p1 (fluid_vcycle_ascend level1.fine (get level1.coarse :shape) p2 level1.active)]
+    p1))
 
 ; ponytail: keep obstacle projection on the fine-grid stencil until coarse aggregates
 ; can preserve disconnected fluid components.
