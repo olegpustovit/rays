@@ -15,8 +15,7 @@ fn main() {
     for rel in [
         "shaders/volume.rays",
         "shaders/volume_light.rays",
-        "../flow_shader/src/print.rs",
-        "../flow_shader/src/print_shader.rs",
+        "../flow_shader/src",
     ] {
         println!("cargo:rerun-if-changed={}", manifest_dir.join(rel).display());
     }

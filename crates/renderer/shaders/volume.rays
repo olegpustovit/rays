@@ -1,10 +1,7 @@
-; The raster volume pipelines: Scene3Volume (back-face ray marcher over a 2D slice atlas
-; and precomputed light volume) and Scene3VolumeDepth (24-bit camera depth prepass for opaque
-; occlusion).
+; The raster volume pipelines: Scene3Volume (back-face ray marcher over a 3D Rgba16Float
+; texture via gpu/sample_3d and a precomputed light volume) and Scene3VolumeDepth (24-bit
+; camera depth prepass for opaque occlusion).
 ;
-; ponytail: density and temperature are read from a 2D Rgba16Float slice atlas (texture 3,
-; sampler 4) with bilinear XY filtering and manual Z lerp; switch to a 3D texture and 3D
-; gpu/sample once V4 lands.
 ; ponytail: scene depth is read from a 24-bit RGBA8 prepass (texture 5) because OGPU currently
 ; marks Depth32Float attachments attachment-only; switch to direct depth sampling once lifted.
 
@@ -55,7 +52,7 @@
 ; Buffer 0: 8 box corners in local space (3 floats each).
 ; Buffer 1: params (128-float header + up to 16 lights x 20 floats = 448 floats).
 ; Buffer 2: light-vol (light_count * nx * ny * nz * 3 floats of per-channel transmittance).
-; Texture 3 (sampler 4): 2D Rgba16Float slice atlas (R = density, G = temperature).
+; Texture 3 (sampler 4): 3D Rgba16Float volume texture (R = density, G = temperature).
 ; Texture 5: 24-bit RGBA8 scene depth texture (read by texel).
 
 (defn volume-vertex :context value [(vid : int) (vertices : (array float)) (params : (array float))]
@@ -120,27 +117,20 @@
          denom (max (- (+ 1. g2) (* (* 2. g) cos-theta)) 1e-6)]
     (/ (- 1. g2) (* (* 12.566370614359172 denom) (sqrt denom)))))
 
-; Sample 2D Rgba16Float slice atlas (texture 3, sampler 4) at local position p.
-; Clamping ux/uy to [0, n - 1] keeps every bilinear tap strictly inside its slice.
-(defn sample-atlas :context value [(params : (array float)) (p : vec3)]
+; Clamp normalized 3D texture coordinate to [0.5/n, 1 - 0.5/n] per axis (specification/volume.md §3).
+(defn clamp-axis-uvw :context value [(coord : float) (lo : float) (extent : float) (n : float)]
+  (let* [half-texel (/ 0.5 n)
+         u (/ (- coord lo) extent)]
+    (min (max u half-texel) (- 1. half-texel))))
+
+; Sample 3D Rgba16Float volume texture (texture 3, sampler 4) at local position p via gpu/sample_3d.
+(defn sample-volume-3d :context value [(params : (array float)) (p : vec3)]
   (let* [origin (at3 params 64) size (at3 params 68)
-         nx (array/nth params 72) ny (array/nth params 73) nz (array/nth params 74)
-         cols (int (array/nth params 99))
-         aw (array/nth params 101) ah (array/nth params 102)
-         ux (min (max (- (/ (* (- p.x origin.x) nx) size.x) 0.5) 0.) (- nx 1.))
-         uy (min (max (- (/ (* (- p.y origin.y) ny) size.y) 0.5) 0.) (- ny 1.))
-         uz (min (max (- (/ (* (- p.z origin.z) nz) size.z) 0.5) 0.) (- nz 1.))
-         z0 (int (floor uz))
-         nz-i (int nz)
-         z1 (let* [zn (int/add z0 1)] (if (int/lt zn nz-i) zn (int/sub nz-i 1)))
-         tz (- uz (float z0))
-         c0 (float (int/mod z0 cols)) r0 (float (int/div z0 cols))
-         c1 (float (int/mod z1 cols)) r1 (float (int/div z1 cols))
-         uv0 [(/ (+ (+ (* c0 nx) ux) 0.5) aw) (/ (+ (+ (* r0 ny) uy) 0.5) ah)]
-         uv1 [(/ (+ (+ (* c1 nx) ux) 0.5) aw) (/ (+ (+ (* r1 ny) uy) 0.5) ah)]
-         s0 (gpu/sample 3 uv0)
-         s1 (gpu/sample 3 uv1)]
-    [(fma tz (- s1.x s0.x) s0.x) (fma tz (- s1.y s0.y) s0.y)]))
+         uvw [(clamp-axis-uvw p.x origin.x size.x (array/nth params 72))
+              (clamp-axis-uvw p.y origin.y size.y (array/nth params 73))
+              (clamp-axis-uvw p.z origin.z size.z (array/nth params 74))]
+         s (gpu/sample_3d 3 uvw)]
+    [s.x s.y]))
 
 ; Trilinear lookup of per-channel light transmittance (Tr, Tg, Tb) in light-vol buffer.
 (defn light-cell :context value [(lv : (array float)) (base : int) (nx : int) (ny : int) (i : int) (j : int) (k : int)]
@@ -244,7 +234,7 @@
                          acc
                          (let* [tm (+ t-near (* (+ (float step) jitter) dt-local))
                                 p-local (fma3 [tm tm tm] dir-l origin-l)
-                                sample (sample-atlas params p-local)
+                                sample (sample-volume-3d params p-local)
                                 rho (* (max sample.x 0.) density-scale)
                                 emit-t (if (> emit-scale 0.)
                                          (* (max (- (if has-temp sample.y rho) emit-thresh) 0.) emit-scale)

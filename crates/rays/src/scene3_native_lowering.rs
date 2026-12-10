@@ -1197,8 +1197,8 @@ struct VolumeAssetKey {
 
 struct PackedVolumeAssets {
     _keep_alive: volume::Volume,
-    layout: volume::AtlasLayout,
-    atlas: Rc<SampledTexture>,
+    resolution: [i64; 3],
+    texture_3d: Rc<SampledTexture>,
     density_key: String,
     density_f32: Bytes,
     box_mesh: se::Mesh,
@@ -1263,14 +1263,15 @@ fn volume_assets_of(v: &volume::Volume) -> Result<Rc<PackedVolumeAssets>, Error>
     {
         return Ok(assets);
     }
-    let (layout, atlas_bytes) = volume::pack_atlas_rgba16f(v).map_err(|_| Error::InvalidMesh)?;
+    let res = volume::resolution(v);
+    let tex3d_bytes = volume::pack_rgba16f_3d(v).map_err(|_| Error::InvalidMesh)?;
     let id = fresh_resource_id();
-    let atlas = Rc::new(SampledTexture {
-        key: format!("volume:atlas:{id}"),
-        levels: Rc::new(vec![TextureLevel { width: layout.width, height: layout.height, bytes: new_bytes(atlas_bytes) }]),
+    let texture_3d = Rc::new(SampledTexture {
+        key: format!("volume:tex3d:{id}"),
+        levels: Rc::new(vec![TextureLevel { width: res[0], height: res[1], bytes: new_bytes(tex3d_bytes) }]),
         gpu: None,
         sampler: SamplerDescriptor {
-            label: Some("scene-volume-atlas".to_owned()),
+            label: Some("scene-volume-3d".to_owned()),
             min_filter: SamplerFilter::Linear,
             mag_filter: SamplerFilter::Linear,
             mip_filter: MipFilter::NoMip,
@@ -1288,8 +1289,8 @@ fn volume_assets_of(v: &volume::Volume) -> Result<Rc<PackedVolumeAssets>, Error>
     }
     let assets = Rc::new(PackedVolumeAssets {
         _keep_alive: v.clone(),
-        layout,
-        atlas,
+        resolution: res,
+        texture_3d,
         density_key: format!("volume:density:{id}"),
         density_f32: new_bytes(density_bytes),
         box_mesh: pack_volume_box(volume::origin(v), volume::size(v)),
@@ -1420,7 +1421,6 @@ fn volume_uniforms(
     scene: &scene3::Scene3,
     world: Option<&World>,
     vd: &scene3::walk::VolumeDrawing,
-    layout: volume::AtlasLayout,
     has_depth: bool,
     pass_mode: f64,
 ) -> Result<(Vec<u8>, usize), Error> {
@@ -1458,10 +1458,7 @@ fn volume_uniforms(
     put32(&mut b, 96, ambient.r as f64 / 255.0);
     put32(&mut b, 97, ambient.g as f64 / 255.0);
     put32(&mut b, 98, ambient.b as f64 / 255.0);
-    put32(&mut b, 99, layout.cols as f64);
-    put32(&mut b, 100, layout.rows as f64);
-    put32(&mut b, 101, layout.width as f64);
-    put32(&mut b, 102, layout.height as f64);
+    // words 99..102 reserved
     let (vx, vy, vw, vh) = viewport;
     put32(&mut b, 103, vx as f64);
     put32(&mut b, 104, vy as f64);
@@ -1682,7 +1679,7 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
                     return;
                 }
             };
-            let (trans_u, light_count) = match volume_uniforms(cam, viewport, scene, world.as_deref(), vd, assets.layout, has_opaque, 1.0) {
+            let (trans_u, light_count) = match volume_uniforms(cam, viewport, scene, world.as_deref(), vd, has_opaque, 1.0) {
                 Ok(pair) => pair,
                 Err(e) => {
                     failure = Some(e);
@@ -1699,6 +1696,7 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
                 sun_shadow: None,
                 volume_light: Some(se::VolumeLightSpec {
                     key: light_key,
+                    resolution: assets.resolution,
                     voxel_count: volume::cells(&vd.volume) as i64,
                     light_count: light_count as i64,
                 }),
@@ -1723,7 +1721,7 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
                 ui: None,
                 family: PipelineFamily::Scene3Volume,
                 blend: Blend::Multiply,
-                texture: Some(assets.atlas.clone()),
+                texture: Some(assets.texture_3d.clone()),
                 auxiliary: Some(auxiliary.clone()),
                 vertex_attributes: None,
                 samples: scene3::walk::samples(scene),
@@ -1740,7 +1738,7 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
                     ui: None,
                     family: PipelineFamily::Scene3Volume,
                     blend: Blend::Add,
-                    texture: Some(assets.atlas.clone()),
+                    texture: Some(assets.texture_3d.clone()),
                     auxiliary: Some(auxiliary),
                     vertex_attributes: None,
                     samples: scene3::walk::samples(scene),

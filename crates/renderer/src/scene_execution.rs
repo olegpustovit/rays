@@ -10,7 +10,7 @@ use ogpu_core::pipeline::Blend;
 use ogpu_core::render_pass::{Comparison, Cull, IndexType, Load, Primitive, Rect, Store};
 use ogpu_core::surface::Configuration;
 use ogpu_core::types::{
-    BufferDescriptor, BufferUsage, Extent, Memory, SamplerDescriptor, TextureDescriptor, TextureFormat,
+    BufferDescriptor, BufferUsage, Extent, Origin, Memory, SamplerDescriptor, TextureDescriptor, TextureFormat,
     TextureUsage,
 };
 use std::cell::{Cell, RefCell};
@@ -278,6 +278,9 @@ pub const VOLUME_UNIFORM_BYTES: usize = 448 * 4;
 pub struct VolumeLightSpec {
     /// Cache key identifying `(volume_data, medium, transform, lights)`.
     pub key: String,
+    /// Logical 3D grid resolution `[nx, ny, nz]` (each >= 1); drives 3D texture upload and
+    /// `volume_light` thread count.
+    pub resolution: [i64; 3],
     pub voxel_count: i64,
     pub light_count: i64,
 }
@@ -1098,9 +1101,19 @@ pub fn prepare_scene3(clear: (f64, f64, f64, f64), clear_depth: f64, entries: &[
         (Scene3, None, None) | (Scene3Points, None, None) => true,
         (Scene3Textured, Some(_), None) => true,
         (Scene3World, Some(_), Some(auxiliary)) => auxiliary.environment.is_some(),
-        (Scene3Volume, Some(_), Some(auxiliary)) => {
-            auxiliary.volume_light.as_ref().is_some_and(|spec| !spec.key.is_empty() && spec.voxel_count > 0 && (0..=16).contains(&spec.light_count))
-                && entry.draw.state.transform_uniforms.as_ref().is_some_and(|b| blen(b) == VOLUME_UNIFORM_BYTES)
+        (Scene3Volume, Some(texture), Some(auxiliary)) => {
+            auxiliary.volume_light.as_ref().is_some_and(|spec| {
+                let [nx, ny, nz] = spec.resolution;
+                !spec.key.is_empty()
+                    && nx > 0
+                    && ny > 0
+                    && nz > 0
+                    && nx.checked_mul(ny).and_then(|n| n.checked_mul(nz)) == Some(spec.voxel_count)
+                    && (0..=16).contains(&spec.light_count)
+                    && valid_texture_3d(texture, Some(nz))
+                    && texture.levels[0].width == nx
+                    && texture.levels[0].height == ny
+            }) && entry.draw.state.transform_uniforms.as_ref().is_some_and(|b| blen(b) == VOLUME_UNIFORM_BYTES)
         }
         _ => false,
     };
@@ -1929,9 +1942,17 @@ fn prepare_uniforms(value: &mut SceneExecution, defer: &mut Vec<Deferred>, sourc
 
 /// The texel format follows from level 0's byte count: 4, 8 or 16 bytes per texel are
 /// `Rgba8_unorm`, `Rgba16_float` and `Rgba32_float`.
-fn texel_bytes(source: &SampledTexture) -> i64 {
+fn texel_bytes(source: &SampledTexture, volume_depth: Option<i64>) -> i64 {
     let level = &source.levels[0];
-    if level.width <= 0 || level.height <= 0 { 0 } else { blen(&level.bytes) as i64 / (level.width * level.height) }
+    let depth = volume_depth.unwrap_or(1);
+    if level.width <= 0 || level.height <= 0 || depth <= 0 {
+        0
+    } else {
+        match level.width.checked_mul(level.height).and_then(|n| n.checked_mul(depth)) {
+            Some(texels) if texels > 0 => blen(&level.bytes) as i64 / texels,
+            _ => 0,
+        }
+    }
 }
 
 fn texel_format(texel: i64) -> TextureFormat {
@@ -1953,28 +1974,59 @@ fn sampler_ok(d: &SamplerDescriptor) -> bool {
         && (1..=16).contains(&d.max_anisotropy)
 }
 
+fn volume_depth_of(entry: &SampledDraw) -> Option<i64> {
+    if entry.family == Scene3Volume {
+        entry.auxiliary.as_ref().and_then(|a| a.volume_light.as_ref().map(|s| s.resolution[2]))
+    } else {
+        None
+    }
+}
+
 fn valid_texture(source: &SampledTexture) -> bool {
+    valid_texture_3d(source, None)
+}
+
+fn valid_texture_3d(source: &SampledTexture, volume_depth: Option<i64>) -> bool {
+    if volume_depth.is_some_and(|d| d <= 0) {
+        return false;
+    }
     !source.key.is_empty()
         && !source.levels.is_empty()
         && sampler_ok(&source.sampler)
         && match &source.gpu {
             Some(texture) => {
                 let descriptor = backend::texture_descriptor(texture);
+                let expected_depth = volume_depth.map_or(1, |d| d.max(2));
                 !backend::texture_destroyed(texture)
                     && source.levels.len() == 1
                     && source.levels[0].width == descriptor.width
                     && source.levels[0].height == descriptor.height
+                    && descriptor.depth == expected_depth
                     && descriptor.usage.contains(&TextureUsage::TextureBinding)
                     && blen(&source.levels[0].bytes) == 0
             }
             None => {
-                let texel = texel_bytes(source);
-                [4, 8, 16].contains(&texel)
-                    && source.levels.iter().enumerate().all(|(index, level)| {
-                        level.width == (source.levels[0].width >> index).max(1)
-                            && level.height == (source.levels[0].height >> index).max(1)
-                            && blen(&level.bytes) as i64 == level.width * level.height * texel
-                    })
+                let texel = texel_bytes(source, volume_depth);
+                match volume_depth {
+                    Some(depth) => {
+                        source.levels.len() == 1
+                            && [8, 16].contains(&texel)
+                            && source.levels[0]
+                                .width
+                                .checked_mul(source.levels[0].height)
+                                .and_then(|n| n.checked_mul(depth))
+                                .and_then(|n| n.checked_mul(texel))
+                                == Some(blen(&source.levels[0].bytes) as i64)
+                    }
+                    None => {
+                        [4, 8, 16].contains(&texel)
+                            && source.levels.iter().enumerate().all(|(index, level)| {
+                                level.width == (source.levels[0].width >> index).max(1)
+                                    && level.height == (source.levels[0].height >> index).max(1)
+                                    && blen(&level.bytes) as i64 == level.width * level.height * texel
+                            })
+                    }
+                }
             }
         }
 }
@@ -2021,8 +2073,11 @@ fn image_or_canvas_key(key: &str) -> bool {
     ["canvas:", "image:", "texture:", "text:", "world:"].iter().any(|prefix| key.starts_with(prefix))
 }
 
-fn levels_hash(source: &SampledTexture) -> u128 {
+fn levels_hash(source: &SampledTexture, volume_depth: Option<i64>) -> u128 {
     let mut hash = digest(HASH_SEED, &(source.levels.len() as u64).to_le_bytes());
+    if let Some(d) = volume_depth {
+        hash = digest(hash, &d.to_le_bytes());
+    }
     for level in source.levels.iter() {
         hash = digest(hash, &level.width.to_le_bytes());
         hash = digest(hash, &level.height.to_le_bytes());
@@ -2031,10 +2086,10 @@ fn levels_hash(source: &SampledTexture) -> u128 {
     hash
 }
 
-fn prepare_texture(value: &mut SceneExecution, defer: &mut Vec<Deferred>, source: &SampledTexture) -> Result<CachedTextureRef, Error> {
+fn prepare_texture(value: &mut SceneExecution, defer: &mut Vec<Deferred>, source: &SampledTexture, volume_depth: Option<i64>) -> Result<CachedTextureRef, Error> {
     if let Some(texture) = &source.gpu {
         let (device_id, _) = backend::texture_driver_token(texture);
-        if !valid_texture(source) {
+        if !valid_texture_3d(source, volume_depth) {
             return Err(failure_error("Scene_execution.prepare_texture", ErrorKind::InvalidArgument, "GPU image is malformed or destroyed"));
         }
         if device_id != ogpu_core::handle::device_id(backend::device_handle(&value.device)) {
@@ -2059,26 +2114,26 @@ fn prepare_texture(value: &mut SceneExecution, defer: &mut Vec<Deferred>, source
             item.borrow_mut().used = value.frame;
             Ok(item)
         }
-        Some(item) if key.starts_with("canvas:") => upload_texture(value, defer, source, None, Some(item)),
+        Some(item) if key.starts_with("canvas:") => upload_texture(value, defer, source, volume_depth, None, Some(item)),
         // The immutable levels this slot was uploaded from: no hashing.
         Some(item) if Rc::ptr_eq(&item.borrow().levels, &source.levels) => {
             item.borrow_mut().used = value.frame;
             Ok(item)
         }
         Some(item) => {
-            let hash = levels_hash(source);
+            let hash = levels_hash(source, volume_depth);
             if item.borrow().hash == Some(hash) {
                 rebind_texture_source(value, &item, source);
                 Ok(item)
             } else {
-                upload_texture(value, defer, source, Some(hash), None)
+                upload_texture(value, defer, source, volume_depth, Some(hash), None)
             }
         }
         // Image, canvas, texture and text keys carry identity and generation, so their bytes are
         // never hashed; other keys are content-addressed.
         None => {
-            let hash = if image_or_canvas_key(key) { None } else { Some(levels_hash(source)) };
-            upload_texture(value, defer, source, hash, None)
+            let hash = if image_or_canvas_key(key) { None } else { Some(levels_hash(source, volume_depth)) };
+            upload_texture(value, defer, source, volume_depth, hash, None)
         }
     }
 }
@@ -2107,13 +2162,16 @@ fn upload_texture(
     value: &mut SceneExecution,
     defer: &mut Vec<Deferred>,
     source: &SampledTexture,
+    volume_depth: Option<i64>,
     hash: Option<u128>,
     reusable: Option<CachedTextureRef>,
 ) -> Result<CachedTextureRef, Error> {
-    if !valid_texture(source) {
+    if !valid_texture_3d(source, volume_depth) {
         return Err(failure_error("Scene_execution.prepare_texture", ErrorKind::InvalidArgument, "texture or sampler is malformed"));
     }
-    let texel = texel_bytes(source);
+    let texel = texel_bytes(source, volume_depth);
+    let depth = volume_depth.unwrap_or(1);
+    let gpu_depth = volume_depth.map_or(1, |d| d.max(2));
     use std::fmt::Write as _;
     let mut shape = String::new();
     if texel != 4 {
@@ -2121,7 +2179,11 @@ fn upload_texture(
     }
     for (i, level) in source.levels.iter().enumerate() {
         if i > 0 { shape.push('/'); }
-        write!(shape, "{}x{}", level.width, level.height).expect("write to String");
+        if let Some(d) = volume_depth {
+            write!(shape, "{}x{}x{d}", level.width, level.height).expect("write to String");
+        } else {
+            write!(shape, "{}x{}", level.width, level.height).expect("write to String");
+        }
     }
     // Canvas and managed-image identities are unique and lower to one authoritative generation per
     // staged frame, so their same-shape storage can be updated safely between completed
@@ -2144,10 +2206,10 @@ fn upload_texture(
     let layout = || source.levels.iter().scan(0, |offset, level| {
         let pitch = align256(level.width * texel);
         let start = *offset;
-        *offset += pitch * level.height;
+        *offset += pitch * level.height * depth;
         Some((level, start, pitch))
     });
-    let total = layout().last().map_or(0, |(level, offset, pitch)| offset + pitch * level.height);
+    let total = layout().last().map_or(0, |(level, offset, pitch)| offset + pitch * level.height * depth);
     // Each retained CPU/GPU bank fits this charge; their combined storage may be twice it.
     let charge = total.max(crate::renderer_lowering::sampled_texture_bytes(source));
     let cacheable = charge <= TEXTURE_CACHE_BYTE_CAPACITY;
@@ -2157,7 +2219,7 @@ fn upload_texture(
             label: Some(format!("scene-texture-{}", source.key)),
             width: source.levels[0].width,
             height: source.levels[0].height,
-            depth: 1,
+            depth: gpu_depth,
             mip_levels: source.levels.len() as i64,
             sample_count: 1,
             format: texel_format(texel),
@@ -2181,9 +2243,14 @@ fn upload_texture(
         for (level, offset, pitch) in layout() {
             let pixels = &level.bytes;
             let row_bytes = (level.width * texel) as usize;
-            for row in 0..level.height as usize {
-                let to = offset as usize + row * pitch as usize;
-                packed[to..to + row_bytes].copy_from_slice(&pixels[row * row_bytes..(row + 1) * row_bytes]);
+            let slice_src_bytes = row_bytes * level.height as usize;
+            let slice_dst_bytes = (pitch * level.height) as usize;
+            for z in 0..depth as usize {
+                for row in 0..level.height as usize {
+                    let src = z * slice_src_bytes + row * row_bytes;
+                    let to = offset as usize + z * slice_dst_bytes + row * pitch as usize;
+                    packed[to..to + row_bytes].copy_from_slice(&pixels[src..src + row_bytes]);
+                }
             }
         }
     }
@@ -2200,17 +2267,33 @@ fn upload_texture(
         let encoded = (|| -> Result<backend::Receipt, Error> {
             let blit = backend::blit_encoder(&commands)?;
             for (index, (level, offset, pitch)) in layout().enumerate() {
+                let image_pitch = pitch * level.height;
+                let extent = Extent { width: level.width, height: level.height, depth };
                 backend::buffer_to_texture(
                     &blit,
                     &staging,
                     Some(offset),
                     pitch,
-                    pitch * level.height,
+                    image_pitch,
                     &texture,
                     Some(index as i64),
                     None,
-                    Extent { width: level.width, height: level.height, depth: 1 },
+                    extent.clone(),
                 )?;
+                // Mirror V4's VolumeTexture single-slice duplication when OGPU infers Texture3d from depth >= 2.
+                if volume_depth == Some(1) {
+                    backend::buffer_to_texture(
+                        &blit,
+                        &staging,
+                        Some(offset),
+                        pitch,
+                        image_pitch,
+                        &texture,
+                        Some(index as i64),
+                        Some(Origin { x: 0, y: 0, z: 1 }),
+                        extent,
+                    )?;
+                }
             }
             backend::end_blit(&blit)?;
             backend::commit(&commands)
@@ -3874,7 +3957,7 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
     let fragment_stage = ShaderStage::Fragment;
     if family == Scene3Volume {
         let Some((atlas_source, atlas_cached)) = &slot_texture else {
-            return Err(failure_error("Renderer.submit", ErrorKind::InvalidArgument, "Scene3Volume requires a 2D slice atlas texture"));
+            return Err(failure_error("Renderer.submit", ErrorKind::InvalidArgument, "Scene3Volume requires a 3D volume texture"));
         };
         let Some((aux_source, _, fallback_depth_cached)) = &slot_auxiliary else {
             return Err(failure_error("Renderer.submit", ErrorKind::InvalidArgument, "Scene3Volume requires auxiliary volume resources"));
@@ -4490,7 +4573,7 @@ pub fn submit(
     let valid = draws.iter().all(|entry| {
         [1, 4, 9, 16].contains(&entry.samples)
             && (entry.ui.is_some() || valid_mesh(&entry.draw.mesh))
-            && entry.texture.as_ref().is_none_or(|texture| valid_texture(texture))
+            && entry.texture.as_ref().is_none_or(|texture| valid_texture_3d(texture, volume_depth_of(entry)))
             // a Scene2 mesh is untextured, a Scene2 quad samples its texture
             && match entry.family {
                 Scene2 => entry.texture.is_none(),
@@ -4654,9 +4737,10 @@ fn prepare_all(
             Some((key, b)) => Some(prepare_storage(value, key, b)?),
         };
         let uniform = uniform_slices[position].clone();
+        let vol_depth = volume_depth_of(entry);
         let texture = match &entry.texture {
             Some(source) => {
-                let cached = prepare_texture(value, defer, source)?;
+                let cached = prepare_texture(value, defer, source, vol_depth)?;
                 Some((source.clone(), cached))
             }
             None => None,
@@ -4665,10 +4749,10 @@ fn prepare_all(
             None => (None, None),
             Some(source) => {
                 let buffer = prepare_auxiliary(value, source)?;
-                let texture2 = prepare_texture(value, defer, &source.texture)?;
+                let texture2 = prepare_texture(value, defer, &source.texture, None)?;
                 let environment = match &source.environment {
                     None => None,
-                    Some(environment) => Some((environment.clone(), prepare_texture(value, defer, environment)?)),
+                    Some(environment) => Some((environment.clone(), prepare_texture(value, defer, environment, None)?)),
                 };
                 (Some((source.clone(), buffer, texture2)), environment)
             }

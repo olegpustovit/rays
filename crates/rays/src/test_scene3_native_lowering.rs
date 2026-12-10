@@ -330,9 +330,14 @@ fn scene3_volume_lowering_abi_and_light_cache_reuse() {
         assert_eq!(word32(u_add, 89), 2.0);
         assert_eq!(word32(u_mul, 90), 1.0); // opaque mesh present -> has_depth = 1
 
-        // Camera orbit reuses both the 2D slice atlas texture and the light-volume cache key.
+        // 3D Rgba16Float texture carries exact [8, 8, 8] dimensions and 8*8*8*8 bytes.
+        let tex3d = s_a.scene3[0].entries[1].texture.as_ref().unwrap();
+        assert_eq!(tex3d.levels.len(), 1);
+        assert_eq!((tex3d.levels[0].width, tex3d.levels[0].height, tex3d.levels[0].bytes.len()), (8, 8, 8 * 8 * 8 * 8));
+        assert_eq!(s_a.scene3[0].entries[1].auxiliary.as_ref().unwrap().volume_light.as_ref().unwrap().resolution, [8, 8, 8]);
+        // Camera orbit reuses both the 3D volume texture and the light-volume cache key.
         assert!(Rc::ptr_eq(
-            s_a.scene3[0].entries[1].texture.as_ref().unwrap(),
+            tex3d,
             s_b.scene3[0].entries[1].texture.as_ref().unwrap()
         ));
         assert_eq!(

@@ -1,5 +1,5 @@
-//! Volumetric scene objects, medium parameters, 2D slice atlas packing, and the CPU reference
-//! ray marcher and light-volume evaluator (proposal section 6.3, specification/volume.md).
+//! Volumetric scene objects, medium parameters, 3D Rgba16Float texture packing, and the CPU
+//! reference ray marcher and light-volume evaluator (proposal section 6.3, specification/volume.md).
 use crate::{camera, light};
 use rays_math::{color, mat4, vec3};
 use std::f64::consts::PI;
@@ -14,11 +14,6 @@ pub const DEFAULT_STEPS: i64 = 64;
 pub const DEFAULT_LIGHT_STEPS: i64 = 32;
 pub const MAX_STEPS: i64 = 512;
 pub const MAX_LIGHT_STEPS: i64 = 256;
-
-/// Maximum 2D slice-atlas edge in texels.
-/// ponytail: 2D slice atlas packs nz slices into a ceil(sqrt(nz)) tile grid (ceiling ~256^3 within
-/// an 8192^2 2D texture limit); switch to a 3D half-float texture and 3D gpu/sample once V4 lands.
-pub const MAX_ATLAS_DIM: i64 = 8192;
 
 /// Transmittance cutoff in every channel for early ray termination (proposal section 6.3).
 pub const TRANSMITTANCE_CUTOFF: f64 = 0.01;
@@ -56,18 +51,6 @@ struct VolumeData {
 /// `origin + ([i, j, k] + 0.5) * size / resolution`).
 #[derive(Clone)]
 pub struct Volume(Arc<VolumeData>);
-
-/// Layout of a 2D texture tiling `nz` slices of `nx x ny` texels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AtlasLayout {
-    pub nx: i64,
-    pub ny: i64,
-    pub nz: i64,
-    pub cols: i64,
-    pub rows: i64,
-    pub width: i64,
-    pub height: i64,
-}
 
 /// Result of marching one camera ray through a volume box.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -342,85 +325,53 @@ pub fn float_of_half(bits: u16) -> f64 {
     }
 }
 
-/// Compute the 2D slice-atlas tiling for a 3D resolution.
-pub fn atlas_layout(resolution: [i64; 3]) -> Result<AtlasLayout, String> {
-    let [nx, ny, nz] = resolution;
-    if nx <= 0 || ny <= 0 || nz <= 0 {
-        return Err("Volume.atlas_layout: resolution must be positive".to_owned());
-    }
-    let cols = (nz as f64).sqrt().ceil() as i64;
-    let rows = (nz + cols - 1) / cols;
-    let width = cols.checked_mul(nx).ok_or_else(|| "Volume.atlas_layout: width overflow".to_owned())?;
-    let height = rows.checked_mul(ny).ok_or_else(|| "Volume.atlas_layout: height overflow".to_owned())?;
-    if width > MAX_ATLAS_DIM || height > MAX_ATLAS_DIM {
-        return Err(format!("Volume.atlas_layout: {width}x{height} exceeds 2D slice atlas ceiling {MAX_ATLAS_DIM} (needs V4 3D texture)"));
-    }
-    Ok(AtlasLayout { nx, ny, nz, cols, rows, width, height })
-}
-
-/// Pack density (R) and temperature (G) into an `Rgba16Float` 2D slice atlas (8 bytes/texel).
-pub fn pack_atlas_rgba16f(v: &Volume) -> Result<(AtlasLayout, Vec<u8>), String> {
-    let layout = atlas_layout(v.0.resolution)?;
-    let texels = (layout.width * layout.height) as usize;
-    let mut bytes = vec![0u8; texels * 8];
+/// Pack density (R) and temperature (G) into a 3D `Rgba16Float` volume (x fastest, 8 bytes/texel).
+pub fn pack_rgba16f_3d(v: &Volume) -> Result<Vec<u8>, String> {
+    let total = cells(v)
+        .checked_mul(8)
+        .ok_or_else(|| "Volume.pack_rgba16f_3d: byte size overflow".to_owned())?;
+    let mut bytes = vec![0u8; total];
     let one = half_of_float(1.0).to_le_bytes();
     let zero = 0u16.to_le_bytes();
-    let [nx, ny, nz] = v.0.resolution;
-    for k in 0..nz {
-        let col = k % layout.cols;
-        let row = k / layout.cols;
-        for j in 0..ny {
-            let ay = (row * ny + j) as usize;
-            for i in 0..nx {
-                let ax = (col * nx + i) as usize;
-                let src = (i + nx * (j + ny * k)) as usize;
-                let d = v.0.density[src].clamp(0.0, 65504.0);
-                let t = v.0.temperature.as_ref().map_or(0.0, |g| g[src].clamp(-65504.0, 65504.0));
-                let dst = (ay * layout.width as usize + ax) * 8;
-                bytes[dst..dst + 2].copy_from_slice(&half_of_float(d).to_le_bytes());
-                bytes[dst + 2..dst + 4].copy_from_slice(&half_of_float(t).to_le_bytes());
-                bytes[dst + 4..dst + 6].copy_from_slice(&zero);
-                bytes[dst + 6..dst + 8].copy_from_slice(&one);
-            }
-        }
+    let temp = v.0.temperature.as_ref();
+    for (idx, &raw_d) in v.0.density.iter().enumerate() {
+        let d = raw_d.clamp(0.0, 65504.0);
+        let t = temp.map_or(0.0, |g| g[idx].clamp(-65504.0, 65504.0));
+        let dst = idx * 8;
+        bytes[dst..dst + 2].copy_from_slice(&half_of_float(d).to_le_bytes());
+        bytes[dst + 2..dst + 4].copy_from_slice(&half_of_float(t).to_le_bytes());
+        bytes[dst + 4..dst + 6].copy_from_slice(&zero);
+        bytes[dst + 6..dst + 8].copy_from_slice(&one);
     }
-    Ok((layout, bytes))
+    Ok(bytes)
 }
 
-/// CPU reference of the 2D slice-atlas trilinear sample (bilinear within slices z0 and z1, linear
-/// between them, clamped strictly inside each slice's pixel centres so adjacent slices never bleed).
-pub fn sample_atlas_rgba16f(layout: AtlasLayout, bytes: &[u8], origin: vec3::T, size: vec3::T, p: vec3::T) -> (f64, f64) {
-    let ux = (((p.x - origin.x) * layout.nx as f64) / size.x - 0.5).clamp(0.0, (layout.nx - 1) as f64);
-    let uy = (((p.y - origin.y) * layout.ny as f64) / size.y - 0.5).clamp(0.0, (layout.ny - 1) as f64);
-    let uz = (((p.z - origin.z) * layout.nz as f64) / size.z - 0.5).clamp(0.0, (layout.nz - 1) as f64);
-    let z0 = uz.floor() as i64;
-    let z1 = (z0 + 1).min(layout.nz - 1);
-    let tz = uz - z0 as f64;
-    let read_texel = |ax: i64, ay: i64| -> (f64, f64) {
-        let off = ((ay * layout.width + ax) * 8) as usize;
+/// CPU reference of hardware trilinear 3D `Rgba16Float` sampling (`gpu/sample_3d`) with
+/// normalized coordinates clamped to `[0.5 / n, 1 - 0.5 / n]` per axis.
+pub fn sample_rgba16f_3d(resolution: [i64; 3], bytes: &[u8], origin: vec3::T, size: vec3::T, p: vec3::T) -> (f64, f64) {
+    let [nx, ny, nz] = resolution;
+    let axis = |coord: f64, lo: f64, extent: f64, n: i64| -> f64 {
+        let nf = n as f64;
+        let half = 0.5 / nf;
+        let u = ((coord - lo) / extent).clamp(half, 1.0 - half);
+        (u * nf - 0.5).clamp(0.0, (n - 1) as f64)
+    };
+    let (ux, uy, uz) = (axis(p.x, origin.x, size.x, nx), axis(p.y, origin.y, size.y, ny), axis(p.z, origin.z, size.z, nz));
+    let (i0, j0, k0) = (ux.floor() as i64, uy.floor() as i64, uz.floor() as i64);
+    let (i1, j1, k1) = ((i0 + 1).min(nx - 1), (j0 + 1).min(ny - 1), (k0 + 1).min(nz - 1));
+    let (tx, ty, tz) = (ux - i0 as f64, uy - j0 as f64, uz - k0 as f64);
+    let read = |i: i64, j: i64, k: i64| -> (f64, f64) {
+        let off = ((i + nx * (j + ny * k)) * 8) as usize;
         let r = float_of_half(u16::from_le_bytes([bytes[off], bytes[off + 1]]));
         let g = float_of_half(u16::from_le_bytes([bytes[off + 2], bytes[off + 3]]));
         (r, g)
     };
-    let sample_slice = |z: i64| -> (f64, f64) {
-        let col = z % layout.cols;
-        let row = z / layout.cols;
-        let ix0 = ux.floor() as i64;
-        let iy0 = uy.floor() as i64;
-        let ix1 = (ix0 + 1).min(layout.nx - 1);
-        let iy1 = (iy0 + 1).min(layout.ny - 1);
-        let fx = ux - ix0 as f64;
-        let fy = uy - iy0 as f64;
-        let (d00, t00) = read_texel(col * layout.nx + ix0, row * layout.ny + iy0);
-        let (d10, t10) = read_texel(col * layout.nx + ix1, row * layout.ny + iy0);
-        let (d01, t01) = read_texel(col * layout.nx + ix0, row * layout.ny + iy1);
-        let (d11, t11) = read_texel(col * layout.nx + ix1, row * layout.ny + iy1);
-        let lerp = |a: f64, b: f64, w: f64| a + w * (b - a);
-        (lerp(lerp(d00, d10, fx), lerp(d01, d11, fx), fy), lerp(lerp(t00, t10, fx), lerp(t01, t11, fx), fy))
-    };
-    let (d0, t0) = sample_slice(z0);
-    let (d1, t1) = sample_slice(z1);
-    (d0 + tz * (d1 - d0), t0 + tz * (t1 - t0))
+    let lerp2 = |(a0, a1): (f64, f64), (b0, b1): (f64, f64), w: f64| (a0 + w * (b0 - a0), a1 + w * (b1 - a1));
+    let c00 = lerp2(read(i0, j0, k0), read(i1, j0, k0), tx);
+    let c10 = lerp2(read(i0, j1, k0), read(i1, j1, k0), tx);
+    let c01 = lerp2(read(i0, j0, k1), read(i1, j0, k1), tx);
+    let c11 = lerp2(read(i0, j1, k1), read(i1, j1, k1), tx);
+    lerp2(lerp2(c00, c10, ty), lerp2(c01, c11, ty), tz)
 }
 
 /// Normalized Henyey-Greenstein phase function `P(cos_theta, g)` integrating to 1 over the sphere.
@@ -897,14 +848,10 @@ mod tests {
     }
 
     #[test]
-    fn slice_atlas_round_trip_within_filtered_tier_bound() {
+    fn volume_3d_rgba16f_round_trip_within_filtered_tier_bound() {
         let sphere = fixture_sphere([16, 16, 16]).unwrap();
-        let (layout, bytes) = pack_atlas_rgba16f(&sphere).unwrap();
-        assert_eq!(layout.cols, 4);
-        assert_eq!(layout.rows, 4);
-        assert_eq!(layout.width, 64);
-        assert_eq!(layout.height, 64);
-        assert_eq!(bytes.len(), 64 * 64 * 8);
+        let bytes = pack_rgba16f_3d(&sphere).unwrap();
+        assert_eq!(bytes.len(), 16 * 16 * 16 * 8);
         // specification/volume.md §4 filtered tier: |filtered - cpu| <= 4e-3 * max(1, max |g|).
         let mut worst = 0.0f64;
         for s in 0..500 {
@@ -915,10 +862,19 @@ mod tests {
                 -1.0 + 2.0 * (f * 0.569_840_2).fract(),
             );
             let cpu = sample_density(&sphere, p);
-            let (atlas_d, _) = sample_atlas_rgba16f(layout, &bytes, origin(&sphere), size(&sphere), p);
-            worst = worst.max((cpu - atlas_d).abs());
+            let (tex3d_d, _) = sample_rgba16f_3d(resolution(&sphere), &bytes, origin(&sphere), size(&sphere), p);
+            worst = worst.max((cpu - tex3d_d).abs());
         }
-        assert!(worst <= 4e-3, "2D slice atlas worst error {worst} exceeded filtered tier 4e-3");
+        assert!(worst <= 4e-3, "3D Rgba16Float worst error {worst} exceeded filtered tier 4e-3");
+
+        // Single-slice 3D volume (nz = 1) samples identically across z.
+        let flat = homogeneous_box([4, 4, 1], vec3::zero(), vec3::create(1.0, 1.0, 1.0), 0.625).unwrap();
+        let flat_bytes = pack_rgba16f_3d(&flat).unwrap();
+        assert_eq!(flat_bytes.len(), 4 * 4 * 8);
+        for z in [-0.5, 0.0, 0.5, 1.0, 1.5] {
+            let (d, _) = sample_rgba16f_3d([4, 4, 1], &flat_bytes, origin(&flat), size(&flat), vec3::create(0.3, 0.7, z));
+            assert!((d - 0.625).abs() <= 4e-3, "single-slice z={z} got {d}");
+        }
     }
 
     #[test]

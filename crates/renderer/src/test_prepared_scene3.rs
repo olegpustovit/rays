@@ -73,9 +73,10 @@ fn prepared_scene3_validation_and_ownership() {
         let mut e = entry(); e.draw.state.depth_clear = value; invalid(e);
     }
     for depth in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.01] { assert!(matches!(prepare_scene3((0., 0., 0., 1.), depth, std::slice::from_ref(&first)), Err(e) if e.kind == ErrorKind::InvalidArgument)); }
-    // Scene3Volume requires 12-byte positions, no vertex_attributes, atlas texture, VolumeLightSpec, and VOLUME_UNIFORM_BYTES.
-    let vol_tex = Rc::new(SampledTexture { key: "vol-atlas".into(), levels: Rc::new(vec![TextureLevel { width: 2, height: 2, bytes: new_bytes(vec![0; 32]) }]), gpu: None, sampler: SamplerDescriptor { label: None, min_filter: SamplerFilter::Linear, mag_filter: SamplerFilter::Linear, mip_filter: MipFilter::NoMip, address_u: SamplerAddress::ClampToEdge, address_v: SamplerAddress::ClampToEdge, lod_min: 0., lod_max: 0., max_anisotropy: 1 } });
-    let vol_aux = Rc::new(AuxiliaryResource { key: "vol-density".into(), buffer: new_bytes(vec![0; 32]), texture: (*vol_tex).clone(), environment: None, sun_shadow: None, volume_light: Some(VolumeLightSpec { key: "vol-light:1".into(), voxel_count: 8, light_count: 1 }) });
+    // Scene3Volume requires 12-byte positions, no vertex_attributes, 3D Rgba16Float/Rgba32Float texture, VolumeLightSpec, and VOLUME_UNIFORM_BYTES.
+    let vol_tex = Rc::new(SampledTexture { key: "vol-tex3d".into(), levels: Rc::new(vec![TextureLevel { width: 2, height: 2, bytes: new_bytes(vec![0; 2 * 2 * 2 * 8]) }]), gpu: None, sampler: SamplerDescriptor { label: None, min_filter: SamplerFilter::Linear, mag_filter: SamplerFilter::Linear, mip_filter: MipFilter::NoMip, address_u: SamplerAddress::ClampToEdge, address_v: SamplerAddress::ClampToEdge, lod_min: 0., lod_max: 0., max_anisotropy: 1 } });
+    let fallback_2d = SampledTexture { key: "vol-depth-fallback".into(), levels: Rc::new(vec![TextureLevel { width: 1, height: 1, bytes: new_bytes(vec![255; 4]) }]), gpu: None, sampler: vol_tex.sampler.clone() };
+    let vol_aux = Rc::new(AuxiliaryResource { key: "vol-density".into(), buffer: new_bytes(vec![0; 32]), texture: fallback_2d, environment: None, sun_shadow: None, volume_light: Some(VolumeLightSpec { key: "vol-light:1".into(), resolution: [2, 2, 2], voxel_count: 8, light_count: 1 }) });
     let vol_draw = SampledDraw {
         ui: None,
         family: Scene3Volume,
@@ -90,11 +91,22 @@ fn prepared_scene3_validation_and_ownership() {
         },
     };
     assert!(prepare_scene3((0., 0., 0., 1.), 1., &[Rc::new(vol_draw.clone())]).is_ok());
+    // Single-slice 3D volume (resolution [2, 2, 1]) is valid too.
+    let mut flat_vol = vol_draw.clone();
+    flat_vol.texture = Some(Rc::new(SampledTexture { key: "vol-tex3d-1".into(), levels: Rc::new(vec![TextureLevel { width: 2, height: 2, bytes: new_bytes(vec![0; 2 * 2 * 8]) }]), gpu: None, sampler: vol_tex.sampler.clone() }));
+    let mut flat_aux = (*vol_aux).clone();
+    flat_aux.volume_light = Some(VolumeLightSpec { key: "vol-light:flat".into(), resolution: [2, 2, 1], voxel_count: 4, light_count: 1 });
+    flat_vol.auxiliary = Some(Rc::new(flat_aux));
+    assert!(prepare_scene3((0., 0., 0., 1.), 1., &[Rc::new(flat_vol)]).is_ok());
+
     let mut bad_vol = vol_draw.clone();
     bad_vol.draw.state.transform_uniforms = Some(new_bytes(vec![0; 64]));
     invalid(bad_vol);
-    let mut bad_vol = vol_draw;
+    let mut bad_vol = vol_draw.clone();
     bad_vol.vertex_attributes = Some(("attr".into(), new_bytes(vec![0; 8 * 12])));
+    invalid(bad_vol);
+    let mut bad_vol = vol_draw;
+    bad_vol.texture = Some(Rc::new(SampledTexture { key: "vol-bad-size".into(), levels: Rc::new(vec![TextureLevel { width: 2, height: 2, bytes: new_bytes(vec![0; 16]) }]), gpu: None, sampler: vol_tex.sampler.clone() }));
     invalid(bad_vol);
 }
 
