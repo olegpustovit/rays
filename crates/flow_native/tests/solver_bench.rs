@@ -1,0 +1,157 @@
+use std::sync::Arc;
+use std::time::Instant;
+
+use flow_gpu::host;
+use flow_ir::flow_ir::gpu;
+use flow_sop::{lisp_sop, lower};
+use flow_syntax::syntax;
+use ogpu_core::backend as ogpu;
+use renderer::renderer;
+use sop::{context, node, payload, session, volume};
+
+mod common;
+
+fn ok<T>(result: Result<T, rays_diagnostic::Diagnostic>) -> T {
+    result.unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)))
+}
+
+fn native() -> (host::T, ogpu::Queue, gpu::Config) {
+    assert!(common::gpu(), "the device benchmark needs a native GPU");
+    let lease = common::lease();
+    let host = host::create(&|| 0.0, &lease);
+    let config = gpu::Config {
+        backend: Some(Arc::from(host::backend(&host))),
+        fast: true,
+        policy: gpu::Policy::Qualification,
+        ..gpu::default()
+    };
+    (host, renderer::gpu_queue(&lease), config)
+}
+
+fn root(source: &str, name: &str, gpu: gpu::Config) -> node::T {
+    let forms = syntax::parse(source).unwrap();
+    let options = lower::Options { gpu, ..Default::default() };
+    let workspace = ok(lower::workspace(None, vec![], options, &forms));
+    let graph = workspace.graphs.iter().find(|g| g.name == name).unwrap();
+    lisp_sop::root(&workspace, graph).unwrap()
+}
+
+fn cook(session: &mut session::T, root: &node::T, frame: i64) -> session::Output {
+    let context = context::create(context::Options { frame: Some(frame), ..Default::default() }).unwrap();
+    ok(session::cook(session, None, &context, root))
+}
+
+fn smoke_strands_native() {
+    let (host, _, config) = native();
+    let text = include_str!("../../../sketches/smoke_strands.rays");
+    let sop_only = format!("{})", &text[..text.find("\n  (graph scene").unwrap()]);
+    let root = root(&sop_only, "strands", config);
+    let mut session = session::create(32, 256 << 20).unwrap();
+    for frame in 0..4 {
+        let start = Instant::now();
+        let cooked = cook(&mut session, &root, frame);
+        let geometry = payload::geometry(&cooked.payload).unwrap();
+        let points = rdk_core::geometry::positions(&geometry);
+        if frame == 3 {
+            let positions = rdk_core::packed::float3::view::view(points).unwrap();
+            assert!(positions.z.as_slice().iter().any(|&z| z > 0.3));
+        }
+        println!("native smoke strands frame {frame}: {:?}", start.elapsed());
+    }
+    assert!(host::stats(&host).resident_dispatches > 0);
+    session::close(&mut session);
+    host::close(&host);
+}
+
+fn enabled() -> bool {
+    ["RAYS_BENCH", "RAYS_SLOW"].into_iter().any(|key| std::env::var(key).as_deref() == Ok("1"))
+}
+
+// Preserve completed samples even if the qualification runner times out on a later frame.
+fn sample_line(line: &str) {
+    println!("{line}");
+    if let Some(path) = std::env::var_os("RAYS_BENCH_LOG") {
+        use std::io::Write;
+        let mut output = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+        writeln!(output, "{line}").unwrap();
+    }
+}
+
+fn workload(solver: &str, side: usize, tier_b: bool) {
+    if !enabled() { return; }
+    let (host, queue, config) = native();
+    let source = format!(r#"(workspace solver_bench
+      (defn box :context value [(k : float)]
+        (let* [s (volume_shape [{side} {side} {side}] [0 0 0] [1 1 1])
+               n (grid_count s)]
+          {{:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
+            :velocity (array/vec3 n [0.0 (* k 0.1) 0.0])
+            :density (array/float n k) :temperature (array/float n k)
+            :dye (array/vec3 n [k (* k 0.5) 0.0]) :solid (array/float n 0.0)}}))
+      (graph simulation :context sop
+        (sop/{solver}_solve (sop/volume_pack (box 1.0)) (sop/volume_pack (box 0.5))
+          :dt 0.04 :sweeps 40 :tier_b {tier_b})))"#);
+    sample_line(&format!("{solver} {side}^3 tier {}, building workload", if tier_b { "B" } else { "A" }));
+    let root = root(&source, "simulation", config);
+    sample_line("workload ready");
+    let mut session = session::create(8, 2 << 30).unwrap();
+    let probe = std::env::var("RAYS_BENCH_PROBE").as_deref() == Ok("1");
+    let mut wall_ms = Vec::new();
+    let mut gpu_ms = Vec::new();
+    flow_ir::fallback::reset();
+    for frame in 0..if probe { 1 } else { 23 } {
+        let before = host::stats(&host);
+        let timing_before = ogpu::gpu_timing(&queue);
+        let started = Instant::now();
+        let cooked = cook(&mut session, &root, frame);
+        let submitted = ogpu::gpu_timing(&queue).submitted_epoch;
+        if submitted > ogpu::completed_epoch(&queue) {
+            ogpu::complete_through(&queue, submitted).unwrap();
+        }
+        let wall = started.elapsed().as_secs_f64() * 1_000.0;
+        let timing_after = ogpu::gpu_timing(&queue);
+        let time = (timing_after.gpu_seconds - timing_before.gpu_seconds) * 1_000.0;
+        let after = host::stats(&host);
+        assert_eq!(volume::resolution(&payload::volume(&cooked.payload).unwrap()), [side as i64; 3]);
+        assert!(after.resident_dispatches > before.resident_dispatches && time > 0.0, "frame {frame} must execute on the device");
+        sample_line(&format!("frame {frame}: wall {wall:.3} ms, GPU {time:.3} ms, {} resident dispatches, {} payload bytes, {} status reads, {} submissions, {} host waits",
+            after.resident_dispatches - before.resident_dispatches,
+            after.payload_readback_bytes - before.payload_readback_bytes,
+            after.status_reads - before.status_reads,
+            timing_after.submitted_epoch - timing_before.submitted_epoch,
+            timing_after.host_waits - timing_before.host_waits));
+        if frame == 0 {
+            for (site, reason, count) in flow_ir::fallback::seen() {
+                sample_line(&format!("{site}: {reason} ({count})"));
+            }
+        }
+        if frame >= 3 {
+            wall_ms.push(wall);
+            gpu_ms.push(time);
+        }
+    }
+    let quantiles = |mut samples: Vec<f64>| {
+        samples.sort_by(f64::total_cmp);
+        ((samples[9] + samples[10]) / 2.0, samples[17])
+    };
+    if !probe {
+        sample_line(&format!("{solver} {side}^3 tier {}: 20 warm samples, wall median/p90 {:?} ms, GPU median/p90 {:?} ms",
+            if tier_b { "B" } else { "A" }, quantiles(wall_ms), quantiles(gpu_ms)));
+    }
+    session::close(&mut session);
+    host::close(&host);
+}
+
+fn main() {
+    common::window::run(&[
+        ("smoke_strands_native", smoke_strands_native),
+        ("smoke_128_a", || workload("smoke", 128, false)),
+        ("smoke_128_b", || workload("smoke", 128, true)),
+        ("smoke_256_a", || workload("smoke", 256, false)),
+        ("smoke_256_b", || workload("smoke", 256, true)),
+        ("ink_128_a", || workload("ink", 128, false)),
+        ("ink_128_b", || workload("ink", 128, true)),
+        ("ink_256_a", || workload("ink", 256, false)),
+        ("ink_256_b", || workload("ink", 256, true)),
+    ]);
+}
