@@ -965,6 +965,7 @@ pub fn draw_graph_pane<'a>(
             scope::with_theme(theme, scope_view);
             scope::with_bounds(gx, gy, gw.max(1), gh.max(1), scope_view);
             scope::with_carry(carry_lit.clone(), carry_hot.clone(), scope_view);
+            scope_view.volume_card = value.pane.volume_preview.get().and_then(|preview| preview.borrow().card.clone());
             rays_graph::scope_pane::update_cached("graph-view", &pressed, scope_view, ui, shortcut_frame, scope_frame_changes);
         });
     }

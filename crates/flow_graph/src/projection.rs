@@ -452,6 +452,22 @@ fn add(c: &Cx, label: &str, key: ArgKey, socket: bool, ty: Option<Ty>) -> Row {
     row(c, label, key, None).with_ty(ty).with_socket(socket).with_kind(RowKind::Add)
 }
 
+/// A cooked volume, or the Lisp volume record described in specification/volume.md.
+pub fn is_volume(ty: &Ty) -> bool {
+    match ty {
+        Ty::Named(_) => ty::is_volume(ty),
+        Ty::Record(fields) if fields.len() > 5 => {
+            ["nx", "ny", "nz", "origin", "size"].iter().enumerate().all(|(i, name)| {
+                fields.iter().any(|(key, ty)| key.as_str() == *name && *ty == if i < 3 { Ty::Int } else { Ty::Vec3 })
+            }) && fields.iter().all(|(key, ty)| {
+                matches!(key.as_str(), "nx" | "ny" | "nz" | "origin" | "size")
+                    || matches!(ty, Ty::Array(elem) if matches!(**elem, Ty::Float | Ty::Vec3))
+            })
+        }
+        _ => false,
+    }
+}
+
 fn ty_of_port(p: &PortType) -> Ty {
     match p {
         PortType::Geometry => ty::geometry(),
@@ -1560,6 +1576,7 @@ pub const FOOT_HEIGHT: f64 = 24.0;
 pub const BODY_TOP: f64 = 23.0;
 /// The 4 points of padding and the border under a card's last row.
 pub const CARD_PAD: f64 = 5.0;
+pub const VOLUME_PREVIEW_HEIGHT: f64 = 4.0 * ROW_HEIGHT;
 pub const NODE_WIDTH: f64 = 196.0;
 /// The dot grid: cards and columns sit on it.
 pub const LATTICE: f64 = 24.0;
@@ -1786,7 +1803,8 @@ fn size(o: &LayoutOptions, it: &Item) -> Sized {
                     w: if open_lens.is_some() { NODE_WIDTH.max(LENS_WIDTH) } else { NODE_WIDTH },
                     h: card_height(
                         (if n.note.is_some() { 1.0 } else { 0.0 }) + ln.len() as f64 + n.outputs.len() as f64,
-                        (if o.foot && lvl == Level::Full { FOOT_HEIGHT } else { 0.0 }) + open_lens.as_ref().map(|(l, step)| lens_height(l, *step)).unwrap_or(0.0),
+                        (if o.foot && lvl == Level::Full { FOOT_HEIGHT } else { 0.0 }) + open_lens.as_ref().map(|(l, step)| lens_height(l, *step)).unwrap_or(0.0)
+                            + if is_volume(&n.ty) { VOLUME_PREVIEW_HEIGHT } else { 0.0 },
                     ),
                     collapsed: false,
                     inner: None,

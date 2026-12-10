@@ -1153,6 +1153,15 @@ pub fn paint_node(paint: &mut Paint, t: &Pane, z: f64, fs: i64, o: &NodeOpts, pl
                     }
                 }
                 paint_outputs(paint, t, z, fs, x, rows_y, wd, n, pl.lines.len());
+                if p::is_volume(&n.ty) {
+                    let y = rows_y + (pl.lines.len() + n.outputs.len()) as f64 * p::ROW_HEIGHT * z;
+                    if let Some(card) = t.volume_card.as_ref().filter(|card| card.path == n.path) {
+                        (card.paint)(paint, pxui::Rect::new((x + LABEL_X * z) as f32, (y + 4.0 * z) as f32,
+                            (wd - 2.0 * LABEL_X * z) as f32, ((p::VOLUME_PREVIEW_HEIGHT - 8.0) * z) as f32));
+                    } else {
+                        text_in(paint, ls, theme.foreground, x + LABEL_X * z, y, p::VOLUME_PREVIEW_HEIGHT * z, "Volume slice");
+                    }
+                }
             }
             Some(zn) if pl.collapsed => paint_rail(paint, t, z, fs, x, body_y, wd, false, &zn.rail),
             Some(_) => {}
@@ -1557,6 +1566,10 @@ const PORT_COLORS: [(&str, &str); 6] = [
     ("#a3407a", "#e88ac0"),
     ("#4f6a5f", "#9cc2b2"),
 ];
+
+pub fn volume_port(theme: &Theme) -> Color {
+    theme_hex(if theme.dark { "#dcb477" } else { "#946018" })
+}
 
 pub fn port_hint() -> Color {
     theme_hex("#f5cf4f")
