@@ -1,0 +1,52 @@
+//! Host preparation for the packed float tables consumed by volume_transport.rays.
+
+/// One density bound for every eight-cell brick, x fastest, in the same order as the fine grid.
+/// Each bound includes a one-cell halo because trilinear gathers can read across the brick wall.
+/// The result covers the f32 gather as well as the CPU's f64 gather.
+pub fn majorant_grid(resolution: [usize; 3], density: &[f64]) -> Result<Vec<f64>, String> {
+    let [nx, ny, nz] = resolution;
+    if resolution.contains(&0)
+        || nx.checked_mul(ny).and_then(|n| n.checked_mul(nz)) != Some(density.len())
+        || density.len() > i32::MAX as usize
+    {
+        return Err("invalid path tracer volume resolution or density length".into());
+    }
+    if density
+        .iter()
+        .any(|&v| !(0. ..=f32::MAX as f64 / 2.).contains(&v))
+    {
+        return Err(
+            "path tracer volume density must be finite, nonnegative and fit in a float table"
+                .into(),
+        );
+    }
+    let [bx, by, bz] = resolution.map(|n| n.div_ceil(8));
+    let mut bounds = Vec::new();
+    bounds
+        .try_reserve_exact(bx * by * bz)
+        .map_err(|_| "path tracer majorant allocation failed")?;
+    let halo = |brick: usize, n: usize| (brick * 8).saturating_sub(1)..((brick + 1) * 8 + 1).min(n);
+    for k in 0..bz {
+        for j in 0..by {
+            for i in 0..bx {
+                let mut max: f64 = 0.;
+                for z in halo(k, nz) {
+                    for y in halo(j, ny) {
+                        let row = nx * (y + ny * z);
+                        for x in halo(i, nx) {
+                            max = max.max(density[row + x]);
+                        }
+                    }
+                }
+                // Leave room for float conversion and round-off in the three lerps.
+                let bound = if max == 0. {
+                    0.
+                } else {
+                    (max * (1. + 8. * f32::EPSILON as f64)).max(f32::MIN_POSITIVE as f64) as f32
+                };
+                bounds.push(f64::from(bound));
+            }
+        }
+    }
+    Ok(bounds)
+}

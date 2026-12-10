@@ -40,5 +40,9 @@ ogpu_metal = { path = "../../pxui/crates/open/ogpu_metal" }
 name = "gpu_all"
 harness = false
 
+[[test]]
+name = "volume"
+harness = false
+
 [lints]
 workspace = true

@@ -1,0 +1,100 @@
+; Participating-medium transport for one axis-aligned box. Call with a finite ray origin and unit
+; direction, a finite nonnegative segment limit and extinction, and a validated V0-shaped density
+; grid. Density and majorants are separate packed float tables, x fastest. Each brick covers up to
+; 8^3 fine cells. The host builds the majorants with volume::majorant_grid.
+(defn medium-slab :context value [(o : float) (d : float) (n : float) (limit : float)]
+  (if (<= (abs d) 0.)
+    (if (and (>= o 0.) (<= o n)) [0. limit] [limit 0.])
+    (let* [a (/ (- 0. o) d) b (/ (- n o) d)] [(min a b) (max a b)])))
+
+(defn medium-brick :context value [(p : float) (d : float) (n : int)]
+  (let* [c (/ p 8.)]
+    (min (int/sub n 1) (max 0 (if (< d 0.) (int/sub (ceil c) 1) (floor c))))))
+
+(defn medium-wall :context value [(i : int) (n : float) (o : float) (d : float) (limit : float)]
+  (if (<= (abs d) 0.) limit
+    (/ (- (min n (* 8. (float (if (> d 0.) (int/add i 1) i)))) o) d)))
+
+; The clipped walk supplies finite positions. Reuse the V0 corner weights and keep NaN/Infinity
+; out of the shader. ponytail: use volume_sample once shader lowering accepts its nonfinite branch.
+(defn medium-density :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float)) (p : vec3)]
+  (let* [c (volume_corners s p)
+         at (fn [(i : int) (j : int) (k : int)] (grid_cell s density i j k))
+         mix (fn [(a : float) (b : float) (w : float)] (+ a (* w (- b a))))
+         y0 (mix (mix (at c.i c.j c.k) (at c.i1 c.j c.k) c.tx) (mix (at c.i c.j1 c.k) (at c.i1 c.j1 c.k) c.tx) c.ty)
+         y1 (mix (mix (at c.i c.j c.k1) (at c.i1 c.j c.k1) c.tx) (mix (at c.i c.j1 c.k1) (at c.i1 c.j1 c.k1) c.tx) c.ty)]
+    (max 0. (mix y0 y1 c.tz))))
+
+; Walk the clipped brick intervals. A free flight that crosses a brick wall is discarded. The
+; exponential's memorylessness allows a fresh draw in the next brick, where the rate can differ.
+; :hit and :t give a delta-tracked scalar collision (t = limit on a miss), or :tr gives RGB
+; ratio-tracked transmittance. :rng is the PCG state for the next draw.
+(defn medium-track :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float))
+   (majorants : (array float)) (sigma : vec3) (ratio : bool)
+   (o : vec3) (d : vec3) (limit : float) (rng : int)]
+  (let* [n [(float s.nx) (float s.ny) (float s.nz)]
+         q (* (/ (- o s.origin) s.size) n) v (* (/ d s.size) n)
+         x (medium-slab q.x v.x n.x limit) y (medium-slab q.y v.y n.y limit) z (medium-slab q.z v.z n.z limit)
+         entry (max 0. (max x.x (max y.x z.x))) exit (min limit (min x.y (min y.y z.y)))
+         nx (int/add 1 (int/div (int/sub s.nx 1) 8))
+         ny (int/add 1 (int/div (int/sub s.ny 1) 8))
+         nz (int/add 1 (int/div (int/sub s.nz 1) 8))
+         extinction (max sigma.x (max sigma.y sigma.z)) white [1. 1. 1.]]
+    (if (and (< entry exit) (> extinction 0.))
+      (let* [p (+ q (* v entry)) length (- exit entry)
+             sample-shape {:nx s.nx :ny s.ny :nz s.nz :origin [0. 0. 0.] :size n}
+             start {:i (medium-brick p.x v.x nx) :j (medium-brick p.y v.y ny) :k (medium-brick p.z v.z nz)
+                    :t 0. :rng rng :tr white :hit false :done false}
+             walked (iterate 2147483647 start
+               (fn [a]
+                 (let* [tx (medium-wall a.i n.x p.x v.x length)
+                        ty (medium-wall a.j n.y p.y v.y length)
+                        tz (medium-wall a.k n.z p.z v.z length)
+                        wall (min tx (min ty tz)) end (min wall length)
+                        brick (int/add a.i (int/mul nx (int/add a.j (int/mul ny a.k))))
+                        bound (array/nth majorants brick) rate (* bound extinction)
+                        active (and (> rate 0.) (< a.t end))
+                        r (draw a.rng)
+                        ; PCG yields 24-bit values in [0,1). Keep the logarithm strictly finite.
+                        flight (if active (/ (- 0. (log (max 0.0000000298023223876953125 r.v))) rate) 0.)
+                        candidate (+ a.t flight) event (and active (< candidate end))]
+                   (if event
+                     (let* [rho (medium-density sample-shape density (+ p (* v candidate)))
+                            fraction (min 1. (/ rho bound)) accept (draw r.next)
+                            hit (and (not ratio) (< accept.v fraction))]
+                       {:i a.i :j a.j :k a.k :t candidate :rng (if ratio r.next accept.next)
+                        :tr (if ratio (* a.tr (- white (* (/ sigma extinction) fraction))) a.tr)
+                        :hit hit :done hit})
+                     (let* [i (if (<= tx wall) (int/add a.i (if (> v.x 0.) 1 -1)) a.i)
+                            j (if (<= ty wall) (int/add a.j (if (> v.y 0.) 1 -1)) a.j)
+                            k (if (<= tz wall) (int/add a.k (if (> v.z 0.) 1 -1)) a.k)
+                            done (or (>= wall length)
+                                   (or (or (< i 0) (>= i nx))
+                                     (or (or (< j 0) (>= j ny)) (or (< k 0) (>= k nz)))))]
+                       {:i i :j j :k k :t (max a.t end) :rng (if active r.next a.rng)
+                        :tr a.tr :hit false :done done}))))
+               :until (fn [prev next] next.done))]
+        {:hit walked.hit :t (if walked.hit (+ entry walked.t) limit) :rng walked.rng :tr walked.tr})
+      {:hit false :t limit :rng rng :tr white})))
+
+(defn medium-transmittance :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float))
+   (majorants : (array float)) (sigma : vec3) (o : vec3) (d : vec3) (limit : float) (rng : int)]
+  (medium-track s density majorants sigma true o d limit rng))
+
+(defn medium-collision :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float))
+   (majorants : (array float)) (sigma : float) (o : vec3) (d : vec3) (limit : float) (rng : int)]
+  (medium-track s density majorants [sigma sigma sigma] false o d limit rng))
+
+; The incident vector points along the ray: g > 0 scatters forward. Use the factored inverse CDF,
+; which includes the isotropic limit at g = 0 without dividing by g. Requires -1 < g < 1.
+(defn medium-phase-sample :context value [(d : vec3) (g : float) (u : float) (v : float)]
+  (let* [a (abs g) m (+ (- 1. a) (* 2. (* a u))) r (/ (- 1. a) m)
+         cos-t (min 1. (max -1. (- 1. (* (* r r) (* (- 1. u) (+ (+ 1. a) m))))))
+         sin-t (sqrt (max 0. (* (- 1. cos-t) (+ 1. cos-t))))
+         phi (* 6.28318530717959 v) b (basis d)]
+    (normalize (+ (* d (if (< g 0.) (- 0. cos-t) cos-t))
+                  (+ (* b.tan (* sin-t (cos phi))) (* b.b (* sin-t (sin phi))))))))

@@ -23,6 +23,12 @@ pub const SOURCE: &str = concat!(
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/rays_pathtracer/resolve_preview.rays")),
 );
 
+/// Library for participating-medium kernel specializations.
+pub const VOLUME_SOURCE: &str = concat!(
+    include_str!("../../flow_sop/nodes/volume.rays"),
+    include_str!("../volume_transport.rays"),
+);
+
 pub use crate::lisp_kernel_cache::CACHE_DIR;
 
 pub fn uniforms() -> Vec<(&'static str, Ty)> {
