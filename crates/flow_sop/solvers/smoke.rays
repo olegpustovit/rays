@@ -5,15 +5,15 @@
          :density (array float) :temperature (array float)})
    (source : {:velocity (array vec3) :density (array float) :temperature (array float)})
    (solid : (array float)) (dt : float) (buoyancy : float) (confinement : float) (sweeps : int) (tier_b : bool) (cubic : bool)]
-  (let* [faces (fluid_faces v solid) masked (fluid_has_solids solid)
+  (let* [masked (fluid_has_solids solid) faces (fluid_faces v solid)
          forced (fluid_transport_finish vec3 fluid_sample_vec3 [0.0 0.0 0.0]
                   v v.velocity v.velocity solid masked dt tier_b cubic
                   (fn [(c : int) (adv : vec3)]
                     (+ adv (* dt (+ (array/nth source.velocity c)
                       [0.0 (* buoyancy (array/nth v.temperature c)) 0.0])))))
          confined (if (= confinement 0.0) forced (fluid_confine v forced (* dt confinement)))
-         pressure (fluid_step_pressure v masked faces (fluid_velocity_divergence v confined faces) sweeps tier_b)
-         velocity (fluid_project_centres v faces confined pressure)
+         pressure (fluid_step_pressure v masked faces (fluid_velocity_divergence_with_mask v confined faces masked) sweeps tier_b)
+         velocity (fluid_project_centres_with_mask v faces confined pressure masked)
          scalars (map (fn [(d : float) (temp : float)] [d temp]) v.density v.temperature)
          advanced (fluid_transport_finish vec2 fluid_sample_vec2 [0.0 0.0]
                     v scalars velocity solid masked dt tier_b cubic
