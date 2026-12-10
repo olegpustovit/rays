@@ -1,13 +1,3 @@
-(defn fluid_sample_vec2 :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array vec2)) (p : vec3)]
-  (if (volume_finite p)
-    (let* [c (volume_corners s p)
-           at (fn [(i : int) (j : int) (k : int)] (array/nth g (int/add i (int/mul s.nx (int/add j (int/mul s.ny k))))))
-           lerp (fn [(a : vec2) (b : vec2) (w : float)] (+ a (* w (- b a))))
-           y0 (lerp (lerp (at c.i c.j c.k) (at c.i1 c.j c.k) c.tx) (lerp (at c.i c.j1 c.k) (at c.i1 c.j1 c.k) c.tx) c.ty)
-           y1 (lerp (lerp (at c.i c.j c.k1) (at c.i1 c.j c.k1) c.tx) (lerp (at c.i c.j1 c.k1) (at c.i1 c.j1 c.k1) c.tx) c.ty)]
-      (lerp y0 y1 c.tz))
-    [NaN NaN]))
-
 ; One step for a V0 volume with centre velocity, density and temperature.
 ; The source grids are rates per second. +Y is up. All grids share the state's shape.
 (defn smoke_solve :context value
@@ -16,7 +6,7 @@
    (source : {:velocity (array vec3) :density (array float) :temperature (array float)})
    (solid : (array float)) (dt : float) (buoyancy : float) (confinement : float) (sweeps : int) (tier_b : bool)]
   (let* [faces (fluid_faces v solid) masked (fluid_has_solids solid)
-         forced (fluid_transport_finish vec3 volume_sample_vec3 [0.0 0.0 0.0]
+         forced (fluid_transport_finish vec3 fluid_sample_vec3 [0.0 0.0 0.0]
                   v v.velocity v.velocity solid masked dt tier_b tier_b
                   (fn [(c : int) (adv : vec3)]
                     (+ adv (* dt (+ (array/nth source.velocity c)

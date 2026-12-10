@@ -174,6 +174,22 @@ fn adaptive_cycle_accepts_frame_dependent_pressure_inputs() {
 }
 
 #[test]
+fn solver_linear_samples_match_public_boundary_behavior() {
+    let rows = probe(
+        "(let* [s (volume_shape [3 2 2] [0 0 0] [3 2 2])
+                g (grid_map s (fn [(p : vec3)] (* scale (+ p.x (* p.y p.z)))))
+                positions (array/vec3 1 [1.25 -1.0 4.0])
+                invalid (volume_sample s g [1.0 0.0 Infinity])]
+           (map (fn [(p : vec3)]
+                  [(fluid_sample_float s g p) (volume_sample s g p)
+                   (if (= invalid invalid) 0.0 1.0)]) positions))",
+    );
+    let (a, b, invalid) = rows[0];
+    assert_eq!(a.to_bits(), b.to_bits());
+    assert_eq!(invalid, 1.0);
+}
+
+#[test]
 fn smoke_emits_and_maccormack_clamps_a_translated_step() {
     let rows = probe(
         "(let* [s (volume_shape [8 4 4] [0 0 0] [1 1 1]) n (grid_count s)
