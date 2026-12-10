@@ -24,7 +24,8 @@ pub fn print(query: Option<&str>, json: bool, all: bool) -> Result<String, Strin
     let catalog = if builtin { Catalog { version: 0, kinds: Vec::new() } } else {
         flow_check::catalog::catalog_of_manifest(include_str!("../../flow_sop/flow_manifest.sexp")).map_err(|d| rays_diagnostic::to_string(&d))?.0
     };
-    let entries = if builtin { registry::entries(&catalog) } else { registry::entries_with_ops(&catalog, flow_sop::operators::all()) };
+    let mut entries = if builtin { registry::entries(&catalog) } else { registry::entries_with_ops(&catalog, flow_sop::operators::all()) };
+    if !builtin { entries.extend(flow_sop::volume_doc::entries()); }
     let exact = query.is_some_and(|query| entries.iter().any(|e| e.name == query));
     let selected: Vec<_> = entries.iter().filter(|entry| {
         (all || !entry.hidden || exact) && query.is_none_or(|query| if exact { entry.name == query } else { entry.name.contains(query) || entry.doc.to_lowercase().contains(&query.to_lowercase()) })

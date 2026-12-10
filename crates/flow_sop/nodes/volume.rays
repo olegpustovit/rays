@@ -1,0 +1,73 @@
+; Volumes as Lisp values (specification/volume.md). A volume is a record of its shape, :nx :ny :nz (int cells
+; per axis), :origin (vec3, the box's low corner) and :size (vec3, its world extent), plus one packed array
+; per grid, such as :density (array float) or :velocity (array vec3). Cell (i j k) is element
+; i + nx * (j + ny * k): x fastest, then y, then z. A cell's value sits at its centre. Every helper takes the
+; shape and the grid separately, so a volume record passes as the shape. They are plain defns, inlined into
+; whatever kernel calls them: the CPU reference now, the device through the same gathers (lane V4).
+(defn volume_shape :context value [(resolution : vec3) (origin : vec3) (size : vec3)]
+  {:nx (int resolution.x) :ny (int resolution.y) :nz (int resolution.z) :origin origin :size size})
+(defn grid_count :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})] (int/mul s.nx (int/mul s.ny s.nz)))
+; The element of cell (i j k), each index clamped into the grid: reads past the border repeat the border cell.
+(defn grid_index :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (i : int) (j : int) (k : int)]
+  (let* [ci (min (max i 0) (int/sub s.nx 1)) cj (min (max j 0) (int/sub s.ny 1)) ck (min (max k 0) (int/sub s.nz 1))]
+    (int/add ci (int/mul s.nx (int/add cj (int/mul s.ny ck))))))
+(defn grid_cell :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array float)) (i : int) (j : int) (k : int)]
+  (array/nth g (grid_index s i j k)))
+; The cell (di dj dk) away from element `index`, clamped at the border: one stencil read.
+(defn grid_neighbour :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array float)) (index : int) (di : int) (dj : int) (dk : int)]
+  (let* [plane (int/mul s.nx s.ny)]
+    (grid_cell s g (int/add (int/mod index s.nx) di) (int/add (int/mod (int/div index s.nx) s.ny) dj)
+      (int/add (int/div index plane) dk))))
+; The world position of element `index`'s cell centre.
+(defn grid_position :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (index : int)]
+  (let* [o s.origin e s.size
+         i (int/mod index s.nx) j (int/mod (int/div index s.nx) s.ny) k (int/div index (int/mul s.nx s.ny))]
+    [(+ o.x (* (+ (float i) 0.5) (/ e.x (float s.nx))))
+     (+ o.y (* (+ (float j) 0.5) (/ e.y (float s.ny))))
+     (+ o.z (* (+ (float k) 0.5) (/ e.z (float s.nz))))]))
+; Bake a field: (grid_map s f) is f at every cell centre, in element order, of whatever type f returns. One
+; map, one kernel. A macro, because a function cannot be a defn input.
+(defmacro grid_map [s f]
+  `(let* [field# ~f shape# ~s]
+     (map (fn [(index# : int)] (field# (grid_position shape# index#))) (array/range (grid_count shape#) :type int))))
+; Trilinear weights of world position p: the low cell, the high cell and the fraction per axis, in cell-centre
+; coordinates clamped to [0, n - 1], so a position outside the centres reads the border cells.
+(defn volume_corners :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (p : vec3)]
+  (let* [o s.origin e s.size
+         axis (fn [(x : float) (lo : float) (extent : float) (n : int)]
+                (min (max (- (/ (* (- x lo) (float n)) extent) 0.5) 0.0) (float (int/sub n 1))))
+         ux (axis p.x o.x e.x s.nx) uy (axis p.y o.y e.y s.ny) uz (axis p.z o.z e.z s.nz)
+         i (floor ux) j (floor uy) k (floor uz)]
+    {:i i :j j :k k
+     :i1 (min (int/add i 1) (int/sub s.nx 1)) :j1 (min (int/add j 1) (int/sub s.ny 1)) :k1 (min (int/add k 1) (int/sub s.nz 1))
+     :tx (- ux (float i)) :ty (- uy (float j)) :tz (- uz (float k))}))
+(defn volume_finite :context value [(p : vec3)]
+  (and (< (abs p.x) Infinity) (and (< (abs p.y) Infinity) (< (abs p.z) Infinity))))
+; The trilinear sample of a float grid at world position p; NaN at a position that is not finite.
+(defn volume_sample :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array float)) (p : vec3)]
+  (if (volume_finite p)
+    (let* [c (volume_corners s p)
+           at (fn [(i : int) (j : int) (k : int)] (array/nth g (int/add i (int/mul s.nx (int/add j (int/mul s.ny k))))))
+           lerp (fn [(a : float) (b : float) (w : float)] (+ a (* w (- b a))))
+           y0 (lerp (lerp (at c.i c.j c.k) (at c.i1 c.j c.k) c.tx) (lerp (at c.i c.j1 c.k) (at c.i1 c.j1 c.k) c.tx) c.ty)
+           y1 (lerp (lerp (at c.i c.j c.k1) (at c.i1 c.j c.k1) c.tx) (lerp (at c.i c.j1 c.k1) (at c.i1 c.j1 c.k1) c.tx) c.ty)]
+      (lerp y0 y1 c.tz))
+    NaN))
+; The same for a vec3 grid such as :velocity; NaN components at a position that is not finite.
+(defn volume_sample_vec3 :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array vec3)) (p : vec3)]
+  (if (volume_finite p)
+    (let* [c (volume_corners s p)
+           at (fn [(i : int) (j : int) (k : int)] (array/nth g (int/add i (int/mul s.nx (int/add j (int/mul s.ny k))))))
+           lerp (fn [(a : vec3) (b : vec3) (w : float)] (+ a (* w (- b a))))
+           y0 (lerp (lerp (at c.i c.j c.k) (at c.i1 c.j c.k) c.tx) (lerp (at c.i c.j1 c.k) (at c.i1 c.j1 c.k) c.tx) c.ty)
+           y1 (lerp (lerp (at c.i c.j c.k1) (at c.i1 c.j c.k1) c.tx) (lerp (at c.i c.j1 c.k1) (at c.i1 c.j1 c.k1) c.tx) c.ty)]
+      (lerp y0 y1 c.tz))
+    [NaN NaN NaN]))
+; The gradient of a float grid at p: central differences of volume_sample one cell apart on each axis.
+; Within half a cell of the border the clamped samples halve it; outside the box it is zero.
+(defn volume_gradient :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array float)) (p : vec3)]
+  (let* [e s.size
+         hx (/ e.x (float s.nx)) hy (/ e.y (float s.ny)) hz (/ e.z (float s.nz))]
+    [(/ (- (volume_sample s g (+ p [hx 0.0 0.0])) (volume_sample s g (- p [hx 0.0 0.0]))) (* 2.0 hx))
+     (/ (- (volume_sample s g (+ p [0.0 hy 0.0])) (volume_sample s g (- p [0.0 hy 0.0]))) (* 2.0 hy))
+     (/ (- (volume_sample s g (+ p [0.0 0.0 hz])) (volume_sample s g (- p [0.0 0.0 hz]))) (* 2.0 hz))]))
