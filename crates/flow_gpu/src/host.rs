@@ -23,6 +23,11 @@ use std::thread::ThreadId;
 
 type Packed = flow_ir::packed::T;
 
+/// Region sites a host keeps, most recently used. A tier-B solver step at 192x288x192 uses
+/// about 60 (the multigrid levels are sites of their own); a drawing far fewer.
+/// ponytail: a count, not bytes; bound the slots' buffers by size if stale edited sites hold too much VRAM.
+const SITES: usize = 256;
+
 static NEXT: AtomicI64 = AtomicI64::new(1);
 static NEXT_SCOPE: AtomicI64 = AtomicI64::new(1);
 static IOTA_OWNER: LazyLock<mem::Owner> = LazyLock::new(|| mem::plan_in(mem::Pool::Device, "flow_gpu.iota"));
@@ -59,6 +64,8 @@ pub struct Stats {
     pub freed: i64,
     /// resident regions dispatched (a drawing's marks over their arrays are not counted)
     pub resident_dispatches: i64,
+    /// resident region sites made (each emits its kernel): a warm step that repeats its regions makes none
+    pub site_creations: i64,
 }
 
 pub fn zero() -> Stats {
@@ -236,6 +243,7 @@ pub(crate) struct Data {
     /// the buffers a drawing's scopes fill and range into (`Scope::range_slot`)
     range_slot: Rc<HSlot>,
     dispatches: Cell<i64>,
+    site_creations: Cell<i64>,
 }
 
 #[derive(Clone)]
@@ -326,7 +334,7 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
         runners: RefCell::new(List::new(64, runners_release)),
         created,
         retired,
-        sites: RefCell::new(List::new(32, sites_release)),
+        sites: RefCell::new(List::new(SITES, sites_release)),
         flight: RefCell::new(vec![]),
         iota: RefCell::new(None),
         iota_uint32: RefCell::new(None),
@@ -354,6 +362,7 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
         adopt_slot: new_slot(true),
         range_slot: new_slot(true),
         dispatches: Cell::new(0),
+        site_creations: Cell::new(0),
     });
     HOSTS.with(|h| h.borrow_mut().insert(id, Rc::downgrade(&data)));
     T(data)
@@ -1170,9 +1179,12 @@ impl Scope {
     fn site(&self, packed: &Packed) -> Rc<Site> {
         let code = packed.code.clone();
         let mode = self.uint32 as u8 + self.signed as u8;
-        if let Some(site) = self.t.0.sites.borrow().peek(&|(c, u), _| Arc::ptr_eq(c, &code) && *u == mode) {
+        // A hit becomes the newest: a step that cycles through more regions than a FIFO holds would
+        // miss every one, re-emitting each kernel and retiring its slots' buffers every step.
+        if let Some(site) = self.t.0.sites.borrow_mut().find(&|(c, u), _| Arc::ptr_eq(c, &code) && *u == mode) {
             return site.clone();
         }
+        self.t.0.site_creations.set(self.t.0.site_creations.get() + 1);
         let ty = packed.term.ty();
         let types = [Ty::Array(Box::new(Ty::Int)), Ty::Array(Box::new(Ty::Float)), Ty::Array(Box::new(Ty::Vec2)), Ty::Array(Box::new(Ty::Vec3)), Ty::Array(Box::new(Ty::Vec4))];
         let run_ = if !flow_ir::packed::gpu_refusals(true, true, packed).is_empty() || !types.contains(ty) {
@@ -1180,7 +1192,7 @@ impl Scope {
         } else {
             self.emit(None, packed).ok().map(|msl| run::create(None, &self.t.0.gpu, &self.t.0.pipelines, &msl))
         };
-        // the 32 most recent region sites are kept; a re-prepared drawing has new sites
+        // the SITES most recently used region sites are kept; a re-prepared drawing has new sites
         let site = Rc::new(Site {
             run: run_,
             unfolds: RefCell::new(vec![]),
@@ -3075,6 +3087,7 @@ pub fn stats(t: &T) -> Stats {
         held_buffers: if d.closed.get() { 0 } else { run::private::pool_held(&d.shared) },
         freed: run::private::pool_freed(&d.shared),
         resident_dispatches: d.dispatches.get(),
+        site_creations: d.site_creations.get(),
         ..totals
     }
 }
