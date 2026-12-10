@@ -539,6 +539,7 @@ pub fn key_of(residual: &dyn Fn(ResidualId) -> i64, value: &Value) -> Vec<u8> {
         }
         Value::Deferred(ty, id) if *ty == ty::geometry() => format!("g{id}").into_bytes(),
         Value::Deferred(ty, id) if *ty == ty::image() => format!("image:{id}").into_bytes(),
+        Value::Deferred(ty, id) if *ty == ty::volume() => format!("volume:{id}").into_bytes(),
         Value::Deferred(ty, id) => format!("node:{}:{id}", ty::to_string(ty)).into_bytes(),
         Value::NoGeo => b"G".to_vec(),
         Value::Struct(g) => {
@@ -883,6 +884,7 @@ mod tests {
     #[test]
     fn pure_values_and_packed_arrays() {
         assert_eq!(key_of(&|id| id.0, &Value::Deferred(ty::image(), 3)), b"image:3".to_vec());
+        assert_eq!(key_of(&|id| id.0, &Value::Deferred(ty::volume(), 3)), b"volume:3".to_vec());
         assert_ne!(key_of(&|id| id.0, &Value::Deferred(ty::image(), 3)), key_of(&|id| id.0, &Value::Int(3)));
         assert_eq!(coerce_to(&Ty::Float, &Value::Int(3)).unwrap(), Value::Float(3.0));
         assert_eq!(coerce_to(&Ty::Int, &Value::Float(1.5)).unwrap_err().code, "E_TYPE");

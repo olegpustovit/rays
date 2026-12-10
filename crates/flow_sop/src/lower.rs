@@ -1099,7 +1099,7 @@ fn geometry_arrays_node_in(env: &KernelEnv, opts: &NodeOpts, operation: &str, ar
     }
     let generic = ["sop/remap", "sop/concat", "sop/with_planes"].contains(&operation);
     let (env_k, opts_k, args_k, sources_k, operation_k, data_k) = (env.clone(), opts.clone(), args.clone(), sources.to_vec(), operation.to_owned(), data.clone());
-    let n = build::make_geometry(
+    let n = build::make(
         build::Args {
             label: Some(geometry_arrays_label(operation).to_owned()),
             parameters: parameters.into_bytes(),
@@ -1109,8 +1109,8 @@ fn geometry_arrays_node_in(env: &KernelEnv, opts: &NodeOpts, operation: &str, ar
             ..build::args(geometry_arrays_key(operation))
         },
         None,
-        Arc::new(move |node_id, context, geometries| {
-            mesh_cook(&env_k, &opts_k, &operation_k, &args_k, &sources_k, &data_k, static_topology, &program, &points_program, node_id, context, geometries)
+        Arc::new(move |node_id, context, payloads| {
+            mesh_cook(&env_k, &opts_k, &operation_k, &args_k, &sources_k, &data_k, static_topology, &program, &points_program, node_id, context, payloads)
         }),
     );
     let facts = Facts {
@@ -1136,8 +1136,8 @@ fn mesh_cook(
     points_program: &Arc<OnceLock<R<executor::Program>>>,
     node_id: i64,
     context: &sctx::T,
-    geometries: &[rdk_core::geometry::T],
-) -> R<node::GeometryCooked> {
+    payloads: &[payload::T],
+) -> R<node::Cooked> {
     let cancelled = || sctx::cancelled(context);
     let error = || Err(fail("E_CANCELLED", "Mesh kernel cancelled."));
     let eligible = !env.reference && env.gpu.fast && matches!(operation, "sop/mesh" | "sop/mesh_planes");
@@ -1153,7 +1153,9 @@ fn mesh_cook(
     };
     let began = std::cell::Cell::new((env.clock)());
     let on_device = std::cell::Cell::new(false);
-    let geometry = |id: i64| -> Option<rdk_core::geometry::T> { sources.iter().position(|s| *s == id).map(|i| geometries[i].clone()) };
+    let geometry = |id: i64| -> Option<rdk_core::geometry::T> {
+        sources.iter().position(|s| *s == id).and_then(|i| payload::geometry(&payloads[i]).ok())
+    };
     let cooked = |device: bool| -> R<rdk_core::geometry::T> {
         if cancelled() {
             return error();
@@ -1166,9 +1168,10 @@ fn mesh_cook(
         let force = |resident: Option<Arc<dyn flow_ir::core_exec::Resident>>| -> R<Value> {
             let host = Arc::new(OnceLock::<Arc<HostRun>>::new());
             let resolve: flow_ir::core_exec::ResolveFn = opts.resolve.clone().unwrap_or_else(|| {
-                let (context, geometries, sources, host) = (context.clone(), geometries.to_vec(), sources.to_vec(), host.clone());
+                let (context, payloads_v, sources, host) = (context.clone(), payloads.to_vec(), sources.to_vec(), host.clone());
                 let (checked, factories, reference, gpu, profile, clock) = (env.checked.clone(), env.factories.clone(), env.reference, env.gpu.clone(), env.profile.clone(), env.clock.clone());
-                let geometry = lookup(geometries.clone(), sources.clone());
+                let geometry = crate::volume_kernel::geometry_lookup(&payloads_v, &sources);
+                let volumes = crate::volume_kernel::lookup(&payloads_v, &sources);
                 ln::resolver(Arc::new(move |value: &Value| {
                     if matches!(value, Value::Source(g) if g.name == "$core/operator" || g.name == "$core/catalog") {
                         host.get_or_init(|| {
@@ -1178,15 +1181,21 @@ fn mesh_cook(
                                 handles: Mutex::new(HashMap::new()), geometries: Mutex::new(HashMap::new()), next: AtomicI64::new(-1),
                                 session: Mutex::new(None), stash: Mutex::new(None), resolver: OnceLock::new(),
                             });
-                            for (id, geometry) in sources.iter().zip(&geometries) {
-                                run.handles.lock().unwrap().insert(*id, (ty::geometry(), None, Some(sop::session::Output { payload: payload::T::Geometry(geometry.clone()), instances: None })));
+                            for (id, p) in sources.iter().zip(&payloads_v) {
+                                let pty = match p {
+                                    payload::T::Geometry(_) => ty::geometry(),
+                                    payload::T::Image(_) => ty::image(),
+                                    payload::T::Volume(_) => ty::volume(),
+                                    payload::T::Kernel(_) => Ty::Any,
+                                };
+                                run.handles.lock().unwrap().insert(*id, (pty, None, Some(sop::session::Output { payload: p.clone(), instances: None })));
                             }
                             run
                         });
                     }
                     match host.get() {
                         Some(run) => run.resolve(value),
-                        None => ak::resolve(Some(&context), &geometry, value),
+                        None => crate::volume_kernel::resolve(&volumes, value).unwrap_or_else(|| ak::resolve(Some(&context), &geometry, value)),
                     }
                 }))
             });
@@ -1310,7 +1319,7 @@ fn mesh_cook(
             (placed.record)(g, on_device.get(), (env.clock)() - began.get());
         }
     }
-    result.map(|geometry| node::GeometryCooked { geometry, instances: None })
+    result.map(|geometry| node::Cooked { payload: payload::T::Geometry(geometry), instances: None })
 }
 
 fn attribute_options(args: &[(Symbol, Value)]) -> R<(rdk_core::attribute::Owner, String)> {
@@ -1416,6 +1425,7 @@ fn kernel_data(n: &ENode) -> Option<Value> {
         Some(ops::Lowering::AttributeWrite) => Some(attribute_data(&n.args)),
         Some(ops::Lowering::GroupWrite) => Some(group_data(&n.args)),
         Some(ops::Lowering::GeometryArrays) => Some(geometry_arrays_data(&n.args)),
+        Some(ops::Lowering::Volume) => Some(crate::volume_kernel::data(&n.args)),
         _ => None,
     }
 }
@@ -1689,15 +1699,18 @@ pub fn build_call(
                 Arc::new({
                     let key = key.clone();
                     move |_| {
-                        Ok(build::make_geometry(
+                        Ok(build::make(
                             build::Args { parameters: input_id.to_string().into_bytes(), cook_mode: CookMode::Generator, ..build::args(&key) },
                             None,
                             Arc::new(move |_, _, _| {
                                 let payload = ln::input(index)?;
                                 let kernel = payload::kernel(&payload)?;
-                                match sop::kernel::geometry_capture(&kernel)(source) {
-                                    Some(geometry) => Ok(node::GeometryCooked { geometry, instances: None }),
-                                    None => Err(fail("E_DATA_SOURCE", "A forwarded function geometry capture is unavailable")),
+                                if let Some(geometry) = sop::kernel::geometry_capture(&kernel)(source) {
+                                    Ok(node::Cooked { payload: payload::T::Geometry(geometry), instances: None })
+                                } else if let Some(volume) = sop::kernel::volume_capture(&kernel)(source) {
+                                    Ok(node::Cooked { payload: payload::T::Volume(volume), instances: None })
+                                } else {
+                                    Err(fail("E_DATA_SOURCE", "A forwarded function capture is unavailable"))
                                 }
                             }),
                         ))
@@ -2435,6 +2448,7 @@ enum Kind {
     Curve,
     Zone,
     Resource,
+    Volume,
     Card,
 }
 
@@ -2800,6 +2814,11 @@ impl CookServices {
             let mut out = direct.clone();
             out.extend(ak::sources(&geometry_arrays_data(&n.args)).into_iter().filter(|id| !direct.contains(id)));
             Ok(out)
+        } else if ops::lowering(&n.kind) == Some(ops::Lowering::Volume) {
+            let direct = geo_of(&n.args);
+            let mut out = direct.clone();
+            out.extend(ak::sources(&crate::volume_kernel::data(&n.args)).into_iter().filter(|id| !direct.contains(id)));
+            Ok(out)
         } else if n.kind == "sop/delete_attr" && has(&n.args, "when") {
             let direct = geo_of(&[("geometry".into(), get(&n.args, "geometry").cloned().expect("geometry"))]);
             let mut out = direct.clone();
@@ -3036,8 +3055,8 @@ impl HostRun {
     fn snapshot(&self, ty: &Ty, id: i64) -> R<sop::session::Output> {
         self.handle_exists(ty, id)?;
         let validate = |value: sop::session::Output| -> R<sop::session::Output> {
-            match (&value.payload, is_geometry_ty(ty), *ty == ty::image()) {
-                (payload::T::Geometry(_), true, _) | (payload::T::Image(_), _, true) => Ok(value),
+            match (&value.payload, is_geometry_ty(ty), *ty == ty::image(), *ty == ty::volume()) {
+                (payload::T::Geometry(_), true, _, _) | (payload::T::Image(_), _, true, _) | (payload::T::Volume(_), _, _, true) => Ok(value),
                 _ => Err(data_source("A cooked handle returned a payload of the wrong type.")),
             }
         };
@@ -3078,6 +3097,16 @@ impl HostRun {
     fn geometry(&self, id: i64) -> Option<rdk_core::geometry::T> {
         match self.geometry_r(id) {
             Ok(g) => Some(g),
+            Err(e) => {
+                self.stash.lock().unwrap().get_or_insert(e);
+                None
+            }
+        }
+    }
+
+    fn volume(&self, id: i64) -> Option<sop::volume::T> {
+        match self.snapshot(&ty::volume(), id).and_then(|o| payload::volume(&o.payload)) {
+            Ok(v) => Some(v),
             Err(e) => {
                 self.stash.lock().unwrap().get_or_insert(e);
                 None
@@ -3365,6 +3394,27 @@ impl HostRun {
         if !catalog && is_geometry_arrays(name) {
             return self.host_geometry_arrays(lowerer, ty, name, &args);
         }
+        if !catalog && ops::lowering(name) == Some(ops::Lowering::Volume) {
+            let direct = geo_of(&args);
+            let mut sources = direct.clone();
+            sources.extend(ak::sources(&crate::volume_kernel::data(&args)).into_iter().filter(|id| !direct.contains(id)));
+            let mut inputs = Vec::new();
+            for id in &sources {
+                let actual = match self.handles.lock().unwrap().get(id) {
+                    Some((actual, _, _)) => actual.clone(),
+                    None => return Err(data_source("A cooked handle is missing from this execution.")),
+                };
+                self.handle_exists(&actual, *id)?;
+                let (run, id_c, actual_c) = (Arc::downgrade(self), *id, actual);
+                inputs.push(build::make(
+                    build::Args { parameters: id.to_string().into_bytes(), cook_mode: CookMode::Generator, ..build::args("lisp_host_capture") },
+                    None,
+                    Arc::new(move |_, _, _| run.upgrade().ok_or_else(|| data_source("A cooked handle outlived its execution."))?.snapshot(&actual_c, id_c).map(|o| node::Cooked { payload: o.payload, instances: o.instances })),
+                ));
+            }
+            let n = crate::volume_kernel::node(name, &args, &sources, &inputs, None, None, self.reference, true, &self.checked.approx, &format!("host{}", HOST_SERIAL.fetch_add(1, Ordering::SeqCst)))?;
+            return Ok(self.register_node(ty, n));
+        }
         let call_context = if ty == ty::image() { fctx::image() } else { fctx::sop() };
         let mut builder = TermBuilder::new();
         let form = builder.import_form(&empty_form());
@@ -3473,7 +3523,10 @@ impl HostRun {
                 }
                 value => {
                     let this = self.clone();
-                    ak::resolve(Some(&self.context), &(Arc::new(move |id| this.geometry(id)) as ak::GeometryLookup), value)
+                    let this_v = self.clone();
+                    let vols: crate::volume_kernel::VolumeLookup = Arc::new(move |id| this_v.volume(id));
+                    crate::volume_kernel::resolve(&vols, value)
+                        .unwrap_or_else(|| ak::resolve(Some(&self.context), &(Arc::new(move |id| this.geometry(id)) as ak::GeometryLookup), value))
                 }
             }
         })();
@@ -3620,9 +3673,9 @@ fn structural_cook(env: &StructEnv, node_id: i64, context: &sctx::T, payloads: &
         }
     };
     let result = result.and_then(|v| match v {
-        Value::Deferred(ty, id) if is_geometry_ty(&ty) => run.snapshot(&ty, id),
+        Value::Deferred(ty, id) if ty::is_cooked(&ty) => run.snapshot(&ty, id),
         Value::NoGeo => Err(fail("E_LOWER", "Cooked selection returned empty geometry.")),
-        _ => Err(data_source("Cooked selection must return a geometry handle.")),
+        _ => Err(data_source("Cooked selection must return a cooked handle.")),
     });
     if let Some(s) = &scope {
         s.executor().close();
@@ -4072,6 +4125,7 @@ impl CookServices {
             ops::Lowering::Curve => Kind::Curve,
             ops::Lowering::Zone => Kind::Zone,
             ops::Lowering::Resource => Kind::Resource,
+            ops::Lowering::Volume => Kind::Volume,
         })
     }
 
@@ -4156,6 +4210,20 @@ impl Lowerer {
                     Arc::new(move |_| Ok(resource_image(&op, Err(fail("E_IMAGE", "This image needs an initial-domain image resolver."))))),
                 );
                 Ok(Prepared { cid, factory, slots: Vec::new(), arity: 0, changes: Vec::new(), dynamic: Vec::new(), zone: None, kernels: Vec::new() })
+            }
+            Kind::Volume => {
+                let operation = node.kind.clone();
+                let sources = self.deps(node)?;
+                let (this, args_c, sources_c, op_c) = (self.services.clone(), args.to_vec(), sources.clone(), operation.clone());
+                let factory = edit::factory(
+                    edit::factory_args(crate::volume_kernel::op_key(&operation), crate::volume_kernel::op_label(&operation), &["Flow", "Volume"]),
+                    sources.len(),
+                    Arc::new(move |inputs: &[node::T]| {
+                        crate::volume_kernel::node(&op_c, &args_c, &sources_c, inputs, None, None, this.o.reference, this.o.strict_body, &this.checked.approx, &(this.kernel_source)())
+                            .map_err(keep_diagnostic)
+                    }),
+                );
+                Ok(plain(factory, &sources))
             }
             Kind::Attribute => {
                 let deletes: Vec<(String, String)> = match get(args, FUSED_DELETES) {
@@ -4771,7 +4839,7 @@ impl Lowerer {
         let (mut graph, root) = match &instance.result {
             Value::Deferred(t, id) if ty::is_cooked(t) => (graph, Some(self.compiled[*id as usize])),
             Value::NoGeo => (graph, None),
-            Value::Residual(r) if *E::residual::residual_view(*r)?.term.ty() == ty::geometry() => {
+            Value::Residual(r) if ty::is_cooked(E::residual::residual_view(*r)?.term.ty()) => {
                 let ids = cooked_sources(&instance.result);
                 let captures: R<Vec<(i64, Ty, node::T)>> = ids
                     .iter()

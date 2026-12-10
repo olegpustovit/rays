@@ -357,7 +357,7 @@ pub fn parse(form: &Syntax) -> Result<Defnode, Diagnostic> {
     let parameters = form.child(rest[at]);
     let Node::Vec(parameters_form) = parameters.node else { return Err(bad(form, "A defnode needs metadata, a parameter vector and exactly one body.")); };
     let body = form.child(rest[at + 1]);
-    let hs = options(form, &["label", "operation", "version", "category", "description", "facts", "validate", "code", "message"], &rest[..at])?;
+    let hs = options(form, &["label", "operation", "version", "category", "description", "facts", "validate", "code", "message", "output"], &rest[..at])?;
     let short = name.rsplit('/').next().unwrap_or(&name);
     let operation = get_text(&hs, "operation", short)?;
     if !symbol::valid_name(&operation) { return Err(bad(form, ":operation is a nonempty stable operation name.")); }
@@ -378,7 +378,7 @@ pub fn parse(form: &Syntax) -> Result<Defnode, Diagnostic> {
         let default = if tail.first().is_some_and(|id| matches!(form.child(*id).node, Node::Kw(_))) || tail.is_empty() { None } else { let result = Some(form.child(tail[0])); tail = &tail[1..]; result };
         let opts = options(parameter_form, PARAMETER_KEYS, tail)?;
         validations.extend(validation(&opts)?);
-        let slot = default.is_none() || ty == ty::geometry() || ty == ty::image() || matches!(ty, Ty::Fn(_));
+        let slot = default.is_none() || ty == ty::geometry() || ty == ty::image() || ty == ty::volume() || matches!(ty, Ty::Fn(_));
         if slot {
             if opts.opt("normalize").is_some() { return Err(bad(parameter_form, "Only encoded text parameters have :normalize.")); }
             if default.is_some() { return Err(bad(parameter_form, "Typed slots have no default; use :required false for an optional slot.")); }
@@ -390,7 +390,8 @@ pub fn parse(form: &Syntax) -> Result<Defnode, Diagnostic> {
                 let port = match &ty {
                     Ty::Fn(Some(signature)) => PortType::Fn((**signature).clone()),
                     Ty::Named(name) if name == "image" => PortType::Image,
-                    _ => return Err(bad(parameter_form, "Keyword slots must have image or typed fn types.")),
+                    Ty::Named(name) if name == "volume" => PortType::Volume,
+                    _ => return Err(bad(parameter_form, "Keyword slots must have image, volume or typed fn types.")),
                 };
                 if !required || rest { return Err(bad(parameter_form, "Keyword slots must be required and cannot repeat.")); }
                 keywords.push(catalog::Parameter { name: pn.to_owned(), label: pn.to_owned(), ty: Some(port), fields: Vec::new(), folder: Vec::new(), primary: true, unit: None });
@@ -412,9 +413,15 @@ pub fn parse(form: &Syntax) -> Result<Defnode, Diagnostic> {
     let keyword_inputs: Vec<String> = keywords.iter().map(|parameter| parameter.name.clone()).collect();
     let mut kind_slots = slots.clone(); kind_slots.retain(|slot| !keyword_inputs.contains(&slot.name));
     let mut kind_parameters = parameters; kind_parameters.extend(keywords);
+    let outputs = match hs.opt("output").map(word).transpose()?.as_deref() {
+        None | Some("geometry") => vec![("geo".into(), PortType::Geometry)],
+        Some("volume") => vec![("vol".into(), PortType::Volume)],
+        Some("image") => vec![("image".into(), PortType::Image)],
+        Some(_) => return Err(bad(form, "Node :output must be geometry, volume or image.")),
+    };
     let kind = catalog::Kind {
         qualified: name.clone(), description: hs.opt("description").map(text).transpose()?.unwrap_or_else(|| format!("{} node.", title(short))), context: context::sop(), slots: kind_slots, parameters: kind_parameters,
-        outputs: vec![("geo".into(), PortType::Geometry)], facts: hs.opt("facts").map(facts).transpose()?,
+        outputs, facts: hs.opt("facts").map(facts).transpose()?,
     };
     Ok(Defnode {
         kind, slots, keyword_inputs, fields, label: get_text(&hs, "label", &title(short))?, operation,

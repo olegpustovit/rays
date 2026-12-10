@@ -220,8 +220,8 @@ fn add_to(diags: &mut Vec<Diagnostic>, severity: Severity, form: &Syntax, code: 
     if let Some(name) = syntax::head(form) { diagnostic.set_signature(crate::registry::signature(name)); }
     diags.push(diagnostic);
 }
-fn ty_port(t:&Ty)->Option<port_type::PortType>{match t{Ty::Float=>Some(port_type::PortType::Float),Ty::Int=>Some(port_type::PortType::Int),Ty::Bool=>Some(port_type::PortType::Bool),Ty::Vec3=>Some(port_type::PortType::Vec3),Ty::Named(n) if n=="geometry"=>Some(port_type::PortType::Geometry),Ty::Named(n) if n=="image"=>Some(port_type::PortType::Image),Ty::Fn(Some(s))=>Some(port_type::PortType::Fn((**s).clone())),_=>None}}
-fn port_ty(t:&port_type::PortType)->Ty {match t{port_type::PortType::Float=>Ty::Float,port_type::PortType::Int=>Ty::Int,port_type::PortType::Bool=>Ty::Bool,port_type::PortType::Vec3=>Ty::Vec3,port_type::PortType::Geometry=>ty::geometry(),port_type::PortType::Image=>ty::image(),port_type::PortType::Fn(s)=>Ty::Fn(Some(Box::new(s.clone())))}}
+fn ty_port(t:&Ty)->Option<port_type::PortType>{match t{Ty::Float=>Some(port_type::PortType::Float),Ty::Int=>Some(port_type::PortType::Int),Ty::Bool=>Some(port_type::PortType::Bool),Ty::Vec3=>Some(port_type::PortType::Vec3),Ty::Named(n) if n=="geometry"=>Some(port_type::PortType::Geometry),Ty::Named(n) if n=="image"=>Some(port_type::PortType::Image),Ty::Named(n) if n=="volume"=>Some(port_type::PortType::Volume),Ty::Fn(Some(s))=>Some(port_type::PortType::Fn((**s).clone())),_=>None}}
+fn port_ty(t:&port_type::PortType)->Ty {match t{port_type::PortType::Float=>Ty::Float,port_type::PortType::Int=>Ty::Int,port_type::PortType::Bool=>Ty::Bool,port_type::PortType::Vec3=>Ty::Vec3,port_type::PortType::Geometry=>ty::geometry(),port_type::PortType::Image=>ty::image(),port_type::PortType::Volume=>ty::volume(),port_type::PortType::Fn(s)=>Ty::Fn(Some(Box::new(s.clone())))}}
 
 fn is_color(parameter: &catalog::Parameter) -> bool {
     parameter.ty == Some(port_type::PortType::Vec3)
@@ -1006,7 +1006,7 @@ impl Checker {
      let inner = cx.with_path(path);
      let (term, value) = self.infer(&inner, form);
      self.mark(path, &value);
-     let term = if *self.terms.ty(term) == ty::drawing() || *self.terms.ty(term) == ty::image() {
+     let term = if *self.terms.ty(term) == ty::drawing() || *self.terms.ty(term) == ty::image() || *self.terms.ty(term) == ty::volume() {
          self.set_path(term, path)
      } else {
          term
@@ -2741,9 +2741,22 @@ fn apply_kind(&mut self, cx: &Cx, form: &Syntax, kind: &catalog::Kind, args: &[A
      }
      for parameter in &kind.parameters {
          if parameter.fields.is_empty()
-             && matches!(parameter.ty, Some(port_type::PortType::Fn(_) | port_type::PortType::Image))
+             && matches!(parameter.ty, Some(port_type::PortType::Fn(_) | port_type::PortType::Image | port_type::PortType::Volume))
              && !seen.contains(&parameter.name)
          {
+             if kind.qualified == "sop/iso_surface" && parameter.name == "field" && seen.contains("volume") {
+                 if let Some(port_type::PortType::Fn(signature)) = &parameter.ty {
+                     let zero = self.make_term(form, Ty::Float, Draft::Lit(param::Value::Float(0.0)));
+                     let placeholder = self.make_term(form, Ty::Fn(Some(Box::new(signature.clone()))), Draft::Fn {
+                         params: vec![(Pattern::Name("__volume_p".into()), Some(Ty::Vec3))],
+                         body: zero,
+                         zone: self.path_names(cx.path).to_vec(),
+                         capture: None,
+                     });
+                     named.push((symbol::intern(&parameter.name), placeholder));
+                     continue;
+                 }
+             }
              self.error(form, "E_MISSING_INPUT", &format!("{} needs its :{} input", catalog::short(&kind.qualified), parameter.name));
          }
      }
@@ -3023,7 +3036,7 @@ fn ref_form(&mut self, cx: &Cx, x: &Syntax, forms: &[packed::SyntaxId]) -> (Term
      }
      // A context that declares no result type (a host graph) gives what its body was inferred to be,
      // so a field read through the ref keeps its type (a table picked per frame stays a kernel table).
-     let out = match context::result(sg.ctx) { Ty::Any => gv.ty.clone(), declared => declared };
+     let out = match context::result(sg.ctx) { Ty::Any => gv.ty.clone(), _ if sg.ctx == context::sop() && ty::is_cooked(&gv.ty) => gv.ty.clone(), declared => declared };
      let mut info = Info::derive(out.clone(), &vs);
      info.groups.clear();
      info.approx = gv.approx;
@@ -3041,7 +3054,7 @@ fn with_error(&mut self,cx:&Cx,f:&Syntax,forms:&[packed::SyntaxId])->(TermId,Inf
     match &mapper_info.ty{Ty::Fn(Some(s)) if s.params==[payload.clone()]&&ty::fits(&s.result,&payload)=>(),_=>self.error(&mapper_form,"E_DIAGNOSTIC_MAP","An error mapper takes and returns a diagnostic record.")}
     self.no_fn(&protected_form,&protected_info.ty,"A protected value");
      fn cooked_container(t:&Ty)->bool{cooked(t)||match t{Ty::List(e)=>cooked_container(e),Ty::Record(fs)=>fs.iter().any(|(_,t)|cooked_container(t)),_=>false}}
-    if cooked_container(&protected_info.ty)&&protected_info.ty!=ty::geometry()&&protected_info.ty!=ty::image(){self.error(&protected_form,"E_ERROR_SCOPE","An error boundary completes a direct cooked result, not a cooked container.")}
+    if cooked_container(&protected_info.ty)&&protected_info.ty!=ty::geometry()&&protected_info.ty!=ty::image()&&protected_info.ty!=ty::volume(){self.error(&protected_form,"E_ERROR_SCOPE","An error boundary completes a direct cooked result, not a cooked container.")}
     self.pure_boundary(cx,false,"E_ERROR_SCOPE","An error boundary has no state, graph, drawing or UI effects.",protected);
     if mapper_info.live||mapper_info.state_dep{self.error(&mapper_form,"E_DIAGNOSTIC_MAP","An error mapper is pure and independent of frame/state.")}
     self.pure_boundary(cx,true,"E_DIAGNOSTIC_MAP","An error mapper is pure: no frame, state, context or cooked values.",mapper);
@@ -3116,7 +3129,8 @@ fn error_rows(&mut self,cx:&Cx,f:&Syntax,forms:&[packed::SyntaxId])->(TermId,Inf
      cx.env = env.snapshot();
      let (bt, bv) = self.body(&cx, &sg.body);
      let want = context::result(sg.ctx);
-     if !ty::fits(&bv.ty, &want) {
+     let sop_cooked = sg.ctx == context::sop() && (ty::fits(&bv.ty, &ty::volume()) || ty::fits(&bv.ty, &ty::image()));
+     if !ty::fits(&bv.ty, &want) && !sop_cooked {
          self.error(&sg.body, "E_TYPE", &format!("{name} must return {}, but its result is {}.", show(&want), show(&bv.ty)));
      }
      self.graph_stack.pop();
@@ -3130,7 +3144,7 @@ fn error_rows(&mut self,cx:&Cx,f:&Syntax,forms:&[packed::SyntaxId])->(TermId,Inf
      let body = arena.handle(roots.next().unwrap());
      let form = arena.syntax().handle(forms[0]);
      self.graph_terms.insert(name.to_owned(), Graph { name: name.to_owned(), context: sg.ctx, inputs, body, form });
-     let mut v = Info::leaf(if want == Ty::Any { bv.ty.clone() } else { want });
+     let mut v = Info::leaf(if want == Ty::Any || sop_cooked { bv.ty.clone() } else { want });
      v.live = bv.live;
      v.approx = bv.approx;
      v.approx_sources = bv.approx_sources.clone();
@@ -3606,8 +3620,9 @@ impl Checker {
                 inputs.push((input.clone(), input_ty.clone(), term));
             }
             let (body, body_value) = self.body(&base, &definition.body);
-            if !ty::fits(&body_value.ty, &ty::geometry()) {
-                self.error(&definition.body, "E_TYPE", &format!("{name} must return geometry."));
+            let expected_out = definition.kind.outputs.first().map(|(_, p)| port_ty(p)).unwrap_or_else(ty::geometry);
+            if !ty::fits(&body_value.ty, &expected_out) {
+                self.error(&definition.body, "E_TYPE", &format!("{name} must return {}.", show(&expected_out)));
             }
             let mut validations = Vec::new();
             for validation in &definition.validations {

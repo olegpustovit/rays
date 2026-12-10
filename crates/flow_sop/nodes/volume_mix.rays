@@ -1,0 +1,30 @@
+; Combine two volumes by add, max, min, blend, or SDF union, intersection and subtraction.
+(defn vol_mix_op :context value [(mode : text) (blend : float) (a : float) (b : float)]
+  (cond (equal? mode "add") (+ a b)
+        (or (equal? mode "max") (equal? mode "intersect")) (max a b)
+        (or (equal? mode "min") (equal? mode "union")) (min a b)
+        (equal? mode "subtract") (max a (* -1.0 b))
+        :else (+ a (* blend (- b a)))))
+
+(defnode sop/volume_mix :label "Volume Mix" :category ["Volume"] :output volume
+  :validate (not (text/blank? grid))
+  :code "E_PARAM" :message "sop/volume_mix: grid name cannot be blank"
+  :description "Combine two volumes by add, max, min, blend, or SDF union, intersection and subtraction."
+  [(volume_a : volume)
+   (volume_b : volume)
+   (mode : text "add" :label "Mode" :primary true :choices ["add" "max" "min" "blend" "union" "intersect" "subtract"])
+   (blend : float 0.5 :label "Blend" :min 0 :max 1 :primary true)
+   (grid : text "density" :label "Grid")
+   (grid_b : text "" :label "Grid B")
+   (output_grid : text "" :label "Output grid")]
+  (let* [sa (sop/volume_shape volume_a)
+         sb (sop/volume_shape volume_b)
+         src_b (if (text/blank? grid_b) grid grid_b)
+         dst (if (text/blank? output_grid) grid output_grid)
+         ga (sop/volume_grid volume_a grid :type "float")
+         gb (sop/volume_grid volume_b src_b :type "float")
+         mixed (exact (map (fn [(i : int) (a : float)]
+                             (vol_mix_op mode blend a (volume_sample sb gb (grid_position sa i))))
+                           (array/range (grid_count sa) :type int)
+                           ga))]
+    (sop/volume_with_grid volume_a dst mixed)))

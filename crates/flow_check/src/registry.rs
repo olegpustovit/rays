@@ -180,6 +180,7 @@ pub fn entries_with_ops(catalog: &catalog::Catalog, extra: &[op::Op]) -> Vec<Ent
             kind.parameters.iter().filter_map(|parameter| match &parameter.ty {
                 Some(crate::port_type::PortType::Fn(signature)) => Some(format!(" :{} {}", parameter.name, sample(&Ty::Fn(Some(Box::new(signature.clone())))))),
                 Some(crate::port_type::PortType::Image) => Some(format!(" :{} {}", parameter.name, sample(&Ty::Named("image".into())))),
+                Some(crate::port_type::PortType::Volume) => Some(format!(" :{} {}", parameter.name, sample(&Ty::Named("volume".into())))),
                 _ => None,
             }).collect::<String>()) },
         hidden: false,

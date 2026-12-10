@@ -1,0 +1,20 @@
+; Sample a volume grid at geometry point positions into a point attribute.
+(defnode sop/attribute_from_volume :label "Attribute from Volume" :category ["Attribute" "Volume"]
+  :validate (and (not (text/blank? grid)) (not (equal? attribute "P")))
+  :code "E_PARAM" :message "sop/attribute_from_volume: grid must be nonblank and attribute cannot be P"
+  :description "Sample a volume grid at geometry point positions into a point attribute."
+  [(geometry : geometry)
+   (volume : volume)
+   (grid : text "density" :label "Grid" :primary true)
+   (attribute : text "" :label "Attribute" :primary true)]
+  (let* [dst (if (text/blank? attribute) grid attribute)
+         shape (sop/volume_shape volume)
+         positions (sop/attr geometry "P")
+         kind (sop/volume_grid_type volume grid)]
+    (if (equal? kind "vec3")
+      (let* [g (sop/volume_grid volume grid :type "vec3")
+             samples (exact (map (fn [(p : vec3)] (volume_sample_vec3 shape g p)) positions))]
+        (sop/with_attr geometry dst samples :owner "point" :type "vec3"))
+      (let* [g (sop/volume_grid volume grid :type "float")
+             samples (exact (map (fn [(p : vec3)] (volume_sample shape g p)) positions))]
+        (sop/with_attr geometry dst samples :owner "point" :type "float")))))
