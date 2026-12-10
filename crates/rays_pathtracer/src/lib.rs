@@ -10,3 +10,4 @@ pub mod lisp_kernel_cache;
 pub mod mesh_build;
 pub mod mesh_data;
 pub mod rays_pathtracer;
+pub mod volume;

@@ -9,7 +9,8 @@ use rays::mesh;
 use rays::scene3::{self as d3, Cull};
 use rays_math::{color, mat4};
 use rdk_core::attribute::{self, Owner, Storage};
-use rdk_core::{error, geometry, packed, topology};
+use rdk_core::topology::PrimitiveKind;
+use rdk_core::{error, geometry, packed, topology, topology_remap};
 use rdk_ops::triangulate;
 
 use crate::geometry_view;
@@ -22,6 +23,7 @@ pub enum Preview {
     Pieces(packed_pieces::T),
     Mesh(mesh::Mesh),
     Device(geometry::T),
+    Mixed(Box<[T; 2]>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,7 +86,7 @@ fn device_refusal(g: &geometry::T) -> Option<String> {
     } else if !device_color(g) {
         Some("Point colours are not a resident float3/float4 stream.".to_owned())
     } else if geometry::primitive_count(g) != 0
-        && if topology::resident(topo) {
+        && if topology::resident(topo) && geometry::find_attribute(Owner::Point, "width", g).is_none() {
             topology::holder(topo).is_none() || geometry::find_attribute(Owner::Point, "N", g).is_none()
         } else {
             !triangles(topo)
@@ -145,19 +147,54 @@ fn key_bits(values: [f64; 8]) -> [u64; 8] {
 }
 
 fn of_host(instances: Option<Vec<mat4::T>>, reason: String, g: &geometry::T) -> Result<T, String> {
+    let topo = geometry::topology(g);
+    let triangular = triangles(topo);
+    let kinds = if triangular { Vec::new() } else { rays_mesh::primitive_kinds(topo)? };
+    let curves = kinds.iter().any(|kind| *kind != PrimitiveKind::Polygon);
+    if curves && kinds.contains(&PrimitiveKind::Polygon) {
+        let topo = topology::view::view(topo).map_err(text)?;
+        let subset = |polygon| -> Result<T, String> {
+            let mut offsets = vec![0];
+            let (mut vertex_map, mut primitive_map, mut points, mut subset_kinds) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for (p, &kind) in kinds.iter().enumerate() {
+                if (kind == PrimitiveKind::Polygon) == polygon {
+                    let (first, last) = (topo.primitive_offsets[p], topo.primitive_offsets[p + 1]);
+                    points.extend_from_slice(&topo.vertex_points[first as usize..last as usize]);
+                    offsets.push(points.len() as u32);
+                    vertex_map.extend((first..last).map(i64::from));
+                    primitive_map.push(p as i64);
+                    subset_kinds.push(kind);
+                }
+            }
+            let subset = topology::create_owned(topo.point_count, points, offsets, subset_kinds).map_err(text)?;
+            let subset = topology_remap::preserving_points(None, 16_384, &subset, &vertex_map, &primitive_map, g).map_err(text)?;
+            of_host(instances.clone(), reason.clone(), &subset)
+        };
+        return Ok(T {
+            preview: Preview::Mixed(Box::new([subset(true)?, subset(false)?])),
+            transforms: None,
+            batches: Vec::new(),
+            host_reason: Some(reason),
+            device_copy: RefCell::new(None),
+            host_copy: RefCell::new(None),
+        });
+    }
     let needs_triangles = ["piece", "material_color", "material_roughness", "material_emission", "material_round"]
         .iter()
         .any(|name| geometry::find_attribute(Owner::Primitive, name, g).is_some());
-    let g = if !needs_triangles
-        || topology::all_triangles(geometry::topology(g)).map_err(text)?
+    let g = if curves
+        || !needs_triangles
+        || triangular
         || geometry::primitive_count(g) == 0
     {
         g.clone()
     } else {
         triangulate::run(&triangulate::Params { cancel: None, grain: None, primitives: None }, g).map_err(text)?
     };
+    // ponytail: piece explosion applies to polygons. Extend the piece layout to line indices if
+    // a curve scene needs exploded pieces.
     let preview = match geometry::find_attribute(Owner::Primitive, "piece", &g) {
-        Some(_) if geometry::primitive_count(&g) > 0 => Preview::Pieces(packed_pieces::of_geometry("piece", &g)?),
+        Some(_) if !curves && geometry::primitive_count(&g) > 0 => Preview::Pieces(packed_pieces::of_geometry("piece", &g)?),
         _ => Preview::Mesh(rays_mesh::to_mesh(&g).map_err(text)?),
     };
     let count = geometry::primitive_count(&g);
@@ -187,9 +224,6 @@ fn of_host(instances: Option<Vec<mat4::T>>, reason: String, g: &geometry::T) -> 
     }
     if !(roughness.as_ref().is_none_or(|a| a.iter().all(|x| valid(*x))) && valid_tuple(&color_) && valid_tuple(&emission)) {
         return Err("material channels must be finite and in [0,1]".to_owned());
-    }
-    if has_material && !topology::all_triangles(geometry::topology(&g)).map_err(text)? && count != 0 {
-        return Err("material surfaces require polygon geometry".to_owned());
     }
     let batches = if !has_material {
         Vec::new()
@@ -222,9 +256,18 @@ fn of_host(instances: Option<Vec<mat4::T>>, reason: String, g: &geometry::T) -> 
             });
             order[slot].1.push(primitive);
         }
+        let mut offsets = vec![0];
+        if curves {
+            for (p, kind) in kinds.iter().enumerate() {
+                let size = topology::primitive_size(topo, p as i64).map_err(text)?;
+                offsets.push(offsets[p] + 2 * (size - 1 + i64::from(*kind == PrimitiveKind::ClosedPolyline)));
+            }
+        }
         let mut batches = Vec::with_capacity(order.len());
         for ([rough, r, g, b, er, eg, eb, round], primitives) in order {
-            let indices: Vec<i64> = (0..primitives.len() * 3).map(|i| primitives[i / 3] * 3 + (i % 3) as i64).collect();
+            let indices = primitives.into_iter().flat_map(|p| {
+                if curves { offsets[p as usize]..offsets[p as usize + 1] } else { p * 3..p * 3 + 3 }
+            }).collect();
             let shininess = f64::max(0.0, 2.0 / f64::max(0.0001, rough * rough) - 2.0);
             let material = material::create(
                 Some(color::of_floats(r, g, b, 1.0)),
@@ -270,6 +313,13 @@ pub fn scene3_result(
     surface: &T,
 ) -> Result<d3::Scene3, String> {
     let m = match &surface.preview {
+        Preview::Mixed(parts) => {
+            let mut nodes = Vec::new();
+            for part in parts.iter() {
+                nodes.extend(d3::nodes(&scene3_result(explosion, device, part)?));
+            }
+            return d3::create(None, None, None, None, nodes);
+        }
         Preview::Mesh(m) => m.clone(),
         Preview::Pieces(pieces) => packed_pieces::mesh_for_explosion(explosion, pieces)?,
         Preview::Device(g) => {
@@ -354,6 +404,10 @@ pub fn scene3_result(
                 view.tex_coords.clone(),
                 view.vertices.clone(),
             )?;
+            let batch = match mesh::view::strand_widths(&m) {
+                None => batch,
+                Some(widths) => mesh::view::with_strand_widths(batch, offsets.chunks_exact(2).map(|pair| widths[pair[0] as usize / 2]).collect())?,
+            };
             drawings.push(draw(material.clone(), batch));
         }
         drawings

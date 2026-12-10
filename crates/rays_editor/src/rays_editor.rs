@@ -683,7 +683,7 @@ pub mod workspace {
             let camera = camera_id.and_then(|id| kg::find(authored, id)).and_then(crate::viewport::node_camera)
                 .ok_or_else(|| fail(camera.map_or_else(|| "Scene needs a camera.".into(), |name| format!("Scene has no camera named {name:?}."))))?;
             let scene = editor.rendered.as_ref().ok_or_else(|| fail("Scene has no cooked geometry.".into()))?;
-            let (_, mesh, first) = crate::editor_renderer::traced_scene(&crate::editor_renderer::empty_meshes(), scene).map_err(fail)?;
+            let (_, mesh, first, volume) = crate::editor_renderer::traced_scene(&crate::editor_renderer::empty_meshes(), scene).map_err(fail)?;
             let batch = (1..=8).rev().find(|n| samples % n == 0);
             let options = trace::CreateOptions {
                 spp: batch, bounces: Some(core.doc.root.bounces),
@@ -698,6 +698,7 @@ pub mod workspace {
             };
             let mut tracer = trace::create(&options, width, height, &scene_input).map_err(fail)?;
             let result = (|| {
+                trace::set_volume(&mut tracer, volume.as_ref())?;
                 trace::replace_mesh(&mut tracer, &mesh)?;
                 trace::set_world(&mut tracer, walk::world(scene).as_ref())?;
                 let report = std::env::var_os("RAYS_RENDER_PROGRESS").is_some();
