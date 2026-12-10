@@ -687,6 +687,7 @@ pub(crate) struct Scope {
     /// with `uint32`, its words are signed 32-bit Ints: [-2^31, 2^31 - 1] exact, else E_GPU_UINT32_RANGE
     signed: bool,
     queue: Queue,
+    resolve: Option<core_exec::ResolveFn>,
     s: RefCell<SState>,
 }
 
@@ -1226,13 +1227,23 @@ impl Scope {
         }
     }
 
+    fn has_device_array(&self, value: &Value) -> bool {
+        match value {
+            Value::List(items) => items.iter().any(|v| self.has_device_array(v)),
+            value if value.geo_fields().is_some() => {
+                value.geo_fields().unwrap().iter().any(|(_, v)| self.has_device_array(v))
+            }
+            value => self.find(value).is_some(),
+        }
+    }
+
     /// The device count bound of a region, if its sources allow the device to keep counts: `Err`
     /// when a source or uniform reads a placeholder in a form the host would evaluate over zeros or
     /// a capacity, or when two device counts bound it.
     fn device_count(&self, packed: &Packed) -> Result<Option<(Buffer, i64, i64)>, String> {
         let opaque = |shape: &phost::Shape| match shape {
             phost::Shape::Opaque(None) => !self.s.borrow().table.is_empty(),
-            phost::Shape::Opaque(Some(vs)) => vs.iter().any(|v| self.find(v).is_some()),
+            phost::Shape::Opaque(Some(vs)) => vs.iter().any(|v| self.has_device_array(v)),
             phost::Shape::Value(_) | phost::Shape::Range(..) => false,
         };
         let sources = phost::source_shapes(packed);
@@ -1394,7 +1405,10 @@ impl Scope {
             let g = self.id;
             Arc::new(move |v| scope_by(g).and_then(|s| s.capacity(v)).map(|c| c as usize))
         };
-        let options = phost::PrepareOptions { index: self.uint32, lengths: Some(lengths), capacity: Some(capacity), ..Default::default() };
+        let options = phost::PrepareOptions {
+            index: self.uint32, lengths: Some(lengths), capacity: Some(capacity),
+            resolve: self.resolve.clone(), ..Default::default()
+        };
         let values = phost::prepare_values(packed, &options, live_).map_err(|d| d.message)?;
         let resident_input = |vs: &[Value]| vs.iter().any(|v| self.find(v).is_some());
         let resident = resident_input(&values.arrays) || resident_input(&values.uniforms);
@@ -1472,7 +1486,7 @@ impl Scope {
         };
         let plan = site.plan.borrow().clone();
         let level = match plan {
-            Some(Some(plan)) => self.planned(&site, &plan, args, live_),
+            Some(Some(plan)) if self.resolve.is_none() || !args.iter().any(Value::is_data_source) => self.planned(&site, &plan, args, live_),
             _ => match phost::bind_arguments(packed, args, Some(false)) {
                 Ok(bound) => self.prepared(&bound, live_),
                 Err(d) => Err(d.message),
@@ -2369,6 +2383,17 @@ impl Scope {
         let Some(mut holder) = self.retain_float(v) else { return Ok(None) };
         // The registry's reader must not own its own weakly keyed placeholder.
         let Some(placeholder) = holder.resident.take() else { return Ok(None) };
+        if let (Some(_), Value::Floats(width, data)) = (&self.resolve, &placeholder) {
+            if let Some(read) = run::retained_interleaved(data) {
+                let width = *width;
+                let holder = Arc::new(holder);
+                flow_eval::device::add(&placeholder, Arc::new(move || {
+                    let _keep_alive = &holder;
+                    Value::Floats(width, read().expect("a state's device array is read while its holder lives"))
+                }))?;
+                return Ok(Some(placeholder));
+            }
+        }
         // a host read copies: the state's buffer stays its, for the next step to bind
         let buffer = p.buffer.0.clone();
         let (count, width) = (holder.count, holder.width);
@@ -2441,7 +2466,7 @@ fn scope_by(id: i64) -> Option<Rc<Scope>> {
     SCOPES.with(|s| s.borrow().get(&id).cloned())
 }
 
-fn new_scope(t: &T, uint32: bool, signed: bool) -> (Rc<Scope>, Arc<Guard>) {
+fn new_scope(t: &T, uint32: bool, signed: bool, resolve: Option<core_exec::ResolveFn>) -> (Rc<Scope>, Arc<Guard>) {
     let queue = queue_of(t);
     if !t.0.retired_buffers.borrow().is_empty() {
         drain_retired(t, &queue);
@@ -2453,6 +2478,7 @@ fn new_scope(t: &T, uint32: bool, signed: bool) -> (Rc<Scope>, Arc<Guard>) {
         uint32,
         signed,
         queue,
+        resolve,
         s: RefCell::new(SState {
             table: vec![],
             epoch: 0,
@@ -2484,17 +2510,17 @@ fn new_scope(t: &T, uint32: bool, signed: bool) -> (Rc<Scope>, Arc<Guard>) {
 /// them; a count that outgrew one reruns the loop exactly. `uint32` uses exact unsigned words for
 /// integer arrays and captures, with device-generated integer ranges.
 pub fn resident_scope(uint32: bool, _fast: bool, t: &T) -> HostResidency {
-    resident_words(uint32, false, t)
+    resident_words(uint32, false, t, None)
 }
 
 /// A drawing's resident scope: its integer arrays and captures are signed 32-bit words on the
 /// device, exact in [-2^31, 2^31 - 1]; a value outside it is E_GPU_UINT32_RANGE, never rounded.
 pub fn resident_exact(t: &T) -> HostResidency {
-    resident_words(true, true, t)
+    resident_words(true, true, t, None)
 }
 
-fn resident_words(uint32: bool, signed: bool, t: &T) -> HostResidency {
-    let (_, guard) = new_scope(t, uint32, signed);
+fn resident_words(uint32: bool, signed: bool, t: &T, resolve: Option<core_exec::ResolveFn>) -> HostResidency {
+    let (_, guard) = new_scope(t, uint32, signed, resolve);
     HostResidency { executor: Arc::new_cyclic(|executor| HostResident(guard.clone(), executor.clone())), guard, id: t.0.id, t: t.clone() }
 }
 
@@ -2917,7 +2943,7 @@ fn build_incidence(t: &T, points: i64, streams: [Arc<G::Integers>; 3]) -> Result
             None => { for (_, _, _, unpin) in pins { unpin(); } return Ok(None); }
         }
     }
-    let (scope, _guard) = new_scope(t, true, false);
+    let (scope, _guard) = new_scope(t, true, false, None);
     let slot = scope.range_slot();
     scope.s.borrow_mut().extra_slots.push(slot.clone());
     let mut retained: Vec<Arc<G::Integers>> = Vec::new();
@@ -2955,8 +2981,12 @@ struct HostBackend(i64);
 
 impl G::Backend for HostBackend {
     fn residency(&self, fast: bool) -> Option<Box<dyn G::Residency>> {
+        self.residency_with_resolver(fast, None)
+    }
+
+    fn residency_with_resolver(&self, fast: bool, resolve: Option<core_exec::ResolveFn>) -> Option<Box<dyn G::Residency>> {
         let t = host_of(self.0).filter(live)?;
-        fast.then(|| Box::new(resident_scope(true, fast, &t)) as Box<dyn G::Residency>)
+        fast.then(|| Box::new(resident_words(true, false, &t, resolve)) as Box<dyn G::Residency>)
     }
 
     fn prepare(&self, fast: bool, packed: &Packed) -> Result<Arc<dyn G::Kernel>, Diagnostic> {

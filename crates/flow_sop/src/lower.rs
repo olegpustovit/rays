@@ -4647,12 +4647,38 @@ impl CookServices {
 }
 
 impl Lowerer {
-    /// A state record consumed directly by volume_pack can advance during that cook,
-    /// with its cooked captures available to initialize and step it.
+    /// A packed state can advance during its volume cook, with the cooked captures
+    /// available for the full state even when the node publishes only one record field.
     fn cooked_volume_state(&self, node: &ENode) -> Option<ResidualId> {
+        use flow_check::term_arena::Node;
         if node.kind != "sop/volume_pack" { return None; }
-        let state @ Value::Residual(id) = get(&node.args, "record")? else { return None; };
-        (self.evaluated.states.contains(state) && !ak::sources(state).is_empty()).then_some(*id)
+        let Value::Residual(mut id) = get(&node.args, "record")?.clone() else { return None; };
+        let mut visited = HashSet::new();
+        while visited.insert(id) {
+            let state = Value::Residual(id);
+            if self.evaluated.states.contains(&state) {
+                return (!ak::sources(&state).is_empty()).then_some(id);
+            }
+            let view = E::residual::residual_view(id).ok()?;
+            let mut term = view.term.as_ref().clone();
+            let next = loop {
+                let arena = term.arena();
+                match term.node {
+                    Node::RefBinding(binding) => {
+                        let name = term.name(arena.ref_binding(binding).name);
+                        break E::residual::residual_binding(id, name)?;
+                    }
+                    Node::Get(get) => term = term.child(arena.get(get).value),
+                    Node::Expanded(expanded) => term = term.child(arena.expanded(expanded).body),
+                    Node::Op(op) if term.name(arena.op(op).op) == "exact" =>
+                        term = term.child(arena.fields(arena.op(op).args).first()?.term),
+                    _ => return None,
+                }
+            };
+            let Value::Residual(next) = next else { return None };
+            id = next;
+        }
+        None
     }
 
     fn live_network(self: &Arc<Self>, network: network::Network, graph: &edit::T) -> R<network::Network> {

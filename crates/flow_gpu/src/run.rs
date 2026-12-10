@@ -75,6 +75,7 @@ pub struct Fate {
     /// orders an invalidate against close's destroy; never held while converting
     lock: Mutex<()>,
     planes: Mutex<Option<Arc<Vec<Vec<f64>>>>>,
+    interleaved: Mutex<Option<Arc<Vec<f64>>>>,
     /// its buffer is gone: closed (read first) or freed (never read)
     destroyed: AtomicBool,
     /// handed out once: it stays readable from then on
@@ -121,7 +122,7 @@ pub struct Token {
 impl Drop for Token {
     fn drop(&mut self) {
         // its last holder gone unread and never released: freed as `release(false)` frees
-        if self.fate.planes().is_none() {
+        if self.fate.planes().is_none() && self.fate.interleaved.lock().unwrap().is_none() {
             let _g = self.fate.lock.lock().unwrap();
             if !self.fate.destroyed() && !self.fate.retired.load(Ordering::SeqCst) {
                 self.shared.freed.fetch_add(1, Ordering::SeqCst);
@@ -1417,28 +1418,35 @@ fn materialise_owned(fate: &Fate, shared: &Shared, id: i64) -> Result<Arc<Vec<Ve
     if let Some(planes) = fate.planes() {
         return Ok(planes);
     }
-    if fate.destroyed() {
+    let cached = fate.interleaved.lock().unwrap().clone();
+    if cached.is_none() && fate.destroyed() {
         return Err(e_gpu("Run.materialise: a device output was read after its free"));
     }
     let length = fate.count * fate.width;
     let mut readback = fate.readback.lock().unwrap();
-    let bytes = (readback.as_ref().ok_or_else(|| e_gpu("Run.materialise: storage was released"))?)(0, (length * 4) as usize)
-        .map_err(|error| diagnostic(&error))?;
     let mut planes = value::array_buffer(fate.width as usize)?;
     for _ in 0..fate.width {
         let mut plane = value::array_buffer(fate.count as usize)?;
         plane.resize(fate.count as usize, 0.0); planes.push(plane);
     }
-    for (i, word) in bytes.chunks_exact(4).enumerate() {
-        let word = u32::from_le_bytes(word.try_into().unwrap());
-        planes[i % fate.width as usize][i / fate.width as usize] =
-            if fate.uint32 { word as f64 } else { f32::from_bits(word) as f64 };
+    if let Some(values) = cached {
+        for (i, &value) in values.iter().enumerate() {
+            planes[i % fate.width as usize][i / fate.width as usize] = value;
+        }
+    } else {
+        let bytes = (readback.as_ref().ok_or_else(|| e_gpu("Run.materialise: storage was released"))?)(0, (length * 4) as usize)
+            .map_err(|error| diagnostic(&error))?;
+        for (i, word) in bytes.chunks_exact(4).enumerate() {
+            let word = u32::from_le_bytes(word.try_into().unwrap());
+            planes[i % fate.width as usize][i / fate.width as usize] =
+                if fate.uint32 { word as f64 } else { f32::from_bits(word) as f64 };
+        }
+        fate.materialised_bytes.fetch_add(length * 4, Ordering::SeqCst);
+        fate.materialised.fetch_add(1, Ordering::SeqCst);
     }
     let planes = Arc::new(planes);
     *fate.planes.lock().unwrap() = Some(planes.clone());
     readback.take();
-    fate.materialised_bytes.fetch_add(length * 4, Ordering::SeqCst);
-    fate.materialised.fetch_add(1, Ordering::SeqCst);
     shared.released.lock().unwrap().push(id);
     Ok(planes)
 }
@@ -1666,7 +1674,7 @@ fn hold(t: &T, uint32: bool, buffer: &Buffer, capacity: i64, count: i64, width: 
     mem::charge(&HELD_OWNER, capacity);
     let id = NEXT_KEPT.fetch_add(1, Ordering::SeqCst);
     let fate = Arc::new(Fate {
-        lock: Mutex::new(()), planes: Mutex::new(None),
+        lock: Mutex::new(()), planes: Mutex::new(None), interleaved: Mutex::new(None),
         destroyed: AtomicBool::new(false), retired: AtomicBool::new(false), readers: AtomicI64::new(0),
         readback: Mutex::new(Some(b::owned_readback(buffer).expect("kept output owns mapped storage"))),
         count, width, uint32,
@@ -1755,6 +1763,37 @@ fn keep_storage(uint32: bool, index: Option<i64>, output: &Output) -> Result<(gp
 /// `E_GPU_UINT32_KEEP` until adopted by a typed topology holder.
 pub fn keep(output: &Output, index: Option<i64>) -> Result<gpu::Planes, Diagnostic> {
     keep_storage(false, index, output).map(|(planes, _)| planes)
+}
+
+/// Copy a settled state grid in its native interleaved order. The caller retains
+/// the holder, so publishing a CPU snapshot leaves the buffer available to the next step.
+pub(crate) fn retained_interleaved(placeholder: &Arc<Vec<f64>>) -> Option<Arc<dyn Fn() -> Result<Arc<Vec<f64>>, Diagnostic> + Send + Sync>> {
+    let kept = kept_placeholder(placeholder)?;
+    if kept.uint32 || !kept.settled.load(Ordering::SeqCst) { return None; }
+    let fate = kept.fate.clone();
+    Some(Arc::new(move || {
+        let _guard = fate.lock.lock().unwrap();
+        let mut cached = fate.interleaved.lock().unwrap();
+        if let Some(values) = &*cached { return Ok(values.clone()); }
+        let length = (fate.count * fate.width) as usize;
+        let values = if let Some(planes) = fate.planes() {
+            let width = fate.width as usize;
+            let mut values = value::array_buffer(length)?;
+            values.extend((0..length).map(|i| planes[i % width][i / width]));
+            values
+        } else {
+            let readback = fate.readback.lock().unwrap();
+            let bytes = (readback.as_ref().ok_or_else(|| e_gpu("Run.materialise: storage was released"))?)(0, length * 4)
+                .map_err(|error| diagnostic(&error))?;
+            let (values, _) = unpack_array(&bytes, length)?;
+            fate.materialised_bytes.fetch_add(length as i64 * 4, Ordering::SeqCst);
+            fate.materialised.fetch_add(1, Ordering::SeqCst);
+            values
+        };
+        let values = Arc::new(values);
+        *cached = Some(values.clone());
+        Ok(values)
+    }))
 }
 
 /// The buffer, borrowed: `valid` until the unpin or its destruction. Closes over the fate only.
@@ -1932,11 +1971,15 @@ pub fn pin(placeholder: &Arc<Vec<f64>>) -> Option<Pin> {
     pin_words(placeholder, false)
 }
 
-/// `pin` of a float array, or (`uint32`) of an integer array's words, which a holder's `integers` stand for.
-pub fn pin_words(placeholder: &Arc<Vec<f64>>, uint32: bool) -> Option<Pin> {
+fn kept_placeholder(placeholder: &Arc<Vec<f64>>) -> Option<Rc<Kept>> {
     bindable_live();
     let id = BINDABLE.with(|b| b.borrow().iter().rev().find(|(p, _, _, _)| p.upgrade().is_some_and(|p| Arc::ptr_eq(&p, placeholder))).map(|(_, _, id, _)| *id))?;
-    let kept = kept_of(id)?;
+    kept_of(id)
+}
+
+/// `pin` of a float array, or (`uint32`) of an integer array's words, which a holder's `integers` stand for.
+pub fn pin_words(placeholder: &Arc<Vec<f64>>, uint32: bool) -> Option<Pin> {
+    let kept = kept_placeholder(placeholder)?;
     if kept.uint32 != uint32 || kept.fate.destroyed() || !kept.settled.load(Ordering::SeqCst) {
         None
     } else {

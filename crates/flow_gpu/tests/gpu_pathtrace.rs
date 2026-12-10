@@ -131,7 +131,7 @@ fn resolve() {
     let n = w * h;
     let color_src = format!("(map (fn [(i : int)] [(+ 0.5 (noise3 [(* (float i) 0.07) 1. (* 0. t)] :seed 1)) (+ 0.4 (noise3 [(* (float i) 0.05) 2. 0.] :seed 2)) (+ 0.3 (noise3 [(* (float i) 0.03) 3. 0.] :seed 3)) 1.]) (array/range {n} :type int))");
     let geom_src = format!("(map (fn [(i : int)] [0. 0. 1. (+ (* 0. t) (if (int/lt (int/mod i 11) 2) 0. (+ 1. (* 0.004 (float (int/mod i 7))))))]) (array/range {n} :type int))");
-    let film = format!("(let* [color {color_src} geom {geom_src} order (map (fn [(i : int)] (int/add i (int (* 0. t)))) (array/range {n} :type int))]\n     (map (fn [(i : int)] (resolve-pixel color geom order i {w} {h} (+ 1.3 (* 0. t)) true)) (array/range {n} :type int)))");
+    let film = format!("(let* [color {color_src} geom {geom_src} order (map (fn [(i : int)] (int/add i (int (* 0. t)))) (array/range {n} :type int))]\n     (map (fn [(i : int)] (resolve-pixel color geom order i {w} {h} (+ 1.3 (* 0. t)) true 0 1.0 1.0 0.0 [1.0 1.0 1.0])) (array/range {n} :type int)))");
     let program = tp::compile_with(None, true, RESOLVE_PREVIEW, &film);
     let live = input::at_time(1.0);
     let table = |src: &str| vec4(&tp::ok(packed::force(&tp::compile(src), &live, &Default::default())));

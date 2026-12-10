@@ -3554,15 +3554,27 @@ pub mod host {
     // What a source or uniform reads: a value itself; `array/range` of an array's count times `mul`
     // over `div`; or a term over the listed values (`None`: a form not traversed here).
     fn shape(residual: ResidualId, term: &Term) -> Shape {
+        fn binding(lookup: &dyn Fn(&str) -> Option<Value>, term: &Term, id: u32) -> Option<Value> {
+            let reference = term.arena().ref_binding(id);
+            let mut value = lookup(term.name(reference.name))?;
+            for &field in term.arena().name_ids(reference.fields) {
+                value = match &value {
+                    Value::Record(fields) => fields.get_str(term.name(field))?.clone(),
+                    _ => return None,
+                };
+            }
+            Some(value)
+        }
+
         // Push accumulated arguments then reverse once to restore authored order.
-        fn refs(r: ResidualId, term: &Term, acc: Option<Vec<Value>>) -> Option<Vec<Value>> {
+        fn refs(r: Option<ResidualId>, term: &Term, lookup: &dyn Fn(&str) -> Option<Value>, acc: Option<Vec<Value>>) -> Option<Vec<Value>> {
             let mut acc = acc?;
             match &term.node {
                 Node::Lit(_) | Node::Text(_) | Node::Nil | Node::Time | Node::FnRef(_) => Some(acc),
-                Node::RefBinding(id) => match binding_of(r, term.name(term.arena().ref_binding(*id).name)) {
+                Node::RefBinding(id) => match binding(lookup, term, *id).or_else(|| lookup(term.name(term.arena().ref_binding(*id).name))) {
                     Some(Value::Residual(inner)) => {
                         let term = E::residual::residual_term(inner)?;
-                        refs(inner, &term, Some(acc))
+                        refs(Some(inner), &term, &|name| binding_of(inner, name), Some(acc))
                     }
                     Some(v) => {
                         acc.push(v);
@@ -3573,20 +3585,45 @@ pub mod host {
                 Node::Op(_) | Node::Call(_) | Node::Vec(_) => {
                     let mut acc = Some(acc);
                     for id in term.children() {
-                        acc = refs(r, &term.child(*id), acc);
+                        acc = refs(r, &term.child(*id), lookup, acc);
                     }
                     acc
                 }
+                Node::CallFn(id) => {
+                    let call = term.arena().call_fn(*id);
+                    let name = term.name(call.name);
+                    if lookup(name).is_some() { return None; }
+                    let definition = E::residual::residual_definition(r?, name)?;
+                    let args = term.arena().term_ids(call.args);
+                    if args.len() != definition.inputs.len() { return None; }
+                    // When a shape function takes a record, inspect the fields its body
+                    // reads. The record may also carry grids that never enter the call.
+                    let mut bindings = Vec::new();
+                    for (&arg, (name, ty, _)) in args.iter().zip(&definition.inputs) {
+                        let scalar = |ty: &Ty| matches!(ty, Ty::Int | Ty::Float | Ty::Vec2 | Ty::Vec3 | Ty::Vec4);
+                        if !scalar(ty) && !matches!(ty, Ty::Record(fields) if fields.iter().all(|(_, ty)| scalar(ty))) {
+                            return None;
+                        }
+                        let arg = term.child(arg);
+                        let Node::RefBinding(id) = arg.node else { return None; };
+                        let value = binding(lookup, &arg, id)?;
+                        if E::is_live(&value) { return None; }
+                        bindings.push((name, value));
+                    }
+                    let body = call.body.map_or(definition.body, |body| term.child(body));
+                    refs(None, &body, &|name| bindings.iter().find(|(n, _)| n.as_str() == name).map(|(_, v)| v.clone()), Some(acc))
+                }
+                Node::Get(id) => refs(r, &term.child(term.arena().get(*id).value), lookup, Some(acc)),
                 Node::If(id) => {
                     let node = term.arena().if_node(*id);
-                    refs(r, &term.child(node.test), refs(r, &term.child(node.yes), refs(r, &term.child(node.no), Some(acc))))
+                    refs(r, &term.child(node.test), lookup, refs(r, &term.child(node.yes), lookup, refs(r, &term.child(node.no), lookup, Some(acc))))
                 }
                 _ => None,
             }
         }
         let value_of = |r: ResidualId, term: &Term| -> Option<Value> {
             match &term.node {
-                Node::RefBinding(id) if term.arena().name_ids(term.arena().ref_binding(*id).fields).is_empty() => match binding_of(r, term.name(term.arena().ref_binding(*id).name)) {
+                Node::RefBinding(id) => match binding(&|name| binding_of(r, name), term, *id) {
                     Some(Value::Residual(_)) | None => None,
                     Some(v) => Some(v),
                 },
@@ -3639,7 +3676,7 @@ pub mod host {
                 }
             }
         }
-        Shape::Opaque(refs(residual, term, Some(Vec::new())).map(|mut v| {
+        Shape::Opaque(refs(Some(residual), term, &|name| binding_of(residual, name), Some(Vec::new())).map(|mut v| {
             v.reverse();
             v
         }))
