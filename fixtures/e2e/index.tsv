@@ -152,7 +152,7 @@ crates/flow_sop/nodes/volume_resample.rays	1	0
 crates/flow_sop/nodes/volume_slice.rays	1	0
 crates/flow_sop/nodes/volume_solve_ink.rays	1	0
 crates/flow_sop/nodes/volume_solve_smoke.rays	1	0
-crates/flow_sop/solvers/fluid.rays	0	0
+crates/flow_sop/solvers/fluid.rays	1	0
 crates/flow_sop/solvers/ink.rays	1	0
 crates/flow_sop/solvers/smoke.rays	1	0
 crates/rays_bin/src/empty.rays	0	0
