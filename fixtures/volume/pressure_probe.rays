@@ -1,0 +1,17 @@
+(workspace pressure_probe
+  (defn manufactured_rhs :context value [(resolution : int)]
+    (let* [shape (volume_shape [(float resolution) (float resolution) (float resolution)] [0 0 0] [1 1 1])
+           n (float shape.nx)
+           wave (fn [(k : float) (p : float)]
+                  (* (* n (sin (/ (* k 3.141592653589793) n))) (cos (* (* k 3.141592653589793) p))))
+           rhs (exact (grid_map shape (fn [(p : vec3)]
+                        (+ (+ (wave 1.0 p.x) (* 0.4 (wave 2.0 p.y))) (* 0.2 (wave 3.0 p.z))))))]
+      (assoc shape :density rhs)))
+  (defnode sop/pressure_probe :output volume [(source : volume)]
+    (let* [s (sop/volume_shape source)
+           rhs (sop/volume_grid source "density" :type "float")
+           faces (fluid_faces s (array/float (grid_count s) 0.0))]
+      (sop/volume_pack (state [previous (assoc s :density rhs)]
+        (assoc s :density (fluid_residual s faces rhs (fluid_box_project_pressure s faces rhs)))))))
+  (graph simulation :context sop
+    (sop/pressure_probe (sop/volume_pack (manufactured_rhs 64)))))

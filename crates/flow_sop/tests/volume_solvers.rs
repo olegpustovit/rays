@@ -493,3 +493,25 @@ fn smoke_cpu_step_timing() {
     let median = (samples[9] + samples[10]) / 2.0;
     println!("CPU smoke {size}Ã‚Â³, 8 domains, 20 cooks: median {median:.3} ms, p90 {:.3} ms", samples[17]);
 }
+
+fn pressure_probe_source(resolution: u32) -> String {
+    include_str!("../../../fixtures/volume/pressure_probe.rays")
+        .replace("(manufactured_rhs 64)", &format!("(manufactured_rhs {resolution})"))
+}
+
+#[test]
+fn multigrid_reaches_the_divergence_bound_at_64_cubed() {
+    let source = pressure_probe_source(64);
+    let root = workspace_node_result(&[], &source).expect("lower large-grid pressure test");
+    let mut session = session::create(8, 64 << 20).unwrap();
+    let ctx = context::create(context::Options { domains: Some(8), ..Default::default() }).unwrap();
+    let result = session::cook(&mut session, None, &ctx, &root)
+        .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+    let volume = payload::volume(&result.payload).unwrap();
+    let residual = &sop::volume::find(&volume, "density").unwrap().values;
+    assert_eq!(residual.len(), 64usize.pow(3));
+    let mean = residual.iter().map(|value| value.abs()).sum::<f64>() / residual.len() as f64;
+    assert!(mean < 0.01, "64^3 mean absolute divergence {mean}");
+    println!("64^3 CPU mean absolute divergence {mean}");
+    session::close(&mut session);
+}
