@@ -103,6 +103,7 @@ fn sample(ty: &Ty) -> String {
             "scene" => "(scene/merge)".into(), "world" => "(world/gradient)".into(),
             "panel" => "(ui/graph)".into(),
             "sample" => "(audio/synth :duration 0.1)".into(),
+            "volume" => "(sop/volume :resolution [2 2 2] :field (fn [p] 0.5))".into(),
             _ => "nil".into(),
         },
     }
@@ -112,6 +113,8 @@ pub fn example(name: &str, sig: &op::Signature) -> String {
     match name {
         "sop/with_attr" => return "(sop/with_attr nil :P (array/vec3 1 [0 0 0]))".into(),
         "sop/count" => return "(sop/count nil \"points\")".into(),
+        "sop/volume_pack" => return "(sop/volume_pack {:nx 2 :ny 2 :nz 2 :origin [0 0 0] :size [1 1 1] :density (array/float 8 0.5)})".into(),
+        "sop/volume_with_grid" => return "(sop/volume_with_grid (sop/volume :resolution [2 2 2] :field (fn [p] 0.5)) \"density\" (array/float 8 0.25))".into(),
         "sop/mesh" => return "(sop/mesh :points (array/vec3 0) :vertex_points (array/int 0) :primitive_offsets (array/int 1) :kinds (array/int 0))".into(),
         "sop/mesh_planes" => return "(sop/mesh_planes :points {:x (array/float 0) :y (array/float 0) :z (array/float 0)} :vertex_points (array/int 0) :primitive_offsets (array/int 1) :kinds (array/int 0))".into(),
         "sop/context_seed" | "sop/provenance_base" | "sop/context_frame" | "sop/context_time" => {
