@@ -151,7 +151,7 @@ fn tex_coord_array(expanded: bool, vertex_points: &[u32], count: usize, source: 
         .collect()
 }
 
-fn primitive_kinds(topo: &topology::T) -> Result<Vec<PrimitiveKind>, String> {
+pub(crate) fn primitive_kinds(topo: &topology::T) -> Result<Vec<PrimitiveKind>, String> {
     (0..topology::primitive_count(topo)).map(|p| topology::primitive_kind(topo, p).map_err(text)).collect()
 }
 
@@ -159,27 +159,50 @@ fn all_curves(kinds: &[PrimitiveKind]) -> bool {
     kinds.iter().all(|k| *k != PrimitiveKind::Polygon)
 }
 
-fn curve_indices(topo: &topology::T, kinds: &[PrimitiveKind], expanded: bool) -> Result<Vec<u32>, String> {
-    let vertex_points = vertex_points_of(topo)?;
+fn curve_indices(
+    topo: &topology::T,
+    kinds: &[PrimitiveKind],
+    expanded: bool,
+    vertex_points: &[u32],
+    widths: Option<&[f64]>,
+) -> Result<(Vec<u32>, Option<Vec<f64>>), String> {
     let mut edge_count = 0i64;
     for (p, kind) in kinds.iter().enumerate() {
         let size = topology::primitive_size(topo, p as i64).map_err(text)?;
         edge_count += size - 1 + i64::from(*kind == PrimitiveKind::ClosedPolyline);
     }
     let mut indices = Vec::with_capacity((edge_count.max(0) * 2) as usize);
-    let index = |vertex: i64| if expanded { vertex as u32 } else { vertex_points[vertex as usize] };
+    let mut strand_widths = widths.map(|_| Vec::with_capacity(indices.capacity() / 2));
+    let point = |vertex: i64| vertex_points[vertex as usize];
+    let index = |vertex: i64| if expanded { vertex as u32 } else { point(vertex) };
+    let mut edge = |from, to, open| -> Result<(), String> {
+        indices.extend([index(from), index(to)]);
+        if let Some((widths, output)) = widths.zip(strand_widths.as_mut()) {
+            let width = if open {
+                let a = widths[point(from) as usize];
+                let b = widths[point(to) as usize];
+                if [a, b].iter().any(|&width| !(0.0..=f32::MAX as f64).contains(&width)) {
+                    return Err("Point width on an open polyline must be finite, non-negative and in float32 range".to_owned());
+                }
+                // ponytail: use one width per segment while the capsule path uses a constant radius.
+                a.midpoint(b)
+            } else {
+                0.0
+            };
+            output.push(width);
+        }
+        Ok(())
+    };
     for (p, kind) in kinds.iter().enumerate() {
         let (first, last) = topology::primitive_vertex_range(topo, p as i64).map_err(text)?;
         for vertex in first..last - 1 {
-            indices.push(index(vertex));
-            indices.push(index(vertex + 1));
+            edge(vertex, vertex + 1, *kind == PrimitiveKind::OpenPolyline)?;
         }
         if *kind == PrimitiveKind::ClosedPolyline {
-            indices.push(index(last - 1));
-            indices.push(index(first));
+            edge(last - 1, first, false)?;
         }
     }
-    Ok(indices)
+    Ok((indices, strand_widths))
 }
 
 type Standard = (
@@ -221,25 +244,39 @@ fn curve_mesh(g: &geometry::T, kinds: &[PrimitiveKind]) -> Result<mesh::Mesh, St
     let (normals, colors, tex_coords) = standards(g)?;
     let expand = source_has_vertex(&normals) || source_has_vertex(&colors) || source_has_vertex(&tex_coords);
     let count = (if expand { geometry::vertex_count(g) } else { geometry::point_count(g) }) as usize;
-    let indices = curve_indices(topo, kinds, expand)?;
     let vertex_points = vertex_points_of(topo)?;
+    let width = if kinds.contains(&PrimitiveKind::OpenPolyline) {
+        geometry::find_attribute(Owner::Point, "width", g)
+    } else {
+        None
+    };
+    let widths = match width.as_ref().map(attribute::view::storage).transpose().map_err(text)? {
+        None => None,
+        Some(Storage::Float(values)) => Some(values.as_slice()),
+        Some(_) => return Err("Point width on an open polyline must be a float attribute".to_owned()),
+    };
+    let (indices, strand_widths) = curve_indices(topo, kinds, expand, &vertex_points, widths)?;
     let colors_out = colors.as_ref().map(|s| color_array(expand, &vertex_points, count, s));
     let tex_out = tex_coords.as_ref().map(|s| tex_coord_array(expand, &vertex_points, count, s));
-    if expand {
+    let (positions, normals) = if expand {
         let positions = expanded_vec3(&vertex_points, count, &Source::Point(Planes::F3(geometry::positions(g).clone())))?;
         let normals = expanded_normals(&vertex_points, count, &normals)?;
-        mesh::view::create_packed_shared(Some(mesh::Mode::Lines), Some(Arc::new(indices)), normals, colors_out.map(Arc::new), tex_out.map(Arc::new), positions)
+        (positions, normals)
     } else {
         let positions = mesh_vec3(&packed::float3::view::view(geometry::positions(g)).map_err(text)?);
-        let normals = shared_normals(normals)?;
-        mesh::view::create_packed_shared(
-            Some(mesh::Mode::Lines),
-            Some(Arc::new(indices)),
-            normals,
-            colors_out.map(Arc::new),
-            tex_out.map(Arc::new),
-            positions,
-        )
+        (positions, shared_normals(normals)?)
+    };
+    let mesh = mesh::view::create_packed_shared(
+        Some(mesh::Mode::Lines),
+        Some(Arc::new(indices)),
+        normals,
+        colors_out.map(Arc::new),
+        tex_out.map(Arc::new),
+        positions,
+    )?;
+    match strand_widths {
+        Some(widths) => mesh::view::with_strand_widths(mesh, widths),
+        None => Ok(mesh),
     }
 }
 

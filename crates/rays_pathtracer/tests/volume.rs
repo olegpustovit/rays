@@ -197,25 +197,21 @@ fn validate_device(body: &str, name: &str) {
     .unwrap();
     assert_eq!(kernel.gathers.len(), 2);
     assert!(kernel.source.contains("log("));
-    validate_spirv(&kernel, name);
+    validate_spirv(&kernel, name, "vulkan1.1");
 }
 
-fn validate_spirv(kernel: &emit::Kernel, name: &str) {
+fn validate_spirv(kernel: &emit::Kernel, name: &str, target: &str) {
     let (words, _, _) = kernel.spirv.force().unwrap();
     let path = std::env::temp_dir().join(format!("rays-volume-{name}-{}.spv", std::process::id()));
     std::fs::write(&path, words).unwrap();
     let status = Command::new("spirv-val")
         .arg("--target-env")
-        .arg(if name == "trace" {
-            "vulkan1.1spv1.4"
-        } else {
-            "vulkan1.1"
-        })
+        .arg(target)
         .arg(&path)
         .status();
     std::fs::remove_file(path).unwrap();
     match status {
-        Ok(status) => assert!(status.success(), "spirv-val refused volume kernel"),
+        Ok(status) => assert!(status.success(), "spirv-val refused {name} kernel"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             eprintln!("spirv-val unavailable")
         }
@@ -568,6 +564,24 @@ fn traced_temperature_emission() {
     }
 }
 
+fn mixed_scene_strand_shaders() {
+    let mut scene = facts();
+    scene.lone = false;
+    scene.instanced = true;
+    scene.curves = Some(emit::Curves::Loop);
+    let t = lisp_kernel::compile(&scene).unwrap();
+    let (kernel, _, _) = lisp_kernel::print_kernel(&t, "trace").unwrap();
+    assert!(kernel.source.contains("instance_acceleration_structure"));
+    assert!(kernel.source.contains("rays_curve_intersect(r.origin"));
+    validate_spirv(&kernel, "mixed_scene_capsules", "vulkan1.1spv1.4");
+
+    scene.curves = Some(emit::Curves::Native);
+    let t = lisp_kernel::compile(&scene).unwrap();
+    let (kernel, _, _) = lisp_kernel::print_kernel(&t, "trace").unwrap();
+    assert!(kernel.source.contains("instance_acceleration_structure"));
+    assert!(kernel.source.contains("assume_curve_type(curve_type::round)"));
+}
+
 fn volume_trace_shader() {
     let mut scene = facts();
     scene.volume = true;
@@ -577,7 +591,7 @@ fn volume_trace_shader() {
     for expected in ["voldensity", "volmajorants", "voltemperature"] {
         assert!(slots.iter().flatten().any(|(name, _)| name == expected));
     }
-    validate_spirv(&kernel, "trace");
+    validate_spirv(&kernel, "trace", "vulkan1.1spv1.4");
 }
 
 fn scene_volume_adapter() {
@@ -657,6 +671,7 @@ fn main() {
             ("traced_medium_shadow", traced_medium_shadow),
             ("traced_temperature_emission", traced_temperature_emission),
             ("volume_trace_shader", volume_trace_shader),
+            ("mixed_scene_strand_shaders", mixed_scene_strand_shaders),
         ],
     )]);
 }

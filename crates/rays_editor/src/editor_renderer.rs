@@ -197,6 +197,7 @@ pub fn device_drawing(scene: &d3::Scene3) -> Option<walk::Drawing> {
     match batches.as_slice() {
         [(drawing, false)]
             if drawing.texture.is_none()
+                && mesh::mode(&drawing.mesh) == mesh::Mode::Triangles
                 && mesh::view::device(&drawing.mesh).is_some()
                 && !mesh::view::derived_normals(&drawing.mesh)
                 && mat4::nearly_equal(&drawing.transform, &mat4::identity(), 0.0) =>
@@ -222,11 +223,41 @@ pub fn traced_scene(meshes: &MeshCache, scene: &d3::Scene3) -> Result<Traced, St
     let mut cache = meshes.clone();
     let mut result: Result<Vec<(mat4::T, p::Mesh)>, String> = Ok(Vec::new());
     let mut first = None;
+    let mut strands = Vec::new();
     walk::iter_batches(
         &mut |drawing, transforms| {
             let Ok(placed) = &mut result else { return };
             // an empty geometry (a time-driven network before anything exists) draws nothing
             if rays::mesh::index_count(&drawing.mesh) == 0 {
+                return;
+            }
+            if mesh::mode(&drawing.mesh) == mesh::Mode::Lines {
+                let Some(widths) = mesh::view::strand_widths(&drawing.mesh) else { return };
+                let view = match mesh::view::packed_view(&drawing.mesh) {
+                    Ok(view) => view,
+                    Err(e) => {
+                        result = Err(e);
+                        return;
+                    }
+                };
+                let material = traced_material(&drawing.material);
+                // ponytail: each segment has its own points and material slot. Share those
+                // records when upload size limits large strand scenes.
+                let mut append = |world: &mat4::T| {
+                    for (edge, &width) in view.indices.chunks_exact(2).zip(widths) {
+                        if width == 0.0 { continue; }
+                        let points = edge.iter().map(|&i| mat4::transform_point(world, view.vertices.get(i as usize))).collect();
+                        strands.push(p::Strand { points, thickness: width, strand_material: material.clone() });
+                    }
+                };
+                match transforms {
+                    None => append(&drawing.transform),
+                    Some(instances) => {
+                        for instance in instances.iter() {
+                            append(&mat4::mul(&drawing.transform, instance));
+                        }
+                    }
+                }
                 return;
             }
             let step = (|| -> Result<(mat4::T, p::Mesh), String> {
@@ -262,16 +293,16 @@ pub fn traced_scene(meshes: &MeshCache, scene: &d3::Scene3) -> Result<Traced, St
         scene,
     );
     let placed = result?;
-    if placed.is_empty() && volume.is_some() {
+    if placed.is_empty() && (volume.is_some() || !strands.is_empty()) {
         // ponytail: native acceleration creation expects a triangle. A zero-area primitive
         // cannot be hit. Use an empty acceleration path when the mesh builder supports it.
         let empty = mesh::view::create_owned(Some(mesh::Mode::Triangles), None, &[rays_math::vec3::zero(); 3])?;
         let empty = mesh::recalculate_normals(&empty);
         let first = (empty, p::material(None, None, None, None, p::Linear_color::rgb(0., 0., 0.)));
-        let traced = p::mesh(None, None, std::slice::from_ref(&first))?;
+        let traced = p::mesh(None, Some(&strands), std::slice::from_ref(&first))?;
         return Ok((cache, traced, first, volume));
     }
-    let mesh_ = p::scene_mesh(&placed)?;
+    let mesh_ = p::with_strands(p::scene_mesh(&placed)?, &strands)?;
     let first = first.ok_or_else(|| "Path tracing needs a scene mesh.".to_string())?;
     Ok((cache, mesh_, first, volume))
 }
@@ -623,7 +654,7 @@ pub fn paint(state: &State, key: &str, bounds: (i64, i64, i64, i64), camera: &ca
 }
 
 #[cfg(test)]
-mod volume_tests {
+mod traced_scene_tests {
     use super::*;
 
     #[test]
@@ -637,5 +668,52 @@ mod volume_tests {
         assert_eq!(volume.resolution, [2, 1, 1]);
         assert_eq!(volume.size, [1., 2., 3.]);
         assert_eq!(*volume.density, [0.5, 0.5]);
+    }
+
+    #[test]
+    fn traced_open_polyline_keeps_width_material_and_placement() {
+        use rdk_core::attribute::{self, Owner, Storage};
+        use rdk_core::topology::{self, PrimitiveKind};
+        use rdk_core::{geometry, packed};
+        use std::sync::Arc;
+        use rays_math::vec3;
+
+        let cook = |kinds: Vec<PrimitiveKind>| {
+            let vertices = vec![0, 1, 2].repeat(kinds.len());
+            let offsets = (0..=kinds.len() as u32).map(|p| p * 3).collect();
+            let roughness: Vec<_> = kinds.iter().map(|kind| if *kind == PrimitiveKind::OpenPolyline { 0.25 } else { 0.5 }).collect();
+            let topology = topology::create_owned(3, vertices, offsets, kinds).unwrap();
+            let points = packed::float3::of_owned(vec![0., 1., 1.], vec![0., 0., 1.], vec![0.; 3]).unwrap();
+            let width = attribute::create_owned("width", Owner::Point, Storage::Float(Arc::new(vec![0.02, 0.02, 0.06]))).unwrap();
+            let material = attribute::create_owned("material_roughness", Owner::Primitive, Storage::Float(Arc::new(roughness))).unwrap();
+            let geometry = geometry::create(points, topology, Some(vec![width, material]), None, None).unwrap();
+            let instance = mat4::scaling(vec3::create(2., 3., 1.));
+            let surface = rdk_rays::surface::of_geometry(Some(vec![instance]), &geometry).unwrap();
+            let scene = rdk_rays::surface::scene3(None, None, &surface).unwrap();
+            let transform = mat4::translation(vec3::create(4., 5., 6.));
+            d3::create(None, None, None, None, vec![d3::transform(transform, d3::nodes(&scene))]).unwrap()
+        };
+        for kinds in [
+            vec![PrimitiveKind::OpenPolyline],
+            vec![PrimitiveKind::ClosedPolyline, PrimitiveKind::Polygon, PrimitiveKind::OpenPolyline],
+        ] {
+            let scene = cook(kinds);
+            let (_, mesh, _, _) = traced_scene(&empty_meshes(), &scene).unwrap();
+            assert_eq!(mesh.triangles, 1);
+            assert_eq!(mesh.extras.segments, 2);
+            assert_eq!(mesh.extras.ids.len(), 8);
+            let floats = |bytes: &[u8]| bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
+            assert_eq!(floats(&mesh.extras.radii), [0.01, 0.01, 0.02, 0.02]);
+            assert_eq!(floats(&mesh.extras.points), [4., 5., 6., 6., 5., 6., 6., 5., 6., 6., 8., 6.]);
+            for id in mesh.extras.ids.chunks_exact(4) {
+                let slot = i32::from_le_bytes(id.try_into().unwrap()) as usize;
+                assert_eq!(mesh.materials[slot].roughness, 0.25);
+            }
+        }
+        let scene = cook(vec![PrimitiveKind::Polygon]);
+        let (_, mesh, _, _) = traced_scene(&empty_meshes(), &scene).unwrap();
+        assert_eq!(mesh.triangles, 1);
+        assert_eq!(mesh.extras.segments, 0);
+        assert_eq!(mesh.materials[0].roughness, 0.5);
     }
 }

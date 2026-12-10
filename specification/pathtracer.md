@@ -21,6 +21,13 @@ demos; the demo scene is `sketches/pathtracer.rays` (Lisp; the editor's Path tra
   thickness traced as linear curve segments: native curves where
   `Ogpu.Caps.Ray_tracing_curves` is present, a capsule test per segment
   elsewhere, as on the M1).
+  In the editor's Path traced renderer and PNG export, an open polyline in
+  `scene/geometry` becomes a strand when it has a point float attribute named
+  `width`. Width is the diameter in world units. A width of 0.02 gives a
+  radius of 0.01. Each segment uses the mean width of its endpoints and
+  inherits its primitive material (for example from `sop/material`). Scene and
+  instance transforms place the endpoints in world space. A zero mean width
+  skips a segment. Closed polygons are triangulated.
 - Instancing extras: `mesh_instanced ?materials` gives each instance its own
   material through the instance user id (the prototype material is index 0),
   and `?motion` gives each instance a second transform at the end of the

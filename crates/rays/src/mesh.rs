@@ -84,6 +84,7 @@ pub struct Mesh {
     normals: Option<Vec3Buffer>,
     colors: Option<Arc<Vec<color::T>>>,
     tex_coords: Option<Arc<Vec<vec2::T>>>,
+    strand_widths: Option<Arc<Vec<f64>>>,
     device: Option<Rc<Device>>,
 }
 
@@ -116,6 +117,11 @@ pub fn same(a: &Mesh, b: &Mesh) -> bool {
         }
         && same_colors(&a.colors, &b.colors)
         && same_uvs(&a.tex_coords, &b.tex_coords)
+        && match (&a.strand_widths, &b.strand_widths) {
+            (None, None) => true,
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+            _ => false,
+        }
         && match (&a.device, &b.device) {
             (None, None) => true,
             (Some(x), Some(y)) => {
@@ -210,6 +216,7 @@ pub(crate) fn create_owned_full(
         normals: normals.map(|n| Vec3Buffer::of_array(&n)),
         colors,
         tex_coords,
+        strand_widths: None,
         device: None,
     })
 }
@@ -269,6 +276,7 @@ pub(crate) fn create_packed_arcs(
         normals,
         colors,
         tex_coords,
+        strand_widths: None,
         device: None,
     })
 }
@@ -473,6 +481,22 @@ pub mod view {
         Ok(unread(&readable(mesh)?))
     }
 
+    /// World-space diameter per line index pair. A zero width omits that pair from tracing.
+    pub fn strand_widths(mesh: &Mesh) -> Option<&[f64]> {
+        mesh.strand_widths.as_deref().map(Vec::as_slice)
+    }
+
+    pub fn with_strand_widths(mut mesh: Mesh, widths: Vec<f64>) -> Result<Mesh, String> {
+        if mesh.mode != Mode::Lines || mesh.device.is_some() || mesh.indices.len() != 2 * widths.len() {
+            return Err("Strand widths require one value per host line segment".to_owned());
+        }
+        if widths.iter().any(|&width| width != 0.0 && !(width > 0.0 && width <= f32::MAX as f64 && (width * 0.5) as f32 > 0.0)) {
+            return Err("Strand width must be zero or a positive finite diameter representable in float32".to_owned());
+        }
+        mesh.strand_widths = Some(Arc::new(widths));
+        Ok(mesh)
+    }
+
     /// Ownership-transfer construction for sibling-library generators.
     pub fn create_owned(mode_: Option<Mode>, indices: Option<Vec<i64>>, vertices: &[vec3::T]) -> Result<Mesh, String> {
         create_owned_full(mode_, indices, None, None, None, vertices)
@@ -596,6 +620,7 @@ pub mod view {
             normals: None,
             colors,
             tex_coords,
+            strand_widths: None,
             device: Some(Rc::new(Device {
                 key,
                 count,

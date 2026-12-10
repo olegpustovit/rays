@@ -384,6 +384,19 @@ pub fn scene_mesh(objects: &[(rays_math::mat4::T, Mesh)]) -> Result<Mesh, String
     mesh_data::scene_mesh(objects)
 }
 
+/// Attach world-space strands beside an assembled triangle scene's acceleration structure.
+pub fn with_strands(mut mesh: Mesh, strands: &[Strand]) -> Result<Mesh, String> {
+    if strands.is_empty() {
+        return Ok(mesh);
+    }
+    if mesh.device.is_some() || mesh.extras.sphere_count != 0 || mesh.extras.segments != 0 {
+        return Err("path tracer with_strands needs a host mesh without analytic primitives".to_owned());
+    }
+    mesh.extras = prepare_extras(mesh.materials.len() as i64, &[], strands)?;
+    mesh.materials.extend(strands.iter().map(|strand| strand.strand_material.clone()));
+    Ok(mesh)
+}
+
 pub fn moved_mesh(m: &Mesh, matrices: &[rays_math::mat4::T]) -> Result<Mesh, String> {
     mesh_data::moved_mesh(m, matrices)
 }
