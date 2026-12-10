@@ -385,7 +385,7 @@ fn manifest_checks(exhaustive: bool) {
             }
         }
     }
-    check(vector_groups == 110, &format!("catalog vector inventory changed ({vector_groups})"));
+    check(vector_groups == 114, &format!("catalog vector inventory changed ({vector_groups})"));
 }
 
 fn perturbed(view: &FieldView) -> Option<Value> {

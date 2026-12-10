@@ -38,6 +38,8 @@ struct FactoryData {
     slots: Vec<String>,
     input_types: Vec<String>,
     keyword_inputs: Vec<String>,
+    /// The cooked payload type when it is not geometry (`volume`).
+    output: Option<String>,
     build: BuildFn,
     facts: OnceLock<Facts>,
 }
@@ -668,6 +670,7 @@ fn make_factory(what: &str, args: FactoryArgs, requirements: Vec<InputRequiremen
         slots,
         input_types,
         keyword_inputs,
+        output: None,
         build,
         facts: OnceLock::new(),
     }))
@@ -690,6 +693,17 @@ pub fn factory_slots(args: FactoryArgs, inputs: Vec<InputRequirement>, build: Bu
         "Edit_graph.factory_slots: only the last input may be Rest"
     );
     make_factory("factory_slots", args, inputs, build)
+}
+
+/// A freshly made factory whose node cooks a non-geometry payload (`volume`).
+pub fn with_output(mut factory: Factory, output: &str) -> Factory {
+    Arc::get_mut(&mut factory.0).expect("a freshly made factory").output = Some(output.to_owned());
+    factory
+}
+
+/// The cooked payload type a factory's node declares, when it is not geometry.
+pub fn factory_output(value: &Factory) -> Option<&str> {
+    value.0.output.as_deref()
 }
 
 /// The same registered factory, not merely an equal one.

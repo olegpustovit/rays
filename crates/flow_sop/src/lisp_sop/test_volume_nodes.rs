@@ -383,3 +383,32 @@ fn smoke_and_ink_solve_nodes_match_direct_solver_steps() {
         }
     }
 }
+
+#[test]
+fn volume_from_geometry_and_points_are_global_catalog_volume_nodes() {
+    // V7's native factories, through the global catalog into V1's bridge ops.
+    let source = r#"(workspace v7_global
+      (graph counted :context sop
+        (let* [v (sop/volume_from_points (sop/line :points 2) :resolution [1 1 1] :origin [-2 -2 -2] :size [4 4 4])
+               d (sop/volume_grid v "density" :type "float")]
+          (sop/volume_with_grid v "twice" (exact (map (fn [(x : float)] (* 2.0 x)) d)))))
+      (graph inside :context sop
+        (let* [v (sop/volume_from_geometry (sop/box) :resolution [4 4 4])
+               d (sop/volume_grid v "density" :type "float")]
+          (sop/volume_with_grid v "outside" (exact (map (fn [(x : float)] (- 1.0 x)) d))))))"#;
+    let lowered = crate::lower::workspace(None, Vec::new(), crate::lower::Options::default(), &parse(source))
+        .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+    let cook = |graph: &str, domains: i64| {
+        let g = lowered.graphs.iter().find(|g| g.name == graph).unwrap();
+        cook_volume(domains, &sop::edit_graph::compile_node(&g.network.geometry, g.root.unwrap()).unwrap())
+    };
+    for domains in [1, 8] {
+        let counted = cook("counted", domains);
+        assert_eq!(volume::find(&counted, "density").unwrap().values.as_slice(), &[2.0]);
+        assert_eq!(volume::find(&counted, "twice").unwrap().values.as_slice(), &[4.0]);
+        let inside = cook("inside", domains);
+        let d = &volume::find(&inside, "density").unwrap().values;
+        let o = &volume::find(&inside, "outside").unwrap().values;
+        assert!(d.iter().any(|&x| x == 1.0) && d.iter().zip(o.iter()).all(|(a, b)| (*a == 0.0 || *a == 1.0) && a + b == 1.0));
+    }
+}

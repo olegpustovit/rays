@@ -257,7 +257,7 @@ pub fn descriptor_entry(declaration: Option<Facts>, d: &Descriptor) -> String {
         category: d.category.clone(),
         slots,
         fields: d.fields.clone(),
-        result: if d.qualified.starts_with("sop/") { vec![("geo".to_owned(), PortType::Geometry)] } else { Vec::new() },
+        result: crate::catalog::descriptor_outputs(d),
     })
 }
 

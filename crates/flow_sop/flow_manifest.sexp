@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "1f56250aca523ef92f832f049fdfa023")
+  (digest "67d8bcc8dfa3f7ba0c42ec3f9eee7271")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -849,6 +849,41 @@
         (field "noise_seed" "Noise seed" (folder "Noise") (int (soft 0 9999) (hard nil nil)) (int 0) (primary false) (vec3) (impact view)))
       (outputs (output "geo" geometry))
       (facts (cook-mode passthrough 0) (elementwise none) (reads "*") (writes "*") (topology changed) (exact true)))
+    (kind "sop/volume_from_geometry"
+      (key "volume_from_geometry")
+      (operation "volume_from_geometry")
+      (label "Volume from Geometry")
+      (description "Rasterize a closed mesh to density or signed distance over its padded bounds.")
+      (category "Create" "Volume")
+      (slots (slot "geometry" required))
+      (fields
+        (field "resolution_x" "Resolution x" (folder) (float (soft 1 256) (hard nil nil)) (float 32) (primary true) (vec3 "resolution" 0))
+        (field "resolution_y" "Resolution y" (folder) (float (soft 1 256) (hard nil nil)) (float 32) (primary false) (vec3 "resolution" 1))
+        (field "resolution_z" "Resolution z" (folder) (float (soft 1 256) (hard nil nil)) (float 32) (primary false) (vec3 "resolution" 2))
+        (field "mode" "Mode" (folder) (choice "Density" "SDF") (choice "Density") (primary false) (vec3)))
+      (outputs (output "vol" volume))
+      (facts (cook-mode generator) (elementwise none) (reads "*") (writes "*") (topology changed) (exact true)))
+    (kind "sop/volume_from_points"
+      (key "volume_from_points")
+      (operation "volume_from_points")
+      (label "Volume from Points")
+      (description "Count points or sum a point attribute per cell of a volume.")
+      (category "Create" "Volume")
+      (slots (slot "geometry" required))
+      (fields
+        (field "resolution_x" "Resolution x" (folder) (float (soft 1 256) (hard nil nil)) (float 32) (primary true) (vec3 "resolution" 0))
+        (field "resolution_y" "Resolution y" (folder) (float (soft 1 256) (hard nil nil)) (float 32) (primary false) (vec3 "resolution" 1))
+        (field "resolution_z" "Resolution z" (folder) (float (soft 1 256) (hard nil nil)) (float 32) (primary false) (vec3 "resolution" 2))
+        (field "origin_x" "Origin x" (folder) (float (soft -10 10) (hard nil nil)) (float -1) (primary false) (vec3 "origin" 0))
+        (field "origin_y" "Origin y" (folder) (float (soft -10 10) (hard nil nil)) (float -1) (primary false) (vec3 "origin" 1))
+        (field "origin_z" "Origin z" (folder) (float (soft -10 10) (hard nil nil)) (float -1) (primary false) (vec3 "origin" 2))
+        (field "size_x" "Size x" (folder) (float (soft 0.01 10) (hard nil nil)) (float 2) (primary false) (vec3 "size" 0))
+        (field "size_y" "Size y" (folder) (float (soft 0.01 10) (hard nil nil)) (float 2) (primary false) (vec3 "size" 1))
+        (field "size_z" "Size z" (folder) (float (soft 0.01 10) (hard nil nil)) (float 2) (primary false) (vec3 "size" 2))
+        (field "attribute" "Point attribute" (folder) (text) (text "") (primary false) (vec3))
+        (field "grid" "Grid name" (folder) (text) (text "density") (primary false) (vec3)))
+      (outputs (output "vol" volume))
+      (facts (cook-mode generator) (elementwise none) (reads "*") (writes "*") (topology changed) (exact true)))
     (kind "sop/attr_from_image"
       (key "attr_from_image")
       (operation "attr_from_image")

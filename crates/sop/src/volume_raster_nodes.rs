@@ -17,6 +17,7 @@ const MESH: Meta = Meta {
     category: "Create/Volume",
     inputs: 1,
     slots: Some("geometry"),
+    output: Some("volume"),
     ..decl::META
 };
 const POINTS: Meta = Meta {

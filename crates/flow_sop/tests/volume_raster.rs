@@ -1,25 +1,13 @@
-//! V7 CPU gates. The catalog is explicit until V1 registers the two factories globally.
+//! V7 CPU gates.
 use flow_sop::{lisp_sop, lower};
 use flow_syntax::{syntax, value::Value};
 use rdk_core::geometry;
 use rdk_geom::surface_index;
-use sop::{context, edit_graph, node, payload, session, volume, volume_raster_nodes};
+use sop::{context, node, payload, session, volume};
 
 fn lower_call(body: &str) -> node::T {
-    let mut factories = sop::nodes::factories();
-    for factory in [
-        volume_raster_nodes::volume_from_geometry(),
-        volume_raster_nodes::volume_from_points(),
-    ] {
-        if !factories
-            .iter()
-            .any(|f| edit_graph::factory_key(f) == edit_graph::factory_key(&factory))
-        {
-            factories.push(factory);
-        }
-    }
     let forms = syntax::parse(&format!("(workspace v7 (graph g :context sop {body}))")).unwrap();
-    let compiled = lower::workspace(Some(factories), vec![], lower::Options::default(), &forms)
+    let compiled = lower::workspace(None, vec![], lower::Options::default(), &forms)
         .unwrap_or_else(|e| panic!("{}", rays_diagnostic::to_string(&e)));
     lisp_sop::root(&compiled, &compiled.graphs[0]).unwrap()
 }
