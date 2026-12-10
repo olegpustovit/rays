@@ -310,6 +310,19 @@ fn trace_box(
     n: i64,
     background: [f64; 3],
 ) -> Arc<Vec<f64>> {
+    trace_box_frames(scene, v, eye, n, background, 1)
+        .pop()
+        .unwrap()
+}
+
+fn trace_box_frames(
+    scene: &lisp_kernel::Facts,
+    v: &rays_pathtracer::volume::Volume,
+    eye: [f64; 3],
+    n: i64,
+    background: [f64; 3],
+    count: usize,
+) -> Vec<Arc<Vec<f64>>> {
     let t = lisp_kernel::compile(scene).unwrap();
     let mut words = lisp_kernel::uniforms()
         .into_iter()
@@ -340,7 +353,7 @@ fn trace_box(
         words.push(("volemission".into(), t.emission.to_vec()));
     }
     let bounds = Arc::new(v.majorants().unwrap());
-    let values = lisp_kernel::table_types(scene)
+    let mut values: Vec<_> = lisp_kernel::table_types(scene)
         .map(|(name, ty)| {
             let value = match name {
                 "lights" => Value::Floats(
@@ -365,11 +378,21 @@ fn trace_box(
         })
         .collect();
     let pixels = Value::IntArray(Arc::new((0..n).collect()));
-    let Value::Floats(4, film) = lisp_kernel::cpu(&t, words, values, pixels, "trace").unwrap()
-    else {
-        panic!("expected a vec4 film")
-    };
-    film
+    let frame_index = words.iter().position(|(name, _)| name == "frame").unwrap();
+    let accum_index = values.iter().position(|(name, _)| name == "accum").unwrap();
+    (0..count)
+        .map(|frame| {
+            words[frame_index].1[0] = frame as f64;
+            let output =
+                lisp_kernel::cpu(&t, words.clone(), values.clone(), pixels.clone(), "trace")
+                    .unwrap();
+            values[accum_index].1 = output.clone();
+            let Value::Floats(4, film) = output else {
+                panic!("expected a vec4 film")
+            };
+            film
+        })
+        .collect()
 }
 
 fn traced_medium() {
@@ -401,12 +424,17 @@ fn traced_medium() {
     let n = 8192;
     let eye = [-1., 0.5, 0.5];
     let film = trace_box(&scene, &volume, eye, n, [1.; 3]);
-    let repeat = trace_box(&scene, &volume, eye, n, [1.; 3]);
-    assert!(
-        film.iter()
-            .zip(repeat.iter())
-            .all(|(a, b)| a.to_bits() == b.to_bits())
-    );
+    let sequence = || trace_box_frames(&scene, &volume, eye, 512, [1.; 3], 3);
+    let first = sequence();
+    let repeat = sequence();
+    for (i, (a, b)) in first.iter().zip(repeat.iter()).enumerate() {
+        assert!(a.chunks_exact(4).all(|p| p[3] == (i + 1) as f64));
+        assert!(
+            a.iter()
+                .zip(b.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
     for (channel, sigma) in volume.absorption.into_iter().enumerate() {
         let avg = film.chunks_exact(4).map(|p| p[channel]).sum::<f64>() / n as f64;
         let expected = (-2. * sigma).exp();
