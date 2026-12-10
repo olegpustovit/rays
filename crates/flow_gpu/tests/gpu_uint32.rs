@@ -585,7 +585,25 @@ fn resident_inputs() {
     pipelines::close(&pipes);
 }
 
+fn volume_indices_span_512_cubed() {
+    if std::env::var("RAYS_SLOW").as_deref() != Ok("1") || !common::gpu() { return; }
+    let h = host::create(&|| 0.0, &common::lease());
+    let scope = host::resident_scope(true, true, &h);
+    let resident = scope.executor();
+    let length = 512 * 512 * 512;
+    let ty = Ty::Array(Box::new(Ty::Int));
+    let range = resident.range(&ty, &Value::Int(length), 1, length).unwrap().expect("native integer range");
+    let before = host::stats(&h);
+    for index in [(1 << 24) + 1, length - 3, length - 2, length - 1] {
+        assert_eq!(resident.nth(&range, index).unwrap(), Some(Value::Int(index)));
+    }
+    assert_eq!(host::stats(&h).payload_readback_bytes - before.payload_readback_bytes, 16);
+    resident.close();
+    host::close(&h);
+}
+
 pub const CASES: &[(&str, fn())] = &[
+        ("volume_indices_span_512_cubed", volume_indices_span_512_cubed),
         ("compaction_cases", compaction_cases),
         ("resident_values", resident_values),
         ("kinds_of_values", kinds_of_values),
