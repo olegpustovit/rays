@@ -20,3 +20,5 @@ mod test_iterate_graph;
 mod test_nonfinite;
 #[cfg(test)]
 mod test_string_bytes;
+#[cfg(test)]
+mod test_volume_graph;

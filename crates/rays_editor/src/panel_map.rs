@@ -176,6 +176,7 @@ mod tests {
     fn dummy_pane(shown: &str) -> Pane {
         Pane {
             view: scope::create(None, None),
+            volume_preview: Default::default(),
             laid: None,
             shown: Some(shown.to_string()),
             route: Vec::new(),

@@ -635,6 +635,7 @@ pub fn update_with(value: &mut LoopModel, frame_: &frame::Frame, inspector: &dyn
     let document = value.core.doc.clone();
     let lowered = &document.workspace.lowered;
     let image_errors = preview_images(&value, &frame);
+    crate::editor_volume::prepare(&(&*value.core).into());
     let images = host_images(&value);
     FRAME_IMAGES.with(|f| *f.borrow_mut() = Some(images.clone()));
     let gpu_t = host_gpu(&value);

@@ -112,6 +112,7 @@ index sources (`specification/volume.md`, "Tiers").
 ### V0
 ### V1
 - (V0) The payload to Lisp record bridge, and a volume pool and memory budget (`specification/volume.md` section 7).
+- (V2) Confirm the checked type for cooked volume ports, V1 call signatures, and a reusable Rust slice helper (with axis/index mapping) for the editor thumbnail.
 ### V2
 ### V3
 ### V4
