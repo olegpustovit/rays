@@ -63,7 +63,7 @@ where this file is silent.
 | V2 | not started |
 | V3 | not started |
 | V4 | not started |
-| V5 | not started |
+| V5 | increment landed (`vol-v5`). Landed: `scene_core::volume` (`Volume`, `Medium`, `Emission`, `smoke`/`ink` presets, 2D `Rgba16Float` slice atlas packing/sampling, light-volume & Hillaire-2016 CPU reference ray marcher, `fixture_sphere`/`homogeneous_box`); `crates/renderer/shaders/volume.rays` (back-face ray marcher + 24-bit scene-depth prepass) and `volume_light.rays` (compute kernel), pre-printed MSL & SPIR-V verified by `spirv-val --target-env vulkan1.1`; `PipelineFamily::Scene3Volume` with lazy `render_volume_depth` and cached `render_volume_lights` compute dispatch in `crates/renderer`; `rays::volume` re-export, `scene3::Node::Volume`, `scene3::volume`, `scene3::walk::iter_volumes`, native lowering (back-face `Blend::Multiply` + `Blend::Add` per-channel Beer-Lambert compositing) and `gpu_rays_volume_sphere_and_beer_lambert` GPU test in `crates/rays`. Tests run: `cargo t -p scene_core` 5/5 (Beer-Lambert per-channel exact, step-count invariance, light-volume Beer-Lambert, 2D slice atlas within 4e-3 filtered tier, fixture sphere CPU render & HG normalization); `cargo t -p flow_shader` 26/26 (existing renderer shader fixtures byte-identical); `spirv-val --target-env vulkan1.1` 5/5 valid; `cargo run -q -p gate -- deps` passed; `cargo check --workspace --all-targets` passed. Not run here: `cargo t -p renderer --lib` and `cargo t -p rays --lib` (nix `libSDL3.so` links glibc 2.44 while `rays-t` spawns test binaries under host glibc); GPU/window suites and fixture sphere GPU golden (`gpu_rays_volume_sphere_and_beer_lambert`, no Vulkan/Metal device on WSL2). Left: upgrade 2D slice atlas to 3D half-float texture + 3D `gpu/sample` once V4 lands; register `scene/volume` Lisp op (V1), kind schema/bridge in `editor_document`/`flow_native` (V2), and shader printer table entries (V4); run GPU golden on Mac/Windows. |
 | V6 | not started |
 | V7 | not started |
 | V8 | not started |
@@ -112,13 +112,16 @@ index sources (`specification/volume.md`, "Tiers").
 ### V0
 ### V1
 - (V0) The payload to Lisp record bridge, and a volume pool and memory budget (`specification/volume.md` section 7).
+- (V5) Register `scene/volume` in `crates/flow_check/src/op.rs` taking a volume input and optional medium keywords (`:absorption`, `:scattering`, `:phase`, `:emission_color`, `:emission_scale`, `:emission_threshold`, `:density_scale`, `:steps`, `:light_steps`).
 ### V2
+- (V5) Add `scene/volume` kind schema in `crates/editor_document/src/{objects,kinds,scene_sync}.rs`, graph projection in `crates/rays_graph`, and bridge `sop::volume::T` (`density` + optional `temperature` `Arc<Vec<f64>>`) to `rays::scene3::volume(Some(medium), rays::volume::create(...))` in `crates/flow_native`.
 ### V3
 ### V4
 - (V0, F1) Add `resident_state_stencil` to `crates/flow_gpu/tests/gpu_resident.rs`. It is `resident_state` with the body
   `STEP` from `crates/flow_sop/src/lisp_sop/test_volume.rs`. Assert `held_by_device` and `payload_readback_bytes == 0` each
   frame, and assert equality with the CPU reference. Keep the printed stencil kernel as a `spirv-val` test, as `gpu_raster.rs` does.
 - (V0) Measure the per-frame `settle_inner` wait in `keep` against the 4 ms tier A gate.
+- (V5) Once 3D textures and 3D `gpu/sample` land, register `volume`, `volume_depth`, and `volume_light` in `crates/flow_shader/src/print.rs` (matching `crates/renderer/shaders/{volume,volume_light}.rays`) so V5 can swap the 2D slice atlas to a 3D `Rgba16Float` texture. Optional OGPU upgrades that simplify V5: allow `TextureUsage::TextureBinding` on `Depth32Float` (removes `volume_depth` prepass) and add `Blend::Premultiplied` / dual-source blend (collapses `Multiply`+`Add` draws).
 ### V5
 ### V6
 ### V7
