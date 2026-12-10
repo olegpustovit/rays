@@ -849,6 +849,11 @@ R picture drawing
 R actions effect
 R editor editor
 R window settings
+FILE figure_strands.rays
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_grid”.
+D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
+NONE
 FILE file_dialog.rays
 W file_dialog graphs=5 defs=0 macros=0 nodes=0
 G model host rec{lines:list:text,dragging:bool,position:vec3,zoom:float}
@@ -2422,6 +2427,22 @@ R shattered geometry
 R scene scene
 FILE shattered_studio.rays
 D E_ONE_WORKSPACE: A file holds one workspace form.
+NONE
+FILE smoke_strands.rays
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “grid_map”.
+D E_UNKNOWN_KIND: Unknown operator “grid_map”.
+D E_UNKNOWN_KIND: Unknown operator “grid_map”.
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “grid_map”.
+D E_UNKNOWN_KIND: Unknown operator “grid_map”.
+D E_UNKNOWN_KIND: Unknown operator “grid_map”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_grid”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_grid”.
+D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
 NONE
 FILE sop_gallery.rays
 D W_SOFT_RANGE: :columns 100 is outside the slider range 1–64. Allowed, but check it
