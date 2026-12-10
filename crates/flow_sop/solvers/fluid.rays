@@ -202,34 +202,39 @@
 
 ; ponytail: in masked boxes use the local trilinear stencil and fall back to the last fluid
 ; centre when a donor lies in a solid cell. Add wall-aware cubic weights if this diffuses thin layers.
-(defmacro fluid_transport [kind linear zero s g velocity solid masked dt tier_b cubic]
+(defmacro fluid_transport_finish [kind linear zero s g velocity solid masked dt tier_b cubic finish]
   `(let* [shape# ~s grid# ~g velocity# ~velocity solid# ~solid masked# ~masked
-          step# ~dt sharp# ~tier_b cubic# ~cubic
+          step# ~dt sharp# ~tier_b cubic# ~cubic finish# ~finish
           depart# (fn [(i# : int) (dt# : float)]
                     (fluid_departure shape# (array/nth velocity# i#) solid# masked# i# dt#))
-          pass# (fn [(q# : (array ~kind)) (dt# : float)]
+          pass# (fn [(q# : (array ~kind)) (dt# : float) (emit# : bool)]
                   (fluid_map_cells shape# (fn [(i# : int)]
-                    (if (if masked# (>= (array/nth solid# i#) 0.5) false)
+                    (let* [a# (if (if masked# (>= (array/nth solid# i#) 0.5) false)
                       ~zero
                       (let* [dep# (depart# i# dt#) p# (get dep# :p)]
                         (if (get dep# :blocked)
                           (array/nth q# (get dep# :fallback))
                           (if (and cubic# (not masked#))
                             (fluid_cubic_sampler ~kind shape# q# p#)
-                            (~linear shape# q# p#))))))))
-          forward# (pass# grid# step#)]
+                            (~linear shape# q# p#)))))]
+                      (if emit# (finish# i# a#) a#)))))
+          forward# (pass# grid# step# (not sharp#))]
      (if sharp#
-       (let* [reverse# (pass# forward# (- 0.0 step#))]
+       (let* [reverse# (pass# forward# (- 0.0 step#) false)]
          (fluid_map_cells shape# (fn [(i# : int)]
-           (if (if masked# (>= (array/nth solid# i#) 0.5) false)
+           (finish# i# (if (if masked# (>= (array/nth solid# i#) 0.5) false)
              ~zero
              (let* [dep# (depart# i# step#) advected# (array/nth forward# i#)]
                (if (or (get dep# :blocked)
                        (if masked# (get (depart# i# (- 0.0 step#)) :blocked) false))
                  advected#
                  (fluid_limit grid# (get dep# :donors)
-                   (+ advected# (* 0.5 (- (array/nth grid# i#) (array/nth reverse# i#)))))))))))
+                   (+ advected# (* 0.5 (- (array/nth grid# i#) (array/nth reverse# i#))))))))))))
        forward#)))
+
+(defmacro fluid_transport [kind linear zero s g velocity solid masked dt tier_b cubic]
+  `(fluid_transport_finish ~kind ~linear ~zero ~s ~g ~velocity ~solid ~masked ~dt ~tier_b ~cubic
+      (fn [(i# : int) (q# : ~kind)] q#)))
 
 (defn fluid_advect :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array float)) (velocity : (array vec3))

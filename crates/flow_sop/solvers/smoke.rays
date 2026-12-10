@@ -1,3 +1,13 @@
+(defn fluid_sample_vec2 :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array vec2)) (p : vec3)]
+  (if (volume_finite p)
+    (let* [c (volume_corners s p)
+           at (fn [(i : int) (j : int) (k : int)] (array/nth g (int/add i (int/mul s.nx (int/add j (int/mul s.ny k))))))
+           lerp (fn [(a : vec2) (b : vec2) (w : float)] (+ a (* w (- b a))))
+           y0 (lerp (lerp (at c.i c.j c.k) (at c.i1 c.j c.k) c.tx) (lerp (at c.i c.j1 c.k) (at c.i1 c.j1 c.k) c.tx) c.ty)
+           y1 (lerp (lerp (at c.i c.j c.k1) (at c.i1 c.j c.k1) c.tx) (lerp (at c.i c.j1 c.k1) (at c.i1 c.j1 c.k1) c.tx) c.ty)]
+      (lerp y0 y1 c.tz))
+    [NaN NaN]))
+
 ; One step for a V0 volume with centre velocity, density and temperature.
 ; The source grids are rates per second. +Y is up. All grids share the state's shape.
 (defn smoke_solve :context value
@@ -6,16 +16,22 @@
    (source : {:velocity (array vec3) :density (array float) :temperature (array float)})
    (solid : (array float)) (dt : float) (buoyancy : float) (confinement : float) (sweeps : int) (tier_b : bool)]
   (let* [faces (fluid_faces v solid) masked (fluid_has_solids solid)
-         adv (fluid_advect_vec3 v v.velocity v.velocity solid masked dt tier_b)
-         forced (fluid_map_cells v (fn [(c : int)]
-                  (+ (array/nth adv c) (* dt (+ (array/nth source.velocity c)
-                    [0.0 (* buoyancy (array/nth v.temperature c)) 0.0])))))
+         forced (fluid_transport_finish vec3 volume_sample_vec3 [0.0 0.0 0.0]
+                  v v.velocity v.velocity solid masked dt tier_b tier_b
+                  (fn [(c : int) (adv : vec3)]
+                    (+ adv (* dt (+ (array/nth source.velocity c)
+                      [0.0 (* buoyancy (array/nth v.temperature c)) 0.0])))))
          confined (if (= confinement 0.0) forced (fluid_confine v forced (* dt confinement)))
          flux (fluid_project_step v masked faces (fluid_at_faces v confined faces) sweeps tier_b)
          velocity (fluid_at_centres v flux)
-         advect (fn [(q : (array float))]
-                  (fluid_advect v q velocity solid masked dt tier_b))
-         density (fluid_emit v (advect v.density) source.density solid dt)
-         temperature (fluid_emit v (advect v.temperature) source.temperature solid dt)]
+         scalars (map (fn [(d : float) (temp : float)] [d temp]) v.density v.temperature)
+         advanced (fluid_transport_finish vec2 fluid_sample_vec2 [0.0 0.0]
+                    v scalars velocity solid masked dt tier_b tier_b
+                    (fn [(c : int) (q : vec2)]
+                      (if (< (array/nth solid c) 0.5)
+                        (+ q (* dt [(array/nth source.density c) (array/nth source.temperature c)]))
+                        [0.0 0.0])))
+         density (map (fn [(q : vec2)] q.x) advanced)
+         temperature (map (fn [(q : vec2)] q.y) advanced)]
     {:nx v.nx :ny v.ny :nz v.nz :origin v.origin :size v.size
      :velocity velocity :density density :temperature temperature}))
