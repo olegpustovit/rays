@@ -73,6 +73,36 @@
          remove (min [1.0 1.0 1.0] (/ (min net zero) down))]
     (map (fn [(a : vec3) (x : vec3)] (+ a (+ (* add (max x zero)) (* remove (min x zero))))) advected delta)))
 
+(defn ink_positive_grid :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})]
+  (and (> s.nx 0) (and (> s.ny 0) (> s.nz 0))))
+
+; Divide the budget before multiplying dimensions, so an oversized grid cannot wrap.
+(defn ink_cells_fit :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (limit : int)]
+  (<= s.nx (int/div (int/div limit s.ny) s.nz)))
+
+; Proposal section 5.6 persistent half-float working set, in bytes. No grid is allocated.
+; 20 bytes per coarse cell and two half-floats per fine cell per channel.
+(defn ink_half_budget :context value [(v : {:nx int :ny int :nz int :origin vec3 :size vec3}) (d : {:nx int :ny int :nz int :origin vec3 :size vec3}) (channels : int)]
+  (if (and (and (ink_positive_grid v) (ink_positive_grid d)) (and (>= channels 1) (<= channels 3)))
+    (let* [limit 4611686018427387903 bytes_per_dye (int/mul 4 channels)]
+      (if (ink_cells_fit v (int/div limit 20))
+        (let* [flow_bytes (int/mul (grid_count v) 20)]
+          (if (ink_cells_fit d (int/div (int/sub limit flow_bytes) bytes_per_dye))
+            (let* [dye_bytes (int/mul (grid_count d) bytes_per_dye)]
+              {:velocity_bytes flow_bytes :dye_bytes dye_bytes :total_bytes (int/add flow_bytes dye_bytes)})
+            (error "E_ARRAY_MEMORY" "Ink working set exceeds the integer byte-count range.")))
+        (error "E_ARRAY_MEMORY" "Ink working set exceeds the integer byte-count range.")))
+    (error "E_VOLUME" "Ink budget needs positive grid dimensions and one to three dye channels.")))
+
+; Until the packed path carries cell indices as integers between regions, refuse oversized
+; solver grids before constructing any ranges, even when the caller uses the CPU reference.
+(defn ink_float_index_grid :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})]
+  (if (ink_positive_grid s)
+    (if (ink_cells_fit s 16777216)
+      (grid_count s)
+      (error "E_GPU_FLOAT_RANGE" "Ink grids require at most 16777216 cells with float32 index transport."))
+    (error "E_VOLUME" "Ink grid dimensions must be positive.")))
+
 ; Refined state is two aligned V0 records, returned as :flow and :volume for the next step.
 ; The fine volume holds dye and scalar density. The coarse flow holds centre velocity.
 (defn ink_refined_solve :context value
@@ -80,12 +110,15 @@
    (d : {:nx int :ny int :nz int :origin vec3 :size vec3 :dye (array vec3)})
    (source : {:velocity (array vec3) :dye (array vec3)})
    (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
-  (let* [aligned (fn [(coarse : int) (fine : int)]
+  (let* [nv (ink_float_index_grid v) nd (ink_float_index_grid d)
+         aligned (fn [(coarse : int) (fine : int)]
                    (let* [ratio (int/div fine coarse)]
                      (and (and (>= ratio 2) (<= ratio 4)) (= (int/mod fine coarse) 0))))]
-    (if (and (and (equal? v.origin d.origin) (equal? v.size d.size))
-             (and (aligned v.nx d.nx) (and (aligned v.ny d.ny) (aligned v.nz d.nz))))
-      (let* [coarse_solid (array/float (grid_count v) 0.0)
+    (if (and (and (= (array/count v.velocity) nv) (= (array/count source.velocity) nv))
+             (and (= (array/count d.dye) nd) (= (array/count source.dye) nd)))
+      (if (and (and (equal? v.origin d.origin) (equal? v.size d.size))
+               (and (aligned v.nx d.nx) (and (aligned v.ny d.ny) (aligned v.nz d.nz))))
+      (let* [coarse_solid (array/float nv 0.0)
              coarse_dye (ink_restrict_dye v d)
              flux (ink_project_flux v source.velocity coarse_dye coarse_solid dt weight sweeps tier_b)
              velocity (fluid_at_centres v flux)
@@ -97,4 +130,5 @@
         {:flow {:nx v.nx :ny v.ny :nz v.nz :origin v.origin :size v.size :velocity velocity}
          :volume {:nx d.nx :ny d.ny :nz d.nz :origin d.origin :size d.size :dye dye
                   :density (map (fn [(q : vec3)] (dot q [1.0 1.0 1.0])) dye)}})
-      (error "E_VOLUME" "Refined ink needs equal bounds and integer dye refinement of 2 to 4 on each axis."))))
+      (error "E_VOLUME" "Refined ink needs equal bounds and integer dye refinement of 2 to 4 on each axis."))
+      (error "E_VOLUME" "Ink state and source grids must have one value per cell."))))

@@ -6,7 +6,7 @@ const FLUID: &str = include_str!("../solvers/fluid.rays");
 const SMOKE: &str = include_str!("../solvers/smoke.rays");
 const INK: &str = include_str!("../solvers/ink.rays");
 
-fn probe(body: &str) -> Vec<(f64, f64, f64)> {
+fn probe_node(body: &str) -> sop::node::T {
     let source = format!(
         "(workspace solver_probe {FLUID} {SMOKE} {INK}
            (defnode sop/solver_probe [(scale : float 1.0)]
@@ -14,7 +14,11 @@ fn probe(body: &str) -> Vec<(f64, f64, f64)> {
                :primitive_offsets (array/int 1 0) :kinds (array/int 0 0)))
            (graph probe :context sop (sop/solver_probe)))"
     );
-    let root = workspace_node_result(&[], &source).expect("check and lower solver workspace");
+    workspace_node_result(&[], &source).expect("check and lower solver workspace")
+}
+
+fn probe(body: &str) -> Vec<(f64, f64, f64)> {
+    let root = probe_node(body);
     let cook = |domains| {
         let mut session = session::create(64, 64 * 1024 * 1024).unwrap();
         let context = context::create(context::Options {
@@ -213,4 +217,38 @@ fn refined_ink_restricts_buoyancy_and_conserves_each_channel() {
         error.iter().all(|v| v.abs() < 1e-10),
         "mass error {error:?}"
     );
+}
+
+#[test]
+fn refined_ink_budget_and_index_refusal_need_no_large_arrays() {
+    let rows = probe(
+        "(let* [v (volume_shape [256 256 256] [0 0 0] [1 1 1])
+         d (volume_shape [512 512 512] v.origin v.size)
+         one (ink_half_budget v d (int scale)) rgb (ink_half_budget v d 3)]
+      (map (fn [(i : int)]
+             (case i
+               0 [(float one.velocity_bytes) (float one.dye_bytes) (float one.total_bytes)]
+               1 [(float rgb.velocity_bytes) (float rgb.dye_bytes) (float rgb.total_bytes)]
+               :else [(float (ink_float_index_grid v)) 0.0 0.0]))
+           (array/range 3 :type int)))",
+    );
+    assert_eq!(rows[0], (335_544_320.0, 536_870_912.0, 872_415_232.0));
+    assert_eq!(rows[1], (335_544_320.0, 1_610_612_736.0, 1_946_157_056.0));
+    assert_eq!(rows[2], (16_777_216.0, 0.0, 0.0));
+
+    let root = probe_node(
+        "(let* [v (volume_shape [256 256 256] [0 0 0] [1 1 1])
+         d (volume_shape [512 512 512] v.origin v.size)
+         empty (array/vec3 0) source {:velocity empty :dye empty}
+         step (ink_refined_solve (assoc v :velocity empty) (assoc d :dye empty)
+                source 0.1 1.0 16 false)]
+      (array/vec3 1 [(float step.volume.nx) 0.0 0.0]))",
+    );
+    let mut session = session::create(64, 64 * 1024 * 1024).unwrap();
+    let context = context::create(context::Options::default()).unwrap();
+    let Err(error) = session::cook(&mut session, None, &context, &root) else {
+        panic!("expected a typed float-index refusal before constructing the grids");
+    };
+    session::close(&mut session);
+    assert_eq!(error.code, "E_GPU_FLOAT_RANGE");
 }
