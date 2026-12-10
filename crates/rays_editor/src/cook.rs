@@ -1012,7 +1012,7 @@ fn pick_by(cast_hit: Cast, piece: &Piece, origin: vec3::T, direction: vec3::T) -
     let cast = |origin: vec3::T, direction: vec3::T| -> Option<(f64, Hit)> {
         let geometry = match &piece.output.payload {
             sop::payload::T::Geometry(g) => g,
-            sop::payload::T::Image(_) | sop::payload::T::Kernel(_) => return None,
+            sop::payload::T::Image(_) | sop::payload::T::Kernel(_) | sop::payload::T::Volume(_) => return None,
         };
         cast_hit(piece_surface(piece), geometry, origin, direction).map(|(distance, found)| (distance / vec3::length(direction), found))
     };

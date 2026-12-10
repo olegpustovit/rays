@@ -1,13 +1,14 @@
-//! the three cooked payload kinds.
+//! the cooked payload kinds: geometry, image, kernel and volume.
 use rays_diagnostic::Diagnostic;
 
-use crate::{image, kernel};
+use crate::{image, kernel, volume};
 
 #[derive(Clone)]
 pub enum T {
     Geometry(rdk_core::geometry::T),
     Image(image::T),
     Kernel(kernel::T),
+    Volume(volume::T),
 }
 
 pub fn data_id(value: &T) -> i64 {
@@ -15,6 +16,7 @@ pub fn data_id(value: &T) -> i64 {
         T::Geometry(geometry) => rdk_core::geometry::data_id(geometry),
         T::Image(image) => image::data_id(image),
         T::Kernel(kernel) => kernel::data_id(kernel),
+        T::Volume(volume) => volume::data_id(volume),
     }
 }
 
@@ -23,6 +25,7 @@ pub fn payload_components(value: &T) -> Vec<(i64, i64)> {
         T::Geometry(geometry) => rdk_core::geometry::payload_components(geometry),
         T::Image(image) => vec![(image::data_id(image), image::payload_bytes(image))],
         T::Kernel(kernel) => vec![(kernel::data_id(kernel), kernel::payload_bytes(kernel))],
+        T::Volume(volume) => volume::payload_components(volume),
     }
 }
 
@@ -31,6 +34,7 @@ pub fn element_count(value: &T) -> i64 {
         T::Geometry(geometry) => rdk_core::geometry::point_count(geometry),
         T::Image(image) => image::width(image) * image::height(image),
         T::Kernel(_) => 0,
+        T::Volume(volume) => volume::cells(volume),
     }
 }
 
@@ -40,6 +44,7 @@ pub fn ptr_eq(a: &T, b: &T) -> bool {
         (T::Geometry(x), T::Geometry(y)) => rdk_core::geometry::data_id(x) == rdk_core::geometry::data_id(y),
         (T::Image(x), T::Image(y)) => image::ptr_eq(x, y),
         (T::Kernel(x), T::Kernel(y)) => kernel::data_id(x) == kernel::data_id(y),
+        (T::Volume(x), T::Volume(y)) => volume::ptr_eq(x, y),
         _ => false,
     }
 }
@@ -72,5 +77,11 @@ pub fn kernel(value: &T) -> Result<kernel::T, Diagnostic> {
     match value {
         T::Kernel(kernel) => Ok(kernel.clone()),
         _ => Err(wrong("kernel")),
+    }
+}
+pub fn volume(value: &T) -> Result<volume::T, Diagnostic> {
+    match value {
+        T::Volume(volume) => Ok(volume.clone()),
+        _ => Err(wrong("volume")),
     }
 }
