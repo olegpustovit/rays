@@ -1,0 +1,39 @@
+exit 1
+File "crates/flow_sop/solvers/ink.rays", line 6, characters 11-28:
+Error [E_UNKNOWN_KIND]: Unknown operator “fluid_spacing”.
+File "crates/flow_sop/solvers/ink.rays", line 7, characters 18-52:
+Error [E_UNKNOWN_KIND]: Unknown operator “fluid_map_cells”.
+File "crates/flow_sop/solvers/ink.rays", line 14, characters 6-40:
+Error [E_UNKNOWN_KIND]: Unknown operator “fluid_map_cells”.
+File "crates/flow_sop/solvers/ink.rays", line 26, characters 15-36:
+Error [E_UNKNOWN_KIND]: Unknown operator “fluid_faces”.
+File "crates/flow_sop/solvers/ink.rays", line 26, characters 44-68:
+Error [E_UNKNOWN_KIND]: Unknown operator “fluid_has_solids”.
+File "crates/flow_sop/solvers/ink.rays", line 27, characters 13-79:
+Error [E_UNKNOWN_KIND]: Unknown operator “fluid_advect_vec3”.
+File "crates/flow_sop/solvers/ink.rays", line 28, characters 16-50:
+Error [E_UNKNOWN_KIND]: Unknown operator “fluid_map_cells”.
+File "crates/flow_sop/solvers/ink.rays", line 31, characters 4-85:
+Error [E_UNKNOWN_KIND]: Unknown operator “fluid_project_step”.
+File "crates/flow_sop/solvers/ink.rays", line 42, characters 13-47:
+Error [E_UNKNOWN_KIND]: Unknown operator “fluid_map_cells”.
+File "crates/flow_sop/solvers/ink.rays", line 46, characters 15-40:
+Error [E_UNKNOWN_KIND]: Unknown operator “fluid_at_centres”.
+File "crates/flow_sop/solvers/ink.rays", line 54, characters 4-38:
+Error [E_UNKNOWN_KIND]: Unknown operator “fluid_map_cells”.
+File "crates/flow_sop/solvers/ink.rays", line 124, characters 22-47:
+Error [E_UNKNOWN_KIND]: Unknown operator “fluid_at_centres”.
+File "crates/flow_sop/solvers/ink.rays", line 125, characters 56-95:
+Error [E_UNKNOWN_KIND]: Unknown operator “fluid_cubic_sampler”.
+File "crates/flow_sop/solvers/ink.rays", line 126, characters 22-84:
+Error [E_UNKNOWN_KIND]: Unknown operator “fluid_transport”.
+File "crates/flow_sop/solvers/ink.rays", line 68, characters 52-60:
+Error [E_ARRAY_TYPE]: A packed map combines packed arrays.
+File "crates/flow_sop/solvers/ink.rays", line 74, characters 93-101:
+Error [E_ARRAY_TYPE]: A packed map combines packed arrays.
+File "crates/flow_sop/solvers/ink.rays", line 145, characters 37-82:
+Error [E_UNKNOWN_KIND]: Unknown operator “fluid_cubic_sampler”.
+File "crates/flow_sop/solvers/ink.rays", line 147, characters 21-64:
+Error [E_UNKNOWN_KIND]: Unknown operator “fluid_cubic_sampler”.
+File "crates/flow_sop/solvers/ink.rays", line 158, characters 15-32:
+Error [E_UNKNOWN_KIND]: Unknown operator “fluid_spacing”.
