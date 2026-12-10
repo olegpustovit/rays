@@ -174,7 +174,7 @@ pub fn moving_scenes_and_unfolded_kernels_print() {
 fn printed_state_stencil() {
     use flow_ir::{core_exec as c, packed::{self, host as phost}};
     use flow_syntax::value::Value;
-    use std::{io::Write, process::{Command, Stdio}, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}};
+    use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
     const STENCIL: &str = include_str!("../../../flow_gpu/tests/stencil.rays");
 
     #[derive(Default)]
@@ -234,14 +234,7 @@ fn printed_state_stencil() {
         assert_eq!(kernel.input_uint32, [true]);
         let (bytes, _, interface) = tp::ok(kernel.spirv.force());
         assert_eq!(interface, kernel.interface);
-        match Command::new("spirv-val").args(["--target-env", "vulkan1.1", "-"]).stdin(Stdio::piped()).spawn() {
-            Ok(mut child) => {
-                child.stdin.take().unwrap().write_all(&bytes).unwrap();
-                assert!(child.wait().unwrap().success(), "spirv-val refused the stencil");
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("stencil: spirv-val unavailable"),
-            Err(e) => panic!("run spirv-val: {e}"),
-        }
+        validate_spirv_bytes(&bytes);
     }
 
     let (root, program) = tp::composition_core(&tp::composition_value(STENCIL));
@@ -274,8 +267,41 @@ fn printed_state_stencil() {
     }
 }
 
+fn validate_spirv_bytes(bytes: &[u8]) {
+    use std::{io::Write, process::{Command, Stdio}};
+    match Command::new("spirv-val").args(["--target-env", "vulkan1.1", "-"]).stdin(Stdio::piped()).spawn() {
+        Ok(mut child) => {
+            child.stdin.take().unwrap().write_all(bytes).unwrap();
+            assert!(child.wait().unwrap().success(), "spirv-val refused the module");
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("spirv-val unavailable"),
+        Err(e) => panic!("run spirv-val: {e}"),
+    }
+}
+
+fn packed_half_grid_reads_both_lanes() {
+    use flow_ir::packed::host as phost;
+    use flow_syntax::value::Value;
+    let source = r#"(let* [words (map (fn [(i : int)]
+                                          (if (int/eq i 0) 3087023104
+                                            (if (int/eq i 1) 2147483649 2147580927)))
+                                        (array/range 3 :type int))]
+                      (map (fn [(i : int)] (packed_half_get words i))
+                           (array/range (int/add 6 (frame/index)) :type int)))"#;
+    let program = tp::compile_with(None, true, include_str!("../../packed_half.rays"), source);
+    let actual = tp::ok(phost::reference(&program, &tp::live_at(0.0), None, None, None));
+    let Value::Floats(1, values) = actual else { panic!("expected a scalar grid") };
+    let expected = [1.0, -0.5, f64::from(2.0f32.powi(-24)), -0.0, 65504.0, -f64::from(2.0f32.powi(-24))];
+    assert!(values.iter().map(|x| x.to_bits()).eq(expected.map(f64::to_bits)));
+    let kernel = tp::ok(emit::kernel(&emit::Options { fast: true, uint32_inputs: vec![0], uint32_tables: vec![0], ..Default::default() }, &program));
+    assert_eq!(kernel.gather_uint32, [true]);
+    let (bytes, _, _) = tp::ok(kernel.spirv.force());
+    validate_spirv_bytes(&bytes);
+}
+
 pub const CASES: &[(&str, fn())] = &[
     ("printed_state_stencil", printed_state_stencil),
+    ("packed_half_grid_reads_both_lanes", packed_half_grid_reads_both_lanes),
     ("exact_kernels_match_the_digest_goldens", exact_kernels_match_the_digest_goldens),
     ("fast_kernels_match_the_digest_goldens", fast_kernels_match_the_digest_goldens),
     ("moving_scenes_and_unfolded_kernels_print", moving_scenes_and_unfolded_kernels_print),

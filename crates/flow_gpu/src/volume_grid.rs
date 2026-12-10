@@ -102,9 +102,73 @@ impl Drop for VolumeTexture {
     fn drop(&mut self) { let _ = b::destroy_texture(&self.texture); }
 }
 
+/// Include these Lisp declarations when compiling a kernel over packed half grids.
+pub const PACKED_HALF_RAYS: &str = include_str!("../../flow_shader/packed_half.rays");
+
+/// IEEE binary16 samples packed in x-fast order. Word i contains samples 2i (low 16 bits)
+/// and 2i+1 (high 16 bits). The odd tail's high lane is zero after a host upload.
+/// Keep the owner alive until all dispatches using its buffer complete.
+pub struct PackedHalfGrid {
+    buffer: Buffer,
+    samples: i64,
+}
+
+impl PackedHalfGrid {
+    /// Storage for a device writer of packed pairs. The writer owns initialization.
+    pub fn create(device: &Device, samples: i64) -> Result<Self, Diagnostic> {
+        if samples <= 0 { return Err(bounds()); }
+        let size = (samples / 2 + samples % 2).checked_mul(4).ok_or_else(bounds)?;
+        let buffer = gpu(b::create_buffer(device, BufferDescriptor {
+            label: Some("Flow packed half grid".into()), size,
+            usage: vec![BufferUsage::Storage, BufferUsage::CopySrc, BufferUsage::CopyDst],
+        }, Some(Memory::Shared)))?;
+        Ok(Self { buffer, samples })
+    }
+
+    pub fn upload(device: &Device, values: &[f64]) -> Result<Self, Diagnostic> {
+        if values.iter().any(|v| !v.is_finite() || v.abs() > 65504.0) { return Err(bounds()); }
+        let samples = i64::try_from(values.len()).map_err(|_| bounds())?;
+        let grid = Self::create(device, samples)?;
+        let mut bytes = Vec::new();
+        let len = usize::try_from(b::buffer_size(grid.buffer())).map_err(|_| bounds())?;
+        bytes.try_reserve_exact(len).map_err(|_| bounds())?;
+        for &value in values {
+            bytes.extend_from_slice(&(types::half_of_float(value) as u16).to_le_bytes());
+        }
+        bytes.resize(len, 0);
+        gpu(b::write_buffer(grid.buffer(), 0, &bytes))?;
+        Ok(grid)
+    }
+
+    pub fn buffer(&self) -> &Buffer { &self.buffer }
+    pub fn sample_count(&self) -> i64 { self.samples }
+}
+
+impl Drop for PackedHalfGrid {
+    fn drop(&mut self) { let _ = b::destroy_buffer(&self.buffer); }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mock_packed_half_storage() {
+        let (driver, control) = ogpu_mock::backend_mock::create();
+        let device = b::create_device(driver).unwrap();
+        let values = [1.0, -0.5, 2.0f64.powi(-24), -0.0, 65504.0];
+        let grid = PackedHalfGrid::upload(&device, &values).unwrap();
+        assert_eq!(grid.sample_count(), 5);
+        assert_eq!(b::buffer_size(grid.buffer()), 12);
+        let actual = b::read_buffer(grid.buffer(), 0, 12).unwrap();
+        let words = actual.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+        assert!(words.eq([0xb8003c00, 0x80000001, 0x00007bff]));
+        assert!(PackedHalfGrid::upload(&device, &[65505.0]).is_err());
+        assert!(PackedHalfGrid::upload(&device, &[]).is_err());
+        drop(grid);
+        b::destroy_device(&device).unwrap();
+        assert_eq!(ogpu_mock::backend_mock::live_counts(&control), (0, 0, 0, 0, 0));
+    }
 
     #[test]
     fn mock_volume_blit_and_upload() {
