@@ -150,7 +150,7 @@ fn make_volume_light_pipeline(backend_name: &str, backend_device: &Device) -> Re
     } else {
         shaders::spirv::VOLUME_LIGHT_COMP
     };
-    let bindings: Vec<shader::Binding> = [0i64, 1, 2]
+    let bindings: Vec<shader::Binding> = [0i64, 1, 2, 3]
         .into_iter()
         .map(|binding| shader::Binding {
             group: 0,

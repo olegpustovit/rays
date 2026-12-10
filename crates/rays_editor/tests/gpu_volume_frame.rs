@@ -62,9 +62,19 @@ fn cook(rig: &mut Rig, frame: i64) -> volume::T {
 }
 
 fn frame_of(vol: &rays::volume::Volume) -> Vec<scene::Node> {
+    frame_with(vol, rays::volume::smoke(3.0, 0.5, 0.3).expect("smoke"))
+}
+
+/// Smoke that glows where its temperature passes 0.3: emission comes from the temperature grid, so
+/// the marcher keeps bricks whose temperature maximum passes the threshold and skips the rest.
+fn glowing() -> rays::volume::Medium {
+    let emission = rays::volume::emission(vec3::create(1.0, 0.45, 0.15), 2.0, 0.3).expect("emission");
+    rays::volume::medium(Some(vec3::create(0.5, 0.5, 0.5)), Some(vec3::create(1.5, 1.5, 1.5)), Some(0.3), Some(emission), None, None, None).expect("medium")
+}
+
+fn frame_with(vol: &rays::volume::Volume, medium: rays::volume::Medium) -> Vec<scene::Node> {
     let cam = camera::perspective(None, None, None, vec3::create(0.4, 0.5, 3.4), vec3::create(0., -0.1, 0.)).expect("camera");
     let key = rays::light::directional(None, Some(6.0), vec3::create(-0.6, -0.7, -0.4)).expect("light");
-    let medium = rays::volume::smoke(3.0, 0.5, 0.3).expect("smoke");
     let s = d3::create(Some(vec![key]), Some(color::rgb(40, 40, 40)), None, None, vec![d3::volume(Some(medium), vol.clone())]).expect("scene");
     vec![scene::clear(color::rgb(13, 13, 20)), scene::view3d(None, &cam, s)]
 }
@@ -135,6 +145,8 @@ fn gpu_volume_frame_stays_resident() {
         }
         if frame == 3 {
             let device = pixels(&c);
+            // Temperature emission through the device brick table.
+            let glow_device = canvas::render(None, &c, &frame_with(&vol, glowing())).ok().map(|()| pixels(&c));
             // The host route: the same step read to the host, packed and uploaded.
             volume::materialise(&cooked).expect("read the step");
             let host_vol = rays_editor::cook::volume_of_sop(&cooked).expect("host scene volume");
@@ -143,6 +155,21 @@ fn gpu_volume_frame_stays_resident() {
                 let worst = device.iter().zip(&host_px).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(255);
                 let lit = device.chunks(4).filter(|p| p[0] > 30).count();
                 compared = Some((worst, lit));
+            }
+            match (glow_device, canvas::render(None, &c, &frame_with(&host_vol, glowing())).ok().map(|()| pixels(&c))) {
+                (Some(device), Some(host_px)) => {
+                    let worst = device.iter().zip(&host_px).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(255);
+                    // red over green marks the glow (the smoke alone is grey)
+                    let glowing = device.chunks(4).filter(|p| p[0] as i64 - p[1] as i64 > 20).count();
+                    println!("emission, device vs host route: max channel difference {worst}/255, {glowing} glowing pixels");
+                    if worst > 3 {
+                        failures.push(format!("emission: device route differs from the host route by {worst}/255"));
+                    }
+                    if glowing <= 100 {
+                        failures.push(format!("emission must be visible ({glowing} glowing pixels)"));
+                    }
+                }
+                _ => failures.push("emission frames did not render".to_owned()),
             }
         }
     }

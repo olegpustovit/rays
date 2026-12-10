@@ -1299,8 +1299,8 @@ fn volume_assets_of(v: &volume::Volume) -> Result<Rc<PackedVolumeAssets>, Error>
         }
         return Ok(assets);
     }
-    let tex3d_bytes = volume::pack_rgba16f_3d(v).map_err(|_| Error::InvalidMesh)?;
-    let brick_table = volume::brick_maxima(res, &tex3d_bytes);
+    let (tex3d_bytes, texel_bytes) = volume::pack_volume_texels(v).map_err(|_| Error::InvalidMesh)?;
+    let brick_table = volume::brick_maxima(res, &tex3d_bytes, texel_bytes);
     let id = fresh_resource_id();
     let texture_3d = Some(Rc::new(SampledTexture {
         key: format!("volume:tex3d:{id}"),
