@@ -487,6 +487,298 @@ fn gpu_rays_volume_sphere_and_beer_lambert() {
     assert_eq!(live_handles(), baseline, "volume native live-handle delta");
 }
 
+
+// ---- V5 raster volume qualification (RTX lane) ----
+
+fn volume_fixture(name: &str) -> String {
+    format!("{}/tests/fixtures/volume/{name}.png", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Per-channel tolerance against a golden rendered on this backend family: Vulkan blends and
+/// filters a channel off by 1-2 (rays_graph scope_pixels allows the same), CPU drivers by 3.
+fn golden_tolerance() -> u8 {
+    let lease = rr::acquire_gpu().expect("gpu");
+    let cpu = ogpu_core::backend::capabilities(&rr::gpu_device(&lease)).cpu_device;
+    rr::release_gpu(&lease);
+    if cpu { 3 } else if ogpu_core::impl_::backend().expect("backend") == "vulkan" { 2 } else { 0 }
+}
+
+/// Compares the canvas to its golden (refreshed with RAYS_UPDATE_FIXTURES=1); returns a failure line.
+fn golden_mismatch(canvas_: &canvas::Canvas, name: &str, tolerance: u8) -> Option<String> {
+    let path = volume_fixture(name);
+    if std::env::var("RAYS_UPDATE_FIXTURES").as_deref() == Ok("1") {
+        std::fs::create_dir_all(std::path::Path::new(&path).parent().expect("dir")).expect("fixture dir");
+        canvas::save_png(canvas_, &path).expect("refresh golden");
+    }
+    let actual = snapshot(canvas_);
+    let golden = match rays::image::load(&path) {
+        Ok(g) => g,
+        Err(e) => return Some(format!("{name}: golden {path}: {e}")),
+    };
+    let expected = rays::image::pixels(&golden).expect("golden pixels");
+    let _ = rays::image::destroy(&golden);
+    let worst = actual.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    let different = actual.chunks(4).zip(expected.chunks(4)).filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > tolerance)).count();
+    if actual.len() != expected.len() || different != 0 {
+        let _ = canvas::save_png(canvas_, &format!("{}/volume_{name}.actual.png", std::env::temp_dir().display()));
+        Some(format!("{name}: {different} pixels differ past {tolerance} (max channel {worst})"))
+    } else {
+        None
+    }
+}
+
+fn to_byte(v: f64) -> i64 {
+    (v.clamp(0., 1.) * 255. + 0.5) as i64
+}
+
+/// Worst channel difference and count of pixels past tolerance between the canvas and a CPU
+/// reference image of linear RGBA floats (the canvas target is linear RGBA8).
+fn cpu_mismatch(canvas_: &canvas::Canvas, reference: &[f64], tolerance: i64) -> (i64, usize) {
+    let actual = snapshot(canvas_);
+    let mut worst = 0;
+    let mut count = 0;
+    for (a, r) in actual.chunks(4).zip(reference.chunks(4)) {
+        let d = (0..3).map(|c| (a[c] as i64 - to_byte(r[c])).abs()).max().unwrap_or(0);
+        worst = worst.max(d);
+        count += usize::from(d > tolerance);
+    }
+    (worst, count)
+}
+
+fn sphere_frame() -> (volume::Volume, volume::Medium, rays::light::Light, camera::Camera) {
+    let sphere = volume::fixture_sphere([32, 32, 32]).expect("sphere");
+    let med = volume::smoke(3.0, 0.5, 0.3).expect("smoke");
+    let key = rays::light::directional(None, Some(12.0), vec3::create(-0.6, -0.7, -0.4)).expect("light");
+    let cam = camera::orthographic(2.4, vec3::create(0.3, 0.4, 3.), vec3::zero()).expect("camera");
+    (sphere, med, key, cam)
+}
+
+/// The fixture sphere (32^3, smoke, one key light, ambient 51) matches its golden on this device
+/// and the CPU reference ray marcher (`scene_core::volume::render_view`, same jitter) within the
+/// filtered tier: half-float 3D texture taps and f32 light volume, 3/255 per channel.
+fn gpu_rays_volume_sphere_golden() {
+    if !common::gpu() {
+        return;
+    }
+    common::release_keepalive();
+    let baseline = live_handles();
+    let (sphere, med, key, cam) = sphere_frame();
+    let (w, h) = (96, 96);
+    let canvas_ = canvas::create(w, h).expect("canvas");
+    let ambient = color::rgb(51, 51, 51);
+    let bg = color::rgb(13, 13, 20);
+    let s = d3::create(Some(vec![key.clone()]), Some(ambient), None, None, vec![d3::volume(Some(med), sphere.clone())]).expect("scene");
+    render(&canvas_, None, &[scene::clear(bg), scene::view3d(None, &cam, s)]);
+    let mut failures: Vec<String> = golden_mismatch(&canvas_, "sphere_96", golden_tolerance()).into_iter().collect();
+    let a = 51. / 255.;
+    let reference = volume::render_view(&sphere, &med, &mat4::identity(), &cam, (0, 0, w, h), &[key], vec3::create(a, a, a),
+        vec3::create(13. / 255., 13. / 255., 20. / 255.), None, true).expect("cpu reference");
+    let (worst, count) = cpu_mismatch(&canvas_, &reference, 3);
+    if count != 0 {
+        failures.push(format!("sphere vs CPU reference: {count} pixels past 3/255 (max {worst})"));
+    }
+    let _ = canvas::destroy(&canvas_);
+    assert!(failures.is_empty(), "volume sphere: {}", failures.join("; "));
+    assert_eq!(live_handles(), baseline, "volume golden live-handle delta");
+}
+
+/// A homogeneous ink box over white matches Beer-Lambert per channel at every pixel (the CPU
+/// reference is exact here: constant density), and an opaque surface inside the box and one in
+/// front of it occlude by depth: in front untouched, inside attenuated over the half chord.
+fn gpu_rays_volume_beer_lambert_and_depth() {
+    if !common::gpu() {
+        return;
+    }
+    common::release_keepalive();
+    let baseline = live_handles();
+    let (w, h) = (48, 48);
+    let canvas_ = canvas::create(w, h).expect("canvas");
+    let cam = camera::orthographic(2.4, vec3::create(0., 0., 3.), vec3::zero()).expect("camera");
+    let box_vol = volume::homogeneous_box([8, 8, 8], vec3::create(-1., -1., -1.), vec3::create(2., 2., 2.), 0.5).expect("box");
+    let k = [1.0, 2.0, 0.3];
+    let ink = volume::ink(vec3::create(k[0], k[1], k[2]), 0.0).expect("ink");
+    let only = d3::create(None, None, None, None, vec![d3::volume(Some(ink), box_vol.clone())]).expect("scene");
+    render(&canvas_, None, &[scene::clear(color::white()), scene::view3d(None, &cam, only)]);
+    let reference = volume::render_view(&box_vol, &ink, &mat4::identity(), &cam, (0, 0, w, h), &[], vec3::zero(), vec3::create(1., 1., 1.), None, true)
+        .expect("cpu reference");
+    let (worst, count) = cpu_mismatch(&canvas_, &reference, 1);
+    require(count == 0, &format!("Beer-Lambert box: {count} pixels past 1/255 of exp(-sigma_t L) (max {worst})"));
+    let (r, g, b, _) = rgba(&canvas_, w / 2, h / 2);
+    for (chan, got, kc) in [("R", r, k[0]), ("G", g, k[1]), ("B", b, k[2])] {
+        let expected = to_byte((-0.5 * kc * 2.0f64).exp());
+        require((got - expected).abs() <= 1, &format!("Beer-Lambert {chan}: got {got} expected {expected}"));
+    }
+
+    // Surfaces: the left half behind an unlit plane at z = 0 (inside the box), the upper right
+    // quadrant behind an unlit plane at z = 1.5 (in front of the box).
+    let plane = mesh::plane(1.2, 2.4).expect("plane");
+    let small = mesh::plane(1.0, 1.0).expect("plane");
+    let gray = material::unlit(color::rgb(200, 180, 120));
+    let blue = material::unlit(color::rgb(40, 90, 220));
+    let surfaces = || vec![
+        d3::translate(vec3::create(-0.6, 0., 0.), vec![mesh_node(gray.clone(), d3::Cull::CullNone, &plane)]),
+        d3::translate(vec3::create(0.6, 0.6, 1.5), vec![mesh_node(blue.clone(), d3::Cull::CullNone, &small)]),
+    ];
+    render(&canvas_, None, &[scene::clear(color::white()), scene::view3d(None, &cam, scene_of(surfaces()))]);
+    let plain = snapshot(&canvas_);
+    let mut nodes = surfaces();
+    nodes.push(d3::volume(Some(ink), box_vol));
+    render(&canvas_, None, &[scene::clear(color::white()), scene::view3d(None, &cam, scene_of(nodes))]);
+    let mixed = snapshot(&canvas_);
+    let at = |img: &[u8], x: i64, y: i64| -> [i64; 3] { let o = ((y * w + x) * 4) as usize; [img[o] as i64, img[o + 1] as i64, img[o + 2] as i64] };
+    // Pixel centres: x in [-1.2, 1.2] over 48 columns, 0.05 a pixel; the box spans columns 4..44.
+    for (x, y, chord, name) in [(12, 30, 1.0, "behind z=0 plane"), (36, 36, 2.0, "open box"), (36, 12, 0.0, "front plane")] {
+        let before = at(&plain, x, y);
+        let after = at(&mixed, x, y);
+        for c in 0..3 {
+            let expected = to_byte(before[c] as f64 / 255. * (-0.5 * k[c] * chord).exp());
+            require((after[c] - expected).abs() <= 1, &format!("{name} ({x},{y}) channel {c}: got {} expected {expected} (surface {})", after[c], before[c]));
+        }
+    }
+    let _ = canvas::destroy(&canvas_);
+    assert_eq!(live_handles(), baseline, "volume depth live-handle delta");
+}
+
+/// Scene3 frames without a volume render byte-identical to their goldens, which were rendered
+/// before the volume optimisations (base 41e69474a): lit sphere, instances, World furnace sphere.
+fn gpu_rays_volume_free_parity() {
+    if !common::gpu() {
+        return;
+    }
+    common::release_keepalive();
+    let baseline = live_handles();
+    let canvas_ = canvas::create(64, 64).expect("canvas");
+    let cam = camera::perspective(None, None, None, vec3::create(0.4, 0.7, 4.), vec3::zero()).expect("camera");
+    let key = rays::light::directional(None, Some(1.5), vec3::create(-0.6, -0.7, -0.4)).expect("light");
+    let lit = d3::create(Some(vec![key]), Some(color::rgb(40, 40, 40)), None, None, vec![sphere()]).expect("scene");
+    let plane = mesh::plane(0.6, 0.6).expect("plane");
+    let transforms: Vec<mat4::T> = (0..9).map(|i| mat4::translation(vec3::create((i % 3) as f64 - 1., (i / 3) as f64 - 1., -(i as f64) * 0.1))).collect();
+    let inst = scene_of(vec![d3::instances_array(Some(material::matte(color::rgb(200, 120, 60))), None, Some(d3::Cull::CullNone), None, plane, &transforms)]);
+    let baked = world::bake(Some(1), None, 64, 32, &uniform(0.5)).expect("bake");
+    let furnace = d3::with_world(baked, &scene_of(vec![sphere()]));
+    let mut failures = Vec::new();
+    for (name, s) in [("parity_lit", lit), ("parity_instances", inst), ("parity_world", furnace)] {
+        render(&canvas_, None, &[scene::clear(color::rgb(10, 20, 30)), scene::view3d(None, &cam, s)]);
+        failures.extend(golden_mismatch(&canvas_, name, 0));
+    }
+    let _ = canvas::destroy(&canvas_);
+    assert!(failures.is_empty(), "volume-free frames changed: {}", failures.join("; "));
+    assert_eq!(live_handles(), baseline, "parity live-handle delta");
+}
+
+
+/// Deterministic smoke-like plume in the box [-1, 1]^3: a column rising along +y that widens and
+/// wobbles, modulated by three octaves of separable sine turbulence (most cells are empty).
+fn smoke_plume(n: i64) -> volume::Volume {
+    let nn = n as usize;
+    let c: Vec<f64> = (0..nn).map(|i| (i as f64 + 0.5) / n as f64).collect();
+    let octaves = [(7.0, 0.3, 1.1, 2.3, 0.5), (15.0, 1.7, 0.4, 2.9, 0.25), (31.0, 2.2, 3.1, 0.7, 0.125)];
+    let table = |f: f64, p: f64| -> Vec<f64> { c.iter().map(|x| (x * f + p).sin()).collect() };
+    let tx: Vec<Vec<f64>> = octaves.iter().map(|o| table(o.0, o.1)).collect();
+    let ty: Vec<Vec<f64>> = octaves.iter().map(|o| table(o.0 * 1.3, o.2)).collect();
+    let tz: Vec<Vec<f64>> = octaves.iter().map(|o| table(o.0 * 0.9, o.3)).collect();
+    let cx: Vec<f64> = c.iter().map(|y| 0.5 + 0.12 * (y * 9.0).sin() * y).collect();
+    let cz: Vec<f64> = c.iter().map(|y| 0.5 + 0.10 * (y * 7.0 + 1.0).cos() * y).collect();
+    let radius: Vec<f64> = c.iter().map(|y| 0.06 + 0.32 * y).collect();
+    let mut d = Vec::with_capacity(nn * nn * nn);
+    for k in 0..nn {
+        for j in 0..nn {
+            for i in 0..nn {
+                let (dx, dz) = (c[i] - cx[j], c[k] - cz[j]);
+                let r2 = (dx * dx + dz * dz) / (radius[j] * radius[j]);
+                if r2 >= 1.0 || c[j] > 0.94 || c[j] < 0.04 {
+                    d.push(0.0);
+                    continue;
+                }
+                let t: f64 = (0..3).map(|o| octaves[o].4 * tx[o][i] * ty[o][j] * tz[o][k]).sum();
+                d.push(((1.0 - r2) * (0.55 + t)).max(0.0) * 2.0);
+            }
+        }
+    }
+    volume::create([n, n, n], vec3::create(-1., -1., -1.), vec3::create(2., 2., 2.), Arc::new(d), None).expect("plume")
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+}
+
+/// 1920x1080 ray-march timings, opt-in (RAYS_VOL_PERF=1, with RAYS_SLOW=1 for the 60 s limit).
+/// Vulkan has no GPU timestamps in OGPU yet, so each sample is the warm wall time of render +
+/// one-pixel readback (submit + wait); the same for a volume-free frame is reported so the
+/// volume's own cost is the difference. "stream" renders 20 frames back to back, then reads once.
+/// Lines go to stderr and to RAYS_VOL_PERF_OUT when set.
+fn gpu_rays_volume_perf() {
+    if !common::gpu() || std::env::var("RAYS_VOL_PERF").as_deref() != Ok("1") {
+        return;
+    }
+    common::release_keepalive();
+    let (w, h) = (1920, 1080);
+    let iterations = 24;
+    let canvas_ = canvas::create(w, h).expect("canvas");
+    let cam = camera::perspective(None, None, None, vec3::create(0.3, 0.4, 3.3), vec3::create(0., 0.05, 0.)).expect("camera");
+    let key = rays::light::directional(None, Some(6.0), vec3::create(-0.6, -0.7, -0.4)).expect("light");
+    let smoke = volume::smoke(3.0, 0.5, 0.3).expect("smoke");
+    let mut fine = smoke;
+    fine.steps = 256;
+    let floor = d3::transform(mat4::mul(&mat4::translation(vec3::create(0., -0.3, 0.)), &mat4::rotation_x(-std::f64::consts::FRAC_PI_2)),
+        vec![mesh_node(material::matte(color::rgb(150, 150, 150)), d3::Cull::CullNone, &mesh::plane(4., 4.).expect("plane"))]);
+    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+    let started = std::time::Instant::now();
+    let sphere64 = volume::fixture_sphere([64, 64, 64]).expect("sphere");
+    let plume128 = smoke_plume(128);
+    let plume256 = smoke_plume(256);
+    let occupied = volume::density(&plume256).iter().filter(|v| **v > 0.0).count() as f64 / volume::cells(&plume256) as f64;
+    let mut lines = vec![format!("# {profile} {w}x{h} iterations {iterations}; plume256 occupancy {:.3}; fields built in {:.2}s", occupied, started.elapsed().as_secs_f64())];
+    let cases: Vec<(&str, Vec<d3::Node>)> = vec![
+        ("empty", vec![]),
+        ("floor_only", vec![floor.clone()]),
+        ("sphere64", vec![d3::volume(Some(smoke), sphere64)]),
+        ("plume128", vec![d3::volume(Some(smoke), plume128.clone())]),
+        ("plume256", vec![d3::volume(Some(smoke), plume256.clone())]),
+        ("plume256_steps256", vec![d3::volume(Some(fine), plume256)]),
+        ("plume128_floor", vec![floor, d3::volume(Some(smoke), plume128)]),
+    ];
+    let mut out = |line: String| {
+        eprintln!("VOLPERF {line}");
+        lines.push(line);
+    };
+    for (name, nodes) in cases {
+        let s = d3::create(Some(vec![key.clone()]), Some(color::rgb(40, 40, 40)), None, None, nodes).expect("scene");
+        let frame = vec![scene::clear(color::rgb(13, 13, 20)), scene::view3d(None, &cam, s)];
+        let wait = || { let _ = rgba(&canvas_, 0, 0); };
+        let t = std::time::Instant::now();
+        render(&canvas_, None, &frame);
+        wait();
+        let cold = t.elapsed().as_secs_f64() * 1e3;
+        for _ in 0..3 {
+            render(&canvas_, None, &frame);
+            wait();
+        }
+        let mut samples: Vec<f64> = (0..iterations).map(|_| {
+            let t = std::time::Instant::now();
+            render(&canvas_, None, &frame);
+            wait();
+            t.elapsed().as_secs_f64() * 1e3
+        }).collect();
+        samples.sort_by(f64::total_cmp);
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            render(&canvas_, None, &frame);
+        }
+        wait();
+        let stream = t.elapsed().as_secs_f64() * 1e3 / 20.0;
+        out(format!("{profile} {name} median {:.3} p90 {:.3} min {:.3} stream {:.3} cold {:.1} ms",
+            percentile(&samples, 0.5), percentile(&samples, 0.9), samples[0], stream, cold));
+    }
+    if let Ok(path) = std::env::var("RAYS_VOL_PERF_OUT") {
+        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        text.push_str(&lines.join("\n"));
+        text.push('\n');
+        std::fs::write(&path, text).expect("perf out");
+    }
+    let _ = canvas::destroy(&canvas_);
+}
+
 pub const CASES: &[(&str, fn())] = &[
     ("gpu_rays_primitives", gpu_rays_primitives),
     ("gpu_rays_camera_depth", gpu_rays_camera_depth),
@@ -496,6 +788,10 @@ pub const CASES: &[(&str, fn())] = &[
     ("gpu_rays_lowering_orbit_uploads", gpu_rays_lowering_orbit_uploads),
     ("gpu_rays_float32_attribute_stream", gpu_rays_float32_attribute_stream),
     ("gpu_rays_volume_sphere_and_beer_lambert", gpu_rays_volume_sphere_and_beer_lambert),
+    ("gpu_rays_volume_sphere_golden", gpu_rays_volume_sphere_golden),
+    ("gpu_rays_volume_beer_lambert_and_depth", gpu_rays_volume_beer_lambert_and_depth),
+    ("gpu_rays_volume_free_parity", gpu_rays_volume_free_parity),
+    ("gpu_rays_volume_perf", gpu_rays_volume_perf),
 ];
 
 /// A failed check ends the process with its message (these targets run on the main thread).
