@@ -181,7 +181,9 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     sample_line("workload ready");
     // Both constant source volumes stay cached: at 256^3 each is 9 f64 grids (1.2 GB), and a smaller
     // budget evicts them, so every step would rebuild them on the CPU.
-    let mut session = session::create(8, 4 << 30).unwrap();
+    // RAYS_BENCH_SESSION_BYTES replays another session budget (the editor's is 256 MiB).
+    let budget = std::env::var("RAYS_BENCH_SESSION_BYTES").ok().and_then(|b| b.parse().ok()).unwrap_or(4i64 << 30);
+    let mut session = session::create(8, budget).unwrap();
     let probe = std::env::var("RAYS_BENCH_PROBE").as_deref() == Ok("1");
     let profile = std::env::var("RAYS_BENCH_KERNELS").as_deref() == Ok("1");
     let profile_all = std::env::var("RAYS_BENCH_KERNELS").as_deref() == Ok("all");
