@@ -1,10 +1,13 @@
-; Light-volume compute kernel (proposal section 6.3): one thread per voxel marches toward each
-; active light (up to 16) and stores per-channel transmittance (Tr, Tg, Tb) at
-; (light_index * voxel_count + id) * 3.
+; Light-volume compute kernel (proposal section 6.3): one thread per cell of the light grid
+; (scene_core::volume::light_resolution, words 111..113) bakes, for each active light (up to 16),
+; the light's radiance at the cell centre (tint, strength, attenuation, cone, area samples) times
+; the per-channel transmittance of a march toward it. Rows are padded to word 114 cells so the
+; buffer blits into the Rgba32Float 3D light texture (lights stacked along z) that volume.rays
+; samples with one filtered tap per light. scene_core::volume::compute_light_volume is the reference.
 ;
 ; Buffer 0: params (same 448-float layout as volume.rays).
-; Buffer 1: density (nx * ny * nz floats, x fastest).
-; Buffer 2: out (max(light_count, 1) * nx * ny * nz * 3 floats, writable).
+; Buffer 1: the brick table, then density from word params[102] (nx * ny * nz floats, x fastest).
+; Buffer 2: out (max(light_count, 1) * lnz * lny * pitch * 4 floats, writable).
 
 (defn dot3 :context value [(a : vec3) (b : vec3)] (fma a.z b.z (fma a.y b.y (* a.x b.x))))
 (defn len3 :context value [(v : vec3)] (sqrt (dot3 v v)))
@@ -12,6 +15,8 @@
 (defn neg3 :context value [(v : vec3)] (* v -1.))
 (defn fma3 :context value [(b : vec3) (c : vec3) (a : vec3)]
   [(fma b.x c.x a.x) (fma b.y c.y a.y) (fma b.z c.z a.z)])
+(defn cross3 :context value [(a : vec3) (b : vec3)]
+  [(fma a.y b.z (* -1. (* a.z b.y))) (fma a.z b.x (* -1. (* a.x b.z))) (fma a.x b.y (* -1. (* a.y b.x)))])
 (defn at3 :context value [(p : (array float)) (k : int)]
   [(array/nth p k) (array/nth p (int/add k 1)) (array/nth p (int/add k 2))])
 (defn xyz :context value [(v : vec4)] [v.x v.y v.z])
@@ -26,14 +31,65 @@
 (defn transform-dir :context value [(m : (array float)) (base : int) (d : vec3)]
   (xyz (transform m base [d.x d.y d.z 0.])))
 
+(defn attenuate :context value [(l : (array float)) (k : int) (d : float)]
+  (fma (* (array/nth l (int/add k 2)) d) d (fma (array/nth l (int/add k 1)) d (array/nth l k))))
+
+(defn volume-light-eval :context value [(l : (array float)) (base : int) (world : vec3)]
+  (let* [kind (array/nth l base) strength (array/nth l (int/add base 8)) origin (at3 l (int/add base 1))]
+    (cond
+      (< kind 0.5) {:direction (unit3 (neg3 origin)) :strength strength}
+      (< kind 2.5)
+        (let* [delta (- origin world) distance (len3 delta)
+               direction (if (> distance 0.) (/ delta distance) [0. 0. 0.])
+               attenuation (attenuate l (int/add base (if (< kind 1.5) 9 15)) distance)
+               falloff (if (> attenuation 0.) (/ strength attenuation) 0.)
+               cosine (dot3 (neg3 direction) (unit3 (at3 l (int/add base 9))))]
+          {:direction direction
+           :strength (if (>= kind 1.5)
+                       (* falloff (if (< cosine (array/nth l (int/add base 13))) 0. (pow (max cosine 0.) (array/nth l (int/add base 14)))))
+                       falloff)})
+      (< kind 3.5)
+        (let* [axis (unit3 (at3 l (int/add base 9)))
+               reference (if (< (abs axis.z) 0.999) [0. 0. 1.] [0. 1. 0.])
+               u (unit3 (cross3 reference axis)) w (cross3 axis u)
+               side (let* [s (int (round (sqrt (array/nth l (int/add base 14)))))] (if (int/lt s 1) 1 s))
+               cells (float (int/mul side side))
+               area (fold [rows {:weighted [0. 0. 0.] :total 0.}] [row (range side)]
+                     (fold [acc rows] [column (range side)]
+                       (let* [a (- (/ (+ (float column) 0.5) (float side)) 0.5)
+                              b (- (/ (+ (float row) 0.5) (float side)) 0.5)
+                              sa (* a (array/nth l (int/add base 12))) sb (* b (array/nth l (int/add base 13)))
+                              delta (- (fma3 [sb sb sb] w (fma3 [sa sa sa] u origin)) world)
+                              distance (len3 delta)]
+                         (if (> distance 0.)
+                           (let* [ray (/ delta distance) facing (max (dot3 axis (neg3 ray)) 0.)
+                                  attenuation (attenuate l (int/add base 15) distance)
+                                  weight (if (> attenuation 0.) (/ (* strength facing) (* cells attenuation)) 0.)]
+                             {:weighted (fma3 ray [weight weight weight] acc.weighted) :total (+ acc.total weight)})
+                           acc))))]
+          {:direction (if (> (len3 area.weighted) 0.) (unit3 area.weighted) [0. 0. 0.]) :strength area.total})
+      :else
+        (let* [u (at3 l (int/add base 9)) w (at3 l (int/add base 12)) axis (at3 l (int/add base 15))
+               area (fold [rows {:weighted [0. 0. 0.] :total 0.}] [row (range 2)]
+                      (fold [acc rows] [column (range 2)]
+                        (let* [a (- (float column) 0.5) b (- (float row) 0.5)
+                               delta (- (fma3 [b b b] w (fma3 [a a a] u origin)) world)
+                               d2 (dot3 delta delta)]
+                          (if (> d2 0.)
+                            (let* [ray (* delta (rsqrt d2))
+                                   weight (/ (* strength (max (dot3 axis (neg3 ray)) 0.)) (* 4. d2))]
+                              {:weighted (fma3 ray [weight weight weight] acc.weighted) :total (+ acc.total weight)})
+                            acc))))]
+          {:direction (if (> (len3 area.weighted) 0.) (unit3 area.weighted) [0. 0. 0.]) :strength area.total}))))
+
 (defn slab-axis :context value [(o : float) (d : float) (lo : float) (hi : float)]
   (if (< (abs d) 1e-12)
     (if (and (>= o lo) (<= o hi)) [-1e30 1e30] [1. -1.])
     (let* [inv (/ 1. d) t0 (* (- lo o) inv) t1 (* (- hi o) inv)]
       (if (<= t0 t1) [t0 t1] [t1 t0]))))
 
-(defn grid-at :context value [(g : (array float)) (nx : int) (ny : int) (i : int) (j : int) (k : int)]
-  (array/nth g (int/add i (int/mul nx (int/add j (int/mul ny k))))))
+(defn grid-at :context value [(g : (array float)) (base : int) (nx : int) (ny : int) (i : int) (j : int) (k : int)]
+  (array/nth g (int/add base (int/add i (int/mul nx (int/add j (int/mul ny k)))))))
 
 (defn lerp1 :context value [(a : float) (b : float) (w : float)] (fma w (- b a) a))
 
@@ -42,6 +98,7 @@
   (let* [origin (at3 params 64) size (at3 params 68)
          nx-f (array/nth params 72) ny-f (array/nth params 73) nz-f (array/nth params 74)
          nx (int nx-f) ny (int ny-f) nz (int nz-f)
+         base (int (array/nth params 102))
          ux (min (max (- (/ (* (- p.x origin.x) nx-f) size.x) 0.5) 0.) (- nx-f 1.))
          uy (min (max (- (/ (* (- p.y origin.y) ny-f) size.y) 0.5) 0.) (- ny-f 1.))
          uz (min (max (- (/ (* (- p.z origin.z) nz-f) size.z) 0.5) 0.) (- nz-f 1.))
@@ -50,35 +107,40 @@
          j1 (let* [n (int/add j0 1)] (if (int/lt n ny) n (int/sub ny 1)))
          k1 (let* [n (int/add k0 1)] (if (int/lt n nz) n (int/sub nz 1)))
          tx (- ux (float i0)) ty (- uy (float j0)) tz (- uz (float k0))
-         y0 (lerp1 (lerp1 (grid-at g nx ny i0 j0 k0) (grid-at g nx ny i1 j0 k0) tx)
-                   (lerp1 (grid-at g nx ny i0 j1 k0) (grid-at g nx ny i1 j1 k0) tx) ty)
-         y1 (lerp1 (lerp1 (grid-at g nx ny i0 j0 k1) (grid-at g nx ny i1 j0 k1) tx)
-                   (lerp1 (grid-at g nx ny i0 j1 k1) (grid-at g nx ny i1 j1 k1) tx) ty)]
+         y0 (lerp1 (lerp1 (grid-at g base nx ny i0 j0 k0) (grid-at g base nx ny i1 j0 k0) tx)
+                   (lerp1 (grid-at g base nx ny i0 j1 k0) (grid-at g base nx ny i1 j1 k0) tx) ty)
+         y1 (lerp1 (lerp1 (grid-at g base nx ny i0 j0 k1) (grid-at g base nx ny i1 j0 k1) tx)
+                   (lerp1 (grid-at g base nx ny i0 j1 k1) (grid-at g base nx ny i1 j1 k1) tx) ty)]
     (lerp1 y0 y1 tz)))
+
+(defn store-rgb :context value [(out : (array float)) (at : int) (c : vec3)]
+  (int/add (int/add (gpu/store out at c.x) (gpu/store out (int/add at 1) c.y))
+           (int/add (gpu/store out (int/add at 2) c.z) (gpu/store out (int/add at 3) 1.))))
 
 (defn volume-light :context value
   [(id : int) (params : (array float)) (density : (array float)) (out : (array float)) (group-size : int)]
-  (let* [nx-f (array/nth params 72) ny-f (array/nth params 73) nz-f (array/nth params 74)
-         nx (int nx-f) ny (int ny-f) nz (int nz-f)
-         count (int/mul nx (int/mul ny nz))]
+  (let* [lx-f (array/nth params 111) ly-f (array/nth params 112) lz-f (array/nth params 113)
+         lx (int lx-f) ly (int ly-f) lz (int lz-f)
+         pitch (int (array/nth params 114))
+         count (int/mul lx (int/mul ly lz))]
     (if (int/lt id count)
-      (let* [i (int/mod id nx)
-             j (int/mod (int/div id nx) ny)
-             k (int/div id (int/mul nx ny))
+      (let* [i (int/mod id lx)
+             j (int/mod (int/div id lx) ly)
+             k (int/div id (int/mul lx ly))
+             row (int/add i (int/mul pitch (int/add j (int/mul ly k))))
+             layer (int/mul pitch (int/mul ly lz))
              origin (at3 params 64) size (at3 params 68)
              bmax (+ origin size)
-             p-local [(+ origin.x (* (+ (float i) 0.5) (/ size.x nx-f)))
-                      (+ origin.y (* (+ (float j) 0.5) (/ size.y ny-f)))
-                      (+ origin.z (* (+ (float k) 0.5) (/ size.z nz-f)))]
+             p-local [(+ origin.x (* (+ (float i) 0.5) (/ size.x lx-f)))
+                      (+ origin.y (* (+ (float j) 0.5) (/ size.y ly-f)))
+                      (+ origin.z (* (+ (float k) 0.5) (/ size.z lz-f)))]
              p-world (transform-point params 16 p-local)
              density-scale (array/nth params 67)
              sigma-t (+ (at3 params 76) (at3 params 80))
              steps (let* [s (int (array/nth params 83))] (if (int/lt s 1) 1 (if (int/gt s 256) 256 s)))
              light-count (let* [c (int (array/nth params 75))] (if (int/lt c 0) 0 (if (int/gt c 16) 16 c)))]
         (if (int/eq light-count 0)
-          (let* [at (int/mul id 3)]
-            (int/add (int/add (gpu/store out at 1.) (gpu/store out (int/add at 1) 1.))
-                     (gpu/store out (int/add at 2) 1.)))
+          (store-rgb out (int/mul row 4) [0. 0. 0.])
           (fold [done 0] [li (range light-count)]
             (let* [base (int/add 128 (int/mul li 20))
                    kind (array/nth params base)
@@ -104,9 +166,10 @@
                                         rho (* (max (sample-density params density sp) 0.) density-scale)]
                                    (+ opt (* (* rho dt) world-per-local)))))
                              0.)
-                   at (int/mul (int/add (int/mul li count) id) 3)]
-              (int/add done
-                (int/add (int/add (gpu/store out at (exp (* (* -1. optical) sigma-t.x)))
-                                  (gpu/store out (int/add at 1) (exp (* (* -1. optical) sigma-t.y))))
-                         (gpu/store out (int/add at 2) (exp (* (* -1. optical) sigma-t.z)))))))))
+                   lv (volume-light-eval params base p-world)
+                   radiance (* (at3 params (int/add base 4)) lv.strength)
+                   transmitted [(* radiance.x (exp (* (* -1. optical) sigma-t.x)))
+                                (* radiance.y (exp (* (* -1. optical) sigma-t.y)))
+                                (* radiance.z (exp (* (* -1. optical) sigma-t.z)))]]
+              (int/add done (store-rgb out (int/mul (int/add (int/mul li layer) row) 4) transmitted))))))
       0)))

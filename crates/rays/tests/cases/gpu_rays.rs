@@ -720,6 +720,9 @@ fn gpu_rays_volume_perf() {
     let smoke = volume::smoke(3.0, 0.5, 0.3).expect("smoke");
     let mut fine = smoke;
     fine.steps = 256;
+    let mut one = smoke;
+    one.steps = 1;
+    let ink = volume::ink(vec3::create(3.0, 4.0, 1.5), 0.0).expect("ink");
     let floor = d3::transform(mat4::mul(&mat4::translation(vec3::create(0., -0.3, 0.)), &mat4::rotation_x(-std::f64::consts::FRAC_PI_2)),
         vec![mesh_node(material::matte(color::rgb(150, 150, 150)), d3::Cull::CullNone, &mesh::plane(4., 4.).expect("plane"))]);
     let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
@@ -735,8 +738,10 @@ fn gpu_rays_volume_perf() {
         ("sphere64", vec![d3::volume(Some(smoke), sphere64)]),
         ("plume128", vec![d3::volume(Some(smoke), plume128.clone())]),
         ("plume256", vec![d3::volume(Some(smoke), plume256.clone())]),
-        ("plume256_steps256", vec![d3::volume(Some(fine), plume256)]),
+        ("plume256_steps256", vec![d3::volume(Some(fine), plume256.clone())]),
         ("plume128_floor", vec![floor, d3::volume(Some(smoke), plume128)]),
+        ("plume256_steps1", vec![d3::volume(Some(one), plume256.clone())]),
+        ("plume256_ink", vec![d3::volume(Some(ink), plume256.clone())]),
     ];
     let mut out = |line: String| {
         eprintln!("VOLPERF {line}");
@@ -770,6 +775,24 @@ fn gpu_rays_volume_perf() {
         out(format!("{profile} {name} median {:.3} p90 {:.3} min {:.3} stream {:.3} cold {:.1} ms",
             percentile(&samples, 0.5), percentile(&samples, 0.9), samples[0], stream, cold));
     }
+    // The same plume on a 64x64 canvas: what does not scale with pixels.
+    let small = canvas::create(64, 64).expect("canvas");
+    for (name, nodes) in [("small_empty", vec![]), ("small_plume256", vec![d3::volume(Some(smoke), plume256.clone())])] {
+        let s = d3::create(Some(vec![key.clone()]), Some(color::rgb(40, 40, 40)), None, None, nodes).expect("scene");
+        let frame = vec![scene::clear(color::rgb(13, 13, 20)), scene::view3d(None, &cam, s)];
+        for _ in 0..3 {
+            render(&small, None, &frame);
+        }
+        let mut samples: Vec<f64> = (0..iterations).map(|_| {
+            let t = std::time::Instant::now();
+            render(&small, None, &frame);
+            let _ = rgba(&small, 0, 0);
+            t.elapsed().as_secs_f64() * 1e3
+        }).collect();
+        samples.sort_by(f64::total_cmp);
+        out(format!("{profile} {name} 64x64 median {:.3} p90 {:.3} ms", percentile(&samples, 0.5), percentile(&samples, 0.9)));
+    }
+    let _ = canvas::destroy(&small);
     if let Ok(path) = std::env::var("RAYS_VOL_PERF_OUT") {
         let mut text = std::fs::read_to_string(&path).unwrap_or_default();
         text.push_str(&lines.join("\n"));

@@ -246,11 +246,13 @@ fn shape_of(family: PipelineFamily) -> FamilyShape {
                 fragment_resources: resources,
             }
         }
-        // vertices 0, params 1 (shared), light volume 2, 3D volume texture 3 (sampler 4), scene depth 5
+        // vertices 0, params 1 (shared), bricks and density 2, 3D volume texture 4 (sampler 5),
+        // scene depth 6, light texture 7 (sampler 8)
         Scene3Volume => {
             let mut resources = vec![(2, Kind::Buffer)];
-            resources.extend(texture(3));
-            resources.push((5, Kind::Texture));
+            resources.extend(texture(4));
+            resources.push((6, Kind::Texture));
+            resources.extend(texture(7));
             FamilyShape {
                 source: shaders::SCENE3_VOLUME,
                 entries: ("volume_vertex", "volume_fragment"),

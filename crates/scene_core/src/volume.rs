@@ -346,6 +346,50 @@ pub fn pack_rgba16f_3d(v: &Volume) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Cells per side of an occupancy brick (`brick_maxima`).
+pub const BRICK: i64 = 8;
+
+/// Brick counts per axis for a volume of `resolution` cells.
+pub fn brick_counts(resolution: [i64; 3]) -> [i64; 3] {
+    resolution.map(|n| (n + BRICK - 1) / BRICK)
+}
+
+/// Empty-space table of the raster marcher, read from the packed `Rgba16Float` texels the device
+/// samples (`pack_rgba16f_3d`): per `BRICK`^3 brick (x fastest), the maximum density (R) and
+/// temperature (G) over the brick's cells and a one-cell apron. A trilinear tap of a sample inside
+/// a brick reads only cells of that apron, so where the density maximum is 0 every tap reads 0
+/// and the sample adds nothing unless temperature emission reaches its threshold.
+pub fn brick_maxima(resolution: [i64; 3], texels: &[u8]) -> Vec<f32> {
+    let [nx, ny, nz] = resolution;
+    let [bx, by, bz] = brick_counts(resolution);
+    let at = |i: i64, j: i64, k: i64, channel: usize| -> f64 {
+        let o = ((i + nx * (j + ny * k)) * 8) as usize + channel * 2;
+        float_of_half(u16::from_le_bytes([texels[o], texels[o + 1]]))
+    };
+    let mut out = vec![0f32; (2 * bx * by * bz) as usize];
+    for k in 0..bz {
+        for j in 0..by {
+            for i in 0..bx {
+                let span = |b: i64, n: i64| ((b * BRICK - 1).max(0), (b * BRICK + BRICK).min(n - 1));
+                let ((x0, x1), (y0, y1), (z0, z1)) = (span(i, nx), span(j, ny), span(k, nz));
+                let (mut density, mut temperature) = (0.0f64, f64::NEG_INFINITY);
+                for z in z0..=z1 {
+                    for y in y0..=y1 {
+                        for x in x0..=x1 {
+                            density = density.max(at(x, y, z, 0));
+                            temperature = temperature.max(at(x, y, z, 1));
+                        }
+                    }
+                }
+                let o = (2 * (i + bx * (j + by * k))) as usize;
+                out[o] = density as f32;
+                out[o + 1] = temperature as f32;
+            }
+        }
+    }
+    out
+}
+
 /// CPU reference of hardware trilinear 3D `Rgba16Float` sampling (`gpu/sample_3d`) with
 /// normalized coordinates clamped to `[0.5 / n, 1 - 0.5 / n]` per axis.
 pub fn sample_rgba16f_3d(resolution: [i64; 3], bytes: &[u8], origin: vec3::T, size: vec3::T, p: vec3::T) -> (f64, f64) {
@@ -479,22 +523,45 @@ pub fn eval_light(l: &light::Light, world_pos: vec3::T) -> (vec3::T, vec3::T, f6
     }
 }
 
-/// CPU reference of the light-volume compute kernel (`volume_light.rays`): per voxel and per light
-/// (up to `MAX_VOLUME_LIGHTS`), marches toward the light and stores per-channel transmittance
-/// `(T_r, T_g, T_b)` at `(light_index * voxel_count + voxel_index) * 3`.
+/// Light volumes are baked at most this many cells per axis (and at least 2, so the device
+/// texture is 3D): in-scattered light is low-frequency, and the bake (one march per cell and
+/// light) and its texture stay small for 256^3 densities.
+pub const LIGHT_RESOLUTION_MAX: i64 = 64;
+
+/// The light volume's cells per axis for a density of `resolution` cells.
+pub fn light_resolution(resolution: [i64; 3]) -> [i64; 3] {
+    resolution.map(|n| n.clamp(2, LIGHT_RESOLUTION_MAX))
+}
+
+/// Direction toward the light for the phase function at `world_pos`, as `volume.rays` computes
+/// it: exact for directional, point and spot lights; an area light uses its centre.
+/// ponytail: the area-light phase direction is the centre's; bake a radiance-weighted direction
+/// (a second light texture) if anisotropic media under large area lights show the difference.
+pub fn phase_direction(l: &light::Light, world_pos: vec3::T) -> vec3::T {
+    let toward = |position: vec3::T| {
+        let delta = vec3::sub(position, world_pos);
+        if vec3::length_sq(delta) > 0.0 { vec3::normalize(delta) } else { vec3::zero() }
+    };
+    match &l.kind {
+        light::Kind::Directional { direction } => vec3::normalize(vec3::neg(*direction)),
+        light::Kind::Point { position, .. } | light::Kind::Spot { position, .. } | light::Kind::Area { position, .. } => toward(*position),
+    }
+}
+
+/// CPU reference of the light-volume compute kernel (`volume_light.rays`): per cell of the
+/// `light_resolution` grid over the box and per light (up to `MAX_VOLUME_LIGHTS`), the light's
+/// radiance there (tint, strength, attenuation, cone) times the per-channel transmittance of a
+/// march toward it, stored at `(light_index * cell_count + cell_index) * 3`.
 pub fn compute_light_volume(v: &Volume, medium: &Medium, transform: &mat4::T, lights: &[light::Light]) -> Vec<f32> {
-    let [nx, ny, nz] = v.0.resolution;
+    let [nx, ny, nz] = light_resolution(v.0.resolution);
     let count = (nx * ny * nz) as usize;
     let light_count = lights.len().min(MAX_VOLUME_LIGHTS);
-    if light_count == 0 {
-        return vec![1.0f32; count * 3];
-    }
     let inv_model = mat4::inverse(transform).unwrap_or_else(mat4::identity);
     let box_min = v.0.origin;
     let box_max = vec3::add(v.0.origin, v.0.size);
     let sigma_t = vec3::add(medium.absorption, medium.scattering);
     let steps = medium.light_steps.max(1);
-    let mut out = vec![1.0f32; light_count * count * 3];
+    let mut out = vec![0.0f32; light_count * count * 3];
 
     for (li, l) in lights.iter().take(light_count).enumerate() {
         let base = li * count * 3;
@@ -508,49 +575,48 @@ pub fn compute_light_volume(v: &Volume, medium: &Medium, transform: &mat4::T, li
                 box_min.z + (k as f64 + 0.5) * (v.0.size.z / nz as f64),
             );
             let p_world = mat4::transform_point(transform, p_local);
-            let (dir_world, _, max_world_dist) = eval_light(l, p_world);
-            if vec3::length_sq(dir_world) == 0.0 {
-                continue;
-            }
+            let (_, radiance, _) = eval_light(l, p_world);
+            let dir_world = phase_direction(l, p_world);
+            let max_world_dist = match &l.kind {
+                light::Kind::Directional { .. } => f64::INFINITY,
+                light::Kind::Point { position, .. } | light::Kind::Spot { position, .. } | light::Kind::Area { position, .. } => {
+                    vec3::length(vec3::sub(*position, p_world))
+                }
+            };
+            let mut optical = 0.0;
             let dir_local_raw = mat4::transform_direction(&inv_model, dir_world);
             let raw_len = vec3::length(dir_local_raw);
-            if raw_len <= 1e-12 {
-                continue;
+            if vec3::length_sq(dir_world) > 0.0 && raw_len > 1e-12 {
+                let dir_local = vec3::scale(dir_local_raw, 1.0 / raw_len);
+                let world_per_local = 1.0 / raw_len;
+                let max_local_from_light = if max_world_dist.is_finite() { max_world_dist * raw_len } else { f64::INFINITY };
+                if let Some((_, t_exit)) = ray_box_intersect(p_local, dir_local, box_min, box_max) {
+                    let t_max = t_exit.max(0.0).min(max_local_from_light);
+                    if t_max > 0.0 {
+                        let dt = t_max / steps as f64;
+                        for s in 0..steps {
+                            let sample_p = vec3::add(p_local, vec3::scale(dir_local, (s as f64 + 0.5) * dt));
+                            let rho = sample_density(v, sample_p).max(0.0) * medium.density_scale;
+                            optical += rho * dt * world_per_local;
+                        }
+                    }
+                }
             }
-            let dir_local = vec3::scale(dir_local_raw, 1.0 / raw_len);
-            let world_per_local = 1.0 / raw_len;
-            let max_local_from_light = if max_world_dist.is_finite() { max_world_dist * raw_len } else { f64::INFINITY };
-            let Some((_, t_exit)) = ray_box_intersect(p_local, dir_local, box_min, box_max) else {
-                continue;
-            };
-            let t_max = t_exit.max(0.0).min(max_local_from_light);
-            if t_max <= 0.0 {
-                continue;
-            }
-            let dt = t_max / steps as f64;
-            let mut optical = 0.0;
-            for s in 0..steps {
-                let sample_p = vec3::add(p_local, vec3::scale(dir_local, (s as f64 + 0.5) * dt));
-                let rho = sample_density(v, sample_p).max(0.0) * medium.density_scale;
-                optical += rho * dt * world_per_local;
-            }
-            let tr = (-optical * sigma_t.x).exp() as f32;
-            let tg = (-optical * sigma_t.y).exp() as f32;
-            let tb = (-optical * sigma_t.z).exp() as f32;
-            out[base + id * 3] = tr;
-            out[base + id * 3 + 1] = tg;
-            out[base + id * 3 + 2] = tb;
+            out[base + id * 3] = (radiance.x * (-optical * sigma_t.x).exp()) as f32;
+            out[base + id * 3 + 1] = (radiance.y * (-optical * sigma_t.y).exp()) as f32;
+            out[base + id * 3 + 2] = (radiance.z * (-optical * sigma_t.z).exp()) as f32;
         }
     }
     out
 }
 
+/// Trilinear lookup of a light's baked radiance (clamp to edge), as the device's filtered tap.
 fn sample_light_volume(v: &Volume, light_volume: &[f32], light_index: usize, p_local: vec3::T) -> vec3::T {
-    let [nx, ny, nz] = v.0.resolution;
+    let [nx, ny, nz] = light_resolution(v.0.resolution);
     let count = (nx * ny * nz) as usize;
     let base = light_index * count * 3;
     if base + count * 3 > light_volume.len() {
-        return vec3::create(1.0, 1.0, 1.0);
+        return vec3::zero();
     }
     let ux = (((p_local.x - v.0.origin.x) * nx as f64) / v.0.size.x - 0.5).clamp(0.0, (nx - 1) as f64);
     let uy = (((p_local.y - v.0.origin.y) * ny as f64) / v.0.size.y - 0.5).clamp(0.0, (ny - 1) as f64);
@@ -656,10 +722,8 @@ pub fn march_ray(
         if light_count > 0 && (sigma_s.x > 0.0 || sigma_s.y > 0.0 || sigma_s.z > 0.0) {
             let p_world = mat4::transform_point(transform, p_local);
             for (li, l) in lights.iter().take(light_count).enumerate() {
-                let (to_light, light_rad, _) = eval_light(l, p_world);
-                let phase = henyey_greenstein(vec3::dot(dir_w, to_light), medium.phase_g);
-                let light_t = sample_light_volume(v, light_volume, li, p_local);
-                scatter = vec3::add(scatter, vec3::scale(mul3(light_rad, light_t), phase));
+                let phase = henyey_greenstein(vec3::dot(dir_w, phase_direction(l, p_world)), medium.phase_g);
+                scatter = vec3::add(scatter, vec3::scale(sample_light_volume(v, light_volume, li, p_local), phase));
             }
         }
         let source = vec3::add(vec3::scale(medium.emission.color, emit_temp), mul3(sigma_s, scatter));
@@ -829,9 +893,10 @@ mod tests {
             Some(32),
         )
         .unwrap();
-        // Directional light shining downward (-y), so toward-light is +y.
+        // Directional light shining downward (-y), so toward-light is +y; the bake holds its
+        // radiance (white, strength 2) times the transmittance.
         let sun = light::directional(None, Some(2.0), vec3::create(0.0, -1.0, 0.0)).unwrap();
-        let lv = compute_light_volume(&box_vol, &med, &mat4::identity(), &[sun]);
+        let lv: Vec<f32> = compute_light_volume(&box_vol, &med, &mat4::identity(), &[sun]).iter().map(|r| r / 2.0).collect();
         let st = vec3::add(med.absorption, med.scattering);
         for k in 0..4 {
             for j in 0..4 {
@@ -909,6 +974,60 @@ mod tests {
             let integral: f64 = (0..n).map(|k| henyey_greenstein(-1.0 + (k as f64 + 0.5) * du, g) * 2.0 * PI * du).sum();
             assert!((integral - 1.0).abs() < 1e-4, "HG(g={g}) integral {integral} != 1");
         }
+    }
+
+    /// Every sample inside a brick whose density maximum is 0 reads 0 through the packed texels;
+    /// a brick next to density (inside the apron) is not empty.
+    #[test]
+    fn brick_maxima_bound_every_sample_inside_a_brick() {
+        let res = [20, 9, 17];
+        let origin = vec3::create(-1.0, -0.5, 0.25);
+        let size = vec3::create(2.0, 0.9, 1.7);
+        let mut values = vec![0.0; 20 * 9 * 17];
+        for (n, value) in values.iter_mut().enumerate() {
+            let (i, j, k) = (n as i64 % 20, n as i64 / 20 % 9, n as i64 / 180);
+            if (5..=7).contains(&i) && (2..=4).contains(&j) && k == 9 {
+                *value = 0.25 + 0.01 * (i + j) as f64;
+            }
+        }
+        let temperature = Arc::new(values.iter().map(|d| d * 3.0 - 0.5).collect::<Vec<_>>());
+        let v = create(res, origin, size, Arc::new(values), Some(temperature)).unwrap();
+        let texels = pack_rgba16f_3d(&v).unwrap();
+        let bricks = brick_maxima(res, &texels);
+        assert_eq!(brick_counts(res), [3, 2, 3]);
+        assert_eq!(bricks.len(), 2 * 3 * 2 * 3);
+        // Density in cells x 5..7, y 2..4, z 9: brick x 0 holds it and brick x 1 (cells 8..15)
+        // reaches cell 7 through its apron; z 9 is in brick z 1 and outside the aprons of z 0
+        // (up to cell 8) and z 2 (from cell 15).
+        let brick = |i: usize, j: usize, k: usize| bricks[2 * (i + 3 * (j + 2 * k))];
+        assert!(brick(0, 0, 1) > 0.0 && brick(1, 0, 1) > 0.0);
+        assert!(bricks[1] < 0.0 && bricks[2 * 6 + 1] > 0.0, "temperature maxima of bricks 0,0,0 and 0,0,1");
+        for (i, j, k) in [(2, 0, 1), (0, 1, 1), (0, 0, 0), (0, 0, 2)] {
+            assert_eq!(brick(i, j, k), 0.0, "brick {i},{j},{k}");
+        }
+        let mut checked = 0;
+        for k in 0..3 {
+            for j in 0..2 {
+                for i in 0..3 {
+                    if brick(i, j, k) > 0.0 {
+                        continue;
+                    }
+                    // Sample a lattice inside the brick (clamped to the volume) through the texels.
+                    for s in 0..64 {
+                        let f = |b: usize, n: i64, axis: f64, lo: f64, w: f64| {
+                            let c0 = (b as i64 * BRICK) as f64;
+                            let c1 = ((b as i64 + 1) * BRICK).min(n) as f64;
+                            lo + (c0 + (c1 - c0) * axis) / n as f64 * w
+                        };
+                        let a = [(s % 4) as f64 / 3.999, (s / 4 % 4) as f64 / 3.999, (s / 16) as f64 / 3.999];
+                        let p = vec3::create(f(i, 20, a[0], origin.x, size.x), f(j, 9, a[1], origin.y, size.y), f(k, 17, a[2], origin.z, size.z));
+                        assert_eq!(sample_rgba16f_3d(res, &texels, origin, size, p).0, 0.0, "brick {i},{j},{k} sample {s}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 0);
     }
 
     #[test]

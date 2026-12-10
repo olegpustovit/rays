@@ -1200,7 +1200,8 @@ struct PackedVolumeAssets {
     resolution: [i64; 3],
     texture_3d: Rc<SampledTexture>,
     density_key: String,
-    density_f32: Bytes,
+    /// `volume::brick_maxima` (2 words a brick), then the f32 density (the light kernel's input).
+    bricks_density_f32: Bytes,
     box_mesh: se::Mesh,
 }
 
@@ -1265,6 +1266,7 @@ fn volume_assets_of(v: &volume::Volume) -> Result<Rc<PackedVolumeAssets>, Error>
     }
     let res = volume::resolution(v);
     let tex3d_bytes = volume::pack_rgba16f_3d(v).map_err(|_| Error::InvalidMesh)?;
+    let brick_table = volume::brick_maxima(res, &tex3d_bytes);
     let id = fresh_resource_id();
     let texture_3d = Rc::new(SampledTexture {
         key: format!("volume:tex3d:{id}"),
@@ -1283,7 +1285,10 @@ fn volume_assets_of(v: &volume::Volume) -> Result<Rc<PackedVolumeAssets>, Error>
         },
     });
     let density = volume::density(v);
-    let mut density_bytes = Vec::with_capacity(density.len() * 4);
+    let mut density_bytes = Vec::with_capacity((brick_table.len() + density.len()) * 4);
+    for b in &brick_table {
+        density_bytes.extend_from_slice(&b.to_le_bytes());
+    }
     for &d in density.iter() {
         density_bytes.extend_from_slice(&(d.max(0.0) as f32).to_le_bytes());
     }
@@ -1292,7 +1297,7 @@ fn volume_assets_of(v: &volume::Volume) -> Result<Rc<PackedVolumeAssets>, Error>
         resolution: res,
         texture_3d,
         density_key: format!("volume:density:{id}"),
-        density_f32: new_bytes(density_bytes),
+        bricks_density_f32: new_bytes(density_bytes),
         box_mesh: pack_volume_box(volume::origin(v), volume::size(v)),
     });
     if let Some(context) = &cache {
@@ -1458,7 +1463,18 @@ fn volume_uniforms(
     put32(&mut b, 96, ambient.r as f64 / 255.0);
     put32(&mut b, 97, ambient.g as f64 / 255.0);
     put32(&mut b, 98, ambient.b as f64 / 255.0);
-    // words 99..102 reserved
+    // the brick table (scene_core::volume::brick_maxima) and where the density follows it
+    let bricks = volume::brick_counts(res);
+    put32(&mut b, 99, bricks[0] as f64);
+    put32(&mut b, 100, bricks[1] as f64);
+    put32(&mut b, 101, bricks[2] as f64);
+    put32(&mut b, 102, (2 * bricks[0] * bricks[1] * bricks[2]) as f64);
+    // the light grid (scene_core::volume::light_resolution) and its buffer row pitch in texels
+    let light = volume::light_resolution(res);
+    put32(&mut b, 111, light[0] as f64);
+    put32(&mut b, 112, light[1] as f64);
+    put32(&mut b, 113, light[2] as f64);
+    put32(&mut b, 114, se::light_row_pitch(light[0]) as f64);
     let (vx, vy, vw, vh) = viewport;
     put32(&mut b, 103, vx as f64);
     put32(&mut b, 104, vy as f64);
@@ -1690,7 +1706,7 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
             let fallback_depth = WHITE.with(|t| (**t).clone());
             let auxiliary = Rc::new(AuxiliaryResource {
                 key: assets.density_key.clone(),
-                buffer: assets.density_f32.clone(),
+                buffer: assets.bricks_density_f32.clone(),
                 texture: fallback_depth,
                 environment: None,
                 sun_shadow: None,
@@ -1699,6 +1715,7 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
                     resolution: assets.resolution,
                     voxel_count: volume::cells(&vd.volume) as i64,
                     light_count: light_count as i64,
+                    light_resolution: volume::light_resolution(assets.resolution),
                 }),
             });
             // Draw back faces so rays stay valid when the camera moves inside the volume box.

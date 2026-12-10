@@ -10,8 +10,8 @@ use ogpu_core::pipeline::Blend;
 use ogpu_core::render_pass::{Comparison, Cull, IndexType, Load, Primitive, Rect, Store};
 use ogpu_core::surface::Configuration;
 use ogpu_core::types::{
-    BufferDescriptor, BufferUsage, Extent, Origin, Memory, SamplerDescriptor, TextureDescriptor, TextureFormat,
-    TextureUsage,
+    AddressMode, BufferDescriptor, BufferUsage, Extent, MipFilter, Origin, Memory, SamplerDescriptor, SamplerFilter,
+    TextureDescriptor, TextureFormat, TextureUsage,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -283,6 +283,15 @@ pub struct VolumeLightSpec {
     pub resolution: [i64; 3],
     pub voxel_count: i64,
     pub light_count: i64,
+    /// The light grid `[lx, ly, lz]` (scene_core::volume::light_resolution): `volume_light`'s
+    /// thread count and the light texture's extent, lights stacked along z.
+    pub light_resolution: [i64; 3],
+}
+
+/// Texels a row of the light bake occupies in its buffer: rows start 256-byte aligned
+/// (Rgba32Float, 16 bytes a texel) so the buffer blits into the light texture.
+pub fn light_row_pitch(width: i64) -> i64 {
+    (width + 15) / 16 * 16
 }
 
 #[derive(Clone)]
@@ -842,11 +851,11 @@ struct VolumeDepthTarget {
 
 const VOLUME_LIGHT_CACHE_CAPACITY: usize = 16;
 
-/// Lazy compute pipeline and bounded cache of per-volume light transmittance buffers.
+/// Lazy compute pipeline and bounded cache of per-volume light textures.
 struct VolumeLightCompute {
     library: backend::Library,
     pipeline: Pipeline,
-    outputs: Vec<(String, Buffer)>,
+    outputs: Vec<(String, Texture)>,
 }
 
 pub struct SceneExecution {
@@ -1110,6 +1119,7 @@ pub fn prepare_scene3(clear: (f64, f64, f64, f64), clear_depth: f64, entries: &[
                     && nz > 0
                     && nx.checked_mul(ny).and_then(|n| n.checked_mul(nz)) == Some(spec.voxel_count)
                     && (0..=16).contains(&spec.light_count)
+                    && spec.light_resolution.iter().all(|n| (2..=4096).contains(n))
                     && valid_texture_3d(texture, Some(nz))
                     && texture.levels[0].width == nx
                     && texture.levels[0].height == ny
@@ -3049,6 +3059,21 @@ fn render_target(
     })
 }
 
+/// The light texture's filter: trilinear, clamped (`sample-light` keeps taps inside a light's slab).
+fn volume_light_sampler() -> SamplerDescriptor {
+    SamplerDescriptor {
+        label: Some("scene-volume-light".to_owned()),
+        min_filter: SamplerFilter::Linear,
+        mag_filter: SamplerFilter::Linear,
+        mip_filter: MipFilter::NoMip,
+        address_u: AddressMode::ClampToEdge,
+        address_v: AddressMode::ClampToEdge,
+        lod_min: 0.0,
+        lod_max: 0.0,
+        max_anisotropy: 1,
+    }
+}
+
 fn sampler_for(value: &mut SceneExecution, descriptor: &SamplerDescriptor) -> Result<(usize, Sampler), Error> {
     if let Some((index, (_, sampler))) = value.samplers.iter().enumerate().find(|(_, (stored, _))| stored == descriptor) {
         return Ok((index, sampler.clone()));
@@ -3837,51 +3862,99 @@ fn render_volume_lights(value: &mut SceneExecution) -> Result<(), Error> {
     }
     drop_plans(value);
     let pipeline = value.volume_light.as_ref().expect("volume light").pipeline.clone();
-    let commands = backend::begin_commands(&value.queue)?;
-    let mut created: Vec<(String, Buffer)> = Vec::new();
+    let overflow = || failure_error("Renderer.submit", ErrorKind::Capacity, "light volume size overflow");
+    // Each bake writes padded RGBA rows into a buffer that one blit copies into the light texture
+    // (lights stacked along z); the buffer goes once the submission completes.
+    let mut staged: Vec<(Buffer, Texture, [i64; 3], i64)> = Vec::new();
+    let release = |staged: &mut Vec<(Buffer, Texture, [i64; 3], i64)>, keep_textures: bool| {
+        for (buffer, texture, _, _) in staged.drain(..) {
+            let _ = backend::destroy_buffer(&buffer);
+            if !keep_textures {
+                let _ = backend::destroy_texture(&texture);
+            }
+        }
+    };
+    for (spec, _, _) in &requests {
+        let [lx, ly, lz] = spec.light_resolution;
+        let pitch = light_row_pitch(lx);
+        let depth = lz.checked_mul(spec.light_count.max(1)).ok_or_else(overflow)?;
+        let bytes = pitch.checked_mul(ly).and_then(|n| n.checked_mul(depth)).and_then(|n| n.checked_mul(16)).ok_or_else(overflow)?;
+        let made = backend::create_buffer(
+            &value.device,
+            BufferDescriptor { label: Some(format!("scene-volume-light-{}", spec.key)), size: bytes, usage: vec![BufferUsage::Storage, BufferUsage::CopySrc] },
+            None,
+        )
+        .and_then(|buffer| {
+            match backend::create_texture(
+                &value.device,
+                TextureDescriptor {
+                    label: Some(format!("scene-volume-light-{}", spec.key)),
+                    width: lx,
+                    height: ly,
+                    depth,
+                    mip_levels: 1,
+                    sample_count: 1,
+                    format: TextureFormat::Rgba32Float,
+                    usage: vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst],
+                },
+            ) {
+                Ok(texture) => Ok((buffer, texture)),
+                Err(e) => {
+                    let _ = backend::destroy_buffer(&buffer);
+                    Err(e)
+                }
+            }
+        });
+        match made {
+            Ok((buffer, texture)) => staged.push((buffer, texture, [lx, ly, depth], pitch)),
+            Err(e) => {
+                release(&mut staged, false);
+                return Err(e);
+            }
+        }
+    }
+    let commands = match backend::begin_commands(&value.queue) {
+        Ok(commands) => commands,
+        Err(e) => {
+            release(&mut staged, false);
+            return Err(e);
+        }
+    };
     let encoded = (|| -> Result<(), Error> {
         let encoder = backend::compute_encoder(&commands)?;
         backend::set_pipeline(&encoder, &pipeline)?;
-        for (spec, params_bytes, density_buf) in &requests {
-            let out_bytes = spec
-                .voxel_count
-                .checked_mul(spec.light_count.max(1))
-                .and_then(|n| n.checked_mul(12))
-                .ok_or_else(|| failure_error("Renderer.submit", ErrorKind::Capacity, "light volume size overflow"))?;
-            let out_buf = backend::create_buffer(
-                &value.device,
-                BufferDescriptor {
-                    label: Some(format!("scene-volume-light-{}", spec.key)),
-                    size: out_bytes,
-                    usage: vec![BufferUsage::Storage],
-                },
-                None,
-            )?;
+        for ((spec, params_bytes, density_buf), (buffer, ..)) in requests.iter().zip(&staged) {
+            let [lx, ly, lz] = spec.light_resolution;
             backend::set_bytes(&encoder, 0, params_bytes)?;
             backend::set_buffer(&encoder, 1, density_buf)?;
-            backend::set_buffer(&encoder, 2, &out_buf)?;
-            backend::dispatch_threads(&encoder, (spec.voxel_count, 1, 1), (256, 1, 1))?;
-            created.push((spec.key.clone(), out_buf));
+            backend::set_buffer(&encoder, 2, buffer)?;
+            backend::dispatch_threads(&encoder, (lx * ly * lz, 1, 1), (256, 1, 1))?;
         }
-        backend::end_compute(&encoder)
+        backend::end_compute(&encoder)?;
+        let blit = backend::blit_encoder(&commands)?;
+        for (buffer, texture, [width, height, depth], pitch) in &staged {
+            let row = pitch * 16;
+            backend::buffer_to_texture(&blit, buffer, Some(0), row, row * height, texture, Some(0), None, Extent { width: *width, height: *height, depth: *depth })?;
+        }
+        backend::end_blit(&blit)
     })();
-    match encoded {
+    match encoded.and_then(|()| backend::commit(&commands)) {
         Err(e) => {
             let _ = backend::abandon(&commands);
-            for (_, buf) in created {
-                let _ = backend::destroy_buffer(&buf);
-            }
+            release(&mut staged, false);
             Err(e)
         }
-        Ok(()) => {
-            let receipt = backend::commit(&commands)?;
-            backend::complete_through(&value.queue, receipt.epoch)?;
+        Ok(receipt) => {
+            let done = backend::complete_through(&value.queue, receipt.epoch);
+            let created: Vec<(String, Texture)> = requests.iter().zip(&staged).map(|((spec, ..), (_, texture, ..))| (spec.key.clone(), texture.clone())).collect();
+            release(&mut staged, true);
+            done?;
             let vl = value.volume_light.as_mut().expect("volume light");
             let count = created.len() as i64;
             vl.outputs.extend(created);
             while vl.outputs.len() > VOLUME_LIGHT_CACHE_CAPACITY {
                 let (_, old) = vl.outputs.remove(0);
-                let _ = backend::destroy_buffer(&old);
+                let _ = backend::destroy_texture(&old);
             }
             value.volume_light_passes += count;
             Ok(())
@@ -3959,7 +4032,7 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
         let Some((atlas_source, atlas_cached)) = &slot_texture else {
             return Err(failure_error("Renderer.submit", ErrorKind::InvalidArgument, "Scene3Volume requires a 3D volume texture"));
         };
-        let Some((aux_source, _, fallback_depth_cached)) = &slot_auxiliary else {
+        let Some((aux_source, aux_cached, fallback_depth_cached)) = &slot_auxiliary else {
             return Err(failure_error("Renderer.submit", ErrorKind::InvalidArgument, "Scene3Volume requires auxiliary volume resources"));
         };
         let Some(uniform) = &slot_uniform else {
@@ -3970,11 +4043,12 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
             .as_ref()
             .map(|s| s.key.as_str())
             .ok_or_else(|| failure_error("Renderer.submit", ErrorKind::InvalidArgument, "Scene3Volume requires VolumeLightSpec"))?;
-        let light_buf = value
+        let light_tex = value
             .volume_light
             .as_ref()
-            .and_then(|vl| vl.outputs.iter().find(|(k, _)| k == light_key).map(|(_, b)| b.clone()))
-            .ok_or_else(|| failure_error("Renderer.submit", ErrorKind::InvalidState, "volume light buffer missing"))?;
+            .and_then(|vl| vl.outputs.iter().find(|(k, _)| k == light_key).map(|(_, t)| t.clone()))
+            .ok_or_else(|| failure_error("Renderer.submit", ErrorKind::InvalidState, "volume light texture missing"))?;
+        let (_, light_sampler) = sampler_for(value, &volume_light_sampler())?;
         let atlas_tex = atlas_cached.borrow().texture.clone();
         let (_, atlas_sampler) = sampler_for(value, &atlas_source.sampler)?;
         let depth_tex = if value.volume_depth_valid {
@@ -3990,10 +4064,10 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
             (vertex_stage, 0, item.buffer.clone(), 0),
             (vertex_stage, 1, uniform.buffer.clone(), uniform.offset),
             (fragment_stage, 1, uniform.buffer.clone(), uniform.offset),
-            (fragment_stage, 2, light_buf, 0),
+            (fragment_stage, 2, aux_cached.borrow().buffer.clone(), 0),
         ];
-        let textures = vec![(fragment_stage, 3, atlas_tex), (fragment_stage, 5, depth_tex)];
-        let samplers = vec![(fragment_stage, 4, atlas_sampler)];
+        let textures = vec![(fragment_stage, 4, atlas_tex), (fragment_stage, 6, depth_tex), (fragment_stage, 7, light_tex)];
+        let samplers = vec![(fragment_stage, 5, atlas_sampler), (fragment_stage, 8, light_sampler)];
         let index = Some((IndexType::Uint32, item.buffer.clone(), item.index_offset, item.index_count));
         let driver_pipeline = value.pipelines[variant].pipeline.clone();
         return Ok(PlanDraw {
@@ -5040,8 +5114,8 @@ pub fn destroy(value: &mut SceneExecution) -> Result<(), Error> {
         record(backend::destroy_pipeline(&vd.pipeline), &mut first);
     }
     if let Some(vl) = value.volume_light.take() {
-        for (_, buf) in vl.outputs {
-            record(backend::destroy_buffer(&buf), &mut first);
+        for (_, texture) in vl.outputs {
+            record(backend::destroy_texture(&texture), &mut first);
         }
         record(backend::destroy_pipeline(&vl.pipeline), &mut first);
         record(backend::destroy_library(&vl.library), &mut first);
