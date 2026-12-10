@@ -1,4 +1,5 @@
 //! One selected volume preview per graph pane; its image is shared with the inspector.
+//! ponytail: keep a single preview until side-by-side inspection warrants a bounded visible-card cache.
 use std::cell::RefCell;
 use std::rc::Rc;
 
