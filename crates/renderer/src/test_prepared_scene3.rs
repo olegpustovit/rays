@@ -73,7 +73,7 @@ fn prepared_scene3_validation_and_ownership() {
         let mut e = entry(); e.draw.state.depth_clear = value; invalid(e);
     }
     for depth in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.01] { assert!(matches!(prepare_scene3((0., 0., 0., 1.), depth, std::slice::from_ref(&first)), Err(e) if e.kind == ErrorKind::InvalidArgument)); }
-    // Scene3Volume requires 12-byte positions, no vertex_attributes, 3D Rgba16Float/Rgba32Float texture, VolumeLightSpec, and VOLUME_UNIFORM_BYTES.
+    // Scene3Volume requires 12-byte positions, no vertex_attributes, 3D R16Float/Rg16Float/Rgba16Float/Rgba32Float texture, VolumeLightSpec, and VOLUME_UNIFORM_BYTES.
     let vol_tex = Rc::new(SampledTexture { key: "vol-tex3d".into(), levels: Rc::new(vec![TextureLevel { width: 2, height: 2, bytes: new_bytes(vec![0; 2 * 2 * 2 * 8]) }]), gpu: None, sampler: SamplerDescriptor { label: None, min_filter: SamplerFilter::Linear, mag_filter: SamplerFilter::Linear, mip_filter: MipFilter::NoMip, address_u: SamplerAddress::ClampToEdge, address_v: SamplerAddress::ClampToEdge, lod_min: 0., lod_max: 0., max_anisotropy: 1 } });
     let fallback_2d = SampledTexture { key: "vol-depth-fallback".into(), levels: Rc::new(vec![TextureLevel { width: 1, height: 1, bytes: new_bytes(vec![255; 4]) }]), gpu: None, sampler: vol_tex.sampler.clone() };
     let vol_aux = Rc::new(AuxiliaryResource { key: "vol-density".into(), buffer: new_bytes(vec![0; 32]), texture: fallback_2d, environment: None, sun_shadow: None, volume_light: Some(VolumeLightSpec { key: "vol-light:1".into(), resolution: [2, 2, 2], voxel_count: 8, light_count: 1, light_resolution: [2, 2, 2] }), device_volume: None });
@@ -105,8 +105,14 @@ fn prepared_scene3_validation_and_ownership() {
     let mut bad_vol = vol_draw.clone();
     bad_vol.vertex_attributes = Some(("attr".into(), new_bytes(vec![0; 8 * 12])));
     invalid(bad_vol);
+    // Half-float host volumes: R16Float (2 bytes/cell) and Rg16Float (4 bytes/cell) are valid.
+    for texel in [2usize, 4] {
+        let mut half_vol = vol_draw.clone();
+        half_vol.texture = Some(Rc::new(SampledTexture { key: format!("vol-half-{texel}"), levels: Rc::new(vec![TextureLevel { width: 2, height: 2, bytes: new_bytes(vec![0; 2 * 2 * 2 * texel]) }]), gpu: None, sampler: vol_tex.sampler.clone() }));
+        assert!(prepare_scene3((0., 0., 0., 1.), 1., &[Rc::new(half_vol)]).is_ok());
+    }
     let mut bad_vol = vol_draw;
-    bad_vol.texture = Some(Rc::new(SampledTexture { key: "vol-bad-size".into(), levels: Rc::new(vec![TextureLevel { width: 2, height: 2, bytes: new_bytes(vec![0; 16]) }]), gpu: None, sampler: vol_tex.sampler.clone() }));
+    bad_vol.texture = Some(Rc::new(SampledTexture { key: "vol-bad-size".into(), levels: Rc::new(vec![TextureLevel { width: 2, height: 2, bytes: new_bytes(vec![0; 2 * 2 * 2 * 3]) }]), gpu: None, sampler: vol_tex.sampler.clone() }));
     invalid(bad_vol);
 }
 

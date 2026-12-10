@@ -272,8 +272,45 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     host::close(&host);
 }
 
+fn pressure_probe_source(resolution: u32) -> String {
+    include_str!("../../../fixtures/volume/pressure_probe.rays")
+        .replace("(manufactured_rhs 64)", &format!("(manufactured_rhs {resolution})"))
+}
+
+fn pressure_projection_native(resolution: u32) {
+    if !enabled() { return; }
+    flow_ir::fallback::reset();
+    let (host, queue, config) = native();
+    let root = root(&pressure_probe_source(resolution), "simulation", config);
+    let mut session = session::create(8, 2 << 30).unwrap();
+    let before = host::stats(&host);
+    let timing = ogpu::gpu_timing(&queue);
+    let started = Instant::now();
+    let output = cook(&mut session, &root, 0);
+    let submitted = ogpu::gpu_timing(&queue).submitted_epoch;
+    if submitted > ogpu::completed_epoch(&queue) {
+        ogpu::complete_through(&queue, submitted).unwrap();
+    }
+    let gpu_ms = (ogpu::gpu_timing(&queue).gpu_seconds - timing.gpu_seconds) * 1_000.0;
+    let wall_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    let launches = host::stats(&host).resident_dispatches - before.resident_dispatches;
+    let volume = payload::volume(&output.payload).unwrap();
+    let residual = &volume::find(&volume, "density").unwrap().values;
+    assert_eq!(residual.len(), (resolution as usize).pow(3));
+    let mean = residual.iter().map(|value| value.abs()).sum::<f64>() / residual.len() as f64;
+    sample_line(&format!("{resolution}^3 native pressure: mean absolute divergence {mean:.9}, GPU {gpu_ms:.3} ms, wall {wall_ms:.3} ms, {launches} resident dispatches"));
+    let fallbacks = flow_ir::fallback::seen();
+    assert!(launches > 0 && gpu_ms > 0.0, "pressure must run on the GPU");
+    assert!(!fallbacks.iter().any(|(site, _, _)| site.contains("fluid_relax_color") || site.contains("fluid_restrict_residual")), "{fallbacks:?}");
+    assert!(mean < 0.01, "{resolution}^3 mean absolute divergence {mean}");
+    session::close(&mut session);
+    host::close(&host);
+}
+
 fn main() {
     common::window::run(&[
+        ("gpu_pressure_128_divergence", || pressure_projection_native(128)),
+        ("gpu_pressure_256_divergence", || pressure_projection_native(256)),
         ("gpu_smoke_strands_native", smoke_strands_native),
         ("gpu_smoke_step_keeps_state_resident", smoke_step_keeps_state_resident),
         ("gpu_smoke_a_step_native_parity", || solver_parity("smoke", false)),

@@ -289,9 +289,15 @@ pub struct VolumeLightSpec {
 }
 
 /// Texels a row of the light bake occupies in its buffer: rows start 256-byte aligned
-/// (Rgba32Float, 16 bytes a texel) so the buffer blits into the light texture.
+/// (Rgba16Float, 8 bytes a texel) so the buffer blits into the light texture.
 pub fn light_row_pitch(width: i64) -> i64 {
-    (width + 15) / 16 * 16
+    (width + 31) / 32 * 32
+}
+
+/// Texels a row of a device volume's Rg16Float texture occupies in its pack buffer (4 bytes a
+/// texel, rows 256-byte aligned).
+pub fn device_volume_row_pitch(width: i64) -> i64 {
+    (width + 63) / 64 * 64
 }
 
 #[derive(Clone)]
@@ -322,7 +328,7 @@ pub struct DeviceVolumeSource {
     pub temperature: Option<Buffer>,
 }
 
-/// A device volume's texture (Rgba32Float: density, temperature) and brick table, reused by the
+/// A device volume's texture (Rg16Float: density, temperature) and brick table, reused by the
 /// next device volume of the same shape.
 struct DeviceVolumeTexture {
     key: String,
@@ -2004,6 +2010,15 @@ fn texel_bytes(source: &SampledTexture, volume_depth: Option<i64>) -> i64 {
     }
 }
 
+/// A volume's 3D texture: R16Float (density), Rg16Float (density, temperature) or a wider float.
+fn volume_texel_format(texel: i64) -> TextureFormat {
+    match texel {
+        2 => TextureFormat::R16Float,
+        4 => TextureFormat::Rg16Float,
+        _ => texel_format(texel),
+    }
+}
+
 fn texel_format(texel: i64) -> TextureFormat {
     match texel {
         8 => TextureFormat::Rgba16Float,
@@ -2059,7 +2074,7 @@ fn valid_texture_3d(source: &SampledTexture, volume_depth: Option<i64>) -> bool 
                 match volume_depth {
                     Some(depth) => {
                         source.levels.len() == 1
-                            && [8, 16].contains(&texel)
+                            && [2, 4, 8, 16].contains(&texel)
                             && source.levels[0]
                                 .width
                                 .checked_mul(source.levels[0].height)
@@ -2271,7 +2286,7 @@ fn upload_texture(
             depth: gpu_depth,
             mip_levels: source.levels.len() as i64,
             sample_count: 1,
-            format: texel_format(texel),
+            format: if volume_depth.is_some() { volume_texel_format(texel) } else { texel_format(texel) },
             usage: vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst],
         })?, true),
     };
@@ -3923,9 +3938,9 @@ fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
             Some(at) => at,
             None => {
                 let overflow = || failure_error("Renderer.submit", ErrorKind::Capacity, "device volume size overflow");
-                let pitch = light_row_pitch(nx);
+                let pitch = device_volume_row_pitch(nx);
                 let depth = nz.max(2);
-                let texel_bytes = pitch.checked_mul(ny).and_then(|n| n.checked_mul(nz)).and_then(|n| n.checked_mul(16)).ok_or_else(overflow)?;
+                let texel_bytes = pitch.checked_mul(ny).and_then(|n| n.checked_mul(nz)).and_then(|n| n.checked_mul(4)).ok_or_else(overflow)?;
                 let [bx, by, bz] = resolution.map(|n| (n + 7) / 8);
                 let texture = backend::create_texture(&value.device, TextureDescriptor {
                     label: Some("scene-volume-device".to_owned()),
@@ -3934,7 +3949,7 @@ fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
                     depth,
                     mip_levels: 1,
                     sample_count: 1,
-                    format: TextureFormat::Rgba32Float,
+                    format: TextureFormat::Rg16Float,
                     usage: vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst],
                 })?;
                 let buffer = |label: &str, size: i64, usage: Vec<BufferUsage>| backend::create_buffer(&value.device, BufferDescriptor { label: Some(label.to_owned()), size, usage }, None);
@@ -3967,22 +3982,21 @@ fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
         for ((_, resolution, params, device), at) in requests.iter().zip(&targets) {
             let target = &value.device_volumes[*at];
             let [nx, ny, nz] = *resolution;
-            let pitch = light_row_pitch(nx);
+            let pitch = device_volume_row_pitch(nx);
             let bricks = resolution.map(|n| (n + 7) / 8).iter().product::<i64>();
-            let channels: Vec<(f32, &Buffer)> = std::iter::once((0.0, &device.density)).chain(device.temperature.as_ref().map(|t| (1.0, t))).collect();
-            for (channel, source) in &channels {
-                for (mode, out, threads) in [(1.0, &target.texels, nx * ny * nz), (2.0, &target.bricks, bricks)] {
-                    backend::set_bytes(&encoder, 0, &fill_params(params, mode, *channel, pitch))?;
-                    backend::set_buffer(&encoder, 1, source)?;
-                    backend::set_buffer(&encoder, 2, out)?;
-                    backend::dispatch_threads(&encoder, (threads, 1, 1), (256, 1, 1))?;
-                }
-            }
-            if device.temperature.is_none() {
-                // no temperature: the brick table's temperature maxima stay below any threshold
-                backend::set_bytes(&encoder, 0, &fill_params(params, 2.0, 1.0, pitch))?;
-                backend::set_buffer(&encoder, 1, &device.density)?;
+            // one Rg16Float texel a cell: density, and temperature when the volume has it
+            let has_temperature = device.temperature.is_some();
+            backend::set_bytes(&encoder, 0, &fill_params(params, 1.0, if has_temperature { 1.0 } else { 0.0 }, pitch))?;
+            backend::set_buffer(&encoder, 1, &device.density)?;
+            backend::set_buffer(&encoder, 2, &target.texels)?;
+            backend::set_buffer(&encoder, 3, device.temperature.as_ref().unwrap_or(&device.density))?;
+            backend::dispatch_threads(&encoder, (nx * ny * nz, 1, 1), (256, 1, 1))?;
+            // the brick table's two maxima; without temperature its maxima stay below any threshold
+            for (channel, source) in [(0.0, &device.density), (1.0, device.temperature.as_ref().unwrap_or(&device.density))] {
+                backend::set_bytes(&encoder, 0, &fill_params(params, 2.0, channel, pitch))?;
+                backend::set_buffer(&encoder, 1, source)?;
                 backend::set_buffer(&encoder, 2, &target.bricks)?;
+                backend::set_buffer(&encoder, 3, source)?;
                 backend::dispatch_threads(&encoder, (bricks, 1, 1), (256, 1, 1))?;
             }
         }
@@ -3991,7 +4005,7 @@ fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
         for ((_, resolution, ..), at) in requests.iter().zip(&targets) {
             let target = &value.device_volumes[*at];
             let [nx, ny, nz] = *resolution;
-            let row = light_row_pitch(nx) * 16;
+            let row = device_volume_row_pitch(nx) * 4;
             backend::buffer_to_texture(&blit, &target.texels, Some(0), row, row * ny, &target.texture, Some(0), None, Extent { width: nx, height: ny, depth: nz })?;
             // a one-slice volume fills both slices of its (3D) texture
             if nz == 1 {
@@ -4068,7 +4082,7 @@ fn render_volume_lights(value: &mut SceneExecution) -> Result<(), Error> {
         let [lx, ly, lz] = spec.light_resolution;
         let pitch = light_row_pitch(lx);
         let depth = lz.checked_mul(spec.light_count.max(1)).ok_or_else(overflow)?;
-        let bytes = pitch.checked_mul(ly).and_then(|n| n.checked_mul(depth)).and_then(|n| n.checked_mul(16)).ok_or_else(overflow)?;
+        let bytes = pitch.checked_mul(ly).and_then(|n| n.checked_mul(depth)).and_then(|n| n.checked_mul(8)).ok_or_else(overflow)?;
         let made = backend::create_buffer(
             &value.device,
             BufferDescriptor { label: Some(format!("scene-volume-light-{}", spec.key)), size: bytes, usage: vec![BufferUsage::Storage, BufferUsage::CopySrc] },
@@ -4084,7 +4098,7 @@ fn render_volume_lights(value: &mut SceneExecution) -> Result<(), Error> {
                     depth,
                     mip_levels: 1,
                     sample_count: 1,
-                    format: TextureFormat::Rgba32Float,
+                    format: TextureFormat::Rgba16Float,
                     usage: vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst],
                 },
             ) {
@@ -4118,12 +4132,13 @@ fn render_volume_lights(value: &mut SceneExecution) -> Result<(), Error> {
             backend::set_bytes(&encoder, 0, params_bytes)?;
             backend::set_buffer(&encoder, 1, density_buf)?;
             backend::set_buffer(&encoder, 2, buffer)?;
+            backend::set_buffer(&encoder, 3, density_buf)?;
             backend::dispatch_threads(&encoder, (lx * ly * lz, 1, 1), (256, 1, 1))?;
         }
         backend::end_compute(&encoder)?;
         let blit = backend::blit_encoder(&commands)?;
         for (buffer, texture, [width, height, depth], pitch) in &staged {
-            let row = pitch * 16;
+            let row = pitch * 8;
             backend::buffer_to_texture(&blit, buffer, Some(0), row, row * height, texture, Some(0), None, Extent { width: *width, height: *height, depth: *depth })?;
         }
         backend::end_blit(&blit)
