@@ -64,7 +64,7 @@ where this file is silent.
 | V3 | not started |
 | V4 | not started |
 | V5 | not started |
-| V6 | not started |
+| V6 | Transport increment on `vol-v6` (71a844858). Host-built 8³ brick majorants with trilinear halo, Lisp DDA, RGB ratio tracking, scalar delta tracking and Henyey–Greenstein sampling. `cargo t -p rays_pathtracer --test volume` passed 5/5, including CPU Beer–Lambert, sparse/clipped crossing, white furnace with albedo 1, bitwise deterministic samples, and MSL/SPIR-V printing plus `spirv-val` for both modes. `gpu_all library`, workspace all-targets check and deps gate passed. Open: scene binding/static fact, bounce and shadow hooks, spectral collisions, temperature emission, moving-camera preview, end-to-end frame determinism and emitted-byte/timing comparison for volume-free scenes. Native rendering and performance qualification need a GPU. |
 | V7 | not started |
 | V8 | not started |
 | V9 | not started |
@@ -110,6 +110,7 @@ index sources (`specification/volume.md`, "Tiers").
 ## Requests
 
 ### V0
+- (V6) Expose a finite-position trilinear sampler in `volume.rays` so the path tracer can share the entire interpolation body. The shader printer rejects the nonfinite constants in the public `volume_sample` fallback.
 ### V1
 - (V0) The payload to Lisp record bridge, and a volume pool and memory budget (`specification/volume.md` section 7).
 ### V2
