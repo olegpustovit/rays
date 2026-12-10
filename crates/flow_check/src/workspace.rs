@@ -220,8 +220,8 @@ fn add_to(diags: &mut Vec<Diagnostic>, severity: Severity, form: &Syntax, code: 
     if let Some(name) = syntax::head(form) { diagnostic.set_signature(crate::registry::signature(name)); }
     diags.push(diagnostic);
 }
-fn ty_port(t:&Ty)->Option<port_type::PortType>{match t{Ty::Float=>Some(port_type::PortType::Float),Ty::Int=>Some(port_type::PortType::Int),Ty::Bool=>Some(port_type::PortType::Bool),Ty::Vec3=>Some(port_type::PortType::Vec3),Ty::Named(n) if n=="geometry"=>Some(port_type::PortType::Geometry),Ty::Named(n) if n=="image"=>Some(port_type::PortType::Image),Ty::Fn(Some(s))=>Some(port_type::PortType::Fn((**s).clone())),_=>None}}
-fn port_ty(t:&port_type::PortType)->Ty {match t{port_type::PortType::Float=>Ty::Float,port_type::PortType::Int=>Ty::Int,port_type::PortType::Bool=>Ty::Bool,port_type::PortType::Vec3=>Ty::Vec3,port_type::PortType::Geometry=>ty::geometry(),port_type::PortType::Image=>ty::image(),port_type::PortType::Fn(s)=>Ty::Fn(Some(Box::new(s.clone())))}}
+fn ty_port(t:&Ty)->Option<port_type::PortType>{match t{Ty::Float=>Some(port_type::PortType::Float),Ty::Int=>Some(port_type::PortType::Int),Ty::Bool=>Some(port_type::PortType::Bool),Ty::Vec3=>Some(port_type::PortType::Vec3),Ty::Named(n) if n=="geometry"=>Some(port_type::PortType::Geometry),Ty::Named(n) if n=="image"=>Some(port_type::PortType::Image),Ty::Named(n) if n=="volume"=>Some(port_type::PortType::Volume),Ty::Fn(Some(s))=>Some(port_type::PortType::Fn((**s).clone())),_=>None}}
+fn port_ty(t:&port_type::PortType)->Ty {match t{port_type::PortType::Float=>Ty::Float,port_type::PortType::Int=>Ty::Int,port_type::PortType::Bool=>Ty::Bool,port_type::PortType::Vec3=>Ty::Vec3,port_type::PortType::Geometry=>ty::geometry(),port_type::PortType::Image=>ty::image(),port_type::PortType::Volume=>ty::volume(),port_type::PortType::Fn(s)=>Ty::Fn(Some(Box::new(s.clone())))}}
 
 fn is_color(parameter: &catalog::Parameter) -> bool {
     parameter.ty == Some(port_type::PortType::Vec3)
@@ -1006,7 +1006,7 @@ impl Checker {
      let inner = cx.with_path(path);
      let (term, value) = self.infer(&inner, form);
      self.mark(path, &value);
-     let term = if *self.terms.ty(term) == ty::drawing() || *self.terms.ty(term) == ty::image() {
+     let term = if *self.terms.ty(term) == ty::drawing() || *self.terms.ty(term) == ty::image() || *self.terms.ty(term) == ty::volume() {
          self.set_path(term, path)
      } else {
          term
@@ -2741,7 +2741,7 @@ fn apply_kind(&mut self, cx: &Cx, form: &Syntax, kind: &catalog::Kind, args: &[A
      }
      for parameter in &kind.parameters {
          if parameter.fields.is_empty()
-             && matches!(parameter.ty, Some(port_type::PortType::Fn(_) | port_type::PortType::Image))
+             && matches!(parameter.ty, Some(port_type::PortType::Fn(_) | port_type::PortType::Image | port_type::PortType::Volume))
              && !seen.contains(&parameter.name)
          {
              self.error(form, "E_MISSING_INPUT", &format!("{} needs its :{} input", catalog::short(&kind.qualified), parameter.name));
@@ -3041,7 +3041,7 @@ fn with_error(&mut self,cx:&Cx,f:&Syntax,forms:&[packed::SyntaxId])->(TermId,Inf
     match &mapper_info.ty{Ty::Fn(Some(s)) if s.params==[payload.clone()]&&ty::fits(&s.result,&payload)=>(),_=>self.error(&mapper_form,"E_DIAGNOSTIC_MAP","An error mapper takes and returns a diagnostic record.")}
     self.no_fn(&protected_form,&protected_info.ty,"A protected value");
      fn cooked_container(t:&Ty)->bool{cooked(t)||match t{Ty::List(e)=>cooked_container(e),Ty::Record(fs)=>fs.iter().any(|(_,t)|cooked_container(t)),_=>false}}
-    if cooked_container(&protected_info.ty)&&protected_info.ty!=ty::geometry()&&protected_info.ty!=ty::image(){self.error(&protected_form,"E_ERROR_SCOPE","An error boundary completes a direct cooked result, not a cooked container.")}
+    if cooked_container(&protected_info.ty)&&protected_info.ty!=ty::geometry()&&protected_info.ty!=ty::image()&&protected_info.ty!=ty::volume(){self.error(&protected_form,"E_ERROR_SCOPE","An error boundary completes a direct cooked result, not a cooked container.")}
     self.pure_boundary(cx,false,"E_ERROR_SCOPE","An error boundary has no state, graph, drawing or UI effects.",protected);
     if mapper_info.live||mapper_info.state_dep{self.error(&mapper_form,"E_DIAGNOSTIC_MAP","An error mapper is pure and independent of frame/state.")}
     self.pure_boundary(cx,true,"E_DIAGNOSTIC_MAP","An error mapper is pure: no frame, state, context or cooked values.",mapper);

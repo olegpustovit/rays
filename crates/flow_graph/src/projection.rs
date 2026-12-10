@@ -476,6 +476,7 @@ fn ty_of_port(p: &PortType) -> Ty {
         PortType::Bool => Ty::Bool,
         PortType::Vec3 => Ty::Vec3,
         PortType::Image => ty::image(),
+        PortType::Volume => ty::volume(),
         PortType::Fn(sig) => Ty::Fn(Some(Box::new(sig.clone()))),
     }
 }

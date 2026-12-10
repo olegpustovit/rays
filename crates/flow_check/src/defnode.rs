@@ -378,7 +378,7 @@ pub fn parse(form: &Syntax) -> Result<Defnode, Diagnostic> {
         let default = if tail.first().is_some_and(|id| matches!(form.child(*id).node, Node::Kw(_))) || tail.is_empty() { None } else { let result = Some(form.child(tail[0])); tail = &tail[1..]; result };
         let opts = options(parameter_form, PARAMETER_KEYS, tail)?;
         validations.extend(validation(&opts)?);
-        let slot = default.is_none() || ty == ty::geometry() || ty == ty::image() || matches!(ty, Ty::Fn(_));
+        let slot = default.is_none() || ty == ty::geometry() || ty == ty::image() || ty == ty::volume() || matches!(ty, Ty::Fn(_));
         if slot {
             if opts.opt("normalize").is_some() { return Err(bad(parameter_form, "Only encoded text parameters have :normalize.")); }
             if default.is_some() { return Err(bad(parameter_form, "Typed slots have no default; use :required false for an optional slot.")); }
@@ -390,7 +390,8 @@ pub fn parse(form: &Syntax) -> Result<Defnode, Diagnostic> {
                 let port = match &ty {
                     Ty::Fn(Some(signature)) => PortType::Fn((**signature).clone()),
                     Ty::Named(name) if name == "image" => PortType::Image,
-                    _ => return Err(bad(parameter_form, "Keyword slots must have image or typed fn types.")),
+                    Ty::Named(name) if name == "volume" => PortType::Volume,
+                    _ => return Err(bad(parameter_form, "Keyword slots must have image, volume or typed fn types.")),
                 };
                 if !required || rest { return Err(bad(parameter_form, "Keyword slots must be required and cannot repeat.")); }
                 keywords.push(catalog::Parameter { name: pn.to_owned(), label: pn.to_owned(), ty: Some(port), fields: Vec::new(), folder: Vec::new(), primary: true, unit: None });

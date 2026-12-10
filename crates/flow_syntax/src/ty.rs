@@ -52,6 +52,7 @@ struct Descriptor {
 
 pub fn geometry() -> Ty { Ty::Named("geometry".into()) }
 pub fn image() -> Ty { Ty::Named("image".into()) }
+pub fn volume() -> Ty { Ty::Named("volume".into()) }
 pub fn drawing() -> Ty { Ty::Named("drawing".into()) }
 pub fn scene() -> Ty { Ty::Named("scene".into()) }
 pub fn world() -> Ty { Ty::Named("world".into()) }
@@ -70,6 +71,7 @@ fn descriptors() -> &'static [Descriptor] {
     vec![
         Descriptor { name: "geometry", shape: true, color: ColorKind::Geometry, default: Some(arena.handle(nil)) },
         Descriptor { name: "image", shape: true, color: ColorKind::Output, default: Some(arena.handle(image)) },
+        Descriptor { name: "volume", shape: true, color: ColorKind::Output, default: None },
         Descriptor { name: "drawing", shape: true, color: ColorKind::Output, default: Some(arena.handle(drawing)) },
         Descriptor { name: "scene", shape: true, color: ColorKind::Output, default: None },
         Descriptor { name: "world", shape: true, color: ColorKind::Output, default: None },
@@ -99,7 +101,8 @@ pub fn names() -> Vec<(String, Ty)> {
 }
 
 pub fn is_geometry(ty: &Ty) -> bool { *ty == geometry() }
-pub fn is_cooked(ty: &Ty) -> bool { *ty == geometry() || *ty == image() }
+pub fn is_volume(ty: &Ty) -> bool { *ty == volume() }
+pub fn is_cooked(ty: &Ty) -> bool { *ty == geometry() || *ty == image() || *ty == volume() }
 
 pub fn shape(ty: &Ty) -> bool {
     match ty {
@@ -435,6 +438,9 @@ mod tests {
         assert!(!numeric_record(&Ty::Record(vec![])));
         assert!(!numeric_record(&Ty::Record(vec![("text".into(), Ty::Text)])));
         assert!(shape(&geometry()));
+        assert!(shape(&volume()) && is_volume(&volume()) && is_cooked(&volume()));
+        assert_eq!(annotated("volume"), Some(volume()));
+        assert_eq!(to_string(&volume()), "volume");
         assert!(!shape(&settings()));
         assert_eq!(color(&geometry()), ColorKind::Geometry);
         assert!(default(&image()).is_some());
