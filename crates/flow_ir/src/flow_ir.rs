@@ -1834,10 +1834,10 @@ pub mod executor {
             let body = |run: &Arc<Run>| -> Result<Value, Diagnostic> {
                 match into {
                     None => {
+                        let stateful = matches!(program.value, Value::Record(_)) && e::state_dependent(&program.value);
+                        let cpu_state = stateful && o.state.is_some() && o.resident.is_none();
                         let record_core = match &program.value {
-                            // a record over state its lane advanced reads it as data (Core_exec
-                            // keeps a program that writes state off the resident device)
-                            Value::Record(fields) if o.resident.is_some() || !(e::frame_dependent(&program.value) || e::state_dependent(&program.value)) => {
+                            Value::Record(fields) if o.resident.is_some() || cpu_state || !(e::frame_dependent(&program.value) || stateful) => {
                                 let root = fields.iter().find_map(|(_, x)| match x {
                                     Value::Residual(r)
                                         if o.resident.is_some() || e::residual::residual_context(*r).is_some_and(|c| c == context::sop()) =>
@@ -1882,8 +1882,21 @@ pub mod executor {
                             Some((root, prepared)) => {
                                 // a stateful record's root, bound to this frame and state, carries
                                 // what its reads see
-                                let ran = if e::state_dependent(&program.value) {
-                                    e::residual::bind_live(root, live, Some(&state)).and_then(|_| run.execute_core(Some(root), &prepared))
+                                let ran = if stateful {
+                                    let execute = || {
+                                        e::residual::bind_live(root, live, Some(&state))?;
+                                        run.execute_core(Some(root), &prepared)
+                                    };
+                                    if cpu_state && !o.strict {
+                                        // Restore any partial state writes before a reference retry.
+                                        let mut value = Value::NoGeo;
+                                        e::transaction(&state, &mut || {
+                                            value = execute()?;
+                                            Ok(())
+                                        }).map(|_| value)
+                                    } else {
+                                        execute()
+                                    }
                                 } else {
                                     run.execute_core(None, &prepared)
                                 };
