@@ -3023,7 +3023,7 @@ fn ref_form(&mut self, cx: &Cx, x: &Syntax, forms: &[packed::SyntaxId]) -> (Term
      }
      // A context that declares no result type (a host graph) gives what its body was inferred to be,
      // so a field read through the ref keeps its type (a table picked per frame stays a kernel table).
-     let out = match context::result(sg.ctx) { Ty::Any => gv.ty.clone(), declared => declared };
+     let out = match context::result(sg.ctx) { Ty::Any => gv.ty.clone(), _ if sg.ctx == context::sop() && ty::is_cooked(&gv.ty) => gv.ty.clone(), declared => declared };
      let mut info = Info::derive(out.clone(), &vs);
      info.groups.clear();
      info.approx = gv.approx;
@@ -3116,7 +3116,8 @@ fn error_rows(&mut self,cx:&Cx,f:&Syntax,forms:&[packed::SyntaxId])->(TermId,Inf
      cx.env = env.snapshot();
      let (bt, bv) = self.body(&cx, &sg.body);
      let want = context::result(sg.ctx);
-     if !ty::fits(&bv.ty, &want) {
+     let sop_cooked = sg.ctx == context::sop() && (ty::fits(&bv.ty, &ty::volume()) || ty::fits(&bv.ty, &ty::image()));
+     if !ty::fits(&bv.ty, &want) && !sop_cooked {
          self.error(&sg.body, "E_TYPE", &format!("{name} must return {}, but its result is {}.", show(&want), show(&bv.ty)));
      }
      self.graph_stack.pop();
@@ -3130,7 +3131,7 @@ fn error_rows(&mut self,cx:&Cx,f:&Syntax,forms:&[packed::SyntaxId])->(TermId,Inf
      let body = arena.handle(roots.next().unwrap());
      let form = arena.syntax().handle(forms[0]);
      self.graph_terms.insert(name.to_owned(), Graph { name: name.to_owned(), context: sg.ctx, inputs, body, form });
-     let mut v = Info::leaf(if want == Ty::Any { bv.ty.clone() } else { want });
+     let mut v = Info::leaf(if want == Ty::Any || sop_cooked { bv.ty.clone() } else { want });
      v.live = bv.live;
      v.approx = bv.approx;
      v.approx_sources = bv.approx_sources.clone();
@@ -3606,8 +3607,9 @@ impl Checker {
                 inputs.push((input.clone(), input_ty.clone(), term));
             }
             let (body, body_value) = self.body(&base, &definition.body);
-            if !ty::fits(&body_value.ty, &ty::geometry()) {
-                self.error(&definition.body, "E_TYPE", &format!("{name} must return geometry."));
+            let expected_out = definition.kind.outputs.first().map(|(_, p)| port_ty(p)).unwrap_or_else(ty::geometry);
+            if !ty::fits(&body_value.ty, &expected_out) {
+                self.error(&definition.body, "E_TYPE", &format!("{name} must return {}.", show(&expected_out)));
             }
             let mut validations = Vec::new();
             for validation in &definition.validations {

@@ -17,6 +17,7 @@ pub mod topology_kernel_impl;
 pub mod attribute_kernel;
 pub mod lower;
 pub mod lisp_sop;
+pub mod volume_kernel;
 pub mod volume_doc;
 
 #[cfg(test)]

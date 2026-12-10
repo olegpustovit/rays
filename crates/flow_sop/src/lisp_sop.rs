@@ -218,6 +218,8 @@ mod test_fixture_codec;
 mod test_keyword_ports;
 #[cfg(test)]
 mod test_volume;
+#[cfg(test)]
+mod test_volume_nodes;
 
 #[cfg(test)]
 mod tests {

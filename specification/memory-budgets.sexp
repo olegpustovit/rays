@@ -25,6 +25,8 @@
   ; frames). Live moves while a voxel count new each frame fills the size-keyed pools to their byte caps
   (scenario city_small (route device) (early 60) (frames 120) (live_flat_pct 6) (max.flow_gpu.iota 1000000))
   (scenario image_graph (max_live_bytes 31000000) (max_footprint_bytes 115000000) (win.max_footprint_bytes 545000000))
+  ; sop.volume_pool caps retained cooked volumes at 64 entries / 256 MB, charging shared grids once
+  (scenario volume_graph (max_live_bytes 64000000) (max_footprint_bytes 180000000) (win.max_footprint_bytes 600000000))
   ; history and the kernels a scrub compiled grow by design, to their caps (a plateau by 400 frames). The kernels
   ; are flow_ir.programs: strict lowerings an ephemeron table keeps while flow_sop.built holds their residuals
   (scenario scrubs_100 (route device) (frames 100) (live_flat_pct 100) (max_live_bytes 155000000) (max_footprint_bytes 560000000) (max_readback_bytes 2457600) (max_payload_readback_bytes 0) (win.max_live_bytes 175000000) (win.max_footprint_bytes 1100000000))

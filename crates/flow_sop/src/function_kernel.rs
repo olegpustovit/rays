@@ -100,10 +100,11 @@ pub fn node(
                 let (captured, sources) = (captured.clone(), sources_owned.clone());
                 Arc::new(move |id| sources.iter().position(|s| *s == id).and_then(|i| payload::geometry(&captured[i]).ok()))
             };
+            let volume_capture = crate::volume_kernel::lookup(payloads, &sources_owned);
             let resolve: packed::Resolve = {
                 let capture = geometry_capture.clone();
                 let lookup: attribute_kernel::GeometryLookup = capture;
-                crate::lisp_node::resolver(Arc::new(move |v| attribute_kernel::resolve(None, &lookup, v)))
+                crate::lisp_node::resolver(Arc::new(move |v| crate::volume_kernel::resolve(&volume_capture, v).unwrap_or_else(|| attribute_kernel::resolve(None, &lookup, v))))
             };
             let prepare: kernel::Prepare = {
                 let (signature, sources, inputs, state, elems, resolve) =
