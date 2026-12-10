@@ -5,6 +5,18 @@ name = 'rays'
 version = '0.0.1'
 
 [[packages]]
+module = 'github.com/cursor/plugins/pstack/skills/unslop'
+direct = true
+kind = 'skill'
+url = 'https://github.com/cursor/plugins/tree/2f8377461fd533f5af782e1fd643783b1067b847/pstack/skills/unslop'
+owner = 'cursor'
+repo = 'plugins'
+path = 'pstack/skills/unslop'
+commit = '2f8377461fd533f5af782e1fd643783b1067b847'
+cache_key = 'e9fdc9b0e555b0e8a6f93bf079c74964bc359f26864e6ad2bc156fedb2154f2d'
+content_hash = 'sha256-tree-v2:07eccfe24abc9e9d7edbab0785b3e6a9de5c3c497da697ff6e9ce6765a9a7e3a'
+
+[[packages]]
 module = 'github.com/dietrichgebert/ponytail'
 direct = true
 kind = 'plugin'
@@ -13,4 +25,4 @@ owner = 'dietrichgebert'
 repo = 'ponytail'
 commit = 'e3ba2aa6f1e6f0bc4d69eb09c9f0d0a93af56156'
 cache_key = 'a8e9bee7c0847c01c5f5eddf53560846fdc7802a173a245c957f3a51fb772ef7'
-content_hash = 'sha256-tree-v1:7370387fae75c73e75611d2b2328d6b3f88953b03f7063553e6a7966b5293564'
+content_hash = 'sha256-tree-v2:7370387fae75c73e75611d2b2328d6b3f88953b03f7063553e6a7966b5293564'

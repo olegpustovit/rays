@@ -5,4 +5,5 @@ version = "0.0.1"
 
 [dependencies]
 "github.com/dietrichgebert/ponytail" = {}
+"github.com/cursor/plugins/pstack/skills/unslop" = "2f8377461fd533f5af782e1fd643783b1067b847"
 # "github.com/owner/repo/path" = {}
