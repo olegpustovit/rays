@@ -3,6 +3,8 @@ gpu/fwidth|value|Raster|scalar|pos=x:float|opt=|rest=-|kw=|choices=|any=false|li
 gpu/float_bits|value|Raster|scalar|pos=bits:int|opt=|rest=-|kw=|choices=|any=false|live=true|ar=false|pk=true
 gpu/sample|value|Raster|scalar|pos=texture:int,uv:vec2|opt=|rest=-|kw=|choices=|any=false|live=true|ar=false|pk=true
 gpu/sample_level|value|Raster|scalar|pos=texture:int,uv:vec2,level:float|opt=|rest=-|kw=|choices=|any=false|live=true|ar=false|pk=true
+gpu/sample_3d|value|Raster|scalar|pos=texture:int,uvw:vec3|opt=|rest=-|kw=|choices=|any=false|live=true|ar=false|pk=true
+gpu/read_3d|value|Raster|scalar|pos=texture:int,texel:vec3|opt=|rest=-|kw=|choices=|any=false|live=true|ar=false|pk=true
 gpu/read|value|Raster|scalar|pos=texture:int,texel:vec2|opt=|rest=-|kw=|choices=|any=false|live=true|ar=false|pk=true
 gpu/texture_size|value|Raster|scalar|pos=texture:int|opt=|rest=-|kw=|choices=|any=false|live=true|ar=false|pk=true
 gpu/instance_id|value|Raster|scalar|pos=|opt=|rest=-|kw=|choices=|any=false|live=true|ar=false|pk=true

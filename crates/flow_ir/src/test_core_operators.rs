@@ -187,7 +187,7 @@ fn lives() -> Vec<Frame> {
 }
 
 const NOT_COVERED: &[&str] = &[
-    "color/hsla", "text/float", "scene/trace", "gpu/fwidth", "gpu/float_bits", "gpu/sample", "gpu/sample_level", "gpu/read", "gpu/texture_size",
+    "color/hsla", "text/float", "scene/trace", "gpu/fwidth", "gpu/float_bits", "gpu/sample", "gpu/sample_level", "gpu/sample_3d", "gpu/read_3d", "gpu/read", "gpu/texture_size",
     "gpu/instance_id", "gpu/front_facing", "gpu/depth", "gpu/fragment_x", "gpu/fragment_y", "gpu/trace_triangles", "gpu/trace_any", "gpu/trace_curves",
     "gpu/trace_curves_any", "gpu/scene_vertex", "gpu/scene_vertex_end", "gpu/scene_instance", "gpu/scene_sphere", "gpu/scene_strand", "gpu/scene_spheres",
     "gpu/scene_strands", "gpu/group_scan", "gpu/store", "gpu/store_int",

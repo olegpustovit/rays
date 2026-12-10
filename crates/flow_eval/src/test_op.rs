@@ -100,7 +100,7 @@ fn result_of(e: &Eval, g: &str) -> Value { e.results.iter().find(|(n, _)| n == g
 
 #[test]
 fn every_operator_shape_and_arithmetic() {
-    assert_eq!(op::all().len(), 199);
+    assert_eq!(op::all().len(), 202);
     for id in 0..10 { ray_host::register(id, Arc::new(|_| ray_host::MISS)); }
     let repr = find("text/repr", context::value());
     let mut every = Vec::new(); for c in 0..=255u8 { every.push(c); }
@@ -148,7 +148,7 @@ fn every_operator_shape_and_arithmetic() {
 
 #[test]
 fn raster_stage_intrinsics_refuse_cpu_values() {
-    for name in ["gpu/fwidth", "gpu/float_bits", "gpu/sample", "gpu/sample_level", "gpu/read", "gpu/texture_size", "gpu/instance_id", "gpu/front_facing", "gpu/depth", "gpu/fragment_x", "gpu/fragment_y", "gpu/trace_triangles", "gpu/trace_any", "gpu/trace_curves", "gpu/trace_curves_any", "gpu/scene_vertex", "gpu/scene_vertex_end", "gpu/scene_instance", "gpu/scene_sphere", "gpu/scene_strand", "gpu/scene_spheres", "gpu/scene_strands", "gpu/group_scan", "gpu/store", "gpu/store_int"] {
+    for name in ["gpu/fwidth", "gpu/float_bits", "gpu/sample", "gpu/sample_level", "gpu/sample_3d", "gpu/read_3d", "gpu/read", "gpu/texture_size", "gpu/instance_id", "gpu/front_facing", "gpu/depth", "gpu/fragment_x", "gpu/fragment_y", "gpu/trace_triangles", "gpu/trace_any", "gpu/trace_curves", "gpu/trace_curves_any", "gpu/scene_vertex", "gpu/scene_vertex_end", "gpu/scene_instance", "gpu/scene_sphere", "gpu/scene_strand", "gpu/scene_spheres", "gpu/scene_strands", "gpu/group_scan", "gpu/store", "gpu/store_int"] {
         let o = find(name, context::value());
         let args = o.signature.pos.iter().map(|(n, ty)| (n.clone(), sample(n, ty))).collect::<Vec<_>>();
         match (o.body)(&input::at_time(0.), &no_node, &args) { Err(d) => assert_eq!(d.code, "E_GPU_STAGE", "{name}"), Ok(_) => panic!("{name}") }

@@ -1440,11 +1440,11 @@ impl StageState {
         self.interface.push(id);
         id
     }
-    fn texture(&mut self, e: &mut Emitter, t: i64) -> i64 {
+    fn texture(&mut self, e: &mut Emitter, t: i64, image: i64) -> i64 {
         if let Some(id) = self.textures.get(&t) {
             return *id;
         }
-        let p = self.pointer(e, 0, self.image);
+        let p = self.pointer(e, 0, image);
         let id = self.variable(e, p, 0);
         e.annotate(71, &[id, 34, 0]);
         e.annotate(71, &[id, 33, t]);
@@ -1584,34 +1584,52 @@ impl StageState {
         match stage {
             Stage::Fwidth => e.result(float, 209, &[operands[0]]),
             Stage::FloatBits => e.result(float, 124, &[operands[0]]),
-            Stage::Sample(t, c) | Stage::SampleLevel(t, c) => {
-                let tx = self.texture(e, *t);
-                let li = e.result(self.image, 61, &[tx]);
+            Stage::Sample(t, c) | Stage::SampleLevel(t, c) | Stage::Sample3d(t, c) => {
+                let volume = matches!(stage, Stage::Sample3d(..));
+                let image = if volume { self.typ(e, 25, &[float, 2, 0, 0, 0, 1, 0]) } else { self.image };
+                let tx = self.texture(e, *t, image);
+                let li = e.result(image, 61, &[tx]);
                 let s = self.sampler_of(e, *t);
                 let ls = e.result(self.sampler, 61, &[s]);
-                let combined = e.result(self.sampled, 86, &[li, ls]);
-                let uv = e.result(self.vec2, 80, &[operands[0], operands[1]]);
+                let sampled = if volume { self.typ(e, 27, &[image]) } else { self.sampled };
+                let combined = e.result(sampled, 86, &[li, ls]);
+                let uv = if volume {
+                    let vec3 = self.vector(e, 3);
+                    e.result(vec3, 80, operands)
+                } else {
+                    e.result(self.vec2, 80, &[operands[0], operands[1]])
+                };
                 let texel = match stage {
+                    Stage::Sample3d(..) => {
+                        let lod = e.words.constant(float, 0);
+                        e.result(self.vec4, 88, &[combined, uv, 2, lod])
+                    }
                     Stage::SampleLevel(..) => e.result(self.vec4, 88, &[combined, uv, 2, operands[2]]),
                     _ => e.result(self.vec4, 87, &[combined, uv]),
                 };
                 e.result(float, 81, &[texel, *c])
             }
-            Stage::Read(t, c) => {
+            Stage::Read(t, c) | Stage::Read3d(t, c) => {
+                let volume = matches!(stage, Stage::Read3d(..));
                 let sint = e.sint;
-                let ivec2 = self.typ(e, 23, &[sint, 2]);
-                let x = e.result(sint, 110, &[operands[0]]);
-                let y = e.result(sint, 110, &[operands[1]]);
-                let at = e.result(ivec2, 80, &[x, y]);
-                let tx = self.texture(e, *t);
-                let li = e.result(self.image, 61, &[tx]);
-                let texel = e.result(self.vec4, 95, &[li, at]);
+                let coords = self.typ(e, 23, &[sint, if volume { 3 } else { 2 }]);
+                let xyz: Vec<_> = operands.iter().map(|operand| e.result(sint, 110, &[*operand])).collect();
+                let at = e.result(coords, 80, &xyz);
+                let image = if volume { self.typ(e, 25, &[float, 2, 0, 0, 0, 1, 0]) } else { self.image };
+                let tx = self.texture(e, *t, image);
+                let li = e.result(image, 61, &[tx]);
+                let texel = if volume {
+                    let lod = e.words.constant(sint, 0);
+                    e.result(self.vec4, 95, &[li, at, 2, lod])
+                } else {
+                    e.result(self.vec4, 95, &[li, at])
+                };
                 e.result(float, 81, &[texel, *c])
             }
             Stage::TextureSize(t, c) => {
                 self.sizes = true;
                 let sint = e.sint;
-                let i = self.texture(e, *t);
+                let i = self.texture(e, *t, self.image);
                 let li = e.result(self.image, 61, &[i]);
                 let zero = e.words.constant(sint, 0);
                 let ivec2 = self.typ(e, 23, &[sint, 2]);
@@ -3154,6 +3172,7 @@ pub struct StageSpec {
 /// bindings (uint words, or floats bit-cast from them), texture `t` and its sampler `t + 1` are
 /// separate descriptors, and a discard output ends the invocation with OpKill after the stores.
 pub fn stage(s: &StageSpec, program: &packed::T) -> Result<Vec<u8>, Diagnostic> {
+    region::texture_bindings(program.code.iter())?;
     let layout = Arc::new(kernel_layout::plan(kernel_layout::PlanOptions { fast: true, ..kernel_layout::PlanOptions::default() }, program));
     let mut words = Words::new();
     let void = words.declare(19, &[]);

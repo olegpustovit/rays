@@ -1299,11 +1299,17 @@ impl Lower {
                 }
                 Ok(regs(registers))
             }
-            "gpu/sample" | "gpu/sample_level" | "gpu/read" => {
+            "gpu/sample" | "gpu/sample_level" | "gpu/sample_3d" | "gpu/read" | "gpu/read_3d" => {
                 let tex = texture()?;
                 let mut registers = Vec::new();
                 for c in 0..4 {
-                    let s = match op_name { "gpu/sample" => Stage::Sample(tex, c), "gpu/read" => Stage::Read(tex, c), _ => Stage::SampleLevel(tex, c) };
+                    let s = match op_name {
+                        "gpu/sample" => Stage::Sample(tex, c),
+                        "gpu/sample_3d" => Stage::Sample3d(tex, c),
+                        "gpu/read" => Stage::Read(tex, c),
+                        "gpu/read_3d" => Stage::Read3d(tex, c),
+                        _ => Stage::SampleLevel(tex, c),
+                    };
                     registers.push(self.emit(I::Stage(s, operands.clone()))?);
                 }
                 Ok(regs(registers))
