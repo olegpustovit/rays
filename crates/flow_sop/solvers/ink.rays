@@ -19,6 +19,17 @@
              (+ (- (transfer lo.y (at 0 -1 0) dc) (transfer hi.y dc (at 0 1 0)))
                 (- (transfer lo.z (at 0 0 -1) dc) (transfer hi.z dc (at 0 0 1))))))))))))
 
+(defn ink_project_flux :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
+   (force : (array vec3)) (dye : (array vec3))
+   (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
+  (let* [faces (fluid_faces v solid) masked (fluid_has_solids solid)
+         adv (fluid_advect_vec3 v v.velocity v.velocity solid masked dt tier_b)
+         forced (fluid_map_cells v (fn [(c : int)]
+                  (+ (array/nth adv c) (* dt (+ (array/nth force c)
+                    [0.0 (* (- 0.0 weight) (dot (array/nth dye c) [1.0 1.0 1.0])) 0.0])))))]
+    (fluid_project_step v masked faces (fluid_at_faces v forced faces) sweeps tier_b)))
+
 ; One step on a shared velocity/dye shape. Three independently transported concentrations are
 ; packed in :dye. :density is their sum, for consumers of a scalar extinction field.
 ; Use nonnegative dt and dye rates. Positive weight makes the dye sink along -Y.
@@ -26,12 +37,7 @@
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3) :dye (array vec3)})
    (source : {:velocity (array vec3) :dye (array vec3)})
    (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
-  (let* [faces (fluid_faces v solid) masked (fluid_has_solids solid)
-         adv (fluid_advect_vec3 v v.velocity v.velocity solid masked dt tier_b)
-         forced (fluid_map_cells v (fn [(c : int)]
-                  (+ (array/nth adv c) (* dt (+ (array/nth source.velocity c)
-                    [0.0 (* (- 0.0 weight) (dot (array/nth v.dye c) [1.0 1.0 1.0])) 0.0])))))
-         flux (fluid_project_step v masked faces (fluid_at_faces v forced faces) sweeps tier_b)
+  (let* [flux (ink_project_flux v source.velocity v.dye solid dt weight sweeps tier_b)
          transported (ink_transport v v.dye flux dt)
          dye (fluid_map_cells v (fn [(c : int)]
                (if (< (array/nth solid c) 0.5)
@@ -39,3 +45,56 @@
     {:nx v.nx :ny v.ny :nz v.nz :origin v.origin :size v.size
      :velocity (fluid_at_centres v flux) :dye dye
      :density (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) dye)}))
+
+; Aligned block average. A buoyancy cell sees the mass per unit volume of all its fine cells.
+(defn ink_restrict_dye :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (d : {:nx int :ny int :nz int :origin vec3 :size vec3 :dye (array vec3)})]
+  (let* [rx (int/div d.nx s.nx) ry (int/div d.ny s.ny) rz (int/div d.nz s.nz)
+         count (int/mul rx (int/mul ry rz))]
+    (fluid_map_cells s (fn [(c : int)]
+      (let* [x (int/mul rx (int/mod c s.nx)) y (int/mul ry (int/mod (int/div c s.nx) s.ny))
+             z (int/mul rz (int/div c (int/mul s.nx s.ny)))
+             block (iterate count {:index 0 :total [0.0 0.0 0.0]} (fn [a]
+                      (let* [i (int/add x (int/mod a.index rx)) j (int/add y (int/mod (int/div a.index rx) ry))
+                             k (int/add z (int/div a.index (int/mul rx ry)))]
+                        {:index (int/add a.index 1) :total (+ a.total (array/nth d.dye (grid_index d i j k)))})))]
+        (/ block.total (float count)))))))
+
+; Repair numerical mass drift independently per channel. Pull toward old values only in
+; cells with capacity in the required direction, so the repair stays between old and advected.
+; ponytail: global repair is for an unobstructed closed box. Use a flux limiter before supporting
+; internal walls or open boundaries, where a global correction can move dye between regions.
+(defn ink_rebalance :context value [(old : (array vec3)) (advected : (array vec3))]
+  (let* [zero [0.0 0.0 0.0] delta (exact (map - old advected))
+         net (reduce + zero delta)
+         up (reduce (fn [(a : vec3) (x : vec3)] (+ a (max x zero))) zero delta)
+         down (reduce (fn [(a : vec3) (x : vec3)] (+ a (min x zero))) zero delta)
+         add (min [1.0 1.0 1.0] (/ (max net zero) up))
+         remove (min [1.0 1.0 1.0] (/ (min net zero) down))]
+    (map (fn [(a : vec3) (x : vec3)] (+ a (+ (* add (max x zero)) (* remove (min x zero))))) advected delta)))
+
+; Refined state is two aligned V0 records, returned as :flow and :volume for the next step.
+; The fine volume holds dye and scalar density. The coarse flow holds centre velocity.
+(defn ink_refined_solve :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
+   (d : {:nx int :ny int :nz int :origin vec3 :size vec3 :dye (array vec3)})
+   (source : {:velocity (array vec3) :dye (array vec3)})
+   (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
+  (let* [aligned (fn [(coarse : int) (fine : int)]
+                   (let* [ratio (int/div fine coarse)]
+                     (and (and (>= ratio 2) (<= ratio 4)) (= (int/mod fine coarse) 0))))]
+    (if (and (and (equal? v.origin d.origin) (equal? v.size d.size))
+             (and (aligned v.nx d.nx) (and (aligned v.ny d.ny) (aligned v.nz d.nz))))
+      (let* [coarse_solid (array/float (grid_count v) 0.0)
+             coarse_dye (ink_restrict_dye v d)
+             flux (ink_project_flux v source.velocity coarse_dye coarse_solid dt weight sweeps tier_b)
+             velocity (fluid_at_centres v flux)
+             fine_velocity (grid_map d (fn [(p : vec3)] (fluid_cubic_sampler vec3 v velocity p)))
+             advected (fluid_transport vec3 volume_sample_vec3 [0.0 0.0 0.0] d d.dye
+                        fine_velocity (array/float 0) false dt true false)
+             conserved (ink_rebalance d.dye advected)
+             dye (map (fn [(q : vec3) (rate : vec3)] (+ q (* dt rate))) conserved source.dye)]
+        {:flow {:nx v.nx :ny v.ny :nz v.nz :origin v.origin :size v.size :velocity velocity}
+         :volume {:nx d.nx :ny d.ny :nz d.nz :origin d.origin :size d.size :dye dye
+                  :density (map (fn [(q : vec3)] (dot q [1.0 1.0 1.0])) dye)}})
+      (error "E_VOLUME" "Refined ink needs equal bounds and integer dye refinement of 2 to 4 on each axis."))))

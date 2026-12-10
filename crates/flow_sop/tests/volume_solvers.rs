@@ -175,3 +175,42 @@ fn velocity_maccormack_corrects_and_limits_each_component() {
         && (0.0..=1.0).contains(&y)
         && (-2.0..=0.0).contains(&z)));
 }
+
+#[test]
+fn refined_ink_restricts_buoyancy_and_conserves_each_channel() {
+    let rows = probe(
+        "(let* [s (volume_shape [2 2 1] [0 0 0] [2 2 1])
+         d (volume_shape [4 6 4] s.origin s.size) n (grid_count d)
+         dye (grid_map d (fn [(p : vec3)]
+               [(if (> p.x 1.0) (* scale p.y) 0.0) p.z (* p.x p.y)]))
+         zero (array/vec3 (grid_count s) [0 0 0])
+         fine (assoc d :dye dye) flow (assoc s :velocity zero)
+         coarse (array/nth (ink_restrict_dye s fine) 3)
+         source {:velocity zero :dye (array/vec3 n [0 0 0])}
+         step (ink_refined_solve flow fine source 0.16 2.0 24 false)
+         stats (fn [(i : int)]
+                 (if (< i n)
+                   (- (array/nth step.volume.dye i) (array/nth dye i))
+                   [(length (array/nth step.flow.velocity 1))
+                    (- coarse.y 0.5)
+                    (- coarse.z 2.25)]))]
+       (map stats (array/range (int/add n 1) :type int)))",
+    );
+    let (stats, delta) = rows.split_last().unwrap();
+    assert!(stats.0 > 0.01, "dye buoyancy did not drive coarse flow");
+    assert!(
+        stats.1.abs() < 1e-12 && stats.2.abs() < 1e-12,
+        "block average {stats:?}"
+    );
+    assert!(
+        delta.iter().any(|&(x, _, _)| x.abs() > 0.01),
+        "dye did not move"
+    );
+    let error = delta
+        .iter()
+        .fold([0.0; 3], |a, &(x, y, z)| [a[0] + x, a[1] + y, a[2] + z]);
+    assert!(
+        error.iter().all(|v| v.abs() < 1e-10),
+        "mass error {error:?}"
+    );
+}
