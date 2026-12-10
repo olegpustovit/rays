@@ -63,6 +63,36 @@ fn incidence() {
     }
     pipelines::close(&pipes);
 }
+fn cell_order() {
+    if !common::gpu() { return; }
+    let gpu = common::lease();
+    let device = renderer::renderer::gpu_device(&gpu);
+    let queue = renderer::renderer::gpu_queue(&gpu);
+    let pipes = pipelines::create(&|| 0., &device);
+    let cells = 512i64.pow(3);
+    // Distinct keys beyond float32's exact integer range, duplicate keys and a partial group.
+    let pattern = [cells as u32 - 1, (1 << 24) + 1, 0, 1 << 24, (1 << 24) + 1, 17];
+    let count = 1031;
+    let keys: Vec<u32> = pattern.into_iter().cycle().take(count).collect();
+    let key_buffer = buffer(&device, count as i64);
+    let sorted = buffer(&device, count as i64);
+    let scratch = buffer(&device, count as i64);
+    let blocks = buffer(&device, run::compact_blocks(count as i64) / 4 + 1);
+    write(&key_buffer, &keys);
+    let commands = b::begin_commands(&queue).unwrap();
+    let encoder = b::compute_encoder(&commands).unwrap();
+    assert!(run::encode_cell_order(&encoder, &pipes, cells, (&key_buffer, count as i64 + 1), &sorted, &scratch, &blocks).is_err());
+    assert!(run::encode_cell_order(&encoder, &pipes, cells, (&key_buffer, count as i64), &sorted, &sorted, &blocks).is_err());
+    run::encode_cell_order(&encoder, &pipes, cells, (&key_buffer, count as i64), &sorted, &scratch, &blocks).unwrap();
+    b::end_compute(&encoder).unwrap();
+    let receipt = b::commit(&commands).unwrap();
+    b::complete_through(&queue, receipt.epoch).unwrap();
+    let mut expected: Vec<u32> = (0..count as u32).collect();
+    expected.sort_by_key(|i| keys[*i as usize]);
+    assert_eq!(read(&sorted, count), expected);
+    for buffer in [&key_buffer, &sorted, &scratch, &blocks] { b::destroy_buffer(buffer).unwrap(); }
+    pipelines::close(&pipes);
+}
 fn planes() {
     assert!(common::gpu());
     let gpu = common::lease();
@@ -118,4 +148,4 @@ fn constant_arrays() {
     scope.executor().close();
     flow_gpu::host::close(&host);
 }
-pub const CASES: &[(&str, fn())] = &[("incidence", incidence), ("planes", planes), ("constant_arrays", constant_arrays)];
+pub const CASES: &[(&str, fn())] = &[("incidence", incidence), ("cell_order", cell_order), ("planes", planes), ("constant_arrays", constant_arrays)];

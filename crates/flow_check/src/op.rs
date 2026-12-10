@@ -117,7 +117,7 @@ builtin_delegates!(
 );
 gpu_stage_only!(
     (gpu_err_fwidth, "gpu/fwidth"), (gpu_err_float_bits, "gpu/float_bits"), (gpu_err_sample, "gpu/sample"), (gpu_err_sample_level, "gpu/sample_level"),
-    (gpu_err_read, "gpu/read"), (gpu_err_texture_size, "gpu/texture_size"), (gpu_err_instance_id, "gpu/instance_id"), (gpu_err_front_facing, "gpu/front_facing"),
+    (gpu_err_sample_3d, "gpu/sample_3d"), (gpu_err_read_3d, "gpu/read_3d"), (gpu_err_read, "gpu/read"), (gpu_err_texture_size, "gpu/texture_size"), (gpu_err_instance_id, "gpu/instance_id"), (gpu_err_front_facing, "gpu/front_facing"),
     (gpu_err_depth, "gpu/depth"), (gpu_err_fragment_x, "gpu/fragment_x"), (gpu_err_fragment_y, "gpu/fragment_y"),
     (gpu_err_trace_triangles, "gpu/trace_triangles"), (gpu_err_trace_any, "gpu/trace_any"), (gpu_err_trace_curves, "gpu/trace_curves"),
     (gpu_err_trace_curves_any, "gpu/trace_curves_any"), (gpu_err_scene_vertex, "gpu/scene_vertex"), (gpu_err_scene_vertex_end, "gpu/scene_vertex_end"),
@@ -724,6 +724,8 @@ fn stage_ops()->Vec<Op>{
     let mut ops=vec![
         ("gpu/fwidth",vec![("x",Ty::Float)],Ty::Float),("gpu/float_bits",vec![("bits",Ty::Int)],Ty::Float),
         ("gpu/sample",vec![("texture",Ty::Int),("uv",Ty::Vec2)],Ty::Vec4),("gpu/sample_level",vec![("texture",Ty::Int),("uv",Ty::Vec2),("level",Ty::Float)],Ty::Vec4),
+        ("gpu/sample_3d",vec![("texture",Ty::Int),("uvw",Ty::Vec3)],Ty::Vec4),
+        ("gpu/read_3d",vec![("texture",Ty::Int),("texel",Ty::Vec3)],Ty::Vec4),
         ("gpu/read",vec![("texture",Ty::Int),("texel",Ty::Vec2)],Ty::Vec4),("gpu/texture_size",vec![("texture",Ty::Int)],Ty::Vec2),
         ("gpu/instance_id",vec![],Ty::Int),("gpu/front_facing",vec![],Ty::Bool),("gpu/depth",vec![],Ty::Float),("gpu/fragment_x",vec![],Ty::Float),("gpu/fragment_y",vec![],Ty::Float),
         ("gpu/trace_triangles",trace.clone(),hit),("gpu/trace_any",trace.clone(),Ty::Bool),
@@ -1037,7 +1039,7 @@ mod tests{
         let values=Value::IntArray(Arc::new(vec![2,4,7]));
         let offsets=Value::IntArray(Arc::new(vec![0,2,2,3]));
         assert_eq!((sum.body)(&input::at_time(0.),&|_,_|Err(fail("E_NODE","unexpected node")), &vec![("values".into(),values),("offsets".into(),offsets)]).unwrap(),Value::IntArray(Arc::new(vec![6,0,7])));
-        assert_eq!(all().len(),200);
+        assert_eq!(all().len(),202);
         let names=all().iter().map(|op|op.name.as_str()).collect::<std::collections::HashSet<_>>();
         assert_eq!(names.len(),all().len());
         let row_dispatch=|start:i64,finish:i64,work:&(dyn Fn(i64)+Send+Sync)|{for row in start..=finish{work(row)}};

@@ -486,6 +486,14 @@ impl Printer {
                 self.float_of(r[1]),
                 xyzw(*c)
             )),
+            (RStage::Sample3d(t, c), _) => Ok(format!(
+                "textureSampleLevel(texture{t}, sampler{}, vec3<f32>({}, {}, {}), 0.0).{}",
+                t + 1, self.float_of(r[0]), self.float_of(r[1]), self.float_of(r[2]), xyzw(*c)
+            )),
+            (RStage::Read3d(t, c), _) => Ok(format!(
+                "textureLoad(texture{t}, vec3<i32>(vec3<f32>({}, {}, {})), 0).{}",
+                self.float_of(r[0]), self.float_of(r[1]), self.float_of(r[2]), xyzw(*c)
+            )),
             _ => Err(fail("This raster-stage intrinsic has no WGSL form.")),
         }
     }
@@ -1062,15 +1070,15 @@ fn wgsl_type(ty: &Ty) -> String {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
-enum Resource { Buffer(i64), Texture(i64) }
-
 /// Raster pipelines `(quads, vertex, fragment)` as one module: every resource in group 0 at its
 /// binding (a binding of words declared `u32`, a float binding `f32`), texture t with its sampler
 /// at t + 1, the varyings at locations in the vertex result's leaf order (`@interpolate(flat)`
 /// under `:flat`).
 pub fn raster(pipelines: &[(bool, Stage, Stage)]) -> Result<String, Diagnostic> {
-    let mut resources: Vec<(Resource, bool)> = Vec::new();
+    let mut buffers = std::collections::BTreeMap::new();
+    let textures = flow_ir::core_ir::region::texture_bindings(pipelines.iter().flat_map(|(_, v, f)| {
+        v.program.code.iter().chain(f.program.code.iter())
+    }))?;
     let mut words: HashSet<i64> = HashSet::new();
     // a binding any stage reads as words is words in every stage: its floats are their bits
     for (_, v, f) in pipelines {
@@ -1099,35 +1107,22 @@ pub fn raster(pipelines: &[(bool, Stage, Stage)]) -> Result<String, Diagnostic> 
                 let _ = writeln!(fields, "  @location({location}) {}{}: {},", if *flat { "@interpolate(flat) " } else { "" }, identifier(name), wgsl_type(t));
             }
         }
-        for s in [&v, &f] {
-            for (_, b, w) in &s.buffers {
-                replace(&mut resources, Resource::Buffer(*b), *w);
-            }
-            for i in s.program.code.iter() {
-                if let Instruction::Stage(RStage::Sample(t, _), _) = Instruction::unguarded(i) {
-                    replace(&mut resources, Resource::Texture(*t), true);
-                }
-            }
+        for (_, binding, words) in v.buffers.iter().chain(&f.buffers) {
+            buffers.insert(*binding, *words);
         }
         let vertex = print(true, false, Some(Placement::Vertex(*quads, v.clone())), &v.program)?;
         let fragment = print(true, false, Some(Placement::Fragment(out.clone(), f.clone())), &f.program)?;
         text.push(format!("struct {out} {{\n{fields}}}\n{}{}", vertex.source, fragment.source));
     }
-    resources.sort_by_key(|(k, _)| *k);
     let mut declarations = String::new();
-    for (key, words) in resources {
-        match key {
-            Resource::Buffer(b) => {
-                let _ = writeln!(declarations, "@group(0) @binding({b}) var<storage, read> buffer{b}: array<{}>;", if words { "u32" } else { "f32" });
-            }
-            Resource::Texture(t) => {
-                let _ = write!(
-                    declarations,
-                    "@group(0) @binding({t}) var texture{t}: texture_2d<f32>;\n@group(0) @binding({}) var sampler{}: sampler;\n",
-                    t + 1,
-                    t + 1
-                );
-            }
+    for (b, words) in buffers {
+        let ty = if words { "u32" } else { "f32" };
+        let _ = writeln!(declarations, "@group(0) @binding({b}) var<storage, read> buffer{b}: array<{ty}>;");
+    }
+    for (t, (dimension, sampled)) in textures {
+        let _ = writeln!(declarations, "@group(0) @binding({t}) var texture{t}: texture_{dimension}d<f32>;");
+        if sampled {
+            let _ = writeln!(declarations, "@group(0) @binding({}) var sampler{}: sampler;", t + 1, t + 1);
         }
     }
     let mut out = declarations;
@@ -1138,12 +1133,4 @@ pub fn raster(pipelines: &[(bool, Stage, Stage)]) -> Result<String, Diagnostic> 
     out.push_str(POWER);
     out.push_str(&text.concat());
     Ok(out)
-}
-
-/// `Hashtbl.replace` on a short association list.
-fn replace(resources: &mut Vec<(Resource, bool)>, key: Resource, words: bool) {
-    match resources.iter_mut().find(|(k, _)| *k == key) {
-        Some(entry) => entry.1 = words,
-        None => resources.push((key, words)),
-    }
 }
