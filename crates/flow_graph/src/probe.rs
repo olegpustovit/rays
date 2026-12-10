@@ -978,7 +978,7 @@ impl Probe {
         let chain = chains(sc);
         fn go(this: &Probe, sc: &p::Scope, chain: &HashMap<Path, Vec<Path>>, probe: &dyn Fn(&[Symbol]) -> i64, out: &mut Vec<(Path, i64, bool)>) {
             for n in &sc.nodes {
-                let volume = matches!(&n.ty, Ty::Named(name) if name == "volume");
+                let volume = ty::is_volume(&n.ty);
                 match &n.zone {
                     Some(z) => go(this, &z.scope, chain, probe, out),
                     None if volume || matches!(&n.ty, Ty::Named(name) if name == "geometry") => {

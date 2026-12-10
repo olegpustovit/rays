@@ -455,7 +455,7 @@ fn add(c: &Cx, label: &str, key: ArgKey, socket: bool, ty: Option<Ty>) -> Row {
 /// A cooked volume, or the Lisp volume record described in specification/volume.md.
 pub fn is_volume(ty: &Ty) -> bool {
     match ty {
-        Ty::Named(name) => name == "volume",
+        Ty::Named(_) => ty::is_volume(ty),
         Ty::Record(fields) if fields.len() > 5 => {
             ["nx", "ny", "nz", "origin", "size"].iter().enumerate().all(|(i, name)| {
                 fields.iter().any(|(key, ty)| key.as_str() == *name && *ty == if i < 3 { Ty::Int } else { Ty::Vec3 })
