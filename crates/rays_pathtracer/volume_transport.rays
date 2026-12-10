@@ -17,14 +17,14 @@
 
 ; The clipped walk supplies finite positions. Reuse the V0 corner weights and keep NaN/Infinity
 ; out of the shader. ponytail: use volume_sample once shader lowering accepts its nonfinite branch.
-(defn medium-density :context value
+(defn medium-grid :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float)) (p : vec3)]
   (let* [c (volume_corners s p)
          at (fn [(i : int) (j : int) (k : int)] (grid_cell s density i j k))
          mix (fn [(a : float) (b : float) (w : float)] (+ a (* w (- b a))))
          y0 (mix (mix (at c.i c.j c.k) (at c.i1 c.j c.k) c.tx) (mix (at c.i c.j1 c.k) (at c.i1 c.j1 c.k) c.tx) c.ty)
          y1 (mix (mix (at c.i c.j c.k1) (at c.i1 c.j c.k1) c.tx) (mix (at c.i c.j1 c.k1) (at c.i1 c.j1 c.k1) c.tx) c.ty)]
-    (max 0. (mix y0 y1 c.tz))))
+    (mix y0 y1 c.tz)))
 
 ; Walk the clipped brick intervals. A free flight that crosses a brick wall is discarded. The
 ; exponential's memorylessness allows a fresh draw in the next brick, where the rate can differ.
@@ -33,7 +33,7 @@
 (defn medium-track :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float))
    (majorants : (array float)) (sigma : vec3) (ratio : bool)
-   (emits : bool) (temperature : (array float)) (emission : vec3)
+   (emits : bool) (temperature : (array float)) (emission : vec3) (threshold : float) (emit-direct : bool)
    (o : vec3) (d : vec3) (limit : float) (rng : int)]
   (let* [n [(float s.nx) (float s.ny) (float s.nz)]
          q (* (/ (- o s.origin) s.size) n) v (* (/ d s.size) n)
@@ -59,20 +59,25 @@
                         tz (medium-wall a.k n.z p.z v.z length)
                         wall (min tx (min ty tz)) end (min wall length)
                         brick (int/add a.i (int/mul nx (int/add a.j (int/mul ny a.k))))
-                        bound (array/nth majorants brick) rate (* bound proposal)
+                        density-bound (array/nth majorants brick)
+                        ; ponytail: direct temperature emission uses a unit floor on every brick.
+                        ; Build a temperature occupancy table if empty emissive bricks dominate the walk.
+                        bound (if (and emits emit-direct) (max 1. density-bound) density-bound)
+                        rate (* bound proposal)
                         active (and (> rate 0.) (< a.t end))
                         r (draw a.rng)
                         ; PCG yields 24-bit values in [0,1). Keep the logarithm strictly finite.
                         flight (if active (/ (- 0. (log (max 0.0000000298023223876953125 r.v))) rate) 0.)
                         candidate (+ a.t flight) event (and active (< candidate end))]
                    (if event
-                     (let* [pos (+ p (* v candidate)) rho (medium-density sample-shape density pos)
+                     (let* [pos (+ p (* v candidate)) rho (max 0. (medium-grid sample-shape density pos))
                             fraction (min 1. (/ rho bound)) accept (draw r.next)
                             hit (and (not ratio) (< accept.v fraction))
                             ; Poisson event estimator of Tr * j / rate, before this event updates Tr.
                             light (if emits
-                                    (+ a.light (* (* a.tr (/ fraction proposal))
-                                                 (* emission (medium-density sample-shape temperature pos))))
+                                    (let* [heat (max 0. (- (medium-grid sample-shape temperature pos) threshold))
+                                           weight (if emit-direct (/ 1. rate) (/ fraction proposal))]
+                                      (+ a.light (* (* a.tr weight) (* emission heat))))
                                     a.light)]
                        {:i a.i :j a.j :k a.k :t candidate :rng (if ratio r.next accept.next)
                         :tr (if ratio (* a.tr (- white (* (/ sigma proposal) fraction))) a.tr) :light light
@@ -92,12 +97,12 @@
 (defn medium-transmittance :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float))
    (majorants : (array float)) (sigma : vec3) (o : vec3) (d : vec3) (limit : float) (rng : int)]
-  (medium-track s density majorants sigma true false density [0. 0. 0.] o d limit rng))
+  (medium-track s density majorants sigma true false density [0. 0. 0.] 0. false o d limit rng))
 
 (defn medium-collision :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float))
    (majorants : (array float)) (sigma : float) (o : vec3) (d : vec3) (limit : float) (rng : int)]
-  (medium-track s density majorants [sigma sigma sigma] false false density [0. 0. 0.] o d limit rng))
+  (medium-track s density majorants [sigma sigma sigma] false false density [0. 0. 0.] 0. false o d limit rng))
 
 ; The incident vector points along the ray: g > 0 scatters forward. Use the factored inverse CDF,
 ; which includes the isotropic limit at g = 0 without dividing by g. Requires -1 < g < 1.

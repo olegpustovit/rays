@@ -208,15 +208,16 @@ pub fn device_drawing(scene: &d3::Scene3) -> Option<walk::Drawing> {
 }
 
 
-type Traced = (MeshCache, p::Mesh, (mesh::Mesh, p::Material));
+type Traced = (MeshCache, p::Mesh, (mesh::Mesh, p::Material), Option<p::Volume>);
 
 /// Placement remains in the tracer's instance structure, so an orbit does not convert geometry.
 /// The scene's first mesh and material are the bootstrap for a new tracer.
 pub fn traced_scene(meshes: &MeshCache, scene: &d3::Scene3) -> Result<Traced, String> {
+    let volume = rays_pathtracer::volume::from_scene(scene).map_err(|e| e.to_string())?;
     if let Some(drawing) = device_drawing(scene) {
         let first = (drawing.mesh.clone(), traced_material(&drawing.material));
         let traced = p::mesh(None, None, std::slice::from_ref(&first))?;
-        return Ok((meshes.clone(), traced, first));
+        return Ok((meshes.clone(), traced, first, volume));
     }
     let mut cache = meshes.clone();
     let mut result: Result<Vec<(mat4::T, p::Mesh)>, String> = Ok(Vec::new());
@@ -261,9 +262,18 @@ pub fn traced_scene(meshes: &MeshCache, scene: &d3::Scene3) -> Result<Traced, St
         scene,
     );
     let placed = result?;
+    if placed.is_empty() && volume.is_some() {
+        // ponytail: native acceleration creation expects a triangle. A zero-area primitive
+        // cannot be hit. Use an empty acceleration path when the mesh builder supports it.
+        let empty = mesh::view::create_owned(Some(mesh::Mode::Triangles), None, &[rays_math::vec3::zero(); 3])?;
+        let empty = mesh::recalculate_normals(&empty);
+        let first = (empty, p::material(None, None, None, None, p::Linear_color::rgb(0., 0., 0.)));
+        let traced = p::mesh(None, None, std::slice::from_ref(&first))?;
+        return Ok((cache, traced, first, volume));
+    }
     let mesh_ = p::scene_mesh(&placed)?;
     let first = first.ok_or_else(|| "Path tracing needs a scene mesh.".to_string())?;
-    Ok((cache, mesh_, first))
+    Ok((cache, mesh_, first, volume))
 }
 
 /// Viewports asking for the same traced picture share one tracer: the same scene, camera, film and
@@ -302,6 +312,7 @@ pub struct Plan {
 fn no_batches(scene: &d3::Scene3) -> bool {
     let mut found = false;
     walk::iter_batches(&mut |_, _| found = true, scene);
+    if !found { walk::iter_volumes(&mut |_| found = true, scene); }
     !found
 }
 
@@ -474,8 +485,8 @@ fn settle(state: &State, plan: &Plan, is_chosen: bool, meshes: &mut MeshCache) -
                 let (cache, mesh_) = if d3::same(&prior.scene, scene) && prior.tracer.is_some() {
                     (meshes.clone(), None)
                 } else {
-                    let (cache, mesh_, first) = traced_scene(meshes, scene)?;
-                    (cache, Some((mesh_, first)))
+                    let (cache, mesh_, first, volume) = traced_scene(meshes, scene)?;
+                    (cache, Some((mesh_, first, volume)))
                 };
                 if let Some(tracer) = &prior.tracer
                     && !p::try_resize(&mut tracer.borrow_mut(), width, height)?
@@ -486,7 +497,7 @@ fn settle(state: &State, plan: &Plan, is_chosen: bool, meshes: &mut MeshCache) -
                 let tracer: Tracer = match &prior.tracer {
                     Some(tracer) => tracer.clone(),
                     None => {
-                        let first = mesh_.as_ref().map(|(_, first)| first.clone()).ok_or_else(|| "Path tracing needs a scene mesh.".to_string())?;
+                        let first = mesh_.as_ref().map(|(_, first, _)| first.clone()).ok_or_else(|| "Path tracing needs a scene mesh.".to_string())?;
                         let options = p::CreateOptions { bounces: Some(setting.bounces), round_samples: Some(setting.round_samples), exposure: Some(2f64.powf(setting.film.exposure)), grade: crate::film_grade::tracer_grade(setting.film), ..p::CreateOptions::default() };
                         let scene_ = p::Scene {
                             objects: vec![first],
@@ -504,7 +515,8 @@ fn settle(state: &State, plan: &Plan, is_chosen: bool, meshes: &mut MeshCache) -
                         tracer
                     }
                 };
-                if let Some((mesh_, _)) = &mesh_ {
+                if let Some((mesh_, _, volume)) = &mesh_ {
+                    p::set_volume(&mut tracer.borrow_mut(), volume.as_ref())?;
                     p::queue_mesh(&mut tracer.borrow_mut(), mesh_)?;
                 }
                 if prior.tracer.is_none() || walk::lights(&prior.scene) != walk::lights(scene) {
@@ -607,5 +619,23 @@ pub fn paint(state: &State, key: &str, bounds: (i64, i64, i64, i64), camera: &ca
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+
+    #[test]
+    fn traced_volume_only_scene_has_bootstrap_and_medium() {
+        let volume = rays::volume::homogeneous_box([2, 1, 1], rays_math::vec3::zero(), rays_math::vec3::create(1., 2., 3.), 0.5).unwrap();
+        let scene = d3::create(None, None, None, None, vec![d3::volume(None, volume)]).unwrap();
+        assert!(!no_batches(&scene));
+        let (_, mesh, _, volume) = traced_scene(&empty_meshes(), &scene).unwrap();
+        assert_eq!(mesh.triangles, 1);
+        let volume = volume.unwrap();
+        assert_eq!(volume.resolution, [2, 1, 1]);
+        assert_eq!(volume.size, [1., 2., 3.]);
+        assert_eq!(*volume.density, [0.5, 0.5]);
     }
 }

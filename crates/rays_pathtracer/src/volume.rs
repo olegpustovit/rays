@@ -51,12 +51,14 @@ pub fn majorant_grid(resolution: [usize; 3], density: &[f64]) -> Result<Vec<f64>
     Ok(bounds)
 }
 
-/// A cell-centred temperature grid in simulation units. At a sample, the emitted linear RGB
-/// radiance per world unit is density times temperature times emission.
+/// A cell-centred temperature grid in simulation units with a linear RGB emission coefficient.
 #[derive(Clone, Debug)]
 pub struct Temperature {
     pub grid: std::sync::Arc<Vec<f64>>,
     pub emission: [f64; 3],
+    /// A scene medium emits above this threshold independently of density. None uses the
+    /// direct tracer API's density-weighted temperature convention.
+    pub threshold: Option<f64>,
 }
 
 /// One V0-shaped density grid. Coefficients multiply density to give extinction per world unit.
@@ -108,14 +110,21 @@ impl Volume {
         }
         if let Some(t) = &self.temperature {
             if t.grid.len() != self.density.len()
-                || t.grid.iter().any(|&v| v < 0. || !(v as f32).is_finite())
+                || t.grid
+                    .iter()
+                    .any(|&v| (t.threshold.is_none() && v < 0.) || !(v as f32).is_finite())
                 || t.emission
                     .iter()
                     .any(|&v| v < 0. || !(v as f32).is_finite())
             {
                 return Err("path tracer temperature must match the volume and have finite nonnegative values and emission".into());
             }
-            let hot = t.grid.iter().copied().fold(0., f64::max);
+            let threshold = t.threshold.unwrap_or(0.);
+            let hot =
+                (t.grid.iter().copied().fold(f64::NEG_INFINITY, f64::max) - threshold).max(0.);
+            if !(threshold as f32).is_finite() || !(hot as f32).is_finite() {
+                return Err("path tracer temperature and threshold must fit in float32".into());
+            }
             let emission = t.emission.iter().copied().fold(0., f64::max);
             if !((hot * emission) as f32).is_finite() {
                 return Err("path tracer volume emission exceeds float32".into());
@@ -123,4 +132,92 @@ impl Volume {
         }
         Ok(bounds)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SceneVolumeError {
+    Transform,
+    Multiple,
+    SpectralScattering,
+}
+
+impl std::fmt::Display for SceneVolumeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Transform => "E_VOLUME_TRANSFORM: Path tracing needs a translated or positively scaled volume box.",
+            Self::Multiple => "E_VOLUME_COUNT: Path tracing supports one volume per scene.",
+            Self::SpectralScattering => "E_VOLUME_SCATTERING: Path tracing needs the same scattering coefficient in each channel.",
+        })
+    }
+}
+
+impl std::error::Error for SceneVolumeError {}
+
+/// Resolve the scene's single medium to the same description accepted by set_volume.
+pub fn from_scene(scene: &rays::scene3::Scene3) -> Result<Option<Volume>, SceneVolumeError> {
+    use rays::scene3::walk::iter_volumes;
+    use rays::volume as source;
+    use rays_math::mat4;
+    use std::sync::Arc;
+
+    let mut drawing = None;
+    let mut multiple = false;
+    iter_volumes(
+        &mut |node| {
+            multiple |= drawing.replace(node.clone()).is_some();
+        },
+        scene,
+    );
+    if multiple {
+        return Err(SceneVolumeError::Multiple);
+    }
+    let Some(node) = drawing else { return Ok(None) };
+    let v = &node.volume;
+    let m = node.medium;
+    let rgb = |v: rays_math::vec3::T| [v.x, v.y, v.z];
+    let [sx, sy, sz] = rgb(m.scattering);
+    // ponytail: defer spectral collision sampling until colored scattering is supported.
+    if sx != sy || sx != sz {
+        return Err(SceneVolumeError::SpectralScattering);
+    }
+    // ponytail: the packed tracker clips a world-space AABB. Walk in local coordinates when
+    // rotated volumes are needed. Reflections also need reversed grid addresses.
+    for row in 0..4 {
+        for col in 0..4 {
+            let x = mat4::get(&node.transform, row, col).expect("matrix entry");
+            if !x.is_finite()
+                || match (row, col) {
+                    (3, 3) => x != 1.,
+                    (3, _) => x != 0.,
+                    (_, 3) => false,
+                    _ if row == col => x <= 0.,
+                    _ => x != 0.,
+                }
+            {
+                return Err(SceneVolumeError::Transform);
+            }
+        }
+    }
+    let raw = source::density(v);
+    let density = if m.density_scale == 1. && raw.iter().all(|&d| d >= 0.) {
+        raw.clone()
+    } else {
+        Arc::new(raw.iter().map(|&d| d.max(0.) * m.density_scale).collect())
+    };
+    let emission = rgb(m.emission.color).map(|c| c * m.emission.scale);
+    let temperature = emission.iter().any(|&v| v != 0.).then(|| Temperature {
+        grid: source::temperature(v).unwrap_or(&density).clone(),
+        emission,
+        threshold: Some(m.emission.threshold),
+    });
+    Ok(Some(Volume {
+        resolution: source::resolution(v).map(|n| n as usize),
+        origin: rgb(mat4::transform_point(&node.transform, source::origin(v))),
+        size: rgb(mat4::transform_direction(&node.transform, source::size(v))),
+        density,
+        absorption: rgb(m.absorption),
+        scattering: sx,
+        anisotropy: m.phase_g,
+        temperature,
+    }))
 }

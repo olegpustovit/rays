@@ -350,7 +350,14 @@ fn trace_box_frames(
         ("volg".into(), vec![v.anisotropy]),
     ]);
     if let Some(t) = &v.temperature {
-        words.push(("volemission".into(), t.emission.to_vec()));
+        words.extend([
+            ("volemission".into(), t.emission.to_vec()),
+            ("volthreshold".into(), vec![t.threshold.unwrap_or(0.)]),
+            (
+                "volemitdirect".into(),
+                vec![if t.threshold.is_some() { 1. } else { 0. }],
+            ),
+        ]);
     }
     let bounds = Arc::new(v.majorants().unwrap());
     let mut values: Vec<_> = lisp_kernel::table_types(scene)
@@ -527,6 +534,7 @@ fn traced_temperature_emission() {
         temperature: Some(rays_pathtracer::volume::Temperature {
             grid: Arc::new(vec![2.; 9]),
             emission: tint,
+            threshold: None,
         }),
     };
     let n = 16384;
@@ -547,6 +555,17 @@ fn traced_temperature_emission() {
             );
         }
     }
+    volume.absorption = [0.; 3];
+    volume.density = Arc::new(vec![0.; 9]);
+    volume.temperature.as_mut().unwrap().threshold = Some(0.5);
+    let film = trace_box(&scene, &volume, [-1., 0.5, 0.5], n, [0.; 3]);
+    for (channel, tint) in tint.into_iter().enumerate() {
+        let avg = film.chunks_exact(4).map(|p| p[channel]).sum::<f64>() / n as f64;
+        assert!(
+            (avg - 3. * tint).abs() < 0.06,
+            "direct emission channel {channel}: {avg}"
+        );
+    }
 }
 
 fn volume_trace_shader() {
@@ -561,6 +580,67 @@ fn volume_trace_shader() {
     validate_spirv(&kernel, "trace");
 }
 
+fn scene_volume_adapter() {
+    use rays::{scene3, volume as source};
+    use rays_math::{mat4, vec3};
+    use rays_pathtracer::volume::{SceneVolumeError, from_scene};
+
+    let temp = Arc::new(vec![-1., 2.]);
+    let grid = source::create(
+        [2, 1, 1],
+        vec3::create(1., 2., 3.),
+        vec3::create(4., 5., 6.),
+        Arc::new(vec![0.25, 0.75]),
+        Some(temp.clone()),
+    )
+    .unwrap();
+    let mut medium = source::default_medium();
+    medium.absorption = vec3::create(0.1, 0.2, 0.3);
+    medium.scattering = vec3::create(0.4, 0.4, 0.4);
+    medium.phase_g = 0.25;
+    medium.density_scale = 2.;
+    medium.emission = source::emission(vec3::create(1., 0.5, 0.25), 3., 0.5).unwrap();
+    let node = scene3::volume(Some(medium), grid.clone());
+    let make = |nodes| scene3::create(None, None, None, None, nodes).unwrap();
+    let placement = mat4::of_rows(
+        (2., 0., 0., 10.),
+        (0., 3., 0., 20.),
+        (0., 0., 4., 30.),
+        (0., 0., 0., 1.),
+    );
+    let scene = make(vec![scene3::transform(placement, vec![node.clone()])]);
+    let actual = from_scene(&scene).unwrap().unwrap();
+    assert_eq!(actual.resolution, [2, 1, 1]);
+    assert_eq!(actual.origin, [12., 26., 42.]);
+    assert_eq!(actual.size, [8., 15., 24.]);
+    assert_eq!(*actual.density, [0.5, 1.5]);
+    assert_eq!(actual.absorption, [0.1, 0.2, 0.3]);
+    assert_eq!(actual.scattering, 0.4);
+    assert_eq!(actual.anisotropy, 0.25);
+    actual.majorants().unwrap();
+    let t = actual.temperature.unwrap();
+    assert!(Arc::ptr_eq(&t.grid, &temp));
+    assert_eq!(t.emission, [3., 1.5, 0.75]);
+    assert_eq!(t.threshold, Some(0.5));
+
+    let rotation = mat4::of_rows(
+        (0., -1., 0., 0.),
+        (1., 0., 0., 0.),
+        (0., 0., 1., 0.),
+        (0., 0., 0., 1.),
+    );
+    let rotated = make(vec![scene3::transform(rotation, vec![node.clone()])]);
+    assert_eq!(
+        from_scene(&rotated).unwrap_err(),
+        SceneVolumeError::Transform
+    );
+    assert_eq!(
+        from_scene(&make(vec![node.clone(), node])).unwrap_err(),
+        SceneVolumeError::Multiple
+    );
+    assert!(from_scene(&scene3::empty()).unwrap().is_none());
+}
+
 fn main() {
     harness::run_groups(&[(
         "volume",
@@ -572,6 +652,7 @@ fn main() {
             ("device_kernels", device_kernels),
             ("volume_free_kernel_bytes", volume_free_kernel_bytes),
             ("volume_binding_inputs", volume_binding_inputs),
+            ("scene_volume_adapter", scene_volume_adapter),
             ("traced_medium", traced_medium),
             ("traced_medium_shadow", traced_medium_shadow),
             ("traced_temperature_emission", traced_temperature_emission),

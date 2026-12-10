@@ -133,7 +133,7 @@ fn inputs(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
         ("volabsorption", Ty::Vec3),
         ("volscattering", Ty::Float),
         ("volg", Ty::Float),
-    ]).into_iter().flatten()).chain((f.volume && f.volume_emission).then_some(("volemission", Ty::Vec3)))
+    ]).into_iter().flatten()).chain((f.volume && f.volume_emission).then_some([("volemission", Ty::Vec3), ("volthreshold", Ty::Float), ("volemitdirect", Ty::Int)]).into_iter().flatten())
 }
 
 fn scene_ops(f: &Facts) -> Vec<Op> {
@@ -213,8 +213,8 @@ pub fn text(f: &Facts, preview_set: bool) -> String {
     let (metallic, emissive, round) = f.classes;
     let with_volume = f.volume && !preview_set;
     let medium = if with_volume {
-        let (temperature, emission) = if f.volume_emission { ("voltemperature", "volemission") } else { ("voldensity", "[0. 0. 0.]") };
-        format!(" :medium {{:shape (volume_shape volres volorigin volsize) :density voldensity :majorants volmajorants :absorption volabsorption :scattering volscattering :g volg :emits {} :temperature {temperature} :emission {emission}}}", f.volume_emission)
+        let (temperature, emission, threshold, direct) = if f.volume_emission { ("voltemperature", "volemission", "volthreshold", "(int/eq volemitdirect 1)") } else { ("voldensity", "[0. 0. 0.]", "0.", "false") };
+        format!(" :medium {{:shape (volume_shape volres volorigin volsize) :density voldensity :majorants volmajorants :absorption volabsorption :scattering volscattering :g volg :emits {} :temperature {temperature} :emission {emission} :threshold {threshold} :emit-direct {direct}}}", f.volume_emission)
     } else {
         String::new()
     };

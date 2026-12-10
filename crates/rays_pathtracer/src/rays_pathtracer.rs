@@ -1395,7 +1395,11 @@ fn lisp_words(t: &PathTracer, camera: &Camera, fov: f64, lo: i64, hi: i64) -> Ve
             ("volg", vec![v.anisotropy]),
         ]);
         if let Some(t) = &v.temperature {
-            result.push(("volemission", t.emission.to_vec()));
+            result.extend([
+                ("volemission", t.emission.to_vec()),
+                ("volthreshold", vec![t.threshold.unwrap_or(0.)]),
+                ("volemitdirect", vec![if t.threshold.is_some() { 1. } else { 0. }]),
+            ]);
         }
     }
     result
