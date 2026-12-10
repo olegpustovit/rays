@@ -2,12 +2,12 @@
   :validate (and (or (equal? advection "linear") (equal? advection "cubic"))
                 (and (int/ge sweeps 1) (and (vol_finite dt) (and (>= dt 0.0) (and (vol_finite buoyancy) (vol_finite confinement))))))
   :code "E_PARAM" :message "sop/smoke_solve: sweeps >= 1, dt finite and nonnegative, buoyancy and confinement finite, advection linear or cubic"
-  :description "Advance the smoke simulation once per frame. The volume's velocity, density and temperature grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles. Linear and cubic select the velocity and scalar sampler. Multigrid also enables a clamped MacCormack correction."
+  :description "Advance the smoke simulation once per frame. The volume's velocity, density and temperature grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles. Confinement scales the vorticity confinement force confinement * dx * (N x curl), so a scene keeps its look when its resolution changes. Linear and cubic select the velocity and scalar sampler. Multigrid also enables a clamped MacCormack correction."
   [(volume : volume)
    (source : volume)
    (dt : float 0.04 :unit "s" :label "Time step" :min 0 :max 1 :hard_min 0 :primary true)
    (buoyancy : float 1.0 :label "Buoyancy" :min -10 :max 10)
-   (confinement : float 0.0 :label "Confinement" :min 0 :max 10)
+   (confinement : float 0.0 :label "Confinement" :min 0 :max 100)
    (sweeps : int 40 :label "Pressure sweeps" :min 1 :max 400 :hard_min 1)
    (tier_b : bool false :label "Multigrid")
    (advection : text "linear" :label "Advection" :choices ["linear" "cubic"])]

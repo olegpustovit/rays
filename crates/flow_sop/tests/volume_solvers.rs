@@ -15,8 +15,11 @@ fn probe_node(body: &str) -> sop::node::T {
     workspace_node_result(&[], &source).expect("check and lower solver workspace")
 }
 
-fn probe(body: &str) -> Vec<(f64, f64, f64)> {
-    let root = probe_node(body);
+fn probe_at(domains: i64, body: &str) -> Vec<(f64, f64, f64)> {
+    cook_probe(&probe_node(body), domains)
+}
+
+fn cook_probe(root: &sop::node::T, domains: i64) -> Vec<(f64, f64, f64)> {
     let cook = |domains| {
         let mut session = session::create(64, 64 * 1024 * 1024).unwrap();
         let context = context::create(context::Options {
@@ -25,7 +28,7 @@ fn probe(body: &str) -> Vec<(f64, f64, f64)> {
             ..Default::default()
         })
         .unwrap();
-        let output = session::cook(&mut session, None, &context, &root)
+        let output = session::cook(&mut session, None, &context, root)
             .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
         let geometry = payload::geometry(&output.payload).unwrap();
         let p = rdk_core::geometry::positions(&geometry);
@@ -35,13 +38,18 @@ fn probe(body: &str) -> Vec<(f64, f64, f64)> {
         session::close(&mut session);
         result
     };
-    let one = cook(1);
+    cook(domains)
+}
+
+fn probe(body: &str) -> Vec<(f64, f64, f64)> {
+    let root = probe_node(body);
+    let one = cook_probe(&root, 1);
     let bits = |rows: &[(f64, f64, f64)]| {
         rows.iter()
             .map(|&(x, y, z)| (x.to_bits(), y.to_bits(), z.to_bits()))
             .collect::<Vec<_>>()
     };
-    assert_eq!(bits(&one), bits(&cook(8)));
+    assert_eq!(bits(&one), bits(&cook_probe(&root, 8)));
     one
 }
 
@@ -514,4 +522,57 @@ fn multigrid_reaches_the_divergence_bound_at_64_cubed() {
     assert!(mean < 0.01, "64^3 mean absolute divergence {mean}");
     println!("64^3 CPU mean absolute divergence {mean}");
     session::close(&mut session);
+}
+
+fn vortex_confinement(cells: u32) -> (f64, f64) {
+    // A z-aligned Gaussian vortex column with a core of three cells, centred on a cell corner.
+    // In cell units the field is the same on both grids; only the cell size differs.
+    let rows = probe(&format!(
+        "(let* [s (volume_shape [{cells} {cells} {cells}] [0 0 0] [1 1 1]) r0 (/ 3.0 {cells}.0)
+         v (grid_map s (fn [(p : vec3)]
+             (let* [d (- p [0.5 0.5 0.5]) q (/ (+ (* d.x d.x) (* d.y d.y)) (* r0 r0))
+                    w (/ (* scale (exp (- 0.0 q))) r0)]
+               [(* -1.0 (* d.y w)) (* d.x w) 0.0])))
+         f (fluid_confine s v 1.0)]
+      (fluid_map_cells s (fn [(i : int)]
+        [(length (- (array/nth f i) (array/nth v i))) (length (array/nth v i)) 0.0])))"
+    ));
+    let max = |k: usize| rows.iter().map(|r| if k == 0 { r.0 } else { r.1 }).fold(0.0, f64::max);
+    (max(0), max(1))
+}
+
+#[test]
+fn confinement_gain_is_resolution_consistent_on_a_grid_scale_vortex() {
+    // f = eps * dx * (N x curl): a vortex resolved by the same number of cells gets the same
+    // per-step velocity change at 16^3 and 32^3. Without the dx factor the 32^3 change doubles.
+    let (coarse, coarse_speed) = vortex_confinement(16);
+    let (fine, fine_speed) = vortex_confinement(32);
+    assert!((coarse_speed - fine_speed).abs() <= 1e-12 * coarse_speed, "speeds {coarse_speed} {fine_speed}");
+    assert!(coarse > 0.01 * coarse_speed, "confinement changed nothing: {coarse}");
+    assert!((fine / coarse - 1.0).abs() < 1e-6, "confinement change 16^3 {coarse}, 32^3 {fine}");
+}
+
+#[test]
+fn confined_smoke_stays_finite_and_bounded_at_high_cfl() {
+    // A coarse but fine-celled (dx = 1/64) box at dt 0.06: the plume moves several cells per step
+    // and the old confinement gain dt * eps / dx (here 110) blew the state up within a few steps
+    // (|v| 5.3e4 after three steps). Tier A keeps the case inside the 5 s budget (most of it is fixed cost).
+    let steps = 3;
+    let (dt, buoyancy, heat) = (0.06, 3.6, 4.5);
+    let rows = probe_at(8, &format!(
+        "(let* [s (volume_shape [8 8 8] [0 0 0] [0.125 0.125 0.125]) n (grid_count s)
+         puff (grid_map s (fn [(p : vec3)] (max 0.0 (- 1.0 (* 20.0 (length (- p [0.0625 0.03 0.0625])))))))
+         swirl (grid_map s (fn [(p : vec3)] [(* 0.3 (sin (* 97.0 p.y))) 0.0 (* 0.3 (cos (* 89.0 p.x)))]))
+         zero (array/float n 0.0)
+         seed (assoc (assoc (assoc s :velocity swirl) :density puff) :temperature puff)
+         src {{:velocity (array/vec3 n [0 0 0]) :density puff :temperature (map (fn [(q : float)] (* {heat} q)) puff)}}
+         end (iterate {steps} seed (fn [v] (smoke_solve v src zero {dt} {buoyancy} (* scale 28.8) 8 false)))]
+      (fluid_map_cells s (fn [(i : int)]
+        [(length (array/nth end.velocity i)) (array/nth end.density i) (array/nth end.temperature i)])))"
+    ));
+    assert!(rows.iter().all(|&(v, d, t)| v.is_finite() && d.is_finite() && t.is_finite()));
+    // Buoyancy can add at most dt * buoyancy * max temperature per step; allow confinement to double it.
+    let impulse: f64 = (0..steps).map(|k| dt * buoyancy * (1.0 + heat * dt * (k + 1) as f64)).sum();
+    let fastest = rows.iter().map(|r| r.0).fold(0.0, f64::max);
+    assert!(fastest > 0.1 && fastest < 0.3 + 2.0 * impulse, "fastest {fastest}, buoyancy impulse {impulse}");
 }
