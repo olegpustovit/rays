@@ -667,7 +667,7 @@ pub mod workspace {
         ).map_err(fail)?;
         let result = (|| {
             let core = Rc::make_mut(&mut editor.core);
-            core.timeline = crate::timeline::seek(&core.timeline, frame).0;
+            core.timeline = crate::timeline::seek(&core.timeline, 0).0;
             let root = &core.doc.root;
             if frames <= 0 || frame.checked_add(frames).is_none() {
                 return Err(fail("Frame count must be positive.".into()));
@@ -688,14 +688,16 @@ pub mod workspace {
                 return Err(fail("Path-traced film supports up to 16,777,216 pixels.".into()));
             }
             editor.extra.renderer = crate::editor_renderer::empty();
-            for frame in frame..frame + frames {
-            // The first frame seeks (the cook steps a stateful solver from its seed up to it); each
-            // later frame advances the paused clock by one, so carried state steps once per frame.
+            // A seek does not step carried state, so cook every frame from 0 (a stateful solver steps once
+            // per cooked frame from its seed) and write only frame..frame + frames.
+            // ponytail: frames before the first output are cooked even for stateless scenes; skip them when the
+            // cook reports no carried state, if long seeks on static scenes become slow.
+            let first = frame;
+            for frame in 0..first + frames {
             if frame != crate::timeline::frame(&editor.core.timeline) {
                 let core = Rc::make_mut(&mut editor.core);
                 core.timeline = crate::timeline::Timeline { frame, time: frame as f64 / 60., ..core.timeline };
             }
-            let path = &sequence_path(path, frame, frames);
             let live = input::Frame { dt: 1. / 60., frame, tick: frame, size: (width, height), ..input::at_time(frame as f64 / 60.) };
             let at = rays::frame::Frame { input: live, pixel_scale: (1., 1.), fps: 60., mouse_delta: (0., 0.) };
             editor_loop::update(&mut editor, &at);
@@ -703,6 +705,8 @@ pub mod workspace {
             if let Some(message) = core.cook.error.as_ref().or(editor.context_error.as_ref()) {
                 return Err(fail(message.clone()));
             }
+            if frame < first { continue; }
+            let path = &sequence_path(path, frame, frames);
             let authored = editor.resolved.as_ref().map_or(&core.doc.scene, |(_, _, scene, _)| scene);
             let camera_id = match camera {
                 Some(name) => authored.iter().find(|n| n.kind == "camera" && n.label == name).map(|n| n.id),
