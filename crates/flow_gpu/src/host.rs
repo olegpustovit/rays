@@ -823,18 +823,17 @@ impl Scope {
 
     /// an array a device holds past its scope (`Eval::Device`), bound where it is
     fn durable(&self, v: &Value) -> Option<Rc<Placeholder>> {
-        if !flow_eval::device::held_by_device(v) {
-            return None;
-        }
+        let held = flow_eval::device::held_by_device(v);
         // an integer array's words are signed ones: only an exact scope binds them
         let (key, (buffer, count, _, unpin), uint32) = match v {
-            Value::IntArray(a) if self.signed => {
+            Value::IntArray(a) if held && self.signed => {
                 let (buffer, whole, valid, unpin) = run::pin_words(&flow_ir::packed::host::integer_input(a)?, true)?;
                 (Arc::as_ptr(a) as usize, (buffer, if a.len() == 2 { a[1] } else { whole }, valid, unpin), true)
             }
             _ => {
                 let a = float_array(v)?;
-                (Arc::as_ptr(a) as usize, run::pin(a)?, false)
+                let pin = if held { run::pin(a) } else if self.resolve.is_some() { run::pin_snapshot(a) } else { None };
+                (Arc::as_ptr(a) as usize, pin?, false)
             }
         };
         self.s.borrow_mut().on_close.push(Box::new(move || unpin()));

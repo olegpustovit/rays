@@ -1979,6 +1979,25 @@ pub fn pin(placeholder: &Arc<Vec<f64>>) -> Option<Pin> {
     pin_words(placeholder, false)
 }
 
+/// Rebind a host snapshot of a still-held interleaved grid. The snapshot's
+/// Arc cannot be mutated in place while the holder owns its cached copy.
+pub(crate) fn pin_snapshot(snapshot: &Arc<Vec<f64>>) -> Option<Pin> {
+    bindable_live();
+    BINDABLE.with(|bindings| {
+        bindings.borrow().iter().rev().find_map(|(_, _, id, length)| {
+            if *length != snapshot.len() as i64 {
+                return None;
+            }
+            let kept = kept_of(*id)?;
+            if kept.uint32 || kept.fate.destroyed() || !kept.settled.load(Ordering::SeqCst) {
+                return None;
+            }
+            let cached = kept.fate.interleaved.lock().unwrap();
+            cached.as_ref().filter(|values| Arc::ptr_eq(values, snapshot)).map(|_| borrow(&kept))
+        })
+    })
+}
+
 fn kept_placeholder(placeholder: &Arc<Vec<f64>>) -> Option<Rc<Kept>> {
     bindable_live();
     let id = BINDABLE.with(|b| b.borrow().iter().rev().find(|(p, _, _, _)| p.upgrade().is_some_and(|p| Arc::ptr_eq(&p, placeholder))).map(|(_, _, id, _)| *id))?;

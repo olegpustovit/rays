@@ -1,7 +1,7 @@
 //! Native source map for  (the runner half is gpu_run.rs):
-//! 474–587 -> resident_fold (all six calls at 888–901, unchanged capacities/levels);
-//! 589–668 -> resident_value; 670–725 -> resident_history;
-//! 727–801 -> counted; 803–874 -> compaction; 876–966 -> host_counters.
+//! 474â€“587 -> resident_fold (all six calls at 888â€“901, unchanged capacities/levels);
+//! 589â€“668 -> resident_value; 670â€“725 -> resident_history;
+//! 727â€“801 -> counted; 803â€“874 -> compaction; 876â€“966 -> host_counters.
 //! The owner-only wrong-domain Host.stats call is excluded by Host's checked !Send type;
 //! no owner handles are migrated. All remaining source runtime assertions run on native OGPU.
 use crate::common;
@@ -247,7 +247,7 @@ fn resident_state_stencil() {
             one_by_one: false,
             seen: Box::new(move |seen| {
                 if let Seen::Keep(elapsed) = seen {
-                    println!("64³ stencil frame {frame}, state keep: {elapsed:?}");
+                    println!("64Â³ stencil frame {frame}, state keep: {elapsed:?}");
                 }
             }),
         });
@@ -264,7 +264,7 @@ fn resident_state_stencil() {
         let dispatches = after.resident_dispatches - before.resident_dispatches;
         // The exact integer-seeded map is also a region on the first frame.
         assert!((2..=2 + i64::from(frame == 0)).contains(&dispatches), "frame {frame}: {dispatches} dispatches");
-        println!("64³ stencil frame {frame}, two sweeps including keep: {elapsed:?}");
+        println!("64Â³ stencil frame {frame}, two sweeps including keep: {elapsed:?}");
         published.push(last);
     }
     for (frame, held) in published.into_iter().enumerate() {
@@ -303,6 +303,7 @@ fn volume_state_snapshot_keeps_its_gpu_buffer() {
     let other = tp::ok(resident.fill(&ty, 513, &Value::Vec3(0., 0., 0.))).unwrap();
     let _kept = tp::ok(resident.keep(&other)).unwrap();
     assert_eq!(resident.capacity(&value), Some(513));
+    assert_eq!(resident.capacity(&first_snapshot), Some(513));
     resident.close();
     host::close(&host);
     assert!(same_identity(&first_snapshot, &flow_eval::device::thaw(&value)));
