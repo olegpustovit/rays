@@ -1,0 +1,146 @@
+# Volumes
+
+Status: contract for the volumes fleet (`docs/fleet-volume.md`, plan `aptx919zyxps`). V0 owns this file. Section 7
+lists what is specified here and not built yet.
+
+## 1. The value
+
+A volume is a box of `nx * ny * nz` cells and a set of named grids that share it.
+
+```text
+Payload = Geometry | Image | Kernel | Volume
+
+Volume
+  resolution  [nx ny nz]   cells per axis, each >= 1
+  origin      vec3         world position of the box's low corner, finite
+  size        vec3         world extent of the box, finite and > 0 on every axis
+  grids       name -> grid, in insertion order; names are Lisp names ([a-z][a-z0-9_]*), unique
+  grid        components (1: float, 3: vec3) and nx * ny * nz * components finite values
+```
+
+- **Layout.** Cell `(i j k)` is element `i + nx * (j + ny * k)`: x fastest, then y, then z. A vec3 grid stores
+  its three components per element, as a packed vec3 array does.
+- **World mapping.** A cell's value sits at its centre. Cell `(i j k)` has centre
+  `origin + ([i j k] + 0.5) * size / [nx ny nz]`. The box `[origin, origin + size]` covers the cells' extent, so the
+  outer centres sit half a cell inside it.
+- **Two forms.** The cooked form is `sop::payload::T::Volume(sop::volume::T)` (Rust, `crates/sop/src/volume.rs`).
+  It travels on SOP wires and in caches. The Lisp form is a record that kernels read (section 3). A node that cooks a
+  volume converts the record it computed to the payload, and a node that reads a volume input converts it back.
+  That bridge is V1's (section 6).
+
+## 2. The payload
+
+`crates/sop/src/volume.rs`:
+
+| Item | Meaning |
+|---|---|
+| `grid(components, values) -> Result<Grid>` | 1 or 3 components, every value finite, else `E_VOLUME` |
+| `create(resolution, origin, size, grids) -> Result<T>` | Validates the box and every grid's name and length (`E_VOLUME`); a cell count past native storage is `E_ARRAY_MEMORY` |
+| `resolution`, `origin`, `size`, `grids`, `find(v, name)`, `cells` | Readers. `find` returns `None` for a missing grid |
+| `sample(v, name, p) -> Option<f64>` | The CPU reference of `volume_sample` for a float grid, the same operations in the same order |
+| `position(v, index)` | A cell centre in world space, as `grid_position` |
+| `ramp(resolution)`, `sphere(resolution)` | The fixture volumes (section 5), equal value for value to the Lisp ones |
+
+`sop::payload`: `T::Volume(volume::T)`. `payload::volume(&T)` returns it and every other case returns
+`E_PAYLOAD`, and `payload::geometry`, `image` and `kernel` refuse a volume with `E_PAYLOAD`, as images do. A node
+that wants geometry and receives a volume therefore fails at its input with `E_PAYLOAD`. `element_count` is the cell
+count. `ptr_eq` is physical identity.
+
+**Accounting.** A volume is immutable and shared by `Arc`. Each grid has its own data ID from
+`rdk_core::geometry::fresh_data_id` and is one accounting component of `values * 8` bytes. A volume that keeps a grid
+from its input (a node that rewrites only `density`) shares the grid's ID, so the session charges it once.
+
+## 3. Lisp sampling
+
+The helpers are plain `defn`s in `crates/flow_sop/nodes/volume.rays`, part of the embedded node library, so every
+workspace can call them, the checker types them and `rays doc` lists them (`crates/flow_sop/src/volume_doc.rs`).
+They inline into the kernel that calls them, as `noise.rays` inlines into device kernels. Defn names cannot carry a
+namespace (`volume/sample` is `E_NAME`), so the plan's `volume/sample` is spelled `volume_sample` and `grid/map`
+is `grid_map`.
+
+A volume is a record: `{:nx int :ny int :nz int :origin vec3 :size vec3}`, the *shape*, plus one packed array per
+grid: `:density (array float)`, `:velocity (array vec3)`. Every helper takes the shape and the grid separately, so
+the volume record itself passes as the shape: `(volume_sample v v.density p)`.
+
+| Helper | Result |
+|---|---|
+| `(volume_shape resolution origin size)` | The shape record. `resolution` is a vec3 of whole numbers |
+| `(grid_count s)` | `nx * ny * nz` |
+| `(grid_index s i j k)` | The element of cell `(i j k)`, each index clamped into the grid |
+| `(grid_cell s g i j k)` | `g` at cell `(i j k)`, clamped: reads past the border repeat the border cell |
+| `(grid_neighbour s g index di dj dk)` | `g` at the cell `(di dj dk)` away from element `index`, clamped. One stencil read |
+| `(grid_position s index)` | The world centre of element `index`'s cell |
+| `(grid_map s f)` | Macro. `f` at every cell centre in element order: one `map`, one kernel. The result type is `f`'s |
+| `(volume_sample s g p)` | Trilinear sample of a float grid at world position `p` |
+| `(volume_sample_vec3 s g p)` | The same for a vec3 grid |
+| `(volume_gradient s g p)` | Central differences of `volume_sample` one cell apart per axis |
+
+**Sampling.** Per axis, `u = (p - origin) * n / size - 0.5`, clamped to `[0, n - 1]`. The low cell is `floor(u)`,
+the high cell `min(low + 1, n - 1)` and the weight `u - low`. The value is `lerp(a, b, w) = a + w * (b - a)` along
+x, then y, then z. So:
+
+- At a cell centre the sample is that cell's value. Between centres it is trilinear, so a linear field baked by
+  `grid_map` samples back to its analytic value anywhere between the outer centres (to rounding).
+- Outside the outer centres the coordinate clamps: the sample is the border value, constant outward (clamp to edge,
+  never zero and never wrapping).
+- A position that is not finite gives NaN (each component NaN for `volume_sample_vec3`).
+- `volume_gradient` is exact for a linear field a cell or more inside the outer centres. Within a cell of the border
+  the clamped samples make it smaller, and outside the box it is zero.
+
+## 4. Tiers
+
+| Tier | What | Agreement with the CPU reference |
+|---|---|---|
+| Exact | CPU evaluation (`:precision "exact"`, `(exact x)`, SOP cooks), binary64 gathers in `volume.rays` | Bit for bit, equal at one and eight domains |
+| Approximate, f32 | Fast-precision device kernels running the same `volume.rays` gathers in float32 | `|device - cpu| <= 1e-5 * max(1, max |g|)` per sample |
+| Approximate, filtered | Half-float storage, 3D textures with hardware trilinear filtering (V5), fixed-point filter weights | `|device - cpu| <= 4e-3 * max(1, max |g|)` per sample |
+
+Integer cell indices on the device are 32-bit (`specification/flow.md` 13.3). A grid of more than 2^24 cells exceeds
+the exact range of integers that travel between kernels as floats, so index arithmetic for such a grid must stay in
+integer registers inside one kernel. ponytail: the f32 bound above is a target V4 must measure; tighten it to the
+measured worst case plus a margin when V4 lands.
+
+Anything that leaves the device for a cache key, an export, a catalog parameter or a state seed needs `(exact x)`
+(`E_APPROX_SINK`), as for any packed array. Rasterized volumes (V5) are approximate only.
+
+## 5. Fixtures
+
+`fixtures/volume/volumes.rays` holds the two fixture volumes as `defn`s to splice into a test workspace. Their Rust
+twins are `sop::volume::ramp` and `sphere`. A test pins the two equal bit for bit.
+
+| Fixture | Box | Grids |
+|---|---|---|
+| `(volume_fixture_ramp resolution)` | origin `[-1 -0.5 0.25]`, size `[2 1.5 3]` | `:density` = `(volume_fixture_ramp_field p)` = `2x - y + 0.5z`; `:velocity` = `[1 0.5 -0.25]` |
+| `(volume_fixture_sphere resolution)` | origin `[-1 -1 -1]`, size `[2 2 2]` | `:sdf` = distance to the sphere of radius 0.6 at the origin, negative inside; `:density` = 1 inside, 0 outside, a linear edge 0.1 wide |
+
+The regression is `crates/flow_sop/src/lisp_sop/test_volume.rs` (`cargo t -p flow_sop test_volume`) and
+`crates/sop/src/volume.rs`'s tests (`cargo t -p sop volume`).
+
+## 6. Node catalog
+
+| Node | Input | Output | Owner |
+|---|---|---|---|
+| `sop/volume` | field function `(fn [(p : vec3)] ...)`, `:resolution`, bounds | volume | V1 |
+| `sop/volume_map` | volume, function of position and grid values | volume | V1 |
+| `sop/volume_mix` | two volumes; add, max, min, blend | volume | V1 |
+| `sop/volume_resample` | volume, resolution; also crops and pads | volume | V1 |
+| `sop/volume_slice` | volume, axis, index | image | V1 |
+| `sop/attribute_from_volume` | geometry, volume | geometry | V1 |
+| `sop/volume_advect_points` | geometry, volume; RK2 through `velocity` | geometry | V1 |
+| `sop/iso_surface` volume input | a grid wrapped as `:field` | mesh | V1 |
+| `sop/volume_from_geometry` | closed mesh; ray parity (density) or jump flooding (sdf) | volume | V7 |
+| `sop/volume_from_points` | points with attributes; sort by cell, then gather | volume | V7 (device binning V4) |
+| `sop/smoke_solve`, `sop/ink_solve` | sources, obstacles; stateful | volume | V3 |
+| `scene/volume` | volume, medium parameters | scene object | V5 (raster), V6 (path tracer) |
+
+Graph projection of these nodes (the volume port type and colour, the slice preview, function zones with a typed
+`p` rail, inspector rows listing grids, resolution, bounds, value range and memory) is V2's.
+
+## 7. Not built yet
+
+- The bridge between the payload and the Lisp record (V1). Until it lands, volumes live as Lisp records inside one
+  graph, and `Payload::Volume` is reachable from Rust only.
+- A volume entry in `specification/memory-budgets.sexp` and a bounded volume pool like the image cap of 64. V1 adds
+  both with the first node that cooks a volume.
+- Half-float grids, 3D textures and 3D `gpu/sample` (V4).
+- Stencil residency: see "Findings" in `docs/fleet-volume.md`.
