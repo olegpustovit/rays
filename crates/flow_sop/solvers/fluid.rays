@@ -62,13 +62,20 @@
 ; With an axis-aligned seven-point stencil, each colour reads only the other colour.
 (defn fluid_relax_color :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float))
-   (p : (array float)) (color : int)]
+   (p : (array float)) (color : int) (empty_box : bool)]
   (fluid_map_cells s (fn [(c : int)]
     (let* [x (int/mod c s.nx) row (int/div c s.nx)
            y (int/mod row s.ny) z (int/div row s.ny)
            parity (int/mod (int/add x (int/add y z)) 2)]
       (if (= parity color)
-        (let* [w (fluid_pressure_weights s faces c)
+        (let* [w (if empty_box
+                   (let* [h (fluid_spacing s) h2 (* h h)
+                          low [(if (> x 0) 1.0 0.0) (if (> y 0) 1.0 0.0) (if (> z 0) 1.0 0.0)]
+                          high [(if (< x (int/sub s.nx 1)) 1.0 0.0)
+                                (if (< y (int/sub s.ny 1)) 1.0 0.0)
+                                (if (< z (int/sub s.nz 1)) 1.0 0.0)]]
+                     {:lo (/ low h2) :hi (/ high h2)})
+                   (fluid_pressure_weights s faces c))
                diagonal (dot (+ w.lo w.hi) [1.0 1.0 1.0])
                around (+ (dot w.lo (fluid_pressure_side s p c -1))
                          (dot w.hi (fluid_pressure_side s p c 1)))]
@@ -77,9 +84,9 @@
 
 (defn fluid_relax :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float))
-   (initial : (array float)) (sweeps : int) (first : int)]
+   (initial : (array float)) (sweeps : int) (first : int) (empty_box : bool)]
   (iterate sweeps initial (fn [(p : (array float))]
-    (fluid_relax_color s faces rhs (fluid_relax_color s faces rhs p first) (int/sub 1 first)))))
+    (fluid_relax_color s faces rhs (fluid_relax_color s faces rhs p first empty_box) (int/sub 1 first) empty_box))))
 
 (defn fluid_subtract_pressure :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (flux : (array vec3))
                                                (p : (array float))]
@@ -90,7 +97,7 @@
 
 (defn fluid_project :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (flux : (array vec3)) (sweeps : int)]
   (let* [rhs (fluid_divergence s flux)
-         p (fluid_relax s faces rhs (array/float (grid_count s) 0.0) (int/add (int/div sweeps 2) (int/mod sweeps 2)) 0)]
+         p (fluid_relax s faces rhs (array/float (grid_count s) 0.0) (int/add (int/div sweeps 2) (int/mod sweeps 2)) 0 false)]
     (fluid_subtract_pressure s faces flux p)))
 
 ; Walk the ray from a cell centre in cell units. Visit the next crossed face first, with
@@ -332,7 +339,7 @@
                   (if (or (<= (max shape.nx (max shape.ny shape.nz)) 4)
                           (= (grid_count coarse) (grid_count shape)))
                     st
-                    (let* [pre (fluid_relax shape level.faces level.rhs level.pressure 1 0)
+                    (let* [pre (fluid_relax shape level.faces level.rhs level.pressure 2 0 true)
                            coarse_zero (array/float (grid_count coarse) 0.0)]
                       {:depth (int/add st.depth 1)
                        :level {:shape coarse :faces (fluid_faces coarse coarse_zero)
@@ -340,22 +347,67 @@
                        :history {:a {:shape shape :faces level.faces :rhs level.rhs :pressure pre} :b h.a :c h.b :d h.c :e h.d :f h.e}}))))
                 :until (fn [prev next] (= prev.depth next.depth)))
          coarsest down.level
-         p (fluid_relax coarsest.shape coarsest.faces coarsest.rhs coarsest.pressure 8 0)
+         p (fluid_relax coarsest.shape coarsest.faces coarsest.rhs coarsest.pressure 6 0 true)
          up (iterate down.depth {:shape coarsest.shape :pressure p :history down.history} (fn [st]
               (let* [h st.history level h.a shape level.shape
+                     ; ponytail: mild coarse overcorrection offsets rediscretization error.
+                     ; Replace this factor when using an adjoint transfer and Galerkin operator.
                      corrected (fluid_map_cells shape (fn [(i : int)]
                                  (+ (array/nth level.pressure i)
-                                    (fluid_sample_float st.shape st.pressure (grid_position shape i)))))]
+                                    (* 1.04 (fluid_sample_float st.shape st.pressure (grid_position shape i))))))]
                 {:shape shape
-                 :pressure (fluid_relax shape level.faces level.rhs corrected 3 1)
+                 :pressure (fluid_relax shape level.faces level.rhs corrected 2 1 true)
                  :history {:a h.b :b h.c :c h.d :d h.e :e h.f :f h.f}})))]
     up.pressure))
 
 ; ponytail: keep obstacle projection on the fine-grid stencil until coarse aggregates
 ; can preserve disconnected fluid components.
+(defn fluid_step_pressure :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (masked : bool)
+   (faces : (array vec3)) (rhs : (array float)) (sweeps : int) (tier_b : bool)]
+  (if (and tier_b (not masked))
+    (fluid_vcycle s faces rhs)
+    (fluid_relax s faces rhs (array/float (grid_count s) 0.0)
+      (int/add (int/div sweeps 2) (int/mod sweeps 2)) 0 false)))
+
 (defn fluid_project_step :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (masked : bool)
    (faces : (array vec3)) (flux : (array vec3)) (sweeps : int) (tier_b : bool)]
-  (if (and tier_b (not masked))
-    (fluid_subtract_pressure s faces flux (fluid_vcycle s faces (fluid_divergence s flux)))
-    (fluid_project s faces flux sweeps)))
+  (fluid_subtract_pressure s faces flux
+    (fluid_step_pressure s masked faces (fluid_divergence s flux) sweeps tier_b)))
+
+; The divergence and centred projection both need the same six faces. Build each
+; pair from the centre and its neighbours, without writing a provisional flux grid.
+(defn fluid_velocity_faces :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (velocity : (array vec3)) (faces : (array vec3)) (c : int)]
+  (let* [v (array/nth velocity c)
+         x (array/nth velocity (fluid_neighbour s c 1 0 0))
+         y (array/nth velocity (fluid_neighbour s c 0 1 0))
+         z (array/nth velocity (fluid_neighbour s c 0 0 1))
+         i (fluid_neighbour s c -1 0 0) j (fluid_neighbour s c 0 -1 0) k (fluid_neighbour s c 0 0 -1)
+         l (array/nth velocity i) m (array/nth velocity j) n (array/nth velocity k)
+         low (* (fluid_face_lower s faces c) (* 0.5 (+ [l.x m.y n.z] v)))]
+    {:hi (* (array/nth faces c) (* 0.5 (+ v [x.x y.y z.z])))
+     :lo [(if (= c i) 0.0 low.x) (if (= c j) 0.0 low.y) (if (= c k) 0.0 low.z)]}))
+
+(defn fluid_velocity_divergence :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (velocity : (array vec3)) (faces : (array vec3))]
+  (let* [h (fluid_spacing s)]
+    (fluid_map_cells s (fn [(c : int)]
+      (let* [flux (fluid_velocity_faces s velocity faces c)]
+        (dot (/ (- flux.hi flux.lo) h) [1.0 1.0 1.0]))))))
+
+; Smoke consumes centred velocity. Apply the pressure gradient to both faces inline
+; so the projected face volume does not need its own allocation.
+(defn fluid_project_centres :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (faces : (array vec3)) (velocity : (array vec3)) (pressure : (array float))]
+  (let* [h (fluid_spacing s)]
+    (fluid_map_cells s (fn [(c : int)]
+      (let* [p (array/nth pressure c) pc [p p p] flux (fluid_velocity_faces s velocity faces c)
+             high (- flux.hi
+                     (/ (* (array/nth faces c) (- (fluid_pressure_side s pressure c 1) pc)) h))
+             low (- flux.lo
+                    (/ (* (fluid_face_lower s faces c) (- pc (fluid_pressure_side s pressure c -1))) h))]
+        (* 0.5 (+ high low)))))))

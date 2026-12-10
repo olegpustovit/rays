@@ -21,11 +21,10 @@
                :density (exact (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) dye))}]
     (sop/volume_pack (state [v seed] (ink_solve v src solid dt weight sweeps tier_b)))))
 
-; ponytail: store the two volumes across frames when volume_pack can advance a state record through a field projection.
 (defnode sop/ink_solve_refined :label "Refined Ink Solve" :category ["Volume" "Solver"] :output volume
   :validate (and (int/ge sweeps 1) (and (vol_finite dt) (and (>= dt 0.0) (vol_finite weight))))
   :code "E_PARAM" :message "sop/ink_solve_refined: sweeps >= 1, dt finite and nonnegative, weight finite"
-  :description "Compute one step from the supplied coarse velocity and fine dye. The two volumes must share bounds, with two to four fine cells per coarse cell on each axis. Source grids are rates per second. The output shows fine dye and density by default."
+  :description "Advance coarse velocity and fine dye together once per frame. The two volumes must share bounds, with two to four fine cells per coarse cell on each axis. Source grids are rates per second. The output shows fine dye and density by default."
   [(flow : volume :label "Velocity")
    (dye : volume :label "Dye")
    (flow_source : volume :label "Velocity Source")
@@ -35,13 +34,16 @@
    (sweeps : int 40 :label "Pressure sweeps" :min 1 :max 400 :hard_min 1)
    (tier_b : bool false :label "Multigrid")
    (show_velocity : bool false :label "Output velocity")]
-  (let* [v (sop/volume_shape flow) d (sop/volume_shape dye)]
-    (if (and (equal? v (sop/volume_shape flow_source)) (equal? d (sop/volume_shape dye_source)))
-      (let* [velocity (sop/volume_grid flow "velocity" :type "vec3")
-             color (sop/volume_grid dye "dye" :type "vec3")
-             source {:velocity (sop/volume_grid flow_source "velocity" :type "vec3")
-                     :dye (sop/volume_grid dye_source "dye" :type "vec3")}
-             stepped (ink_refined_solve (assoc v :velocity velocity) (assoc d :dye color)
-                         source dt weight sweeps tier_b)]
-        (if show_velocity (sop/volume_pack (exact stepped.flow)) (sop/volume_pack (exact stepped.volume))))
-      (error "E_VOLUME" "Each refined ink source must match the shape of its state volume."))))
+  (let* [v (sop/volume_shape flow) d (sop/volume_shape dye)
+         velocity (sop/volume_grid flow "velocity" :type "vec3")
+         color (sop/volume_grid dye "dye" :type "vec3")
+         source (if (and (equal? v (sop/volume_shape flow_source)) (equal? d (sop/volume_shape dye_source)))
+                  {:velocity (sop/volume_grid flow_source "velocity" :type "vec3")
+                   :dye (sop/volume_grid dye_source "dye" :type "vec3")}
+                  (error "E_VOLUME" "Each refined ink source must match the shape of its state volume."))
+         seed {:flow (assoc v :velocity velocity)
+               :volume (assoc (assoc d :dye color) :density
+                              (exact (map (fn [(q : vec3)] (dot q [1.0 1.0 1.0])) color)))}
+         stepped (state [previous seed]
+                   (ink_refined_solve previous.flow previous.volume source dt weight sweeps tier_b))]
+    (if show_velocity (sop/volume_pack (exact stepped.flow)) (sop/volume_pack (exact stepped.volume)))))
