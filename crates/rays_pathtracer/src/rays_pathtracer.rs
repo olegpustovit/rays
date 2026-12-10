@@ -227,6 +227,8 @@ pub struct PathTracer {
     pub grade: Grade,
     pub round_samples: i64,
     pub profile: bool,
+    /// the device seconds of the last completed accumulation frame, all bands, when the queue times them
+    pub last_frame_gpu: Option<f64>,
     pub panel_count: i64,
     pub sky: LinearColor,
     pub ground: LinearColor,
@@ -636,6 +638,7 @@ fn create_tracer(o: &CreateOptions, width: i64, height: i64, scene_: &Scene) -> 
             grade: o.grade,
             round_samples: o.round_samples.unwrap_or(4),
             profile: o.profile.unwrap_or(false),
+        last_frame_gpu: None,
             panel_count: scene_.environment.panels.len() as i64,
             sky: scene_.environment.sky,
             ground: scene_.environment.ground,
@@ -738,6 +741,7 @@ fn publish(t: &mut PathTracer, p: &Pending) -> Result<(), String> {
     if !p.preview {
         t.frame_gpu += seconds.unwrap_or(0.);
         if p.last {
+            t.last_frame_gpu = seconds.map(|_| t.frame_gpu);
             if seconds.is_some() {
                 t.bands = 1.max(3.min((t.frame_gpu * 1000. / BAND_MS).ceil() as i64));
             }

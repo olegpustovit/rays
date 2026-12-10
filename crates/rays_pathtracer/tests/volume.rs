@@ -457,6 +457,38 @@ fn traced_medium() {
     );
 }
 
+/// Decomposition tracking: scattering and absorption share one walk. A forward-peaked (g = 0.999)
+/// scattering slab in a uniform environment keeps every path straight, so each channel sees exp(-2 sigma_a)
+/// however often it scatters.
+fn traced_absorbing_scatter() {
+    use flow_check::ray_host;
+    ray_host::register(1, Arc::new(|_| ray_host::MISS));
+    let mut scene = facts();
+    scene.volume = true;
+    scene.lights = 0;
+    scene.bounces = 32;
+    let volume = rays_pathtracer::volume::Volume {
+        resolution: [17, 1, 1],
+        origin: [0.; 3],
+        size: [2., 1., 1.],
+        density: Arc::new(vec![1.; 17]),
+        absorption: [0.25, 0.6, 1.2],
+        scattering: 1.5,
+        anisotropy: 0.999,
+        temperature: None,
+    };
+    let n = 8192;
+    let film = trace_box(&scene, &volume, [-1., 0.5, 0.5], n, [1.; 3]);
+    for (channel, sigma) in volume.absorption.into_iter().enumerate() {
+        let avg = film.chunks_exact(4).map(|p| p[channel]).sum::<f64>() / n as f64;
+        let expected = (-2. * sigma).exp();
+        assert!(
+            (avg - expected).abs() < 0.015,
+            "channel {channel}: {avg} vs {expected}"
+        );
+    }
+}
+
 fn traced_medium_shadow() {
     use flow_check::ray_host::{self, Hit};
     ray_host::register(
@@ -668,6 +700,7 @@ fn main() {
             ("volume_binding_inputs", volume_binding_inputs),
             ("scene_volume_adapter", scene_volume_adapter),
             ("traced_medium", traced_medium),
+            ("traced_absorbing_scatter", traced_absorbing_scatter),
             ("traced_medium_shadow", traced_medium_shadow),
             ("traced_temperature_emission", traced_temperature_emission),
             ("volume_trace_shader", volume_trace_shader),

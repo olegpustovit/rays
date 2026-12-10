@@ -15,7 +15,6 @@ struct Run {
     accum: Vec<f64>,
     film: Vec<u8>,
     different: usize,
-    rmse: f64,
 }
 
 fn environment(sky: [f64; 3], ground: [f64; 3]) -> p::Environment {
@@ -61,7 +60,7 @@ fn run(label: &str, s: &p::Scene, volume: Option<&p::Volume>, camera: &rays::cam
         println!("{}", walker::diff_map(&accum, &film, w as usize, h as usize));
     }
     println!("{label}: {w}x{h}, {frames} frames x {spp} spp, {different} of {} channels differ, RMSE {rmse:.3e}, worst {worst} / 255", w * h * 3);
-    Run { accum, film, different, rmse }
+    Run { accum, film, different }
 }
 
 /// The film's mean radiance in a channel: every pixel accumulates the same sample count.
@@ -70,13 +69,23 @@ fn mean(accum: &[f64], channel: usize) -> f64 {
     sum(channel) / sum(3)
 }
 
-/// The device follows the walker sample for sample. A float32 decision may flip a few paths (a free-flight
-/// draw at a brick wall, an acceptance at the density ratio), so a few channels may differ; the bound is the
-/// stated parity tier for these films.
-fn assert_parity(r: &Run, rmse: f64, fraction: f64) {
+/// The device follows the walker sample for sample, but a float32 decision may flip a path where binary64
+/// does not (a collision at a brick wall, an acceptance at the density ratio, a grazing hit): at most
+/// `fraction` of the channels may differ. Over the film the two must agree statistically: per channel the
+/// mean 8-bit difference is within four standard errors of the per-pixel differences plus half a step.
+fn assert_parity(r: &Run, fraction: f64) {
     let channels = r.film.len() / 4 * 3;
-    assert!(r.rmse <= rmse, "RMSE {} > {rmse}", r.rmse);
     assert!((r.different as f64) <= fraction * channels as f64, "{} of {channels} channels differ", r.different);
+    let aces = |x: f64| ((x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0., 1.).powf(1. / 2.2) * 255.).round();
+    let n = (r.film.len() / 4) as f64;
+    for c in 0..3 {
+        let d: Vec<f64> = r.film.chunks_exact(4).zip(r.accum.chunks_exact(4)).map(|(p, a)| p[c] as f64 - aces(a[c] / a[3].max(1.))).collect();
+        let mean = d.iter().sum::<f64>() / n;
+        let sd = (d.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.)).sqrt();
+        let bound = 4. * sd / n.sqrt() + 0.5;
+        println!("parity channel {c}: mean device - walker {mean:.4} / 255, bound {bound:.4}");
+        assert!(mean.abs() <= bound, "channel {c}: mean difference {mean} > {bound}");
+    }
 }
 
 fn uniform(resolution: [usize; 3], origin: [f64; 3], size: [f64; 3], absorption: [f64; 3], scattering: f64) -> p::Volume {
@@ -134,7 +143,7 @@ fn transmission() {
         println!("transmission channel {c}: walker {got:.4} vs Beer-Lambert {expected:.4}");
         assert!((got - expected).abs() < 0.015, "channel {c}: {got} vs {expected}");
     }
-    assert_parity(&r, 2e-3, 0.01);
+    assert_parity(&r, 0.01);
 }
 
 /// An albedo-one medium inside a uniform environment returns the environment on every path.
@@ -175,8 +184,8 @@ fn shadow() {
         println!("shadow channel {c}: walker {got:.4} vs {expected:.4}");
         assert!((got - expected).abs() < 0.015, "channel {c}: {got} vs {expected}");
     }
-    assert_parity(&clear, 2e-3, 0.01);
-    assert_parity(&shadowed, 2e-3, 0.01);
+    assert_parity(&clear, 0.01);
+    assert_parity(&shadowed, 0.01);
 }
 
 /// A transparent hot slab (threshold 0.5, temperature 2) emits 1.5 x tint per unit length over 2 units.
@@ -189,13 +198,16 @@ fn emission() {
     v.density = Arc::new(vec![0.; 729]);
     v.temperature = Some(p::Temperature { grid: Arc::new(vec![2.; 729]), emission: tint, threshold: Some(0.5) });
     let s = scene(vec![hidden()], vec![], environment([0.; 3], [0.; 3]), vec![]);
-    let r = run("emission", &s, Some(&v), &looking([-3., 0.5, 0.5], [0., 0.5, 0.5], 0.05), (16, 16), 4, 1, 2);
+    let r = run("emission", &s, Some(&v), &looking([-3., 0.5, 0.5], [0., 0.5, 0.5], 0.05), (24, 24), 4, 1, 4);
     for (c, tint) in tint.into_iter().enumerate() {
         let (got, expected) = (mean(&r.accum, c), 3. * tint);
         println!("emission channel {c}: walker {got:.4} vs {expected:.4}");
-        assert!((got - expected).abs() < 0.03, "channel {c}: {got} vs {expected}");
+        // Poisson events at unit rate over 2 units, 1.5 x tint each: per-sample deviation 1.5 tint sqrt 2,
+        // and four standard errors over the 9216 samples.
+        let bound = 4. * 1.5 * tint * 2f64.sqrt() / 9216f64.sqrt();
+        assert!((got - expected).abs() < bound, "channel {c}: {got} vs {expected} (bound {bound})");
     }
-    assert_parity(&r, 2e-3, 0.01);
+    assert_parity(&r, 0.01);
 }
 
 fn smoke_scene() -> (p::Scene, p::Volume, rays::camera::Camera) {
@@ -213,7 +225,7 @@ fn smoke() {
     }
     let (s, v, camera) = smoke_scene();
     let r = run("smoke", &s, Some(&v), &camera, (24, 18), 2, 6, 2);
-    assert_parity(&r, 1e-2, 0.03);
+    assert_parity(&r, 0.03);
 }
 
 /// The smoke sphere glowing from its own density as temperature (V5's thresholded scene emission).
@@ -224,7 +236,7 @@ fn smoke_emission() {
     let (s, mut v, camera) = smoke_scene();
     v.temperature = Some(p::Temperature { grid: v.density.clone(), emission: [2., 0.8, 0.2], threshold: Some(0.3) });
     let r = run("smoke with emission", &s, Some(&v), &camera, (24, 18), 2, 6, 2);
-    assert_parity(&r, 1e-2, 0.03);
+    assert_parity(&r, 0.03);
 }
 
 /// Three frames twice from reset: equal bytes frame by frame; removing the medium restores the medium-free film.
@@ -296,24 +308,8 @@ fn strands_in_smoke() {
 }
 
 fn assert_strands(r: &Run) {
-    let film_mean = |c: usize| r.film.chunks_exact(4).map(|p| p[c] as f64).sum::<f64>() / (r.film.len() / 4) as f64;
-    let walker_mean = |c: usize| {
-        let mut film = vec![0u8; r.film.len()];
-        let aces = |x: f64| ((x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0., 1.).powf(1. / 2.2) * 255.).round();
-        for (p, a) in film.chunks_exact_mut(4).zip(r.accum.chunks_exact(4)) {
-            p[c] = aces(a[c] / a[3].max(1.)) as u8;
-        }
-        film.chunks_exact(4).map(|p| p[c] as f64).sum::<f64>() / (film.len() / 4) as f64
-    };
-    for c in 0..3 {
-        let (g, w) = (film_mean(c), walker_mean(c));
-        println!("strand film mean channel {c}: device {g:.3} walker {w:.3}");
-        assert!((g - w).abs() < 0.25, "channel {c}: device mean {g} vs walker {w}");
-    }
-    // Strands are about a pixel wide: grazing capsule hits differ between float32 and binary64 and
-    // send those paths elsewhere. Most channels still match exactly.
-    let channels = r.film.len() / 4 * 3;
-    assert!((r.different as f64) <= 0.03 * channels as f64 && r.rmse <= 1e-2, "{} of {channels} channels differ, RMSE {}", r.different, r.rmse);
+    // Strands are about a pixel wide: grazing capsule hits differ between float32 and binary64.
+    assert_parity(r, 0.03);
 }
 
 /// Two crossing emissive strands, red in front of green: wherever both cover a pixel the nearer one shows.

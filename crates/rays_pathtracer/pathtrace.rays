@@ -170,8 +170,16 @@
          tmax (if hit.hit hit.t 1000000000000.)
 ;@volume
          surface (if hit.hit hit.t 1000000000000.)
-         flight (medium-collision m.shape m.density m.majorants m.scattering o d surface prev.rng)
-         tmax flight.t
+         ; A camera ray stops at the nearest World light rect: the medium is walked only that far.
+         lamp (if (and use-map at-eye)
+                (fold [near surface] [k (range u.lights)]
+                  (let* [l (light-at lights k) rh (rect-hit l.lo l.lu l.lv l.one-sided o d surface)]
+                    (if (and (>= rh.t 0.) (< rh.t near)) rh.t near)))
+                surface)
+         ; One decomposition walk: the scattering collision, absorption transmittance and emission to it.
+         flight (medium-track m.shape m.density m.majorants m.absorption m.scattering m.emits m.temperature
+                  m.emission m.threshold m.emit-direct o d lamp prev.rng)
+         tmax (if flight.hit flight.t surface)
 ;@both
          ; every rect a ray crosses: the camera ray (World) stops at the nearest, later rays add it MIS-weighted
          crossed (fold [acc {:near tmax :seen zero :e zero}] [k (range u.lights)]
@@ -188,8 +196,7 @@
                           :e (+ acc.e (* (* (let* [mt (medium-transmittance m.shape m.density m.majorants m.absorption o d rh.t (pixel-seed k flight.rng))]
                                            (* prev.thr mt.tr)) l.rad)
                                          (if u.bsdf-only 1. (power-weight prev.last-pdf (/ (* rh.t rh.t) (* (* rh.cos l.area) (float u.lights)))))))}))))
-         trans (medium-track m.shape m.density m.majorants m.absorption true m.emits m.temperature m.emission m.threshold m.emit-direct
-                   o d crossed.near flight.rng)
+         trans flight
          medium-glow (* prev.thr trans.light)
          early-emission (or (not use-map) (int/le prev.b 1))
          st {:o o :d d :rng trans.rng :thr (* prev.thr trans.tr)
