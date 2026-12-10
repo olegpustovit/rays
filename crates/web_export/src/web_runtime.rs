@@ -137,6 +137,10 @@ mod tests {
         assert!(wgsl.contains("textureLoad(texture7, vec3<i32>(vec3<f32>("));
         assert!(!wgsl.contains("sampler8"));
 
+        let invalid = source.replace("(gpu/sample_3d 3 uvw)", "(gpu/sample_3d 9223372036854775807 uvw)");
+        let error = raster::spirv(&invalid, "vert", "frag").unwrap_err();
+        assert!(error.message.contains("supported binding range"), "{error:?}");
+
         let mixed = source.replace("(gpu/read_3d 3 (* uvw 4.0))", "(gpu/read 3 [uvw.x uvw.y])");
         assert_eq!(raster::msl(false, &mixed, "vert", "frag").unwrap_err().code, "E_GPU_FORM");
         assert_eq!(raster::spirv(&mixed, "vert", "frag").unwrap_err().code, "E_GPU_FORM");

@@ -1256,7 +1256,10 @@ impl Lower {
         let texture = || -> Res<i64> {
             if let Some(arg) = args.iter().find(|arg| t.name(arg.name) == "texture") {
                 if let Node::Lit(id) = t.arena().row(arg.term).node {
-                    if let Literal::Int(n) = t.arena().literal(id) { return Ok(n); }
+                    if let Literal::Int(n) = t.arena().literal(id) {
+                        if (0..i64::from(u32::MAX)).contains(&n) { return Ok(n); }
+                        return Err(refusal(t, "E_PACKED_TYPE", &format!("{} names a texture slot outside the supported binding range.", op_name)));
+                    }
                 }
             }
             Err(refusal(t, "E_PACKED_TYPE", &format!("{} names its texture slot with an integer literal.", op_name)))
