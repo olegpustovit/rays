@@ -5,8 +5,8 @@
   (defn plume_seed :context value [(res : vec3) (origin : vec3) (size : vec3)]
     (let* [s (volume_shape res origin size)
            puff (fn [(p : vec3)]
-                  (let* [r (length [(- p.x 0.0) (* (- p.y -0.95) 1.3) (- p.z 0.0)])
-                         u (max 0.0 (min 1.0 (/ (- 0.38 r) 0.38)))]
+                  (let* [r (length [(- p.x 0.0) (* (- p.y -0.65) 0.8) (- p.z 0.0)])
+                         u (max 0.0 (min 1.0 (/ (- 1.1 r) 1.1)))]
                     (* u (* u (- 3.0 (* 2.0 u))))))
            d (exact (grid_map s (fn [(p : vec3)] (puff p))))
            temp (exact (grid_map s (fn [(p : vec3)] (* 2.2 (puff p)))))
@@ -24,16 +24,12 @@
   (defn plume_source :context value [(res : vec3) (origin : vec3) (size : vec3)]
     (let* [s (volume_shape res origin size)
            jet (fn [(p : vec3)]
-                 (let* [r (length [(- p.x 0.0) (* (- p.y -1.05) 1.45) (- p.z 0.0)])
-                        u (max 0.0 (min 1.0 (/ (- 0.32 r) 0.32)))]
+                 (let* [r (length [(- p.x 0.0) (* (- p.y -0.65) 0.8) (- p.z 0.0)])
+                        u (max 0.0 (min 1.0 (/ (- 1.0 r) 1.0)))]
                    (* u (* u (- 3.0 (* 2.0 u))))))
            d (exact (grid_map s (fn [(p : vec3)] (* 3.6 (jet p)))))
            temp (exact (grid_map s (fn [(p : vec3)] (* 4.5 (jet p)))))
-           vel (exact (grid_map s
-                                (fn [(p : vec3)]
-                                  (let* [w (jet p)
-                                         swirl (noise3 (* p 2.8) :seed 17 :octaves 2)]
-                                    [(* w (* 0.55 swirl)) (* w 2.1) (* w (* 0.35 (- 0.5 swirl)))]))))]
+           vel (exact (grid_map s (fn [(p : vec3)] [0.0 (* (jet p) 2.1) 0.0])))]
       {:nx s.nx
        :ny s.ny
        :nz s.nz

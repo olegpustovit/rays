@@ -6,8 +6,8 @@
   (defn ink_seed :context value [(res : vec3) (origin : vec3) (size : vec3)]
     (let* [s (volume_shape res origin size)
            drop (fn [(p : vec3)]
-                  (let* [r (length (- p [0.0 0.55 0.0]))
-                         u (max 0.0 (min 1.0 (/ (- 0.14 r) 0.14)))]
+                  (let* [r (length (- p [0.0 0.5 0.0]))
+                         u (max 0.0 (min 1.0 (/ (- 0.7 r) 0.7)))]
                     (* u (* u (- 3.0 (* 2.0 u))))))
            dye (exact (grid_map s (fn [(p : vec3)] (* (drop p) [0.15 0.55 0.95]))))
            vel (exact (grid_map s (fn [(p : vec3)] [0.0 0.0 0.0])))
@@ -25,8 +25,10 @@
   (defn ink_source :context value [(res : vec3) (origin : vec3) (size : vec3)]
     (let* [s (volume_shape res origin size)
            n (grid_count s)
-           zero_v (exact (map (fn [(i : int)] [0.0 0.0 0.0]) (array/range n :type int)))
-           zero_d (exact (map (fn [(i : int)] [0.0 0.0 0.0]) (array/range n :type int)))]
+           zero_v (exact (map (fn [(i : int)] [0.0 0.0 0.0])
+                              (array/range n :type int)))
+           zero_d (exact (map (fn [(i : int)] [0.0 0.0 0.0])
+                              (array/range n :type int)))]
       {:nx s.nx
        :ny s.ny
        :nz s.nz
@@ -42,12 +44,7 @@
            size [1.4 2.0 1.4]
            seed (sop/volume_pack (ink_seed res origin size))
            src (sop/volume_pack (ink_source res origin size))]
-      (sop/ink_solve seed
-                     src
-                     :dt dt
-                     :weight weight
-                     :sweeps sweeps
-                     :tier_b true)))
+      (sop/ink_solve seed src :dt dt :weight weight :sweeps sweeps :tier_b true)))
 
   (graph scene :context scene
     (let* [tank (scene/volume (ref ink)
