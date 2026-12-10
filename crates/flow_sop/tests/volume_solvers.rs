@@ -46,7 +46,7 @@ fn probe(body: &str) -> Vec<(f64, f64, f64)> {
 }
 
 #[test]
-fn jacobi_projects_a_rectangular_box_with_a_solid_wall() {
+fn red_black_projects_a_rectangular_box_with_a_solid_wall() {
     let rows = probe(
         "(let* [s (volume_shape [7 5 4] [0 0 0] [2 3 4])
        solid (grid_map s (fn [(p : vec3)] (if (and (> p.x 0.85) (< p.x 1.15)) 1.0 0.0)))
@@ -113,6 +113,35 @@ fn one_vcycle_beats_forty_jacobi_sweeps_on_a_low_frequency_mode() {
         .iter()
         .fold((0.0, 0.0), |(a, b), &(x, y, _)| (a + x * x, b + y * y));
     assert!(b < a, "sum of squared residuals: V-cycle {b}, Jacobi {a}");
+}
+
+#[test]
+fn adaptive_red_black_cycle_improves_on_the_fixed_jacobi_cycle() {
+    let rows = probe(
+        "(let* [s (volume_shape [32 4 4] [0 0 0] [32 4 4])
+                m (volume_shape [16 2 2] s.origin s.size)
+                c (volume_shape [8 1 1] s.origin s.size)
+                zeros (fn [shape] (array/float (grid_count shape) 0.0))
+                faces (fluid_faces s (zeros s))
+                mf (fluid_faces m (zeros m)) cf (fluid_faces c (zeros c))
+                rhs (grid_map s (fn [(p : vec3)] (* scale (cos (* p.x 0.09817477042468103)))))
+                pre (fluid_jacobi s faces rhs (zeros s) 3)
+                mr (fluid_transfer s m (fluid_residual s faces rhs pre))
+                mp (fluid_jacobi m mf mr (zeros m) 3)
+                cr (fluid_transfer m c (fluid_residual m mf mr mp))
+                cp (fluid_jacobi c cf cr (zeros c) 40)
+                prolong (fn [fine coarse (p : (array float)) (correction : (array float))]
+                          (map (fn [(a : float) (b : float)] (+ a b)) p (fluid_transfer coarse fine correction)))
+                mid (fluid_jacobi m mf mr (prolong m c mp cp) 3)
+                old (fluid_jacobi s faces rhs (prolong s m pre mid) 3)
+                new (fluid_vcycle s faces rhs)
+                a (fluid_residual s faces rhs old) b (fluid_residual s faces rhs new)]
+          (fluid_map_cells s (fn [(i : int)] [(array/nth a i) (array/nth b i) 0.0])))",
+    );
+    let (old, new) = rows.iter().fold((0.0, 0.0), |(a, b), &(x, y, _)| {
+        (a + x * x, b + y * y)
+    });
+    assert!(new < old, "sum of squared residuals: adaptive {new}, fixed {old}");
 }
 
 #[test]

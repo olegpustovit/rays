@@ -59,6 +59,28 @@
         ; Weighted Jacobi damps the checkerboard mode, including on a two-cell box.
         (if (> diag 0.0) (+ prev (* (/ 2.0 3.0) (- (/ (- around (array/nth rhs c)) diag) prev))) 0.0)))))))
 
+; With an axis-aligned seven-point stencil, each colour reads only the other colour.
+(defn fluid_relax_color :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float))
+   (p : (array float)) (color : int)]
+  (fluid_map_cells s (fn [(c : int)]
+    (let* [x (int/mod c s.nx) row (int/div c s.nx)
+           y (int/mod row s.ny) z (int/div row s.ny)
+           parity (int/mod (int/add x (int/add y z)) 2)]
+      (if (= parity color)
+        (let* [w (fluid_pressure_weights s faces c)
+               diagonal (dot (+ w.lo w.hi) [1.0 1.0 1.0])
+               around (+ (dot w.lo (fluid_pressure_side s p c -1))
+                         (dot w.hi (fluid_pressure_side s p c 1)))]
+          (if (> diagonal 0.0) (/ (- around (array/nth rhs c)) diagonal) 0.0))
+        (array/nth p c))))))
+
+(defn fluid_relax :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float))
+   (initial : (array float)) (sweeps : int) (first : int)]
+  (iterate sweeps initial (fn [(p : (array float))]
+    (fluid_relax_color s faces rhs (fluid_relax_color s faces rhs p first) (int/sub 1 first)))))
+
 (defn fluid_subtract_pressure :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (flux : (array vec3))
                                                (p : (array float))]
   (let* [h (fluid_spacing s)]
@@ -68,7 +90,7 @@
 
 (defn fluid_project :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (flux : (array vec3)) (sweeps : int)]
   (let* [rhs (fluid_divergence s flux)
-         p (fluid_jacobi s faces rhs (array/float (grid_count s) 0.0) sweeps)]
+         p (fluid_relax s faces rhs (array/float (grid_count s) 0.0) (int/add (int/div sweeps 2) (int/mod sweeps 2)) 0)]
     (fluid_subtract_pressure s faces flux p)))
 
 ; Walk the ray from a cell centre in cell units. Visit the next crossed face first, with
@@ -227,47 +249,57 @@
          (+ (dot w.lo (- (fluid_pressure_side s p c -1) centre))
             (dot w.hi (- (fluid_pressure_side s p c 1) centre))))))))
 
+; An axis with odd length stays intact so restriction averages complete aggregates.
+(defn fluid_coarsen_axis :context value [(n : int)]
+  (if (= (int/mod n 2) 0) (int/div n 2) n))
+
 (defn fluid_coarsen :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})]
-  (volume_shape [(float (max 1 (int/div s.nx 2)))
-                 (float (max 1 (int/div s.ny 2)))
-                 (float (max 1 (int/div s.nz 2)))] s.origin s.size))
+  (volume_shape [(float (fluid_coarsen_axis s.nx))
+                 (float (fluid_coarsen_axis s.ny))
+                 (float (fluid_coarsen_axis s.nz))] s.origin s.size))
 
 ; With two fine cells per coarse cell, the sample at its centre is their block average.
 (defn fluid_transfer :context value [(from : {:nx int :ny int :nz int :origin vec3 :size vec3}) (to : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array float))]
   (grid_map to (fn [(p : vec3)] (volume_sample from g p))))
 
-(defn fluid_vcycle_presmooth :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float))]
-  (fluid_jacobi s faces rhs (array/float (grid_count s) 0.0) 3))
+; Keep up to six fine levels alive while solving the coarsest grid. The stack
+; contains grid references, so pushing and popping a level do not copy grids.
+; ponytail: extend the stack if supported velocity grids grow beyond 256³.
+(defn fluid_vcycle :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float))]
+  (let* [zero (array/float (grid_count s) 0.0)
+         fine {:shape s :faces faces :rhs rhs :pressure zero}
+         history {:a fine :b fine :c fine :d fine :e fine :f fine}
+         down (iterate 6 {:level fine :history history :depth 0} (fn [st]
+                (let* [level st.level shape level.shape coarse (fluid_coarsen shape) h st.history]
+                  (if (or (<= (max shape.nx (max shape.ny shape.nz)) 4)
+                          (= (grid_count coarse) (grid_count shape)))
+                    st
+                    (let* [pre (fluid_relax shape level.faces level.rhs level.pressure 1 0)
+                           residual (fluid_residual shape level.faces level.rhs pre)
+                           coarse_zero (array/float (grid_count coarse) 0.0)]
+                      {:depth (int/add st.depth 1)
+                       :level {:shape coarse :faces (fluid_faces coarse coarse_zero)
+                               :rhs (fluid_transfer shape coarse residual) :pressure coarse_zero}
+                       :history {:a (assoc level :pressure pre) :b h.a :c h.b :d h.c :e h.d :f h.e}}))))
+                :until (fn [prev next] (= prev.depth next.depth)))
+         coarsest down.level
+         p (fluid_relax coarsest.shape coarsest.faces coarsest.rhs coarsest.pressure 8 0)
+         up (iterate down.depth {:shape coarsest.shape :pressure p :history down.history} (fn [st]
+              (let* [h st.history level h.a shape level.shape
+                     corrected (fluid_map_cells shape (fn [(i : int)]
+                                 (+ (array/nth level.pressure i)
+                                    (volume_sample st.shape st.pressure (grid_position shape i)))))]
+                {:shape shape
+                 :pressure (fluid_relax shape level.faces level.rhs corrected 3 1)
+                 :history {:a h.b :b h.c :c h.d :d h.e :e h.f :f h.f}})))]
+    up.pressure))
 
-(defn fluid_vcycle_postsmooth :context value
-  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float)) (p : (array float))
-   (coarse : {:nx int :ny int :nz int :origin vec3 :size vec3}) (correction : (array float))]
-  (let* [lifted (fluid_transfer coarse s correction)
-         corrected (map (fn [(a : float) (b : float)] (+ a b)) p lifted)]
-    (fluid_jacobi s faces rhs corrected 3)))
-
-; One three-level cycle with rigid exterior walls. Each dimension must be 1 or a multiple of 4.
-; ponytail: fixed depth and empty boxes first. Extend the hierarchy for large grids and build
-; a coarse operator for masked faces before selecting multigrid for internal obstacles.
-(defn fluid_vcycle :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})
-                                   (faces : (array vec3)) (rhs : (array float))]
-  (let* [middle (fluid_coarsen s) coarse (fluid_coarsen middle)
-         m (fluid_faces middle (array/float (grid_count middle) 0.0))
-         c (fluid_faces coarse (array/float (grid_count coarse) 0.0))
-         pre (fluid_vcycle_presmooth s faces rhs)
-         mrhs (fluid_transfer s middle (fluid_residual s faces rhs pre))
-         mpre (fluid_vcycle_presmooth middle m mrhs)
-         crhs (fluid_transfer middle coarse (fluid_residual middle m mrhs mpre))
-         cp (fluid_jacobi coarse c crhs (array/float (grid_count coarse) 0.0) 40)
-         mp (fluid_vcycle_postsmooth middle m mrhs mpre coarse cp)]
-    (fluid_vcycle_postsmooth s faces rhs pre middle mp)))
-
+; ponytail: keep obstacle projection on the fine-grid stencil until coarse aggregates
+; can preserve disconnected fluid components.
 (defn fluid_project_step :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (masked : bool)
    (faces : (array vec3)) (flux : (array vec3)) (sweeps : int) (tier_b : bool)]
-  (let* [can_coarsen (fn [(n : int)] (or (= n 1) (= (int/mod n 4) 0)))
-         use_vcycle (and (and tier_b (not masked))
-                         (and (can_coarsen s.nx) (and (can_coarsen s.ny) (can_coarsen s.nz))))]
-    (if use_vcycle
-      (fluid_subtract_pressure s faces flux (fluid_vcycle s faces (fluid_divergence s flux)))
-      (fluid_project s faces flux sweeps))))
+  (if (and tier_b (not masked))
+    (fluid_subtract_pressure s faces flux (fluid_vcycle s faces (fluid_divergence s flux)))
+    (fluid_project s faces flux sweeps)))
