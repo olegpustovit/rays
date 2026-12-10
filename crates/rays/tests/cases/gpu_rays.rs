@@ -716,7 +716,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 /// Vulkan has no GPU timestamps in OGPU yet, so each sample is the warm wall time of render +
 /// one-pixel readback (submit + wait); the same for a volume-free frame is reported so the
 /// volume's own cost is the difference. "stream" renders 20 frames back to back, then reads once.
-/// Lines go to stderr and to RAYS_VOL_PERF_OUT when set.
+/// Lines go to stderr and to RAYS_VOL_PERF_OUT when set; RAYS_VOL_PNG_DIR keeps each frame as a PNG.
 fn gpu_rays_volume_perf() {
     if !common::gpu() || std::env::var("RAYS_VOL_PERF").as_deref() != Ok("1") {
         return;
@@ -784,6 +784,9 @@ fn gpu_rays_volume_perf() {
         let stream = t.elapsed().as_secs_f64() * 1e3 / 20.0;
         out(format!("{profile} {name} median {:.3} p90 {:.3} min {:.3} stream {:.3} cold {:.1} ms",
             percentile(&samples, 0.5), percentile(&samples, 0.9), samples[0], stream, cold));
+        if let Ok(dir) = std::env::var("RAYS_VOL_PNG_DIR") {
+            let _ = canvas::save_png(&canvas_, &format!("{dir}/{profile}-{name}.png"));
+        }
     }
     // The same plume on a 64x64 canvas: what does not scale with pixels.
     let small = canvas::create(64, 64).expect("canvas");
