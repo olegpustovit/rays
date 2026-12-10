@@ -3,7 +3,7 @@
 #[cfg(not(target_os = "linux"))]
 pub use pxui_sdl::{clipboard_get_text, clipboard_set_text, configure_native_process, CursorShape, DialogFilter, DialogKind, Extent, Window};
 #[cfg(target_os = "linux")]
-pub use pxui_wayland::{clipboard_get_text, clipboard_set_text, CursorShape, DialogFilter, DialogKind, Extent, Window};
+pub use pxui_wayland::{CursorShape, DialogFilter, DialogKind, Extent, Window};
 
 /// Linux: the main thread's stack is the RLIMIT_STACK the process was exec'd with (the ELF header's stack size
 /// is ignored, and the mmap area sits that far below the stack). Below 256 MB (macOS's linker flag, Windows'
@@ -35,7 +35,7 @@ pub fn no_dialog(_message: &str) -> bool {
 pub fn opened(_window: &std::rc::Rc<std::cell::RefCell<Window>>) {}
 
 #[cfg(target_os = "linux")]
-pub use wayland::{opened, pump, wait};
+pub use wayland::{clipboard_get_text, clipboard_set_text, opened, pump, wait};
 
 #[cfg(target_os = "linux")]
 mod wayland {
@@ -65,6 +65,25 @@ mod wayland {
                 f(&mut window);
             }
         }
+    }
+
+    /// Wayland's clipboard belongs to a seat and is reached through a window: the first open one that is not borrowed.
+    fn first<T>(f: &mut dyn FnMut(&mut Window) -> Result<T, String>) -> Result<T, String> {
+        let mut result = None;
+        each(&mut |window| {
+            if result.is_none() {
+                result = Some(f(window));
+            }
+        });
+        result.unwrap_or_else(|| Err("clipboard: no open window".to_owned()))
+    }
+
+    pub fn clipboard_set_text(text: &str) -> Result<(), String> {
+        first(&mut |window| window.clipboard_set_text(text))
+    }
+
+    pub fn clipboard_get_text() -> Result<String, String> {
+        first(&mut |window| window.clipboard_get_text())
     }
 
     /// Appends every open window's events and adds its relative motion to `motion`.
