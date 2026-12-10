@@ -1263,7 +1263,18 @@ fn curves_query(e: &mut Emitter, ray: &[i64], any: bool) -> Vec<i64> {
                 let uint = e.uint;
                 let z = e.u(0);
                 let primitive = e.result(uint, 6023, &[query, z]);
-                let (hit, distance, _) = capsule_intersection(e, ray, primitive);
+                // Generate only hits nearer than the committed one: a farther capsule visited later would
+                // otherwise replace it (crossing strands, overlapping joints).
+                let one = e.u(1);
+                let committed = e.result(uint, 4479, &[query, one]);
+                let none = e.u(0);
+                let has = e.compare(171, committed, none);
+                let float = e.float;
+                let committed_t = e.result(float, 6018, &[query, one]);
+                let limit = e.select_f(has, committed_t, ray[7]);
+                let mut bounded = ray.to_vec();
+                bounded[7] = limit;
+                let (hit, distance, _) = capsule_intersection(e, &bounded, primitive);
                 e.conditional(
                     uint,
                     hit,

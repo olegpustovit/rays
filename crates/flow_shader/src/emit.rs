@@ -686,7 +686,7 @@ impl Gen {
                         format!("{name}_h={committed};{name}_t=q.get_committed_distance();{name}_p=q.get_committed_primitive_id();{name}_u=best_parameter;")
                     };
                     let body = format!(
-                        "{{ray r(float3({},{},{}),float3({},{},{}),{},{});intersection_params params;intersection_query<> q(r,scene_curves,params);float best=INFINITY;uint best_primitive=0u;float best_parameter=0.0f;while(q.next()){{if(q.get_candidate_intersection_type()==intersection_type::bounding_box){{uint k=q.get_candidate_primitive_id();float t,u;if(rays_curve_intersect(r.origin,r.direction,{},{},scene_strands[2u*k],scene_strands[2u*k+1u],t,u)){{q.commit_bounding_box_intersection(t);if(t<best){{best=t;best_primitive=k;best_parameter=u;}}}}}}}}{}}}",
+                        "{{ray r(float3({},{},{}),float3({},{},{}),{},{});intersection_params params;intersection_query<> q(r,scene_curves,params);float best=INFINITY;uint best_primitive=0u;float best_parameter=0.0f;while(q.next()){{if(q.get_candidate_intersection_type()==intersection_type::bounding_box){{uint k=q.get_candidate_primitive_id();float t,u;if(rays_curve_intersect(r.origin,r.direction,{},min({},best),scene_strands[2u*k],scene_strands[2u*k+1u],t,u)){{q.commit_bounding_box_intersection(t);if(t<best){{best=t;best_primitive=k;best_parameter=u;}}}}}}}}{}}}",
                         a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a6, a7, tail
                     );
                     let scope = self.current();
