@@ -103,3 +103,134 @@ fn volume_metadata_and_slice_image_bridge_work() {
     let rgba8 = sop::image::rgba8(&img).unwrap();
     assert_eq!(&rgba8[0..4], &[255, 128, 64, 255]);
 }
+
+#[test]
+fn sop_volume_bakes_field_and_matches_across_domains() {
+    let node = lisp_sop::node(
+        &[],
+        r#"(sop/volume :field (fn [(p : vec3)] (+ (* 2.0 p.x) (- (* 0.5 p.z) p.y)))
+                       :grid "density"
+                       :resolution [5 4 6]
+                       :min [-1.0 -0.5 0.25]
+                       :max [1.0 1.0 3.25])"#,
+    );
+    let v1 = cook_volume(1, &node);
+    let v8 = cook_volume(8, &node);
+    assert_eq!(volume::resolution(&v1), [5, 4, 6]);
+    assert_eq!(volume::origin(&v1), [-1.0, -0.5, 0.25]);
+    assert_eq!(volume::size(&v1), [2.0, 1.5, 3.0]);
+    let g1 = &volume::find(&v1, "density").unwrap().values;
+    let g8 = &volume::find(&v8, "density").unwrap().values;
+    assert_eq!(g1.len(), 120);
+    for i in 0..120 {
+        assert_eq!(g1[i].to_bits(), g8[i].to_bits());
+        let p = volume::position(&v1, i as i64);
+        let analytic = 2.0 * p[0] + (0.5 * p[2] - p[1]);
+        assert!((g1[i] - analytic).abs() <= 1e-12, "cell {i}: {} vs {analytic}", g1[i]);
+    }
+}
+
+#[test]
+fn sop_volume_map_transforms_grid_and_preserves_other_grids() {
+    let source = format!(
+        r#"(workspace w {FIXTURES}
+          (graph g :context sop
+            (let* [v (sop/volume_pack (volume_fixture_ramp [4 4 4]))]
+              (sop/volume_map v :function (fn [(p : vec3) (d : float)] (+ (* d 0.5) p.x)) :grid "density"))))"#
+    );
+    let node = lisp_sop::workspace_node(&[], &source);
+    let v1 = cook_volume(1, &node);
+    let v8 = cook_volume(8, &node);
+    let base = volume::ramp([4, 4, 4]).unwrap();
+    let d_base = &volume::find(&base, "density").unwrap().values;
+    let d1 = &volume::find(&v1, "density").unwrap().values;
+    let d8 = &volume::find(&v8, "density").unwrap().values;
+    assert!(volume::find(&v1, "velocity").is_some(), "unchanged velocity grid preserved");
+    for i in 0..64 {
+        assert_eq!(d1[i].to_bits(), d8[i].to_bits());
+        let p = volume::position(&base, i as i64);
+        let expected = d_base[i] * 0.5 + p[0];
+        assert!((d1[i] - expected).abs() <= 1e-12, "cell {i}");
+    }
+}
+
+#[test]
+fn sop_volume_mix_covers_add_max_min_blend_and_sdf_csg() {
+    let make = |mode: &str| {
+        lisp_sop::node(
+            &[],
+            &format!(
+                r#"(let* [a (sop/volume :field (fn [(p : vec3)] 2.0) :resolution [3 3 3])
+                          b (sop/volume :field (fn [(p : vec3)] 6.0) :resolution [3 3 3])]
+                     (sop/volume_mix a b :mode "{mode}" :blend 0.25))"#
+            ),
+        )
+    };
+    for (mode, expected) in [
+        ("add", 8.0),
+        ("max", 6.0),
+        ("min", 2.0),
+        ("blend", 3.0),
+        ("union", 2.0),
+        ("intersect", 6.0),
+        ("subtract", 2.0),
+    ] {
+        let v = cook_volume(1, &make(mode));
+        let vals = &volume::find(&v, "density").unwrap().values;
+        assert!(vals.iter().all(|x| (*x - expected).abs() <= 1e-12), "mode {mode}: got {}", vals[0]);
+    }
+}
+
+#[test]
+fn sop_volume_resample_preserves_linear_field_and_pads_outside_bounds() {
+    let node = lisp_sop::node(
+        &[],
+        r#"(let* [v (sop/volume :field (fn [(p : vec3)] (+ p.x (* 2.0 p.y))) :resolution [4 4 4] :min [-1 -1 -1] :max [1 1 1])]
+             (sop/volume_resample v :resolution [8 6 4]))"#,
+    );
+    let v = cook_volume(1, &node);
+    assert_eq!(volume::resolution(&v), [8, 6, 4]);
+    let vals = &volume::find(&v, "density").unwrap().values;
+    // Check an interior cell where source trilinear is exact for a linear field.
+    let idx = (3 + 8 * (2 + 6 * 2)) as usize;
+    let p = volume::position(&v, idx as i64);
+    assert!((vals[idx] - (p[0] + 2.0 * p[1])).abs() <= 1e-12);
+
+    // Padding outside bounds fills with pad_value.
+    let padded = lisp_sop::node(
+        &[],
+        r#"(let* [v (sop/volume :field (fn [(p : vec3)] 1.0) :resolution [2 2 2] :min [-1 -1 -1] :max [1 1 1])]
+             (sop/volume_resample v :resolution [4 4 4] :override_bounds true :min [-2 -2 -2] :max [2 2 2] :pad true :pad_value -3.0))"#,
+    );
+    let vp = cook_volume(1, &padded);
+    let pvals = &volume::find(&vp, "density").unwrap().values;
+    assert_eq!(pvals[0], -3.0, "corner outside source box gets pad_value");
+    let center_idx = 1 + 4 * (1 + 4 * 1);
+    assert_eq!(pvals[center_idx], 1.0, "cell inside source box keeps source value");
+}
+
+#[test]
+fn sop_volume_slice_extracts_axis_image() {
+    let node = lisp_sop::node(
+        &[],
+        r#"(let* [v (sop/volume :field (fn [(p : vec3)] (+ 0.5 (* 0.5 p.x))) :resolution [4 3 2] :min [-1 -1 -1] :max [1 1 1])]
+             (sop/volume_slice v :grid "density" :axis "z" :index 1 :min_value 0.0 :max_value 1.0))"#,
+    );
+    let img1 = cook_image(1, &node);
+    let img8 = cook_image(8, &node);
+    assert_eq!((sop::image::width(&img1), sop::image::height(&img1)), (4, 3));
+    let b1 = sop::image::rgba8(&img1).unwrap();
+    let b8 = sop::image::rgba8(&img8).unwrap();
+    assert_eq!(b1, b8);
+    // Row increases in x: pixel 0 has x = -0.75 -> 0.125 (~32), pixel 3 has x = 0.75 -> 0.875 (~223)
+    assert!(b1[0] < b1[12] && b1[3] == 255 && b1[15] == 255);
+
+    // X-axis slice has dimensions ny x nz = 3 x 2
+    let x_node = lisp_sop::node(
+        &[],
+        r#"(let* [v (sop/volume :field (fn [(p : vec3)] 0.5) :resolution [4 3 2])]
+             (sop/volume_slice v :grid "density" :axis "x" :index 0))"#,
+    );
+    let img_x = cook_image(1, &x_node);
+    assert_eq!((sop::image::width(&img_x), sop::image::height(&img_x)), (3, 2));
+}

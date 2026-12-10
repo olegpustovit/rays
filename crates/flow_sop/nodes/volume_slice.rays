@@ -1,0 +1,45 @@
+; Extract an axis-aligned 2D slice of a volume grid as a cooked image.
+(defn vol_slice_norm :context value [(x : float) (lo : float) (hi : float)]
+  (min (max (/ (- x lo) (- hi lo)) 0.0) 1.0))
+
+(defn vol_slice_cell :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (axis : text) (slice_idx : int) (px : int) (py : int)]
+  (cond (equal? axis "x") (grid_index s slice_idx px py)
+        (equal? axis "y") (grid_index s px slice_idx py)
+        :else (grid_index s px py slice_idx)))
+
+(defnode sop/volume_slice :label "Volume Slice" :category ["Volume" "Image"] :output image
+  :validate (and (not (text/blank? grid)) (and (> max_value min_value) (int/ge index 0)))
+  :code "E_PARAM" :message "sop/volume_slice: grid must be nonblank, max_value > min_value, index >= 0"
+  :description "Extract an axis-aligned 2D slice of a volume grid as an image."
+  [(volume : volume)
+   (grid : text "density" :label "Grid" :primary true)
+   (axis : text "z" :label "Axis" :primary true :choices ["x" "y" "z"])
+   (index : int 0 :label "Index" :min 0 :max 256 :hard_min 0 :primary true)
+   (min_value : float 0.0 :label "Min value" :min -10 :max 10)
+   (max_value : float 1.0 :label "Max value" :min -10 :max 10)]
+  (let* [s (sop/volume_shape volume)
+         w (if (equal? axis "x") s.ny s.nx)
+         h (if (equal? axis "z") s.ny s.nz)
+         depth (cond (equal? axis "x") s.nx (equal? axis "y") s.ny :else s.nz)
+         slice_idx (min (max index 0) (int/sub depth 1))
+         count (int/mul w h)
+         kind (sop/volume_grid_type volume grid)]
+    (if (equal? kind "vec3")
+      (let* [g (sop/volume_grid volume grid :type "vec3")
+             pixels (exact (map (fn [(pix : int)]
+                                  (let* [px (int/mod pix w) py (int/div pix w)
+                                         v (array/nth g (vol_slice_cell s axis slice_idx px py))]
+                                    [(vol_slice_norm v.x min_value max_value)
+                                     (vol_slice_norm v.y min_value max_value)
+                                     (vol_slice_norm v.z min_value max_value)
+                                     1.0]))
+                                (array/range count :type int)))]
+        (sop/volume_slice_image w h pixels))
+      (let* [g (sop/volume_grid volume grid :type "float")
+             pixels (exact (map (fn [(pix : int)]
+                                  (let* [px (int/mod pix w) py (int/div pix w)
+                                         u (vol_slice_norm (array/nth g (vol_slice_cell s axis slice_idx px py)) min_value max_value)]
+                                    [u u u 1.0]))
+                                (array/range count :type int)))]
+        (sop/volume_slice_image w h pixels)))))

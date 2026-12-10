@@ -1,0 +1,32 @@
+; Bake a scalar field function into a cooked 3D volume grid (specification/volume.md section 6).
+(defn vol_finite :context value [(x : float)] (= (- x x) 0.0))
+(defn vol_valid_box :context value
+  [(rx : float) (ry : float) (rz : float) (lx : float) (ly : float) (lz : float)
+   (hx : float) (hy : float) (hz : float)]
+  (let* [cells (fn [(r : float)] (and (>= r 1.0) (and (< r 6.0e15) (= r (float (floor r))))))
+         grid (and (cells rx) (and (cells ry) (cells rz)))
+         extent (fn [(lo : float) (hi : float)] (and (vol_finite (- hi lo)) (> hi lo)))]
+    (and grid (and (<= (* rx (* ry rz)) 6.0e15)
+                   (and (extent lx hx) (and (extent ly hy) (extent lz hz)))))))
+
+(defnode sop/volume :label "Volume" :category ["Create" "Volume"] :output volume
+  :validate (and (not (text/blank? grid)) (vol_valid_box resolution_x resolution_y resolution_z min_x min_y min_z max_x max_y max_z))
+  :code "E_PARAM" :message "sop/volume: invalid grid name, resolution or bounds"
+  :description "Bake a scalar field function into a 3D volume grid."
+  [(field : (fn [vec3] float) :keyword true)
+   (grid : text "density" :label "Grid" :primary true)
+   (resolution_x : float 16.0 :label "Resolution x" :min 1 :max 256 :primary true :vec3 ["resolution" 0])
+   (resolution_y : float 16.0 :label "Resolution y" :min 1 :max 256 :vec3 ["resolution" 1])
+   (resolution_z : float 16.0 :label "Resolution z" :min 1 :max 256 :vec3 ["resolution" 2])
+   (min_x : float -1.0 :unit "m" :label "Min x" :min -10 :max 10 :vec3 ["min" 0])
+   (min_y : float -1.0 :unit "m" :label "Min y" :min -10 :max 10 :vec3 ["min" 1])
+   (min_z : float -1.0 :unit "m" :label "Min z" :min -10 :max 10 :vec3 ["min" 2])
+   (max_x : float 1.0 :unit "m" :label "Max x" :min -10 :max 10 :vec3 ["max" 0])
+   (max_y : float 1.0 :unit "m" :label "Max y" :min -10 :max 10 :vec3 ["max" 1])
+   (max_z : float 1.0 :unit "m" :label "Max z" :min -10 :max 10 :vec3 ["max" 2])]
+  (let* [shape (volume_shape [resolution_x resolution_y resolution_z]
+                             [min_x min_y min_z]
+                             [(- max_x min_x) (- max_y min_y) (- max_z min_z)])
+         base (sop/volume_pack shape)
+         samples (exact (map (fn [(i : int)] (field (grid_position shape i))) (array/range (grid_count shape) :type int)))]
+    (sop/volume_with_grid base grid samples)))
