@@ -138,6 +138,12 @@ fn make_volume_depth_pipeline(backend_name: &str, backend_device: &Device) -> Re
     )
 }
 
+/// The printed SPIR-V module names its one entry point "main"; MSL keeps the kernel's name. Asking
+/// Vulkan for "volume_light" failed library creation on the first volume frame.
+pub(crate) fn volume_light_entry(backend_name: &str) -> &'static str {
+    if backend_name == "vulkan" { "main" } else { "volume_light" }
+}
+
 fn make_volume_light_pipeline(backend_name: &str, backend_device: &Device) -> Result<(backend::Library, Pipeline), Error> {
     let bytes: &[u8] = if backend_name != "vulkan" {
         shaders::VOLUME_LIGHT.as_bytes()
@@ -153,15 +159,16 @@ fn make_volume_light_pipeline(backend_name: &str, backend_device: &Device) -> Re
             visibility: vec![Stage::Compute],
         })
         .collect();
+    let entry = volume_light_entry(backend_name);
     let compute_shader = shader::create(shader::Descriptor {
         backend: backend_name.to_owned(),
         label: Some("scene-volume-light".to_owned()),
         bytes: bytes.to_vec(),
-        entry_points: vec![EntryPoint { name: "volume_light".to_owned(), stage: Stage::Compute }],
+        entry_points: vec![EntryPoint { name: entry.to_owned(), stage: Stage::Compute }],
         bindings: bindings.clone(),
     })?;
     let library = backend::create_library(backend_device, &compute_shader)?;
-    match backend::create_compute_pipeline_from(&library, "volume_light", None, &bindings) {
+    match backend::create_compute_pipeline_from(&library, entry, None, &bindings) {
         Ok(pipeline) => Ok((library, pipeline)),
         Err(e) => {
             let _ = backend::destroy_library(&library);
@@ -239,11 +246,13 @@ fn shape_of(family: PipelineFamily) -> FamilyShape {
                 fragment_resources: resources,
             }
         }
-        // vertices 0, params 1 (shared), light volume 2, 3D volume texture 3 (sampler 4), scene depth 5
+        // vertices 0, params 1 (shared), bricks and density 2, 3D volume texture 4 (sampler 5),
+        // scene depth 6, light texture 7 (sampler 8)
         Scene3Volume => {
             let mut resources = vec![(2, Kind::Buffer)];
-            resources.extend(texture(3));
-            resources.push((5, Kind::Texture));
+            resources.extend(texture(4));
+            resources.push((6, Kind::Texture));
+            resources.extend(texture(7));
             FamilyShape {
                 source: shaders::SCENE3_VOLUME,
                 entries: ("volume_vertex", "volume_fragment"),
