@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "67d8bcc8dfa3f7ba0c42ec3f9eee7271")
+  (digest "e1aa4a38cb432a791c52de3723c98863")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -3862,12 +3862,11 @@
       (key "ink_solve")
       (operation "ink_solve")
       (label "Ink Solve")
-      (description "Step an ink field `steps` times. The volume's velocity and dye grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles. The output adds density, the dye channel sum.")
+      (description "Advance the ink simulation once per frame. The volume's velocity and dye grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles. The output adds density, the dye channel sum.")
       (category "Volume" "Solver")
       (slots (slot "volume" required volume) (slot "source" required volume))
       (fields
-        (field "steps" "Steps" (folder) (int (soft 0 1000) (hard 0 nil)) (int 1) (primary true) (vec3))
-        (field "dt" "Time step" (folder) (float (soft 0 1) (hard 0 nil)) (float 0.04) (primary false) (vec3) (unit "s"))
+        (field "dt" "Time step" (folder) (float (soft 0 1) (hard 0 nil)) (float 0.04) (primary true) (vec3) (unit "s"))
         (field "weight" "Dye weight" (folder) (float (soft -10 10) (hard nil nil)) (float 1) (primary false) (vec3))
         (field "sweeps" "Pressure sweeps" (folder) (int (soft 1 400) (hard 1 nil)) (int 40) (primary false) (vec3))
         (field "tier_b" "Multigrid" (folder) (bool) (bool false) (primary false) (vec3)))
@@ -3878,12 +3877,11 @@
       (key "smoke_solve")
       (operation "smoke_solve")
       (label "Smoke Solve")
-      (description "Step a smoke field `steps` times. The volume's velocity, density and temperature grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles.")
+      (description "Advance the smoke simulation once per frame. The volume's velocity, density and temperature grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles.")
       (category "Volume" "Solver")
       (slots (slot "volume" required volume) (slot "source" required volume))
       (fields
-        (field "steps" "Steps" (folder) (int (soft 0 1000) (hard 0 nil)) (int 1) (primary true) (vec3))
-        (field "dt" "Time step" (folder) (float (soft 0 1) (hard 0 nil)) (float 0.04) (primary false) (vec3) (unit "s"))
+        (field "dt" "Time step" (folder) (float (soft 0 1) (hard 0 nil)) (float 0.04) (primary true) (vec3) (unit "s"))
         (field "buoyancy" "Buoyancy" (folder) (float (soft -10 10) (hard nil nil)) (float 1) (primary false) (vec3))
         (field "confinement" "Confinement" (folder) (float (soft 0 10) (hard nil nil)) (float 0) (primary false) (vec3))
         (field "sweeps" "Pressure sweeps" (folder) (int (soft 1 400) (hard 1 nil)) (int 40) (primary false) (vec3))

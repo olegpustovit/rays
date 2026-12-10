@@ -325,6 +325,46 @@ pub fn context_provenance() {
     assert!(first_point(&rig.pieces()[0].prepared) == (0., 0., 0.), "seek back kept stale context");
 }
 
+/// The editor can restart a cooked volume on seek or reload, including a reload at the same frame.
+pub fn cooked_volume_state_resets() {
+    let source = r#"(workspace volume_state
+      (graph g :context sop
+        (let* [shape (volume_shape [1 1 1] [0 0 0] [1 1 1])
+               seed (sop/volume_pack
+                 {:nx shape.nx :ny shape.ny :nz shape.nz :origin shape.origin :size shape.size
+                  :velocity (array/vec3 1 [0 0 0]) :density (array/float 1 0.0) :temperature (array/float 1 0.0)})
+               rates (sop/volume_with_grid seed "density" (array/float 1 1.0))
+               smoke (sop/smoke_solve seed rates :dt 0.25 :buoyancy 0.0 :sweeps 1)
+               density (sop/volume_grid smoke "density" :type "float")]
+          (sop/mesh :points (exact (map (fn [(d : float)] [d 0.0 0.0]) density))
+            :vertex_points (array/int 0) :primitive_offsets (array/int 1 0) :kinds (array/int 0 0)))))"#;
+    let syntax = flow_syntax::syntax::parse(source).unwrap();
+    let lowered = flow_sop::lower::workspace(None, Vec::new(), flow_sop::lower::Options::default(), &syntax)
+        .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+    let graph = &lowered.graphs[0];
+    let objects = [(1, graph.network.clone(), graph.root.unwrap())];
+    let mut rig = Rig::new(prepare_surface(), 1);
+    let mut play = still_frame();
+    play.input.dt = 1.0 / 60.0;
+    let mut timeline = tl::create();
+    let cook = |rig: &mut Rig, timeline, changes, expected| {
+        rig.finish(&StepOptions { timeline, changes, ..Default::default() }, &objects);
+        assert_eq!(first_point(&rig.piece(1).prepared).0, expected);
+    };
+    cook(&mut rig, timeline, Vec::new(), 0.25);
+    let (next, changes) = tl::update(&timeline, &play);
+    timeline = next;
+    cook(&mut rig, timeline, changes.into_owned(), 0.5);
+    cook::reset_state(true, &rig.cook);
+    cook(&mut rig, timeline, Vec::new(), 0.25);
+    let (next, changes) = tl::update(&timeline, &play);
+    timeline = next;
+    cook(&mut rig, timeline, changes.into_owned(), 0.5);
+    let (next, changes) = tl::seek(&timeline, 5);
+    timeline = next;
+    cook(&mut rig, timeline, changes, 0.25);
+}
+
 /// A live drive: the box's scale is the clock; the same bytes at one and three domains.
 pub fn live_drive() {
     let doc = flow_syntax::syntax::parse("(workspace live (graph g :context sop (sop/box :uniform_scale t)))").unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));

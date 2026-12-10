@@ -1,15 +1,10 @@
-; Step the V3 smoke solver (crates/flow_sop/solvers/smoke.rays) `steps` times from the input volume.
-; ponytail: each cook recomputes all `steps` from the seed (O(steps) a frame; wire the frame number into steps).
-; A (state ...) wrapper needs the value lane to read cooked volumes (state seeded from a cooked payload fails
-; E_DATA_SOURCE there); switch to one step per frame in state when it can.
 (defnode sop/smoke_solve :label "Smoke Solve" :category ["Volume" "Solver"] :output volume
-  :validate (and (and (int/ge steps 0) (int/ge sweeps 1)) (and (vol_finite dt) (and (>= dt 0.0) (and (vol_finite buoyancy) (vol_finite confinement)))))
-  :code "E_PARAM" :message "sop/smoke_solve: steps >= 0, sweeps >= 1, dt finite and nonnegative, buoyancy and confinement finite"
-  :description "Step a smoke field `steps` times. The volume's velocity, density and temperature grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles."
+  :validate (and (int/ge sweeps 1) (and (vol_finite dt) (and (>= dt 0.0) (and (vol_finite buoyancy) (vol_finite confinement)))))
+  :code "E_PARAM" :message "sop/smoke_solve: sweeps >= 1, dt finite and nonnegative, buoyancy and confinement finite"
+  :description "Advance the smoke simulation once per frame. The volume's velocity, density and temperature grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles."
   [(volume : volume)
    (source : volume)
-   (steps : int 1 :label "Steps" :min 0 :max 1000 :hard_min 0 :primary true)
-   (dt : float 0.04 :unit "s" :label "Time step" :min 0 :max 1 :hard_min 0)
+   (dt : float 0.04 :unit "s" :label "Time step" :min 0 :max 1 :hard_min 0 :primary true)
    (buoyancy : float 1.0 :label "Buoyancy" :min -10 :max 10)
    (confinement : float 0.0 :label "Confinement" :min 0 :max 10)
    (sweeps : int 40 :label "Pressure sweeps" :min 1 :max 400 :hard_min 1)
@@ -24,6 +19,5 @@
          seed {:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
                :velocity (sop/volume_grid volume "velocity" :type "vec3")
                :density (sop/volume_grid volume "density" :type "float")
-               :temperature (sop/volume_grid volume "temperature" :type "float")}
-         next (iterate steps seed (fn [v] (exact (smoke_solve v src solid dt buoyancy confinement sweeps tier_b))))]
-    (sop/volume_pack next)))
+               :temperature (sop/volume_grid volume "temperature" :type "float")}]
+    (sop/volume_pack (state [v seed] (smoke_solve v src solid dt buoyancy confinement sweeps tier_b)))))

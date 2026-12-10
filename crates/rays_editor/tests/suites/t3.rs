@@ -96,6 +96,7 @@ pub fn cases() -> Vec<(&'static str, fn())> {
         ("cook_consumers", cook_consumers),
         ("cook_reuse", cook_reuse),
         ("cook_context_provenance", cook_context_provenance),
+        ("cooked_volume_state_resets", cook_t::cooked_volume_state_resets),
         ("cook_live_drive", cook_live_drive),
         ("cook_barriers", cook_barriers),
         ("cook_close_joins", cook_close_joins),

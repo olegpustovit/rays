@@ -34,13 +34,18 @@ fn error(message: &str) -> Diagnostic {
 
 /// A grid of `components` (1 or 3) finite values per cell, taking ownership of `values`.
 pub fn grid(components: usize, values: Vec<f64>) -> Result<Grid, Diagnostic> {
+    grid_shared(components, Arc::new(values))
+}
+
+/// Share a grid with an already packed array, such as a solver’s next state.
+pub fn grid_shared(components: usize, values: Arc<Vec<f64>>) -> Result<Grid, Diagnostic> {
     if components != 1 && components != 3 {
         return Err(error("A volume grid holds 1 or 3 components per cell."));
     }
     if !values.iter().all(|x| x.is_finite()) {
         return Err(error("Volume grid values must be finite."));
     }
-    Ok(Grid { components, values: Arc::new(values), data_id: rdk_core::geometry::fresh_data_id() })
+    Ok(Grid { components, values, data_id: rdk_core::geometry::fresh_data_id() })
 }
 
 /// Checked cell count; representability is independent of available memory.

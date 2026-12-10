@@ -45,6 +45,7 @@ cook_consumers
 cook_context_provenance
 cook_live_drive
 cook_reuse
+cooked_volume_state_resets
 custom_sop
 drawing_all_draws_and_errors
 drawing_editable_folds

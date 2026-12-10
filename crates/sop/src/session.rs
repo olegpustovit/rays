@@ -1022,7 +1022,7 @@ fn predict(predictions: &mut Predictions, results: &Results, session: &T, contex
     } else {
         let geometries: Vec<payload::T> = values.into_iter().flatten().collect();
         let key = cache_key(Vec::new(), n, context, &geometries);
-        let found = if (session.volatile)(node::id(n)) {
+        let found = if is_volatile(session, n) {
             match session.slots.get(&node::id(n)) {
                 Some((stored, entry)) if stored == &key => Some(Arc::clone(entry)),
                 _ => None,
@@ -1485,6 +1485,10 @@ fn cook_node(memo: &mut Memo, session: &mut T, context: &context::T, n: &node::T
     }
 }
 
+fn is_volatile(session: &T, n: &node::T) -> bool {
+    (session.volatile)(node::id(n)) || context::dependencies::mem(context::dependencies::Fact::CookState, node::dependencies(n))
+}
+
 fn evaluate_uncached(memo: &mut Memo, session: &mut T, context: &context::T, n: &node::T) -> Result<Output, Diagnostic> {
     if context::cancelled(context) {
         return Err(cancellation_error(n));
@@ -1495,7 +1499,7 @@ fn evaluate_uncached(memo: &mut Memo, session: &mut T, context: &context::T, n: 
     // keys for ordered parent replay.
     let cache_active = session.max_entries > 0 || session.journal.is_some();
     let key = if cache_active { cache_key(std::mem::take(&mut session.key_pool), n, context, &geometries) } else { Vec::new() };
-    let volatile = (session.volatile)(node::id(n));
+    let volatile = is_volatile(session, n);
     let found = if cache_active { lookup(session, volatile, n, &key) } else { None };
     if let Some(entry) = found {
         let refreshed = node_result(|| refresh(&geometries, &entry)).map_err(|e| traced(n, e))?;

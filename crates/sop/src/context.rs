@@ -19,6 +19,8 @@ pub mod dependencies {
         Keys,
         Size,
         Step,
+        /// Depends on prior successful cooks and is invalidated on a state reset.
+        CookState,
     }
 
     /// A bit set of facts.
@@ -39,10 +41,11 @@ pub mod dependencies {
             Fact::Keys => 128,
             Fact::Size => 256,
             Fact::Step => 512,
+            Fact::CookState => 1024,
         }
     }
 
-    pub const ALL: [Fact; 10] = [
+    pub const ALL: [Fact; 11] = [
         Fact::Frame,
         Fact::Time,
         Fact::Seed,
@@ -53,6 +56,7 @@ pub mod dependencies {
         Fact::Keys,
         Fact::Size,
         Fact::Step,
+        Fact::CookState,
     ];
 
     pub fn one(fact: Fact) -> T {
@@ -83,6 +87,7 @@ pub mod dependencies {
             Fact::Keys => "keys",
             Fact::Size => "size",
             Fact::Step => "step",
+            Fact::CookState => "cook_state",
         }
     }
 
@@ -107,6 +112,7 @@ pub type Settle = Box<dyn FnOnce() -> Result<(), Diagnostic> + Send>;
 #[derive(Clone)]
 pub struct T {
     frame: i64,
+    state_epoch: i64,
     time: f64,
     input: input::Frame,
     seed: i64,
@@ -121,6 +127,8 @@ pub struct T {
 #[derive(Default)]
 pub struct Options {
     pub frame: Option<i64>,
+    /// Change this epoch to restart a cooked simulation from its seed.
+    pub state_epoch: Option<i64>,
     pub time: Option<f64>,
     pub input: Option<input::Frame>,
     pub seed: Option<i64>,
@@ -153,6 +161,7 @@ pub fn create(options: Options) -> Result<T, String> {
     input::validate(&input)?;
     Ok(T {
         frame,
+        state_epoch: options.state_epoch.unwrap_or(0),
         time,
         input,
         seed: options.seed.unwrap_or(0),
@@ -167,6 +176,9 @@ pub fn create(options: Options) -> Result<T, String> {
 
 pub fn frame(value: &T) -> i64 {
     value.frame
+}
+pub fn state_epoch(value: &T) -> i64 {
+    value.state_epoch
 }
 pub fn time(value: &T) -> f64 {
     value.time
@@ -301,7 +313,7 @@ pub fn input_part(fact: Fact, i: &input::Frame) -> Vec<u8> {
             out.extend_from_slice(&i.frame.to_le_bytes());
         }
         Fact::Input => out.extend_from_slice(input::identity(i).as_bytes()),
-        Fact::Frame | Fact::Seed | Fact::Domains | Fact::Grain => {}
+        Fact::Frame | Fact::Seed | Fact::Domains | Fact::Grain | Fact::CookState => {}
     }
     out
 }
@@ -340,6 +352,9 @@ pub fn cache_projection(deps: dependencies::T, value: &T) -> Vec<u8> {
     }
     if dependencies::mem(Fact::Grain, deps) {
         add(&mut buffer, b'g', value.grain.to_string().as_bytes());
+    }
+    if dependencies::mem(Fact::CookState, deps) {
+        add(&mut buffer, b'S', &value.state_epoch.to_le_bytes());
     }
     if dependencies::mem(Fact::Input, deps) {
         add(&mut buffer, b'i', input::identity(&value.input).as_bytes());

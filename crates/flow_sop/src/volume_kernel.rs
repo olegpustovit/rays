@@ -1,10 +1,10 @@
 //! Bridge between cooked `Payload::Volume` values and Lisp volume records / packed grid arrays
 //! (specification/volume.md sections 2, 3 and 7).
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use flow_eval as E;
-use flow_ir::flow_ir::{executor, Sink};
+use flow_ir::flow_ir::{executor, gpu, Sink};
 use flow_syntax::symbol::Symbol;
 use flow_syntax::ty;
 use flow_syntax::value::{self as V, Value};
@@ -200,8 +200,7 @@ fn pack_record(fields: &V::Record) -> Result<volume::T, Diagnostic> {
             continue;
         }
         let grid = match val {
-            Value::Floats(1, xs) => volume::grid(1, (**xs).clone())?,
-            Value::Floats(3, xs) => volume::grid(3, (**xs).clone())?,
+            Value::Floats(components @ (1 | 3), xs) => volume::grid_shared(*components, xs.clone())?,
             _ => return err("E_VOLUME", &format!("Volume grid {name} must be (array float) or (array vec3).")),
         };
         grids.push((name.as_str().to_owned(), grid));
@@ -267,6 +266,18 @@ pub fn cook_op(
     }
 }
 
+struct CookState {
+    state: E::State,
+    epoch: i64,
+    last: Option<(i64, payload::T)>,
+}
+
+#[cfg(test)]
+thread_local! { static STATE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+pub(crate) fn take_state_steps() -> usize { STATE_STEPS.replace(0) }
+
 /// Build a cooked SOP node for `sop/volume_pack`, `sop/volume_with_grid`, or `sop/volume_slice_image`.
 #[allow(clippy::too_many_arguments)]
 pub fn node(
@@ -276,6 +287,7 @@ pub fn node(
     inputs: &[node::T],
     state: Option<&E::State>,
     elems: Option<&[(Symbol, Value)]>,
+    cooked_state_gpu: Option<&gpu::Config>,
     reference: bool,
     strict: bool,
     approx: &flow_check::workspace::Paths,
@@ -295,8 +307,15 @@ pub fn node(
     let args_owned = args.to_vec();
     let sources_owned = sources.to_vec();
     let state_owned = state.cloned();
+    let cooked = cooked_state_gpu.cloned().map(|gpu| (
+        Mutex::new(CookState { state: E::create_state(), epoch: 0, last: None }), gpu,
+    ));
     let elems_owned = elems.map(|e| e.to_vec());
-    let deps = ak::dependencies(&data_val);
+    let mut deps = ak::dependencies(&data_val);
+    if cooked.is_some() {
+        use context::dependencies as d;
+        deps = d::union(deps, d::union(d::one(d::Fact::Frame), d::one(d::Fact::CookState)));
+    }
     Ok(build::make(
         build::Args {
             label: Some(op_label(operation).to_owned()),
@@ -319,7 +338,7 @@ pub fn node(
                     resolve(&vols, v).unwrap_or_else(|| ak::resolve(Some(&ctx_c), &geos, v))
                 }))
             };
-            let options = executor::ForceOptions {
+            let mut options = executor::ForceOptions {
                 resident: None,
                 state: state_owned.clone(),
                 elems: elems_owned.clone(),
@@ -327,15 +346,49 @@ pub fn node(
                 reference,
                 strict,
             };
-            let cancel = context::cancel_token(ctx).clone();
-            let mut forced = Err(V::fail("E_CANCELLED", "Volume kernel cancelled."));
-            E::with_interrupt(Arc::new(move || rdk_core::cancel::is_cancelled(&cancel)), &mut || {
-                forced = executor::force(&program, &options, context::input(ctx));
-            });
-            match forced? {
-                Value::Record(fields) => cook_op(&op_owned, &args_owned, &fields, &vols, ctx),
-                _ => err("E_VOLUME", "Volume kernel data must be a record."),
+            let force = |options: &executor::ForceOptions| {
+                let cancel = context::cancel_token(ctx).clone();
+                let mut forced = Err(V::fail("E_CANCELLED", "Volume kernel cancelled."));
+                E::with_interrupt(Arc::new(move || rdk_core::cancel::is_cancelled(&cancel)), &mut || {
+                    forced = executor::force(&program, options, context::input(ctx));
+                });
+                let value = forced?;
+                // Pack the host copy while the state keeps its executor-owned grids.
+                let value = if let Some(resident) = &options.resident {
+                    flow_ir::core_exec::host_value(resident.as_ref(), &value)?
+                } else { value };
+                match value {
+                    Value::Record(fields) => cook_op(&op_owned, &args_owned, &fields, &vols, ctx),
+                    _ => err("E_VOLUME", "Volume kernel data must be a record."),
+                }
+            };
+            let Some((cooked, gpu)) = &cooked else { return force(&options); };
+            let mut cooked = cooked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let epoch = context::state_epoch(ctx);
+            let frame = context::frame(ctx);
+            if epoch != cooked.epoch || cooked.last.as_ref().is_some_and(|(previous, _)| frame < *previous) {
+                E::reset_state(&cooked.state, true);
+                cooked.epoch = epoch;
+                cooked.last = None;
             }
+            if let Some((_, payload)) = cooked.last.as_ref().filter(|(previous, _)| frame == *previous) {
+                return Ok(Cooked { payload: payload.clone(), instances: None });
+            }
+            let scope = if gpu.fast && !reference { gpu.backend.as_ref().and_then(|b| b.residency(true)) } else { None };
+            options.resident = scope.as_ref().map(|s| s.executor().clone());
+            options.state = Some(cooked.state.clone());
+            let mut result = None;
+            let transaction = E::transaction(&cooked.state, &mut || {
+                #[cfg(test)]
+                STATE_STEPS.set(STATE_STEPS.get() + 1);
+                result = Some(force(&options)?);
+                Ok(())
+            });
+            if let Some(scope) = scope { scope.executor().close(); }
+            transaction?;
+            let result = result.expect("the committed volume cook made a payload");
+            cooked.last = Some((frame, result.payload.clone()));
+            Ok(result)
         }),
     ))
 }
