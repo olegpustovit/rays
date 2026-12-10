@@ -290,3 +290,21 @@ fn ink_particles_advect_then_gather_cells_in_particle_order() {
     );
     assert_eq!(empty, &[(0.0, 0.0, 0.0); 8]);
 }
+
+#[test]
+fn sparse_ink_matches_dense_across_an_inactive_and_partial_edge_brick() {
+    let rows = probe(
+        "(let* [s (volume_shape [10 4 2] [0 0 0] [10 4 2]) n (grid_count s)
+         dense (grid_map s (fn [(p : vec3)] (if (> p.x 8.0) [(* scale p.x) p.y p.z] [0 0 0])))
+         sparse (ink_pack_sparse_dye s dense)
+         queried (ink_sparse_dye_at s sparse (array/range n :type int))
+         stats [(float (array/count sparse.active)) (float (array/nth sparse.active 0))
+                (length (array/nth sparse.tiles 511))]]
+      (array/concat (array/vec3 1 stats) (array/concat (exact queried) (exact dense))))",
+    );
+    let (&stats, fields) = rows.split_first().unwrap();
+    assert_eq!(stats, (1.0, 1.0, 0.0));
+    let (sparse, dense) = fields.split_at(fields.len() / 2);
+    assert_eq!(sparse, dense);
+    assert_eq!(dense.len(), 80);
+}

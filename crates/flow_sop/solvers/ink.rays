@@ -184,3 +184,51 @@
        :volume {:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size :dye dye
                 :density (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) dye)}})
     (error "E_VOLUME" "Ink velocity and particle deposition grids must share bounds.")))
+
+; Brick and local IDs are x-fastest. Edge bricks are padded with zero concentrations.
+(defn ink_brick_grid :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})]
+  (volume_shape [(float (int/div (int/add s.nx 7) 8)) (float (int/div (int/add s.ny 7) 8))
+                 (float (int/div (int/add s.nz 7) 8))] [0 0 0] [1 1 1]))
+
+(defn ink_brick_address :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (b : {:nx int :ny int :nz int :origin vec3 :size vec3}) (i : int)]
+  (let* [x (int/mod i s.nx) y (int/mod (int/div i s.nx) s.ny) z (int/div i (int/mul s.nx s.ny))]
+    {:brick (grid_index b (int/div x 8) (int/div y 8) (int/div z 8))
+     :slot (int/add (int/mod x 8) (int/mul 8 (int/add (int/mod y 8) (int/mul 8 (int/mod z 8)))))}))
+
+; ponytail: rebuild the active list from dense data for this reference. A sparse solver should
+; grow it by candidate neighbour bricks and transport directly into the active bricks.
+(defn ink_pack_sparse_dye :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (dye : (array vec3))]
+  (let* [n (ink_float_index_grid s)]
+    (if (= (array/count dye) n)
+      (let* [b (ink_brick_grid s)
+             flags (exact (map (fn [(d : vec3)] (if (equal? d [0.0 0.0 0.0]) 0 1)) dye))
+             cells (array/compact flags)
+             keys (exact (map (fn [(i : int)] (get (ink_brick_address s b i) :brick)) cells))
+             counts (array/scatter_add keys (array/int (array/count cells) 1) (grid_count b))
+             active (array/compact (exact (map (fn [(count : int)] (if (> count 0) 1 0)) counts)))
+             nb (array/count active)]
+        (if (<= nb 32768)
+          {:active active
+           :tiles (map (fn [(i : int)]
+                    (let* [key (array/nth active (int/div i 512)) local (int/mod i 512)
+                           x (int/add (int/mul 8 (int/mod key b.nx)) (int/mod local 8))
+                           y (int/add (int/mul 8 (int/mod (int/div key b.nx) b.ny)) (int/mod (int/div local 8) 8))
+                           z (int/add (int/mul 8 (int/div key (int/mul b.nx b.ny))) (int/div local 64))]
+                      (if (and (< x s.nx) (and (< y s.ny) (< z s.nz)))
+                        (array/nth dye (grid_index s x y z)) [0.0 0.0 0.0])))
+                   (array/range (int/mul nb 512) :type int))}
+          (error "E_GPU_FLOAT_RANGE" "Padded ink bricks exceed the float32 index range.")))
+      (error "E_VOLUME" "Sparse ink input must have one concentration per cell."))))
+
+; Query linear cell IDs from a packed sparse dye grid without building a dense grid.
+(defn ink_sparse_dye_at :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (dye : {:active (array int) :tiles (array vec3)}) (cells : (array int))]
+  (let* [n (ink_float_index_grid s) b (ink_brick_grid s)
+         keys (exact (map (fn [(i : int)]
+                  (if (and (>= i 0) (< i n))
+                    (get (ink_brick_address s b i) :brick)
+                    (error "E_VOLUME" "Sparse ink query is outside its grid."))) cells))
+         runs (array/index_of (exact dye.active) keys)]
+    (map (fn [(i : int) (run : int)]
+      (if (< run 0) [0.0 0.0 0.0]
+        (array/nth dye.tiles (int/add (int/mul run 512) (get (ink_brick_address s b i) :slot))))) cells runs)))
