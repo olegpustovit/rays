@@ -170,17 +170,41 @@
          tmax (if hit.hit hit.t 1000000000000.)
 ;@volume
          surface (if hit.hit hit.t 1000000000000.)
-         ; A camera ray stops at the nearest World light rect: the medium is walked only that far.
-         lamp (if (and use-map at-eye)
-                (fold [near surface] [k (range u.lights)]
-                  (let* [l (light-at lights k) rh (rect-hit l.lo l.lu l.lv l.one-sided o d surface)]
-                    (if (and (>= rh.t 0.) (< rh.t near)) rh.t near)))
-                surface)
-         ; One decomposition walk: the scattering collision, absorption transmittance and emission to it.
-         flight (medium-track m.shape m.density m.majorants m.absorption m.scattering m.emits m.temperature
-                  m.emission m.threshold m.emit-direct o d lamp prev.rng)
+         ; The medium in legs between the rect lights the ray crosses, one decomposition walk per leg (the
+         ; scattering collision, absorption transmittance and emission), so one walk serves them all. At a
+         ; crossing the camera ray (World) stops; later rays add the light MIS-weighted through the
+         ; transmittance so far.
+         stop-at-light (and use-map at-eye)
+         legs (iterate 2147483647
+                {:t0 0. :t surface :tr [1. 1. 1.] :light zero :rng prev.rng :hit false :near surface :seen zero :e zero :done false}
+                (fn [a]
+                  (let* [next (fold [n surface] [k (range u.lights)]
+                                (let* [l (light-at lights k) rh (rect-hit l.lo l.lu l.lv l.one-sided o d surface)]
+                                  (if (and (> rh.t a.t0) (< rh.t n)) rh.t n)))
+                         w (medium-track m.shape m.density m.majorants m.absorption m.scattering m.emits m.temperature
+                             m.emission m.threshold m.emit-direct (+ o (* d a.t0)) d (- next a.t0) a.rng)
+                         tr (* a.tr w.tr)
+                         light (+ a.light (* a.tr w.light))
+                         lit (and (not w.hit) (< next surface))
+                         cross (if lit
+                                 (fold [c {:seen zero :e zero :first true}] [k (range u.lights)]
+                                   (let* [l (light-at lights k) rh (rect-hit l.lo l.lu l.lv l.one-sided o d surface)]
+                                     (if (and (>= rh.t next) (<= rh.t next))
+                                       {:seen (if c.first l.rad c.seen) :first false
+                                        :e (if at-eye c.e
+                                             (+ c.e (* (* (* prev.thr tr) l.rad)
+                                                       (if u.bsdf-only 1. (power-weight prev.last-pdf (/ (* rh.t rh.t) (* (* rh.cos l.area) (float u.lights))))))))}
+                                       c)))
+                                 {:seen zero :e zero :first true})
+                         stopped (and lit stop-at-light)]
+                    {:t0 next :t (if w.hit (+ a.t0 w.t) surface) :tr tr :light light :rng w.rng :hit w.hit
+                     :near (if stopped next surface) :seen (if stopped cross.seen zero) :e (+ a.e cross.e)
+                     :done (or (not lit) stopped)}))
+                :until (fn [before after] after.done))
+         flight {:hit legs.hit :t legs.t :rng legs.rng :tr legs.tr :light legs.light}
          tmax (if flight.hit flight.t surface)
-;@both
+         crossed {:near (if flight.hit tmax legs.near) :seen legs.seen :e legs.e}
+;@base
          ; every rect a ray crosses: the camera ray (World) stops at the nearest, later rays add it MIS-weighted
          crossed (fold [acc {:near tmax :seen zero :e zero}] [k (range u.lights)]
                    (let* [l (light-at lights k) rh (rect-hit l.lo l.lu l.lv l.one-sided o d tmax)]
@@ -189,13 +213,9 @@
                        (if at-eye
                          (if (and use-map (< rh.t acc.near)) {:near rh.t :seen l.rad :e acc.e} acc)
                          {:near acc.near :seen acc.seen
-;@base
                           :e (+ acc.e (* (* st.thr l.rad)
                                          (if u.bsdf-only 1. (power-weight st.last-pdf (/ (* rh.t rh.t) (* (* rh.cos l.area) (float u.lights)))))))}))))
 ;@volume
-                          :e (+ acc.e (* (* (let* [mt (medium-transmittance m.shape m.density m.majorants m.absorption o d rh.t (pixel-seed k flight.rng))]
-                                           (* prev.thr mt.tr)) l.rad)
-                                         (if u.bsdf-only 1. (power-weight prev.last-pdf (/ (* rh.t rh.t) (* (* rh.cos l.area) (float u.lights)))))))}))))
          trans flight
          medium-glow (* prev.thr trans.light)
          early-emission (or (not use-map) (int/le prev.b 1))

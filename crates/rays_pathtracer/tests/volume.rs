@@ -311,6 +311,12 @@ fn trace_box(
         .unwrap()
 }
 
+thread_local! {
+    static LIGHT: std::cell::RefCell<Vec<f64>> = std::cell::RefCell::new(vec![
+        -3., 0.495, 0.495, 0., 0., 0.01, 0., 0., 0., 0., 0.01, 0., 1., 1., 1., 0.0001,
+    ]);
+}
+
 fn trace_box_frames(
     scene: &lisp_kernel::Facts,
     v: &rays_pathtracer::volume::Volume,
@@ -359,13 +365,7 @@ fn trace_box_frames(
     let mut values: Vec<_> = lisp_kernel::table_types(scene)
         .map(|(name, ty)| {
             let value = match name {
-                "lights" => Value::Floats(
-                    4,
-                    Arc::new(vec![
-                        -3., 0.495, 0.495, 0., 0., 0.01, 0., 0., 0., 0., 0.01, 0., 1., 1., 1.,
-                        0.0001,
-                    ]),
-                ),
+                "lights" => Value::Floats(4, Arc::new(LIGHT.with(|l| l.borrow().clone()))),
                 "mats" => Value::Floats(
                     4,
                     Arc::new(vec![1., 1., 1., 0.5, 0., 0., 0., 0., 0., 0., 0., 0.]),
@@ -542,6 +542,50 @@ fn traced_medium_shadow() {
     }
 }
 
+/// Light reached by BSDF-sampled rays crossing the medium (the walk's legs between light crossings) agrees
+/// with next-event estimation through the same absorbing slab: both estimators of one integral.
+fn traced_crossing_matches_nee() {
+    use flow_check::ray_host::{self, Hit};
+    ray_host::register(
+        1,
+        Arc::new(|r| {
+            if r[3] > 0. && r[0] < 0. {
+                Hit { t: -r[0] / r[3], prim: -2, u: 0., v: 0., nx: -1., ny: 0., nz: 0., hit: true, instance: 0 }
+            } else {
+                ray_host::MISS
+            }
+        }),
+    );
+    // a 4 x 4 two-sided rect at x = -3, radiance 1
+    LIGHT.with(|l| *l.borrow_mut() = vec![-3., -2., -2., 0., 0., 4., 0., 0., 0., 0., 4., 0., 1., 1., 1., 16.]);
+    let mut scene = facts();
+    scene.volume = true;
+    scene.bounces = 2;
+    let volume = rays_pathtracer::volume::Volume {
+        resolution: [9, 1, 1],
+        origin: [-2., -50., -50.],
+        size: [1., 100., 100.],
+        density: Arc::new(vec![1.; 9]),
+        absorption: [0.25, 0.6, 1.2],
+        scattering: 0.,
+        anisotropy: 0.,
+        temperature: None,
+    };
+    let n = 16384;
+    let eye = [-0.5, 0.5, 0.5];
+    let nee = trace_box(&scene, &volume, eye, n, [0.; 3]);
+    scene.bsdf_only = true;
+    let crossing = trace_box(&scene, &volume, eye, n, [0.; 3]);
+    LIGHT.with(|l| *l.borrow_mut() = vec![-3., 0.495, 0.495, 0., 0., 0.01, 0., 0., 0., 0., 0.01, 0., 1., 1., 1., 0.0001]);
+    for channel in 0..3 {
+        let sum = |pixels: &[f64]| pixels.chunks_exact(4).map(|p| p[channel]).sum::<f64>();
+        let (a, b) = (sum(&nee), sum(&crossing));
+        assert!(a > 0.01 * n as f64, "the plane must receive light");
+        // BSDF-only sampling of this light: about 1.2% relative standard error at 16384 samples.
+        assert!((b / a - 1.).abs() < 0.05, "channel {channel}: crossing {b} vs next-event {a}");
+    }
+}
+
 fn traced_temperature_emission() {
     use flow_check::ray_host;
     ray_host::register(1, Arc::new(|_| ray_host::MISS));
@@ -701,6 +745,7 @@ fn main() {
             ("scene_volume_adapter", scene_volume_adapter),
             ("traced_medium", traced_medium),
             ("traced_absorbing_scatter", traced_absorbing_scatter),
+            ("traced_crossing_matches_nee", traced_crossing_matches_nee),
             ("traced_medium_shadow", traced_medium_shadow),
             ("traced_temperature_emission", traced_temperature_emission),
             ("volume_trace_shader", volume_trace_shader),
