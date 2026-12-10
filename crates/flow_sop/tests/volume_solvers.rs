@@ -190,6 +190,44 @@ fn solver_linear_samples_match_public_boundary_behavior() {
 }
 
 #[test]
+fn multigrid_reduces_closed_box_face_divergence_below_the_bound() {
+    let rows = probe(
+        "(let* [s (volume_shape [16 4 4] [0 0 0] [16 4 4])
+                solid (array/float (grid_count s) 0.0)
+                faces (fluid_faces s solid)
+                velocity (grid_map s (fn [(p : vec3)] [(* scale (sin (* p.x 0.19634954084936207))) 0.0 0.0]))
+                flux (fluid_at_faces s velocity faces)
+                before (fluid_divergence s flux)
+                after (fluid_divergence s (fluid_project_step s false faces flux 40 true))]
+           (map (fn [(a : float) (b : float)] [(abs a) (abs b) 0.0]) before after))",
+    );
+    let (before, after) = rows.iter().fold((0.0, 0.0), |(a, b), &(x, y, _)| (a + x, b + y));
+    let before = before / rows.len() as f64;
+    let after = after / rows.len() as f64;
+    assert!(before > 0.05 && after < 0.01, "mean absolute divergence {before} -> {after}");
+}
+
+#[test]
+fn fused_centred_projection_matches_projected_faces() {
+    let rows = probe(
+        "(let* [s (volume_shape [5 3 2] [0 0 0] [2 3 4])
+                solid (grid_map s (fn [(p : vec3)] (if (> p.x 1.4) 1.0 0.0)))
+                faces (fluid_faces s solid)
+                velocity (grid_map s (fn [(p : vec3)] [(* scale (* p.x p.y)) p.z (- p.x p.z)]))
+                flux (fluid_at_faces s velocity faces)
+                p (grid_map s (fn [(pos : vec3)] (* pos.x (* pos.y pos.z))))
+                expected (fluid_at_centres s (fluid_subtract_pressure s faces flux p))
+                fused (fluid_project_centres s faces velocity p)
+                divergence (fluid_velocity_divergence s velocity faces)
+                reference (fluid_divergence s flux)]
+           (fluid_map_cells s (fn [(i : int)]
+             [(length (- (array/nth fused i) (array/nth expected i)))
+              (- (array/nth divergence i) (array/nth reference i)) 0.0])))",
+    );
+    assert!(rows.iter().all(|&(x, y, z)| x == 0.0 && y == 0.0 && z == 0.0));
+}
+
+#[test]
 fn smoke_emits_and_maccormack_clamps_a_translated_step() {
     let rows = probe(
         "(let* [s (volume_shape [8 4 4] [0 0 0] [1 1 1]) n (grid_count s)
