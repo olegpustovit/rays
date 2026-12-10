@@ -118,17 +118,27 @@ fn scene3_lowering_geometry_uniforms_texture_mips_world_depth_stable_pack() {
         let instanced = prepare(16, 16, scene_of(vec![d3::instances_array(None, None, None, None, m.clone(), &[mat4::identity(), mat4::identity()])]));
         let instanced_uniforms = instanced.entries[0].draw.state.transform_uniforms.as_ref().expect("uniforms").to_vec();
         check_clip_depth("instance MVP", 1364, &instanced_uniforms);
-        let texture_ = texture::generate_mipmaps(
-            &texture::init(2, 2, &|x, y| if x == y { color::red() } else { color::rgb(0, 0, 255) }).expect("texture"),
-        )
-        .expect("mipmaps");
+        let make_texture = || {
+            texture::generate_mipmaps(&texture::init(2, 2, &|x, y| if x == y { color::red() } else { color::rgb(0, 0, 255) }).expect("texture"))
+                .expect("mipmaps")
+        };
+        let texture_ = make_texture();
         let textured = scene_of(vec![d3::mesh(None, Some(d3::textured(Some(texture::Filter::Trilinear), texture_)), None, None, None, m.clone())]);
         let textured_frame = vec![scene::clear(color::black()), scene::view3d(None, &cam, textured.clone())];
         let textured_first = layer::stage_native(16, 16, &textured_frame).expect("stage");
         let textured_second = layer::stage_native(16, 16, &textured_frame).expect("stage");
+        // CPU textures are immutable and carry a fresh identity (6cbdb1d5 made them cacheable): the
+        // identical frame replays its staging, while a new texture identity, even with equal pixels,
+        // must re-stage under a new retained key.
         assert!(
-            !Rc::ptr_eq(&textured_first, &textured_second) && textured_first.retained.is_none() && textured_second.retained.is_none(),
-            "resource-bearing retained frame reused stale native staging"
+            Rc::ptr_eq(&textured_first, &textured_second) && textured_first.retained.is_some(),
+            "identical CPU-textured frame did not reuse its native staging"
+        );
+        let retextured = scene_of(vec![d3::mesh(None, Some(d3::textured(Some(texture::Filter::Trilinear), make_texture())), None, None, None, m.clone())]);
+        let textured_third = layer::stage_native(16, 16, &[scene::clear(color::black()), scene::view3d(None, &cam, retextured)]).expect("stage");
+        assert!(
+            !Rc::ptr_eq(&textured_first, &textured_third) && textured_third.retained.is_some() && textured_third.retained != textured_first.retained,
+            "a new texture identity reused stale native staging"
         );
         let textured_stage = layer::stage_native(16, 16, &[scene::view3d(None, &cam, textured)]).expect("stage");
         let textured_entry = &textured_stage.scene3[0].entries[0];
