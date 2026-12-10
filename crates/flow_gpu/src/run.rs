@@ -494,6 +494,10 @@ struct Data {
 #[derive(Clone)]
 pub struct T(Rc<Data>);
 
+pub(crate) fn spirv(t: &T) -> flow_shader::emit::SpirvLazy {
+    t.0.kernel.spirv.clone()
+}
+
 #[derive(Clone)]
 pub struct Scene {
     pub accel: Accel,
@@ -786,6 +790,7 @@ pub fn dispatch_arguments(encoder: &ComputeEncoder, pipelines: &pipelines::T, ce
 /// The optional arguments of [`dispatch`] (`bound`/`bound_table` are separate parameters).
 #[derive(Clone, Default)]
 pub struct Options {
+    pub profile_tag: Option<u64>,
     /// default true; false leaves the dispatch in flight, without its status read
     pub wait: Option<bool>,
     /// default true; false keeps ORed error flags from earlier encodings on this runner
@@ -1137,6 +1142,9 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
                 used.extend(extras.prototypes.iter().cloned());
                 used.extend(o.resident.iter().cloned());
                 gpu(b::compute_use_accels(&encoder, &used))?;
+            }
+            if let Some(tag) = o.profile_tag {
+                gpu(b::profile_next_dispatch(&encoder, tag))?;
             }
             match groups {
                 Some(groups) => gpu(b::dispatch_threadgroups_indirect(&encoder, &groups, 0, (256, 1, 1))),
@@ -1969,6 +1977,25 @@ pub fn adopt_float(t: &T, buffer: &Buffer, count: i64, width: i64) -> Result<gpu
 /// buffer. `None` for an unsettled, freed or unknown output. Creating thread.
 pub fn pin(placeholder: &Arc<Vec<f64>>) -> Option<Pin> {
     pin_words(placeholder, false)
+}
+
+/// Rebind a host snapshot of a still-held interleaved grid. The snapshot's
+/// Arc cannot be mutated in place while the holder owns its cached copy.
+pub(crate) fn pin_snapshot(snapshot: &Arc<Vec<f64>>) -> Option<Pin> {
+    bindable_live();
+    BINDABLE.with(|bindings| {
+        bindings.borrow().iter().rev().find_map(|(_, _, id, length)| {
+            if *length != snapshot.len() as i64 {
+                return None;
+            }
+            let kept = kept_of(*id)?;
+            if kept.uint32 || kept.fate.destroyed() || !kept.settled.load(Ordering::SeqCst) {
+                return None;
+            }
+            let cached = kept.fate.interleaved.lock().unwrap();
+            cached.as_ref().filter(|values| Arc::ptr_eq(values, snapshot)).map(|_| borrow(&kept))
+        })
+    })
 }
 
 fn kept_placeholder(placeholder: &Arc<Vec<f64>>) -> Option<Rc<Kept>> {

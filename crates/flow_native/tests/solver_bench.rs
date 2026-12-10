@@ -134,12 +134,18 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     sample_line("workload ready");
     let mut session = session::create(8, 2 << 30).unwrap();
     let probe = std::env::var("RAYS_BENCH_PROBE").as_deref() == Ok("1");
+    let profile = std::env::var("RAYS_BENCH_KERNELS").as_deref() == Ok("1");
+    let dump_dir = std::env::var_os("RAYS_BENCH_SPIRV").map(std::path::PathBuf::from);
     let mut wall_ms = Vec::new();
     let mut gpu_ms = Vec::new();
     flow_ir::fallback::reset();
-    for frame in 0..if probe { 1 } else { 23 } {
+    for frame in 0..if probe { 1 } else if profile { 4 } else { 23 } {
         let before = host::stats(&host);
         let timing_before = ogpu::gpu_timing(&queue);
+        let profile_frame = profile && (frame == 3 || probe);
+        if profile_frame {
+            host::start_dispatch_profile(&host);
+        }
         let started = Instant::now();
         let cooked = cook(&mut session, &root, frame);
         let submitted = ogpu::gpu_timing(&queue).submitted_epoch;
@@ -158,6 +164,35 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
             after.status_reads - before.status_reads,
             timing_after.submitted_epoch - timing_before.submitted_epoch,
             timing_after.host_waits - timing_before.host_waits));
+        if profile_frame {
+            let names = host::finish_dispatch_profile(&host);
+            let samples = ogpu::take_dispatch_timings(&queue);
+            assert_eq!(samples.len() as i64, after.resident_dispatches - before.resident_dispatches);
+            let mut regions = std::collections::BTreeMap::<_, (usize, f64)>::new();
+            let mut binaries = std::collections::HashMap::new();
+            for sample in samples {
+                let (name, spirv) = &names[sample.tag as usize - 1];
+                let shader = dump_dir.as_ref().map(|directory| {
+                    use std::hash::{DefaultHasher, Hash, Hasher};
+                    let mut hasher = DefaultHasher::new();
+                    let (bytes, _, _) = spirv.force().unwrap();
+                    bytes.hash(&mut hasher);
+                    let digest = hasher.finish();
+                    binaries.entry(digest).or_insert_with(|| {
+                        std::fs::create_dir_all(directory).unwrap();
+                        std::fs::write(directory.join(format!("{digest:016x}.spv")), &bytes).unwrap();
+                    });
+                    digest
+                });
+                let region = regions.entry((name, shader)).or_default();
+                region.0 += 1;
+                region.1 += sample.seconds * 1_000.0;
+            }
+            for ((name, shader), (count, ms)) in regions {
+                let shader = shader.map_or_else(String::new, |digest| format!(" [{digest:016x}]"));
+                sample_line(&format!("frame {frame}: kernel {name}{shader}, {count} dispatches, {ms:.3} GPU ms"));
+            }
+        }
         if frame == 0 {
             for (site, reason, count) in flow_ir::fallback::seen() {
                 sample_line(&format!("{site}: {reason} ({count})"));
@@ -183,7 +218,7 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
         samples.sort_by(f64::total_cmp);
         ((samples[9] + samples[10]) / 2.0, samples[17])
     };
-    if !probe {
+    if !probe && !profile {
         sample_line(&format!("{solver} {nx}x{ny}x{nz} tier {}: 20 warm samples, wall median/p90 {:?} ms, GPU median/p90 {:?} ms",
             if tier_b { "B" } else { "A" }, quantiles(wall_ms), quantiles(gpu_ms)));
     }

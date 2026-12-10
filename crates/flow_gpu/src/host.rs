@@ -181,6 +181,7 @@ struct Site {
 }
 
 pub(crate) struct Data {
+    dispatch_profile: RefCell<Option<Vec<(String, emit::SpirvLazy)>>>,
     id: i64,
     gpu: renderer::renderer::Gpu,
     pipelines: pipelines::T,
@@ -333,6 +334,7 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
         resident_buffers: Cell::new(0),
         resident_payload_bytes: Cell::new(0),
         adopted_uploads: Cell::new(0),
+        dispatch_profile: RefCell::new(None),
         adopted_cache: RefCell::new(vec![]),
         adopted_uploaded_bytes: Cell::new(0),
         count_bytes: Cell::new(0),
@@ -821,18 +823,17 @@ impl Scope {
 
     /// an array a device holds past its scope (`Eval::Device`), bound where it is
     fn durable(&self, v: &Value) -> Option<Rc<Placeholder>> {
-        if !flow_eval::device::held_by_device(v) {
-            return None;
-        }
+        let held = flow_eval::device::held_by_device(v);
         // an integer array's words are signed ones: only an exact scope binds them
         let (key, (buffer, count, _, unpin), uint32) = match v {
-            Value::IntArray(a) if self.signed => {
+            Value::IntArray(a) if held && self.signed => {
                 let (buffer, whole, valid, unpin) = run::pin_words(&flow_ir::packed::host::integer_input(a)?, true)?;
                 (Arc::as_ptr(a) as usize, (buffer, if a.len() == 2 { a[1] } else { whole }, valid, unpin), true)
             }
             _ => {
                 let a = float_array(v)?;
-                (Arc::as_ptr(a) as usize, run::pin(a)?, false)
+                let pin = if held { run::pin(a) } else if self.resolve.is_some() { run::pin_snapshot(a) } else { None };
+                (Arc::as_ptr(a) as usize, pin?, false)
             }
         };
         self.s.borrow_mut().on_close.push(Box::new(move || unpin()));
@@ -1051,22 +1052,32 @@ impl Scope {
             }
             cache.iter().find(|(w, _)| w.upgrade().is_some_and(|a| Arc::ptr_eq(&a, f))).map(|(_, x)| x.clone())
         };
+        let kind = kind_of(v);
+        let width = kind as usize;
         let (b_, owned) = match cached {
             Some(x) => (x, false),
             None => {
                 let b_ = self.alloc(&slot, 4 * f.len() as i64).ok()?;
-                // a constant array (a fill's zero planes) is filled on the device, not uploaded
-                let first = (f[0] as f32).to_bits();
-                if f32::from_bits(first).is_finite() && f.iter().all(|x| (*x as f32).to_bits() == first) {
-                    if !self.commands().and_then(|(_, encoder)| run::encode_float_fill(&encoder, &self.t.0.pipelines, &b_.0, f.len() as i64, &[f[0]])).is_ok() {
+                let row = &f[..width];
+                let bits: Vec<u32> = row.iter().map(|x| (*x as f32).to_bits()).collect();
+                let repeated = row.iter().all(|x| (*x as f32).is_finite())
+                    && f.len() % width == 0
+                    && f.chunks_exact(width).all(|cell| {
+                        cell.iter().zip(&bits).all(|(x, bits)| (*x as f32).to_bits() == *bits)
+                    });
+                if repeated {
+                    let result = self.commands().and_then(|(_, encoder)| {
+                        run::encode_float_fill(&encoder, &t.0.pipelines, &b_.0, f.len() as i64 / kind, row)
+                    });
+                    if result.is_err() {
                         self.give_back(&slot, b_);
                         return None;
                     }
                     (b_, true)
                 } else {
                     let mut bytes = vec![0u8; 4 * f.len()];
-                    for (k, x) in f.iter().enumerate() {
-                        bytes[4 * k..4 * k + 4].copy_from_slice(&(*x as f32).to_le_bytes());
+                    for (dst, x) in bytes.chunks_exact_mut(4).zip(f.iter()) {
+                        dst.copy_from_slice(&(*x as f32).to_le_bytes());
                     }
                     if b::write_buffer(&b_.0, 0, &bytes).is_err() {
                         self.give_back(&slot, b_);
@@ -1074,18 +1085,16 @@ impl Scope {
                     }
                     t.0.adopted_uploads.set(t.0.adopted_uploads.get() + 1);
                     t.0.adopted_uploaded_bytes.set(t.0.adopted_uploaded_bytes.get() + bytes.len() as i64);
-                    // ponytail: the 8 latest uploads are kept, whatever their bytes; a byte cap if tables over 100 MB are adopted
                     let mut cache = t.0.adopted_cache.borrow_mut();
-                    if cache.len() >= 8 {
-                        let (_, x) = cache.remove(0);
-                        self.give_back(&slot, x);
+                    // A live entry can still be read by a previously encoded dispatch.
+                    let owned = cache.len() >= 8;
+                    if !owned {
+                        cache.push((Arc::downgrade(f), b_.clone()));
                     }
-                    cache.push((Arc::downgrade(f), b_.clone()));
-                    (b_, false)
+                    (b_, owned)
                 }
             }
         };
-        let kind = kind_of(v);
         let p = Rc::new(Placeholder {
             key: Arc::as_ptr(f) as usize,
             hold: v.clone(),
@@ -1223,6 +1232,9 @@ impl Scope {
     fn placeholder_count(&self, p: &Placeholder) -> Option<(Buffer, i64, i64)> {
         match &p.origin {
             Some(origin) if self.s.borrow().post => Some(origin.clone()),
+            // A fixed-size map carries a count cell for consumers that need
+            // one. Its exact length already sizes solver dispatches.
+            _ if p.known && self.resolve.is_some() => None,
             _ => p.cell.as_ref().map(|(c, _)| (c.clone(), p.mul, p.div)),
         }
     }
@@ -1580,7 +1592,12 @@ impl Scope {
         inputs.count = n;
         let bound = |i: i64| bound_arrays.get(i as usize).cloned().flatten();
         let bound_table = |u: i64| bound_tables.get(u as usize).cloned().flatten();
-        let opts = Options { uint32_cpu: self.uint32, commands: Some(commands), encoder: Some(encoder.clone()), reset_status: Some(reset_status), count: count.clone(), into: Some((output.0.clone(), cell.0.clone())), into_more: more, ..Options::default() };
+        let profile_tag = self.t.0.dispatch_profile.borrow_mut().as_mut().map(|names| {
+            let (_, path, _) = flow_ir::packed::site(packed);
+            names.push((flow_syntax::symbol::join_path(&path, "/"), run::spirv(&run_)));
+            names.len() as u64
+        });
+        let opts = Options { profile_tag, uint32_cpu: self.uint32, commands: Some(commands), encoder: Some(encoder.clone()), reset_status: Some(reset_status), count: count.clone(), into: Some((output.0.clone(), cell.0.clone())), into_more: more, ..Options::default() };
         let r = run::dispatch(&run_, &opts, Some(&bound), Some(&bound_table), &inputs);
         if r.is_ok() { self.t.0.dispatches.set(self.t.0.dispatches.get() + 1); }
         // the outputs past the first take a copy of its count cell, encoded after the dispatch
@@ -2890,6 +2907,15 @@ pub fn normals(t: &T, positions: &Buffer, count: i64, corners: &Arc<Vec<u32>>) -
 
 /// Cumulative successful operations, including evicted runners and closed owners. Inspect on the
 /// creating thread, outside measured frame work.
+/// Start labeling resident dispatches. Drain the queue before restarting a capture.
+pub fn start_dispatch_profile(t: &T) {
+    *t.0.dispatch_profile.borrow_mut() = Some(Vec::new());
+}
+
+pub fn finish_dispatch_profile(t: &T) -> Vec<(String, emit::SpirvLazy)> {
+    t.0.dispatch_profile.borrow_mut().take().unwrap_or_default()
+}
+
 pub fn stats(t: &T) -> Stats {
     let d = &*t.0;
     assert!(me() == d.domain, "Host.stats: creating domain required");
