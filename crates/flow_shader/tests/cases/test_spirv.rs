@@ -171,7 +171,61 @@ pub fn moving_scenes_and_unfolded_kernels_print() {
     assert!(shader::validate_bindings(&unfolded.interface).is_ok());
 }
 
+fn printed_state_stencil() {
+    use flow_ir::{core_exec as c, packed::host as phost};
+    use flow_syntax::value::Value;
+    use std::{io::Write, process::{Command, Stdio}, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
+    const STENCIL: &str = include_str!("../../../flow_gpu/tests/stencil.rays");
+    struct Print(AtomicUsize);
+    impl c::Resident for Print {
+        fn invoke(&self, packed: &c::Packed, args: &[Value], _: &[Value], _: &flow_eval::Live)
+            -> Result<Option<Value>, rays_diagnostic::Diagnostic> {
+            let packed = tp::ok(phost::bind_arguments(packed, args, None));
+            let kernel = tp::ok(emit::kernel(&emit::Options { fast: true, uint32_inputs: vec![0], ..Default::default() }, &packed));
+            if kernel.gathers.is_empty() { return Ok(None); }
+            assert_eq!(kernel.gathers.len(), 1);
+            assert_eq!(kernel.source.matches("gather0[").count(), 6);
+            assert_eq!(kernel.input_uint32, [true]);
+            let (bytes, _, interface) = tp::ok(kernel.spirv.force());
+            assert_eq!(interface, kernel.interface);
+            match Command::new("spirv-val").args(["--target-env", "vulkan1.1", "-"]).stdin(Stdio::piped()).spawn() {
+                Ok(mut child) => {
+                    child.stdin.take().unwrap().write_all(&bytes).unwrap();
+                    assert!(child.wait().unwrap().success(), "spirv-val refused the stencil");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("stencil: spirv-val unavailable"),
+                Err(e) => panic!("run spirv-val: {e}"),
+            }
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+    }
+    let (root, program) = tp::composition_core(&tp::composition_value(STENCIL));
+    let live = tp::live_at(0.0);
+    let state = flow_eval::create_state();
+    tp::ok(flow_eval::residual::bind_live(root, &live, Some(&state)));
+    let printer = Arc::new(Print(AtomicUsize::new(0)));
+    let result = tp::ok(c::execute(&tp::prepare(&program), &live, &c::Options {
+        root: Some(root), strict: true, resident: Some(printer.clone()), ..Default::default()
+    }));
+    assert_eq!(printer.0.load(Ordering::Relaxed), 2);
+    let Value::Floats(1, actual) = result else { panic!("expected a scalar grid") };
+    let mut grid: Vec<f64> = (0..64usize.pow(3)).map(|i| (i * 7919 % 101) as f64).collect();
+    for _ in 0..2 {
+        let at = |x: usize, y: usize, z: usize| grid[x + 64 * (y + 64 * z)];
+        grid = (0..grid.len()).map(|i| {
+            let (x, y, z) = (i % 64, i / 64 % 64, i / 4096);
+            let pair_x = at(x.saturating_sub(1), y, z) + at((x + 1).min(63), y, z);
+            let pair_y = at(x, y.saturating_sub(1), z) + at(x, (y + 1).min(63), z);
+            let pair_z = at(x, y, z.saturating_sub(1)) + at(x, y, (z + 1).min(63));
+            ((pair_x + pair_y) + pair_z) / 6.0
+        }).collect();
+    }
+    assert!(actual.iter().map(|x| x.to_bits()).eq(grid.iter().map(|x| x.to_bits())));
+}
+
 pub const CASES: &[(&str, fn())] = &[
+    ("printed_state_stencil", printed_state_stencil),
     ("exact_kernels_match_the_digest_goldens", exact_kernels_match_the_digest_goldens),
     ("fast_kernels_match_the_digest_goldens", fast_kernels_match_the_digest_goldens),
     ("moving_scenes_and_unfolded_kernels_print", moving_scenes_and_unfolded_kernels_print),

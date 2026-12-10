@@ -73,6 +73,7 @@ pub enum Seen<'a> {
     Unfold(&'a Option<Value>),
     Finish(&'a Value, &'a Result<Value, Diagnostic>),
     Count(&'a Option<i64>),
+    Keep(std::time::Duration),
     Settle,
     Close,
 }
@@ -109,7 +110,12 @@ impl core_exec::Resident for Observe {
         (self.seen)(Seen::Finish(value, &result));
         result
     }
-    fn keep(&self, value: &Value) -> Result<Option<Value>, Diagnostic> { self.base.keep(value) }
+    fn keep(&self, value: &Value) -> Result<Option<Value>, Diagnostic> {
+        let start = std::time::Instant::now();
+        let kept = self.base.keep(value)?;
+        if kept.is_some() { (self.seen)(Seen::Keep(start.elapsed())); }
+        Ok(kept)
+    }
     fn count(&self, value: &Value) -> Result<Option<i64>, Diagnostic> {
         let n = self.base.count(value)?;
         (self.seen)(Seen::Count(&n));

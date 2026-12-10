@@ -225,6 +225,62 @@ fn resident_state() {
     host::close(&h);
 }
 
+// Two successive gathers exercise both scope-local and cross-frame grid residency.
+const STENCIL: &str = include_str!("stencil.rays");
+
+fn stencil_frame(n: i64) -> input::Frame {
+    input::Frame { frame: n, tick: n, ..input::at_time(n as f64 / 60.) }
+}
+
+fn resident_state_stencil() {
+    let Some(gpu) = start() else { return };
+    let h = host::create(&|| 0.0, &gpu);
+    let (root, program) = tp::composition_core(&tp::composition_value(STENCIL));
+    let prepared = tp::prepare(&program);
+    let (state, cpu_state) = (flow_eval::create_state(), flow_eval::create_state());
+    let mut published = Vec::new();
+    for frame in 0..4 {
+        let live = stencil_frame(frame);
+        tp::ok(flow_eval::residual::bind_live(root, &live, Some(&state)));
+        let resident: Arc<dyn c::Resident> = Arc::new(Observe {
+            base: host::resident(true, true, &h),
+            one_by_one: false,
+            seen: Box::new(move |seen| {
+                if let Seen::Keep(elapsed) = seen {
+                    println!("64³ stencil frame {frame}, state keep: {elapsed:?}");
+                }
+            }),
+        });
+        let before = host::stats(&h);
+        let start = std::time::Instant::now();
+        let last = tp::ok(c::execute(&prepared, &live, &c::Options {
+            root: Some(root), strict: true, resident: Some(resident.clone()), ..Default::default()
+        }));
+        let elapsed = start.elapsed();
+        assert!(flow_eval::device::held_by_device(&last), "frame {frame}: stencil state left the device");
+        resident.close();
+        let after = host::stats(&h);
+        assert_eq!(after.payload_readback_bytes, before.payload_readback_bytes, "frame {frame}: grid read back");
+        let dispatches = after.resident_dispatches - before.resident_dispatches;
+        // The exact integer-seeded map is also a region on the first frame.
+        assert!((2..=2 + i64::from(frame == 0)).contains(&dispatches), "frame {frame}: {dispatches} dispatches");
+        println!("64³ stencil frame {frame}, two sweeps including keep: {elapsed:?}");
+        published.push(last);
+    }
+    for (frame, held) in published.into_iter().enumerate() {
+        let live = stencil_frame(frame as i64);
+        tp::ok(flow_eval::residual::bind_live(root, &live, Some(&cpu_state)));
+        let expected = tp::ok(c::execute(&prepared, &live, &c::Options { root: Some(root), strict: true, ..Default::default() }));
+        let actual = flow_eval::device::thaw(&held);
+        assert_eq!(array(&actual).len(), array(&expected).len());
+        // The fixture's seed has max |g| = 100. Averaging cannot increase it.
+        for (i, (&a, &b)) in array(&actual).iter().zip(array(&expected)).enumerate() {
+            assert!((a - b).abs() <= 1e-5 * 100.0, "frame {frame}, cell {i}: device {a}, CPU {b}");
+        }
+    }
+    host::close(&h);
+}
+
 fn same_identity(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::IntArray(a), Value::IntArray(b)) => Arc::ptr_eq(a, b),
@@ -459,4 +515,4 @@ fn resident_scenarios() {
     common::release_keepalive();
     assert_eq!(ogpu_core::impl_::live_handles().expect("native handles"), baseline);
 }
-pub const CASES: &[(&str, fn())] = &[("resident_state", resident_state), ("resident_unfold", resident_unfold), ("resident_scenarios", resident_scenarios)];
+pub const CASES: &[(&str, fn())] = &[("resident_state", resident_state), ("resident_state_stencil", resident_state_stencil), ("resident_unfold", resident_unfold), ("resident_scenarios", resident_scenarios)];

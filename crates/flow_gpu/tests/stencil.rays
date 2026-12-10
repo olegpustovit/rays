@@ -1,0 +1,14 @@
+(state [prev (exact (map (fn [(i : int)] (float (int/mod (int/mul i 7919) 101)))
+                                                 (array/range 262144 :type int)))]
+    (let* [step (fn [(grid : (array float))]
+                  (map (fn [(i : int)]
+                         (let* [x (int/mod i 64) y (int/mod (int/div i 64) 64) z (int/div i 4096)
+                                at (fn [(a : int) (b : int) (c : int)]
+                                     (array/nth grid (int/add (min (max a 0) 63)
+                                       (int/mul 64 (int/add (min (max b 0) 63) (int/mul 64 (min (max c 0) 63)))))))]
+                           (/ (+ (+ (+ (at (int/sub x 1) y z) (at (int/add x 1) y z))
+                                    (+ (at x (int/sub y 1) z) (at x (int/add y 1) z)))
+                                 (+ (at x y (int/sub z 1)) (at x y (int/add z 1))))
+                              6.0)))
+                       (array/range 262144 :type int)))]
+      (step (step prev))))
