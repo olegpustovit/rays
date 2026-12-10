@@ -275,7 +275,11 @@ fn gpu_render_seek_steps_solver() {
         let path = dir.join(name);
         ok(rays_editor::workspace::render_scene_frames(Some("main"), Some((16, 16)), None, None, frame, frames, true, path.to_str().unwrap(), &doc));
     };
+    // The document traces, but an offline raster render draws its own output: cooking its frames
+    // renders no viewport, so no step's volume is read back for a tracer.
+    let materialised = sop::volume::materialisations();
     render(0, 3, "seq.png");
+    assert_eq!(sop::volume::materialisations(), materialised, "an offline raster render reads no volume back");
     render(2, 1, "seek.png");
     let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
     assert_eq!(read("seek.png"), read("seq_0002.png"), "--frame 2 must equal frame 2 of a sequence from 0");

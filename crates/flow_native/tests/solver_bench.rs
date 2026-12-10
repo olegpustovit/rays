@@ -143,12 +143,17 @@ fn solver_parity(solver: &str, tier_b: bool) {
 
 // Warm steps read no payload and upload nothing. A smoke step is one submission; an ink step
 // adds one for its data-dependent transport step count, a 12-byte device extent.
-// Lowering the ink step alone outlasts an ordinary debug case, so it qualifies with RAYS_SLOW.
-fn step_keeps_state_resident(solver: &str, n: i64, submissions: i64) {
-    if solver == "ink" && !enabled() { return; }
+// Lowering the ink step (or a multigrid one) alone outlasts an ordinary debug case, so it qualifies
+// with RAYS_SLOW. A warm step makes no region site: a multigrid step uses more sites than a
+// first-in-first-out list of 32 held, which re-made (re-emitted) every site each step.
+fn step_keeps_state_resident(solver: &str, n: i64, tier_b: bool, submissions: i64) {
+    if (solver == "ink" || tier_b) && !enabled() { return; }
     let (host, queue, config) = native();
-    let source = solver_source(solver, [n; 3], 3, false)
-        .replace(" :solid (array/float n 0.0)", "");
+    // a multigrid smoke step with vorticity confinement, as the plume scene's, uses more than 32 sites
+    let confined = if tier_b && solver == "smoke" { " :confinement 1.0)" } else { ")" };
+    let source = solver_source(solver, [n; 3], 3, tier_b)
+        .replace(" :solid (array/float n 0.0)", "")
+        .replacen(&format!(":tier_b {tier_b})"), &format!(":tier_b {tier_b}{confined}"), 1);
     let started = Instant::now();
     let root = root(&source, "simulation", config);
     sample_line(&format!("{solver} lowered in {:?}", started.elapsed()));
@@ -170,19 +175,21 @@ fn step_keeps_state_resident(solver: &str, n: i64, submissions: i64) {
             after.input_uploaded_bytes - before.input_uploaded_bytes,
             done.submitted_epoch - timing.submitted_epoch,
             done.host_waits - timing.host_waits,
+            after.site_creations - before.site_creations,
         );
-        sample_line(&format!("frame {frame}: device grids, dispatches, readback bytes, upload bytes, submissions, waits {counters:?}"));
+        sample_line(&format!("frame {frame}: device grids, dispatches, readback bytes, upload bytes, submissions, waits, new sites {counters:?}"));
         frames.push(counters);
     }
     session::close(&mut session);
     host::close(&host);
     let expected = submissions;
-    for (frame, (grids, dispatches, readback, uploaded, submissions, waits)) in frames.into_iter().enumerate() {
+    for (frame, (grids, dispatches, readback, uploaded, submissions, waits, sites)) in frames.into_iter().enumerate() {
         assert_eq!(grids, 3, "frame {frame}");
         assert!(dispatches > 0, "frame {frame}");
         if frame > 0 {
             assert_eq!((readback, uploaded, submissions), (0, 0, expected), "{solver} frame {frame}");
             assert!(waits as i64 <= expected, "{solver} frame {frame}");
+            if frame > 1 { assert_eq!(sites, 0, "{solver} tier_b={tier_b} warm frame {frame} makes no region site"); }
         }
     }
 }
@@ -318,6 +325,36 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     host::close(&host);
 }
 
+// RAYS_BENCH_SCENE=<file.rays> [RAYS_BENCH_GRAPH=smoke] [RAYS_BENCH_FRAMES=61]: a scene's solver graph
+// cooked through this bench's session, per step: the reference for the editor's `rays render` route.
+fn scene_workload() {
+    let Some(path) = std::env::var_os("RAYS_BENCH_SCENE") else { return };
+    let graph = std::env::var("RAYS_BENCH_GRAPH").unwrap_or_else(|_| "smoke".to_owned());
+    let frames: i64 = std::env::var("RAYS_BENCH_FRAMES").ok().and_then(|f| f.parse().ok()).unwrap_or(61);
+    let (host, queue, config) = native();
+    let text = std::fs::read_to_string(&path).unwrap();
+    // the SOP graphs only: the scene, world and settings graphs need the editor's catalog
+    let text = match text.find("\n  (graph scene") { Some(at) => format!("{})", &text[..at]), None => text };
+    let root = root(&text, &graph, config);
+    let mut session = session::create(8, 4 << 30).unwrap();
+    for frame in 0..frames {
+        let before = host::stats(&host);
+        let timing = ogpu::gpu_timing(&queue);
+        let started = Instant::now();
+        let _ = cook(&mut session, &root, frame);
+        let submitted = ogpu::gpu_timing(&queue).submitted_epoch;
+        if submitted > ogpu::completed_epoch(&queue) {
+            ogpu::complete_through(&queue, submitted).unwrap();
+        }
+        let after = ogpu::gpu_timing(&queue);
+        sample_line(&format!("scene step {frame}: wall {:.1} ms, GPU {:.1} ms, {} submissions, {} payload bytes",
+            started.elapsed().as_secs_f64() * 1e3, (after.gpu_seconds - timing.gpu_seconds) * 1e3,
+            after.submitted_epoch - timing.submitted_epoch, host::stats(&host).payload_readback_bytes - before.payload_readback_bytes));
+    }
+    session::close(&mut session);
+    host::close(&host);
+}
+
 fn pressure_probe_source(resolution: u32) -> String {
     include_str!("../../../fixtures/volume/pressure_probe.rays")
         .replace("(manufactured_rhs 64)", &format!("(manufactured_rhs {resolution})"))
@@ -358,8 +395,10 @@ fn main() {
         ("gpu_pressure_128_divergence", || pressure_projection_native(128)),
         ("gpu_pressure_256_divergence", || pressure_projection_native(256)),
         ("gpu_smoke_strands_native", smoke_strands_native),
-        ("gpu_smoke_step_keeps_state_resident", || step_keeps_state_resident("smoke", 32, 1)),
-        ("gpu_ink_step_keeps_state_resident", || step_keeps_state_resident("ink", 16, 2)),
+        ("gpu_scene_workload", scene_workload),
+        ("gpu_smoke_step_keeps_state_resident", || step_keeps_state_resident("smoke", 32, false, 1)),
+        ("gpu_smoke_b_step_keeps_state_resident", || step_keeps_state_resident("smoke", 64, true, 1)),
+        ("gpu_ink_step_keeps_state_resident", || step_keeps_state_resident("ink", 16, false, 2)),
         ("gpu_smoke_a_step_native_parity", || solver_parity("smoke", false)),
         ("gpu_smoke_b_step_native_parity", || solver_parity("smoke", true)),
         ("gpu_confined_smoke_a_step_native_parity", || solver_parity("confined", false)),

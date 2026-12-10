@@ -113,6 +113,9 @@ pub struct LoopModel {
     pub pending_render: Option<V::Request>,
     pub(crate) render_output: Option<crate::editor_render_output::Job>,
     pub background: color::T,
+    /// An offline render (`rays render`) draws its own output: the viewports are not rendered,
+    /// so a path-traced document does not trace (and read back its volumes) on every cooked frame.
+    pub offline: bool,
     pub extra: V::Extra,
     pub hidden_scene_cache: Option<HiddenSceneCache>,
     pub world_drag: Option<WorldDrag>,
@@ -304,6 +307,7 @@ pub fn create(o: Create, workspace: &workspace_doc::T, source: Option<source_fil
                 pending_render: None,
                 render_output: None,
                 background: color::hex_exn("#f4f5f0").expect("background"),
+                offline: false,
                 extra,
                 hidden_scene_cache: None,
                 world_drag: None,
