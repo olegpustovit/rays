@@ -135,10 +135,11 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     let mut session = session::create(8, 2 << 30).unwrap();
     let probe = std::env::var("RAYS_BENCH_PROBE").as_deref() == Ok("1");
     let profile = std::env::var("RAYS_BENCH_KERNELS").as_deref() == Ok("1");
+    let dump_dir = std::env::var_os("RAYS_BENCH_SPIRV").map(std::path::PathBuf::from);
     let mut wall_ms = Vec::new();
     let mut gpu_ms = Vec::new();
     flow_ir::fallback::reset();
-    for frame in 0..if probe { 1 } else { 23 } {
+    for frame in 0..if probe { 1 } else if profile { 4 } else { 23 } {
         let before = host::stats(&host);
         let timing_before = ogpu::gpu_timing(&queue);
         let profile_frame = profile && (frame == 3 || probe);
@@ -168,14 +169,28 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
             let samples = ogpu::take_dispatch_timings(&queue);
             assert_eq!(samples.len() as i64, after.resident_dispatches - before.resident_dispatches);
             let mut regions = std::collections::BTreeMap::<_, (usize, f64)>::new();
+            let mut binaries = std::collections::HashMap::new();
             for sample in samples {
-                let name = &names[sample.tag as usize - 1];
-                let region = regions.entry(name).or_default();
+                let (name, spirv) = &names[sample.tag as usize - 1];
+                let shader = dump_dir.as_ref().map(|directory| {
+                    use std::hash::{DefaultHasher, Hash, Hasher};
+                    let mut hasher = DefaultHasher::new();
+                    let (bytes, _, _) = spirv.force().unwrap();
+                    bytes.hash(&mut hasher);
+                    let digest = hasher.finish();
+                    binaries.entry(digest).or_insert_with(|| {
+                        std::fs::create_dir_all(directory).unwrap();
+                        std::fs::write(directory.join(format!("{digest:016x}.spv")), &bytes).unwrap();
+                    });
+                    digest
+                });
+                let region = regions.entry((name, shader)).or_default();
                 region.0 += 1;
                 region.1 += sample.seconds * 1_000.0;
             }
-            for (name, (count, ms)) in regions {
-                sample_line(&format!("frame {frame}: kernel {name}, {count} dispatches, {ms:.3} GPU ms"));
+            for ((name, shader), (count, ms)) in regions {
+                let shader = shader.map_or_else(String::new, |digest| format!(" [{digest:016x}]"));
+                sample_line(&format!("frame {frame}: kernel {name}{shader}, {count} dispatches, {ms:.3} GPU ms"));
             }
         }
         if frame == 0 {

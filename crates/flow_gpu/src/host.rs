@@ -181,7 +181,7 @@ struct Site {
 }
 
 pub(crate) struct Data {
-    dispatch_profile: RefCell<Option<Vec<String>>>,
+    dispatch_profile: RefCell<Option<Vec<(String, emit::SpirvLazy)>>>,
     id: i64,
     gpu: renderer::renderer::Gpu,
     pipelines: pipelines::T,
@@ -1584,7 +1584,7 @@ impl Scope {
         let bound_table = |u: i64| bound_tables.get(u as usize).cloned().flatten();
         let profile_tag = self.t.0.dispatch_profile.borrow_mut().as_mut().map(|names| {
             let (_, path, _) = flow_ir::packed::site(packed);
-            names.push(flow_syntax::symbol::join_path(&path, "/"));
+            names.push((flow_syntax::symbol::join_path(&path, "/"), run::spirv(&run_)));
             names.len() as u64
         });
         let opts = Options { profile_tag, uint32_cpu: self.uint32, commands: Some(commands), encoder: Some(encoder.clone()), reset_status: Some(reset_status), count: count.clone(), into: Some((output.0.clone(), cell.0.clone())), into_more: more, ..Options::default() };
@@ -2902,7 +2902,7 @@ pub fn start_dispatch_profile(t: &T) {
     *t.0.dispatch_profile.borrow_mut() = Some(Vec::new());
 }
 
-pub fn finish_dispatch_profile(t: &T) -> Vec<String> {
+pub fn finish_dispatch_profile(t: &T) -> Vec<(String, emit::SpirvLazy)> {
     t.0.dispatch_profile.borrow_mut().take().unwrap_or_default()
 }
 

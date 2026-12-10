@@ -494,6 +494,10 @@ struct Data {
 #[derive(Clone)]
 pub struct T(Rc<Data>);
 
+pub(crate) fn spirv(t: &T) -> flow_shader::emit::SpirvLazy {
+    t.0.kernel.spirv.clone()
+}
+
 #[derive(Clone)]
 pub struct Scene {
     pub accel: Accel,
