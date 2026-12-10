@@ -110,7 +110,7 @@ pub fn kinds(value: &Model, ctx: &context::Context) -> Vec<scat::Descriptor> {
         editor_document::kinds::descriptors().into_iter().filter(|d| keep(&d.qualified)).collect()
     };
     if *ctx == context::scene() {
-        generated(&|q| ["scene/geometry", "scene/light", "scene/camera"].contains(&q))
+        generated(&|q| ["scene/geometry", "scene/volume", "scene/light", "scene/camera"].contains(&q))
     } else if *ctx == context::world() {
         generated(&|q| q.starts_with("world/"))
     } else if *ctx == context::sop() {

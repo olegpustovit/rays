@@ -50,7 +50,7 @@ fn projection_in(value: &EditorModel, pane: &GraphPane) -> Projection {
         Some(p) => p,
         None => match pane.at {
             Level::Scene => ListView,
-            Level::Inside(id) if kind(value, id).as_deref() == Some("geometry") => GraphView,
+            Level::Inside(id) if matches!(kind(value, id).as_deref(), Some("geometry" | "volume")) => GraphView,
             Level::Inside(_) => ListView,
         },
     }
@@ -339,7 +339,7 @@ pub fn graph_name_at<'a>(doc: &'a doc_mod::T, level: Level, shown: Option<&'a st
     let kind = |id| doc.scene.iter().find(|node| node.id == id).map(|node| node.kind.as_str());
     match (chosen, level) {
         (Some(name), _) if exists(name) => Some(name),
-        (_, Level::Inside(id)) if kind(id) == Some("geometry") => {
+        (_, Level::Inside(id)) if matches!(kind(id), Some("geometry" | "volume")) => {
             let from_net = doc.networks.get(&id).and_then(|n| {
                 doc.workspace.lowered.graphs.iter().find(|g| {
                     flow_sop_catalog::network::ptr_eq(&g.network, &n.graph)
@@ -478,7 +478,7 @@ pub fn peek_target<'a>(value: &ModelView<'a>) -> Option<String> {
     if let Some(found) = follow_target(value, None) {
         return Some(found);
     }
-    selection::selected(pane_selection(value)).and_then(|id| if kind(value, id).as_deref() == Some("geometry") { graph_of_object(value, id) } else { None })
+    selection::selected(pane_selection(value)).and_then(|id| if matches!(kind(value, id).as_deref(), Some("geometry" | "volume")) { graph_of_object(value, id) } else { None })
 }
 
 /// `i` in a viewport with nothing selected follows to the scene it shows: the graph its

@@ -33,8 +33,10 @@ pub type Key2 = (i64, i64);
 /// One geometry object's latest cook: its displayed SOP graph, the sketch's prepared value, and
 /// bounds in the object's own space.
 pub struct Prepared {
+    // Volume entries keep an empty geometry and surface for mesh-only consumers.
     pub geometry: Geometry,
     pub surface: surface::T,
+    pub volume: Option<rays::volume::Volume>,
 }
 
 /// The prepared value is shared between the cache and the pieces. A surface keeps device handles in
@@ -238,6 +240,11 @@ pub fn transformed(matrix: &mat4::T, b: &Bounds) -> Bounds {
 
 /// A packed output's bounds: the prototype's box at every instance.
 pub fn output_bounds(output: &Output) -> Result<Option<Bounds>, rays_diagnostic::Diagnostic> {
+    if let sop::payload::T::Volume(vol) = &output.payload {
+        let [ox, oy, oz] = sop::volume::origin(vol);
+        let [sx, sy, sz] = sop::volume::size(vol);
+        return Ok(Some((vec3::create(ox, oy, oz), vec3::create(ox + sx, oy + sy, oz + sz))));
+    }
     let geometry = sop::payload::geometry(&output.payload)?;
     Ok(match (geometry_bounds(&geometry), &output.instances) {
         (None, _) => None,
@@ -379,12 +386,18 @@ pub fn prepare_cached(
     let began = (p.clock)();
     let made = (p.prepare)(settings, output);
     if let (Some(gpu), Ok(made)) = (gpu, &made) {
-        flow_sop::lower::observe_display(gpu, &made.geometry, (p.clock)() - began);
+        if made.volume.is_none() {
+            flow_sop::lower::observe_display(gpu, &made.geometry, (p.clock)() - began);
+        }
     }
     let made = made?;
     // Geometry's payload is metadata-only, including for a resident carrier. Budget both that input
     // and the derived display arrays conservatively.
-    let source = sop::payload::geometry(&output.payload).map(|g| rdk_core::geometry::payload_bytes(&g)).unwrap_or(0);
+    let source = match &output.payload {
+        sop::payload::T::Geometry(g) => rdk_core::geometry::payload_bytes(g),
+        sop::payload::T::Volume(v) => sop::volume::payload_bytes(v),
+        _ => 0,
+    };
     let bytes = rdk_core::geometry::payload_bytes(&made.geometry);
     // preparing a device's output is a few records, and cached it holds the frame's buffers, bytes
     // this budget never sees: a live cook's old frames, asked for never again
@@ -788,9 +801,10 @@ pub fn update(
     // a piece prepared under another highlight is prepared again from its kept output: no recook, no
     // lowering, and nothing when no tag is involved
     let mut retinted = false;
-    if pieces.iter().any(|piece| !pick::same_set(&piece.lit, lit)) {
+    let needs_tint = |piece: &Piece| piece.prepared.volume.is_none() && !pick::same_set(&piece.lit, lit);
+    if pieces.iter().any(needs_tint) {
         for piece in Rc::make_mut(&mut pieces) {
-            if pick::same_set(&piece.lit, lit) {
+            if !needs_tint(piece) {
                 continue;
             }
             match sop::payload::geometry(&piece.output.payload) {
@@ -974,8 +988,10 @@ fn finish(gpu: Option<&gpu::Config>, preparer: &Preparer, previous: &[Piece], ra
             pieces.push(piece.clone());
             continue;
         }
-        let _geometry = sop::payload::geometry(&output.payload).map_err(|d| rays_diagnostic::error_to_string(&d))?;
-        let tinted = pick::tint(&output, &lit).map_err(|d| rays_diagnostic::error_to_string(&d))?;
+        let tinted = match &output.payload {
+            sop::payload::T::Volume(_) => output.clone(),
+            _ => pick::tint(&output, &lit).map_err(|d| rays_diagnostic::error_to_string(&d))?,
+        };
         let prepared = prepare_cached(gpu, preparer, *id, &projection, &settings, &tinted)?;
         pieces.push(Piece {
             id: *id,
@@ -1064,12 +1080,40 @@ pub fn pick_material(piece: &Piece, origin: vec3::T, direction: vec3::T) -> Opti
     }
 }
 
+/// Bridge a cooked SOP volume (sop::volume::T) into a rays::volume::Volume, sharing grid
+/// Arc<Vec<f64>> storage with zero copy.
+fn volume_of_sop(v: &sop::volume::T) -> Result<rays::volume::Volume, String> {
+    let density = sop::volume::find(v, "density")
+        .filter(|g| g.components == 1)
+        .ok_or_else(|| "scene/volume requires a scalar density grid".to_owned())?;
+    let temperature = match sop::volume::find(v, "temperature") {
+        Some(g) if g.components == 1 => Some(g.values.clone()),
+        Some(_) => return Err("scene/volume requires a scalar temperature grid when present".to_owned()),
+        None => None,
+    };
+    let [ox, oy, oz] = sop::volume::origin(v);
+    let [sx, sy, sz] = sop::volume::size(v);
+    rays::volume::create(
+        sop::volume::resolution(v),
+        vec3::create(ox, oy, oz),
+        vec3::create(sx, sy, sz),
+        density.values.clone(),
+        temperature,
+    )
+}
+
 /// As the app prepares a cooked object (instances, pieces and materials), and draws it.
 pub fn prepare(_: &settings::T, output: &Output) -> Result<Prepared, String> {
+    if let sop::payload::T::Volume(vol) = &output.payload {
+        let volume = volume_of_sop(vol)?;
+        let geometry = gv::points_of_nothing().map_err(|e| gv::error_string(&e))?;
+        let surface = surface::of_geometry(None, &geometry)?;
+        return Ok(Prepared { geometry, surface, volume: Some(volume) });
+    }
     let geometry = sop::payload::geometry(&output.payload).map_err(|d| rays_diagnostic::error_to_string(&d))?;
     let instances = output.instances.as_ref().map(|a| a.as_ref().clone());
     let surface = surface::of_geometry(instances, &geometry)?;
-    Ok(Prepared { geometry, surface })
+    Ok(Prepared { geometry, surface, volume: None })
 }
 
 pub type Display = Rc<dyn Fn(&Geometry) -> Option<surface::DeviceBinding>>;
@@ -1085,7 +1129,15 @@ pub fn with_display(device: Display, f: &mut dyn FnMut()) {
     DISPLAY.with(|d| d.replace(previous));
 }
 
+pub(crate) fn draw_volume(vol: &rays::volume::Volume, medium: Option<rays::volume::Medium>) -> Result<rays::scene3::Scene3, surface::ConversionError> {
+    rays::scene3::create(None, None, None, None, vec![rays::scene3::volume(medium, vol.clone())])
+        .map_err(surface::ConversionError)
+}
+
 pub fn draw(n: &node::T, p: &Prepared) -> Result<rays::scene3::Scene3, surface::ConversionError> {
+    if let Some(vol) = &p.volume {
+        return draw_volume(vol, None);
+    }
     let explosion = rdk_rays::packed_pieces::explosion(node::operation(n), &node::parameter_fields(n));
     let device = DISPLAY.with(|d| d.borrow().clone());
     match &device {

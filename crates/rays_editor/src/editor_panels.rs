@@ -239,7 +239,7 @@ pub fn outline_objects<'a>(value: &ModelView<'a>) -> Vec<navigator::Obj> {
                         _ => row.detail.clone(),
                     },
                 ),
-                Some("geometry") => (
+                Some("geometry" | "volume") => (
                     row.label.clone(),
                     match graph_of_object(value, row.id) {
                         Some(graph) => format!("ref {graph}"),

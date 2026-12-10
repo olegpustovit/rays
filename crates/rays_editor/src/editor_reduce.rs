@@ -1113,7 +1113,7 @@ pub fn reduce(gpu: Option<&flow_ir::flow_ir::gpu::Config>, pump: Option<&dyn Fn(
     };
     let node_effects = |effects: Effects| -> Effects {
         match pane_level(&value.into()) {
-            Level::Inside(id) if kind(value, id).as_deref() == Some("geometry") => effects,
+            Level::Inside(id) if matches!(kind(value, id).as_deref(), Some("geometry" | "volume")) => effects,
             _ => Effects { cook: false, ..effects },
         }
     };
@@ -1437,7 +1437,7 @@ pub fn reduce(gpu: Option<&flow_ir::flow_ir::gpu::Config>, pump: Option<&dyn Fn(
     sync_scope(value2);
     let doc = value2.doc.clone();
     let frame_request: Option<(i64, i64)> = match (result.frame_request, pane_level(&(&*value2).into())) {
-        (Some(node), Level::Inside(id)) if kind(&*value2, id).as_deref() == Some("geometry") => Some((id, node)),
+        (Some(node), Level::Inside(id)) if matches!(kind(&*value2, id).as_deref(), Some("geometry" | "volume")) => Some((id, node)),
         _ => None,
     };
     let viewed = value2.viewed.iter().map(|(id, (network, root))| (*id, flow_sop::network::identity(network), *root));

@@ -300,3 +300,83 @@ fn focus_distance_uses_camera_axis_and_is_undoable() {
     let restored = editor_document::lowering::restore(None, &edited, &document::snapshot(&doc)).unwrap();
     assert_eq!(rays::camera::focus_distance(&camera_of(&restored)), 7.);
 }
+
+#[test]
+fn scene_volume_end_to_end_cooks_shares_arc_and_composes_scene3() {
+    let text = include_str!("../tests/fixtures/scene_volume.rays");
+    let ws = workspace(text);
+    let opts = crate::loop_model::Create {
+        preferences: Some(std::env::temp_dir().join("rays-editor-test-vol-prefs.rays").to_string_lossy().to_string()),
+        presets: Some(std::env::temp_dir().join("rays-editor-test-vol-presets").to_string_lossy().to_string()),
+        await_: Some(true),
+        ..Default::default()
+    };
+    let mut lm = crate::loop_model::create(opts, &ws, None, Rc::new(cook::prepare), Rc::new(cook::draw)).expect("loop model");
+
+    // Editor card/list integration for scene/volume.
+    let scene_kinds = crate::editor_inspect::kinds(&lm.core, &flow_syntax::context::scene());
+    assert!(scene_kinds.iter().any(|d| d.qualified == "scene/volume"), "scene add menu must offer scene/volume");
+    let vol_id = editor_document::objects::ids("volume", &lm.core.doc.scene).next().expect("volume scene node");
+    assert!(editor_list::enterable(&lm.core, vol_id), "scene/volume should be enterable like scene/geometry");
+    assert_eq!(editor_list::badge("volume").0, "V");
+
+    // Cook the volume SOP graph synchronously through cook::update.
+    let objects = editor_list::geometry_objects(&lm.core);
+    assert_eq!(objects.len(), 1, "scene/volume must be scheduled for cooking");
+    let mut input = input::at_time(0.0);
+    input.size = (64, 64);
+    let frame = rays::frame::Frame { input: input.clone(), pixel_scale: (1.0, 1.0), fps: 60.0, mouse_delta: (0.0, 0.0) };
+    let updated = cook::update(
+        None,
+        None,
+        false,
+        &[],
+        &crate::pick::Set::default(),
+        None,
+        &lm.core.cook,
+        &lm.core.doc.settings,
+        &objects,
+        None,
+        param::Effects::default(),
+        &[],
+        &lm.core.timeline,
+        &frame,
+        None,
+    );
+    assert!(updated.edit_error.is_none(), "cook edit error: {:?}", updated.edit_error);
+    assert!(updated.cook.error.is_none(), "cook error: {:?}", updated.cook.error);
+    assert_eq!(updated.cook.pieces.len(), 1, "expected 1 cooked volume piece");
+
+    let piece = &updated.cook.pieces[0];
+    let sop_vol = sop::payload::volume(&piece.output.payload).expect("cooked payload must be Volume");
+    let sop_density = sop::volume::find(&sop_vol, "density").expect("density grid");
+    let sop_temperature = sop::volume::find(&sop_vol, "temperature").expect("temperature grid");
+    let rays_vol = piece.prepared.volume.as_ref().expect("prepared must carry rays::volume::Volume");
+    assert!(Arc::ptr_eq(&sop_density.values, rays::volume::density(rays_vol)), "density grid Arc must be shared zero-copy");
+    let bounds = cook::piece_bounds(piece).expect("volume bounds");
+    assert_eq!(bounds, (rays_math::vec3::create(-1., -1., -1.), rays_math::vec3::create(1., 1., 1.)));
+
+    // Compose Scene3 and verify Node::Volume, Medium, transform and shared grid Arc.
+    let core_with_cook = Rc::new(EditorModel { cook: Rc::new(updated.cook), ..(*lm.core).clone() });
+    lm.core = core_with_cook;
+    let scene_rc = Rc::new(lm.core.doc.scene.clone());
+    let composed = crate::loop_model::compose(&lm, &lm.core, &input, true, &None, &[], &scene_rc);
+    assert!(composed.errors.is_empty(), "compose errors: {:?}", composed.errors);
+    let scene3 = composed.rendered.expect("composed scene3");
+    let mut found = Vec::new();
+    rays::scene3::walk::iter_volumes(&mut |vd| found.push(vd.clone()), &scene3);
+    assert_eq!(found.len(), 1, "expected 1 Scene3 Volume node");
+    let vd = &found[0];
+    assert_eq!(vd.medium.absorption, rays_math::vec3::create(0.1, 0.2, 0.3));
+    assert_eq!(vd.medium.scattering, rays_math::vec3::create(0.8, 0.7, 0.6));
+    assert!((vd.medium.phase_g - 0.4).abs() < 1e-12);
+    assert_eq!(vd.medium.emission.color, rays_math::vec3::create(1.0, 0.5, 0.1));
+    assert!((vd.medium.emission.scale - 1.0).abs() < 1e-12);
+    assert!((vd.medium.density_scale - 2.0).abs() < 1e-12);
+    assert_eq!(vd.medium.steps, 48);
+    assert_eq!(rays_math::mat4::transform_point(&vd.transform, rays_math::vec3::zero()), rays_math::vec3::create(1., 2., 3.));
+    assert!(Arc::ptr_eq(&sop_density.values, rays::volume::density(&vd.volume)), "Scene3 Volume must share cooked density Arc");
+    assert!(Arc::ptr_eq(&sop_temperature.values, rays::volume::temperature(&vd.volume).unwrap()), "Scene3 Volume must share cooked temperature Arc");
+
+    cook::close(&lm.core.cook);
+}

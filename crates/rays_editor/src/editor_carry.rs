@@ -117,7 +117,7 @@ pub fn carry_payload<'a>(value: &ModelView<'a>) -> Result<carry_mod::Payload, St
     if let Some(result) = graph_name(value).and_then(|name| referenced(&name)) {
         return result;
     }
-    let object_graph = selection::selected(pane_selection(value)).and_then(|id| if kind(value, id).as_deref() == Some("geometry") { graph_of_object(value, id) } else { None });
+    let object_graph = selection::selected(pane_selection(value)).and_then(|id| if matches!(kind(value, id).as_deref(), Some("geometry" | "volume")) { graph_of_object(value, id) } else { None });
     if let Some(result) = object_graph.and_then(|g| referenced(&g)) {
         return result;
     }

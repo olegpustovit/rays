@@ -275,7 +275,7 @@ pub fn prepare_empty() -> rays_editor::cook::PrepareFn {
         let topology = rdk_core::topology::empty(0).map_err(|e| format!("{e:?}"))?;
         let geometry = geo::create(positions, topology, None, None, None).map_err(|e| format!("{e:?}"))?;
         let surface = rdk_rays::surface::of_geometry(None, &geometry)?;
-        Ok(rays_editor::cook::Prepared { geometry, surface })
+        Ok(rays_editor::cook::Prepared { geometry, surface, volume: None })
     })
 }
 

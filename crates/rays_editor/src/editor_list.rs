@@ -24,7 +24,7 @@ use crate::selection;
 
 pub fn enterable(value: &EditorModel, id: i64) -> bool {
     match kind(value, id).as_deref() {
-        Some("geometry") => value.doc.networks.contains_key(&id),
+        Some("geometry" | "volume") => value.doc.networks.contains_key(&id),
         Some("world") => value.doc.layers.contains_key(&id),
         Some(_) | None => false,
     }
@@ -36,7 +36,7 @@ pub(crate) fn sync_list_selection(value: &ModelView<'_>, intents: &[Intent], vie
         Intent::Select(ids) => Some(ids),
         _ => None,
     }) else { return };
-    if !matches!(pane_level(value), Level::Inside(id) if kind(value, id).as_deref() == Some("geometry")) {
+    if !matches!(pane_level(value), Level::Inside(id) if matches!(kind(value, id).as_deref(), Some("geometry" | "volume"))) {
         return;
     }
     let paths: Option<Vec<_>> = ids.iter().map(|id| crate::editor_inspect::node_path(value, *id)).collect();
@@ -60,27 +60,11 @@ pub fn open_level(value: &mut EditorModel, level: Level) {
 
 /// Fill `out` with visible geometry objects (each with its network). Reuses `out`'s capacity.
 pub fn geometry_objects_into<'a>(value: &'a EditorModel, out: &mut Vec<(i64, &'a net::Network, i64)>) {
-    // a workspace without a scene graph shows each graph the lowering made a network of; an image
-    // graph is one (the canvas previews its nodes) but its payload is not geometry, so the geometry
-    // cook never takes it (Flow_native.Workspace_images cooks images)
     out.clear();
-    let ws = &value.doc.workspace.ws;
-    let image_graph = |node: &kg::Node| ws.checked.graphs.iter().any(|g| g.name == node.label && context::result(g.context) == ty::image());
-    let scene_graph = scene(value);
-    for id in objects::ids("geometry", &scene_graph) {
-        if let (Some(node), Some(network)) = (kg::find(&scene_graph, id), value.doc.networks.get(&id)) {
-            if objects::visible(&node) && !image_graph(&node) {
-                match value.viewed.get(&id) {
-                    Some((graph, displayed)) => out.push((id, graph, *displayed)),
-                    None => {
-                        if let Some(displayed) = network.displayed {
-                            out.push((id, &network.graph, displayed));
-                        }
-                    }
-                }
-            }
-        }
-    }
+    each_geometry(value, |id, graph, displayed| {
+        out.push((id, graph, displayed));
+        true
+    });
 }
 
 /// The geometry objects to cook: visible ones, each with its network.
@@ -91,12 +75,14 @@ pub fn geometry_objects(value: &EditorModel) -> Vec<(i64, &net::Network, i64)> {
 }
 
 fn each_geometry<'a>(value: &'a EditorModel, mut f: impl FnMut(i64, &'a net::Network, i64) -> bool) {
+    // Standalone image graphs have synthetic scene objects but are cooked by Workspace_images.
     let ws = &value.doc.workspace.ws;
     let image_graph = |node: &kg::Node| ws.checked.graphs.iter().any(|g| g.name == node.label && context::result(g.context) == ty::image());
     let scene_graph = scene(value);
-    for id in objects::ids("geometry", &scene_graph) {
-        if let (Some(node), Some(network)) = (kg::find(&scene_graph, id), value.doc.networks.get(&id)) {
-            if objects::visible(&node) && !image_graph(&node) {
+    for node in scene_graph.iter().filter(|n| matches!(n.kind.as_str(), "geometry" | "volume")) {
+        let id = node.id;
+        if let Some(network) = value.doc.networks.get(&id) {
+            if objects::visible(node) && !image_graph(node) {
                 let hit = match value.viewed.get(&id) {
                     Some((graph, displayed)) => Some((id, graph, *displayed)),
                     None => network.displayed.map(|displayed| (id, &network.graph, displayed)),
@@ -133,7 +119,7 @@ pub fn first_geometry_object<'a>(value: &'a EditorModel) -> Option<(i64, &'a net
 /// visible geometry object.
 pub fn focus_object<'a>(value: &ModelView<'a>) -> Option<i64> {
     match pane_level(value) {
-        Level::Inside(id) if kind(value, id).as_deref() == Some("geometry") => Some(id),
+        Level::Inside(id) if matches!(kind(value, id).as_deref(), Some("geometry" | "volume")) => Some(id),
         Level::Inside(_) | Level::Scene => first_geometry_object(value.model).map(|(id, _, _)| id),
     }
 }
@@ -207,7 +193,7 @@ pub fn space<'a>(value: &ModelView<'a>) -> mat4::T {
         return objects::world(&scene(value), owner);
     }
     match pane_level(value) {
-        Level::Inside(id) if kind(value, id).as_deref() == Some("geometry") => objects::world(&scene(value), id),
+        Level::Inside(id) if matches!(kind(value, id).as_deref(), Some("geometry" | "volume")) => objects::world(&scene(value), id),
         Level::Inside(_) => mat4::identity(),
         Level::Scene => match selection::selected(pane_selection(value)) {
             Some(id) => objects::parent_world(&scene(value), id),
@@ -226,6 +212,7 @@ fn hex(text: &str) -> Color {
 pub fn badge(operation: &str) -> (String, Color) {
     match operation {
         "geometry" => ("G".into(), hex("#3f7a52")),
+        "volume" => ("V".into(), hex("#3a6f8c")),
         "light" => ("L".into(), hex("#b07a1c")),
         "camera" => ("C".into(), hex("#5a4f86")),
         "world" => ("W".into(), hex("#285f77")),
@@ -535,7 +522,7 @@ pub fn apply_tree<'a>(value: &ModelView<'_>, state: TreeState<'a>, intent: &Inte
     let hosted = |ids: &[i64]| -> Vec<i64> { ids.iter().copied().filter(|id| !in_text(*id)).collect() };
     let world = matches!(level, Level::Inside(id) if kind(value, id).as_deref() == Some("world"));
     // the nodes of a geometry object are the lowering of its graph: its list only selects
-    let geometry = matches!(level, Level::Inside(id) if kind(value, id).as_deref() == Some("geometry"));
+    let geometry = matches!(level, Level::Inside(id) if matches!(kind(value, id).as_deref(), Some("geometry" | "volume")));
     let mut s = state;
     match intent {
         Intent::Select(ids) => {
@@ -604,7 +591,7 @@ pub fn tree_edit<'a>(value: &ModelView<'a>, rows: &[Row], intent: &Intent) -> Op
         if ids.is_empty() { None } else { Some(make(ids)) }
     };
     let world = matches!(level, Level::Inside(id) if kind(value, id).as_deref() == Some("world"));
-    let lowered = matches!(level, Level::Inside(id) if kind(value, id).as_deref() == Some("geometry"));
+    let lowered = matches!(level, Level::Inside(id) if matches!(kind(value, id).as_deref(), Some("geometry" | "volume")));
     let graph = level_objects(value);
     if lowered {
         return None;

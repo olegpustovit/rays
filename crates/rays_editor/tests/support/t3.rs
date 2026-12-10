@@ -290,7 +290,7 @@ fn prepared_of(x: Vec<f64>, y: Vec<f64>, z: Vec<f64>, points: i64) -> Result<coo
     let topology = rdk_core::topology::empty(points).map_err(|e| format!("{e:?}"))?;
     let geometry = geo::create(positions, topology, None, None, None).map_err(|e| format!("{e:?}"))?;
     let surface = rdk_rays::surface::of_geometry(None, &geometry)?;
-    Ok(cook::Prepared { geometry, surface })
+    Ok(cook::Prepared { geometry, surface, volume: None })
 }
 
 pub fn empty_prepared() -> Result<cook::Prepared, String> {
