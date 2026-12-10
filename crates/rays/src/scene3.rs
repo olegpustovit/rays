@@ -3,6 +3,7 @@ use crate::light;
 use crate::material;
 use crate::mesh;
 use crate::texture;
+use crate::volume;
 use crate::world;
 use rays_math::color;
 use rays_math::mat4;
@@ -66,6 +67,7 @@ pub enum Node {
     Instances(mesh::Mesh, material::Material, Option<Texture>, RenderMode, Cull, Shading, Rc<Vec<mat4::T>>),
     Group(Rc<Vec<Node>>),
     Transform(mat4::T, Rc<Vec<Node>>),
+    Volume(volume::Volume, volume::Medium),
     DepthState(DepthState, Rc<Vec<Node>>),
     BlendState(Blend, Rc<Vec<Node>>),
 }
@@ -194,6 +196,11 @@ pub fn plane(cull_: Option<Cull>, width: f64, height: f64) -> Result<Node, Strin
     Ok(mesh(None, None, None, cull_, None, mesh::plane(width, height)?))
 }
 
+/// Place a volumetric medium (`scene/volume`) in the scene.
+pub fn volume(medium: Option<volume::Medium>, value: volume::Volume) -> Node {
+    Node::Volume(value, medium.unwrap_or_else(volume::default_medium))
+}
+
 /// Light the scene with a baked `World` instead of Blinn-Phong.
 pub fn with_world(baked: world::Baked, scene: &Scene3) -> Scene3 {
     Scene3 { world: Some(baked), ..scene.clone() }
@@ -215,6 +222,7 @@ pub mod walk {
                 Node::Instances(m, mat, tex, mode, cull_, shading_, transforms) => {
                     Node::Instances(m.clone(), material.unwrap_or(mat).clone(), texture.cloned().or_else(|| tex.clone()), *mode, *cull_, *shading_, transforms.clone())
                 }
+                Node::Volume(v, m) => Node::Volume(v.clone(), *m),
                 Node::Group(children) => Node::Group(many(children)),
                 Node::Transform(matrix, children) => Node::Transform(matrix.clone(), many(children)),
                 Node::DepthState(state, children) => Node::DepthState(*state, many(children)),
@@ -231,6 +239,7 @@ pub mod walk {
             match n {
                 Node::Mesh(m, mat, tex, mode, _, shading_) => Node::Mesh(m.clone(), mat.clone(), tex.clone(), *mode, c, *shading_),
                 Node::Instances(m, mat, tex, mode, _, shading_, transforms) => Node::Instances(m.clone(), mat.clone(), tex.clone(), *mode, c, *shading_, transforms.clone()),
+                Node::Volume(v, m) => Node::Volume(v.clone(), *m),
                 Node::Group(children) => Node::Group(many(children)),
                 Node::Transform(matrix, children) => Node::Transform(matrix.clone(), many(children)),
                 Node::DepthState(state, children) => Node::DepthState(*state, many(children)),
@@ -257,6 +266,7 @@ pub mod walk {
             list.iter().all(|n| match n {
                 Node::Mesh(_, _, tex, ..) | Node::Instances(_, _, tex, ..) =>
                     tex.as_ref().is_none_or(|tex| texture::private::image(&tex.value).is_none()),
+                Node::Volume(..) => true,
                 Node::Group(nested) | Node::Transform(_, nested) | Node::DepthState(_, nested) | Node::BlendState(_, nested) => nodes(nested),
             })
         }
@@ -295,6 +305,7 @@ pub mod walk {
                             });
                         }
                     }
+                    Node::Volume(..) => {}
                     Node::Group(nodes) => flatten(parent, depth, blend_, acc, nodes),
                     Node::Transform(matrix, nodes) => {
                         let transform = mat4::mul(parent, matrix);
@@ -342,6 +353,7 @@ pub mod walk {
                         };
                         operation(&d, Some(transforms));
                     }
+                    Node::Volume(..) => {}
                     Node::Group(nodes) => visit(operation, parent, depth, blend_, nodes),
                     Node::Transform(matrix, nodes) => visit(operation, &mat4::mul(parent, matrix), depth, blend_, nodes),
                     Node::DepthState(state, nodes) => visit(operation, parent, *state, blend_, nodes),
@@ -350,6 +362,28 @@ pub mod walk {
             }
         }
         visit(operation, &mat4::identity(), default_depth(), Blend::Alpha, &scene.nodes);
+    }
+
+    #[derive(Clone)]
+    pub struct VolumeDrawing {
+        pub volume: volume::Volume,
+        pub medium: volume::Medium,
+        pub transform: mat4::T,
+    }
+
+    /// Iterate every `scene/volume` node in the scene with its composed world transform.
+    pub fn iter_volumes(operation: &mut dyn FnMut(&VolumeDrawing), scene: &Scene3) {
+        fn visit(operation: &mut dyn FnMut(&VolumeDrawing), parent: &mat4::T, list: &[Node]) {
+            for n in list {
+                match n {
+                    Node::Volume(v, m) => operation(&VolumeDrawing { volume: v.clone(), medium: *m, transform: parent.clone() }),
+                    Node::Group(nodes) | Node::DepthState(_, nodes) | Node::BlendState(_, nodes) => visit(operation, parent, nodes),
+                    Node::Transform(matrix, nodes) => visit(operation, &mat4::mul(parent, matrix), nodes),
+                    Node::Mesh(..) | Node::Instances(..) => {}
+                }
+            }
+        }
+        visit(operation, &mat4::identity(), &scene.nodes);
     }
 
     pub fn lights(scene: &Scene3) -> Vec<light::Light> {
@@ -421,6 +455,7 @@ fn same_node(a: &Node, b: &Node) -> bool {
         (Node::Instances(m, c, t, r, u, s, x), Node::Instances(m2, c2, t2, r2, u2, s2, x2)) => {
             mesh::same(m, m2) && c == c2 && same_texture(t, t2) && r == r2 && u == u2 && s == s2 && (Rc::ptr_eq(x, x2) || x == x2)
         }
+        (Node::Volume(v, m), Node::Volume(v2, m2)) => volume::same(v, v2) && m == m2,
         (Node::Group(x), Node::Group(y)) => same_nodes(x, y),
         (Node::Transform(m, x), Node::Transform(m2, y)) => m == m2 && same_nodes(x, y),
         (Node::DepthState(d, x), Node::DepthState(d2, y)) => d == d2 && same_nodes(x, y),

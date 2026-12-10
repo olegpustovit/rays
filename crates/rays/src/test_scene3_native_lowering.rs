@@ -7,6 +7,7 @@ use crate::scene::{self, layer};
 use crate::scene3 as d3;
 use crate::test_meshes;
 use crate::texture;
+use crate::volume;
 use crate::world;
 use rays_math::color;
 use rays_math::mat4;
@@ -282,5 +283,61 @@ fn resident_streams() {
             assert!(!entry.draw.mesh.vertices.is_empty());
         }
         assert_eq!(made.get(), 2);
+    });
+}
+
+#[test]
+fn scene3_volume_lowering_abi_and_light_cache_reuse() {
+    let context = layer::create_cache_context();
+    layer::with_cache_context(&context, &mut || {
+        let cam_a = ortho(vec3::create(0., 0., 3.));
+        let cam_b = ortho(vec3::create(2., 1., 3.));
+        let sphere = volume::fixture_sphere([8, 8, 8]).expect("sphere");
+        let ink = volume::ink(vec3::create(2.1, 6.0, 0.4), 0.0).expect("ink");
+        let smoke = volume::smoke(2.0, 0.5, 0.3).expect("smoke");
+        let key = light::directional(None, Some(4.0), vec3::create(-1., -1., -1.)).expect("light");
+
+        // Pure absorbing ink (scattering = 0, emission = 0) emits only the Multiply transmittance draw.
+        let ink_scene = d3::create(Some(vec![key.clone()]), None, None, None, vec![d3::volume(Some(ink), sphere.clone())]).expect("scene");
+        let staged_ink = layer::stage_native(32, 32, &[scene::view3d(None, &cam_a, ink_scene)]).expect("stage ink");
+        assert_eq!(staged_ink.scene3[0].entries.len(), 1);
+        let e0 = &staged_ink.scene3[0].entries[0];
+        assert_eq!(e0.family, se::PipelineFamily::Scene3Volume);
+        assert_eq!(e0.blend, ogpu_core::pipeline::Blend::Multiply);
+        assert_eq!(e0.draw.state.cull, ogpu_core::render_pass::Cull::CullFront);
+        assert!(!e0.draw.state.depth_write);
+        assert_eq!(e0.draw.mesh.vertex_count, 8);
+        assert_eq!(e0.draw.mesh.index_count, 36);
+        let u0 = e0.draw.state.transform_uniforms.as_ref().unwrap();
+        assert_eq!(u0.len(), se::VOLUME_UNIFORM_BYTES);
+        assert_eq!(word32(u0, 89), 1.0); // pass_mode = Multiply
+        assert_eq!(word32(u0, 90), 0.0); // no opaque draws -> has_depth = 0
+
+        // Scattering smoke with an opaque mesh emits opaque first, then Multiply + Add with has_depth = 1.
+        let m = test_meshes::facing_z(None, None, vec![0, 1, 2], &[vec3::create(-0.5, -0.5, 0.), vec3::create(0.5, -0.5, 0.), vec3::create(0., 0.5, 0.)]);
+        let smoke_scene = d3::create(Some(vec![key]), None, None, None, vec![plain(&m), d3::volume(Some(smoke), sphere)]).expect("scene");
+        let s_a = layer::stage_native(32, 32, &[scene::view3d(None, &cam_a, smoke_scene.clone())]).expect("stage a");
+        let s_b = layer::stage_native(32, 32, &[scene::view3d(None, &cam_b, smoke_scene)]).expect("stage b");
+        assert_eq!(s_a.scene3[0].entries.len(), 3);
+        assert_eq!(s_a.scene3[0].entries[0].family, se::PipelineFamily::Scene3);
+        assert_eq!(s_a.scene3[0].entries[1].family, se::PipelineFamily::Scene3Volume);
+        assert_eq!(s_a.scene3[0].entries[1].blend, ogpu_core::pipeline::Blend::Multiply);
+        assert_eq!(s_a.scene3[0].entries[2].family, se::PipelineFamily::Scene3Volume);
+        assert_eq!(s_a.scene3[0].entries[2].blend, ogpu_core::pipeline::Blend::Add);
+        let u_mul = s_a.scene3[0].entries[1].draw.state.transform_uniforms.as_ref().unwrap();
+        let u_add = s_a.scene3[0].entries[2].draw.state.transform_uniforms.as_ref().unwrap();
+        assert_eq!(word32(u_mul, 89), 1.0);
+        assert_eq!(word32(u_add, 89), 2.0);
+        assert_eq!(word32(u_mul, 90), 1.0); // opaque mesh present -> has_depth = 1
+
+        // Camera orbit reuses both the 2D slice atlas texture and the light-volume cache key.
+        assert!(Rc::ptr_eq(
+            s_a.scene3[0].entries[1].texture.as_ref().unwrap(),
+            s_b.scene3[0].entries[1].texture.as_ref().unwrap()
+        ));
+        assert_eq!(
+            s_a.scene3[0].entries[1].auxiliary.as_ref().unwrap().volume_light,
+            s_b.scene3[0].entries[1].auxiliary.as_ref().unwrap().volume_light
+        );
     });
 }

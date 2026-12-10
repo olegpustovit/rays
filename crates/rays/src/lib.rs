@@ -15,6 +15,7 @@ pub mod audio;
 pub mod mesh;
 pub use scene_core::camera;
 pub mod font;
+pub use scene_core::volume;
 pub use scene_core::world;
 pub(crate) mod idlist;
 pub mod scene3;

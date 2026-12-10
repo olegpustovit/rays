@@ -6,6 +6,7 @@ use rays::material;
 use rays::mesh;
 use rays::scene::{self, layer};
 use rays::scene3 as d3;
+use rays::volume;
 use rays::world;
 use rays_math::{color, mat4, vec3};
 use renderer::renderer as rr;
@@ -443,6 +444,49 @@ fn gpu_rays_primitives() {
     let _ = canvas::destroy(&canvas_);
 }
 
+fn gpu_rays_volume_sphere_and_beer_lambert() {
+    if !common::gpu() {
+        return;
+    }
+    common::release_keepalive();
+    let baseline = live_handles();
+    let canvas_ = canvas::create(32, 32).expect("canvas");
+    let cam = camera::orthographic(2.4, vec3::create(0., 0., 3.), vec3::zero()).expect("camera");
+
+    // 1. Homogeneous absorbing box matches Beer-Lambert exp(-sigma_t * L) per channel over white.
+    let box_vol = volume::homogeneous_box([8, 8, 8], vec3::create(-1., -1., -1.), vec3::create(2., 2., 2.), 0.5).expect("box");
+    let ink = volume::ink(vec3::create(1.0, 2.0, 0.3), 0.0).expect("ink");
+    let ink_scene = d3::create(None, None, None, None, vec![d3::volume(Some(ink), box_vol)]).expect("scene");
+    render(&canvas_, None, &[scene::clear(color::white()), scene::view3d(None, &cam, ink_scene)]);
+    let (r, g, b, _) = rgba(&canvas_, 16, 16);
+    for (chan, got, k) in [("R", r, 1.0f64), ("G", g, 2.0), ("B", b, 0.3)] {
+        let expected = (-0.5 * k * 2.0).exp();
+        let actual = got as f64 / 255.0;
+        require((actual - expected).abs() <= 0.02, &format!("Beer-Lambert {chan}: got {actual:.3} expected {expected:.3}"));
+    }
+
+    // 2. Fixture sphere renders lit smoke bounded inside the sphere and matches CPU reference order.
+    let sphere = volume::fixture_sphere([24, 24, 24]).expect("sphere");
+    let med = volume::smoke(3.0, 0.5, 0.3).expect("smoke");
+    let key = rays::light::directional(None, Some(12.0), vec3::create(-0.6, -0.7, -0.4)).expect("light");
+    let sphere_scene = d3::create(Some(vec![key]), Some(color::rgb(51, 51, 51)), None, None, vec![d3::volume(Some(med), sphere)]).expect("scene");
+    let frame = vec![scene::clear(color::rgb(13, 13, 20)), scene::view3d(None, &cam, sphere_scene)];
+    render(&canvas_, None, &frame);
+    let corner = rgba(&canvas_, 0, 0);
+    let center = rgba(&canvas_, 16, 16);
+    let lit = rgba(&canvas_, 20, 12);
+    let shadow = rgba(&canvas_, 11, 20);
+    require(corner == (13, 13, 20, 255), "volume sphere corner altered background");
+    require(center.0 > corner.0, "volume sphere center should brighten over dark background");
+    require(lit.0 > shadow.0, "volume sphere lit side should exceed shadowed side");
+    let first = snapshot(&canvas_);
+    render(&canvas_, None, &frame);
+    require(snapshot(&canvas_) == first, "volume sphere replay pixels differed");
+
+    let _ = canvas::destroy(&canvas_);
+    assert_eq!(live_handles(), baseline, "volume native live-handle delta");
+}
+
 pub const CASES: &[(&str, fn())] = &[
     ("gpu_rays_primitives", gpu_rays_primitives),
     ("gpu_rays_camera_depth", gpu_rays_camera_depth),
@@ -451,6 +495,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("gpu_rays_world_sun_shadow", gpu_rays_world_sun_shadow),
     ("gpu_rays_lowering_orbit_uploads", gpu_rays_lowering_orbit_uploads),
     ("gpu_rays_float32_attribute_stream", gpu_rays_float32_attribute_stream),
+    ("gpu_rays_volume_sphere_and_beer_lambert", gpu_rays_volume_sphere_and_beer_lambert),
 ];
 
 /// A failed check ends the process with its message (these targets run on the main thread).
