@@ -71,14 +71,57 @@
          p (fluid_jacobi s faces rhs (array/float (grid_count s) 0.0) sweeps)]
     (fluid_subtract_pressure s faces flux p)))
 
-(defn fluid_departure :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (velocity : (array vec3)) (p : vec3) (dt : float)]
-  (- p (* dt (volume_sample_vec3 s velocity p))))
+; Walk the ray from a cell centre in cell units. Visit the next crossed face first, with
+; X/Y/Z tie order. Stop at the last fluid centre on collision or departure from the box.
+(defn fluid_trace :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (solid : (array float)) (cell : int) (delta : vec3)]
+  (let* [d (/ delta (fluid_spacing s))
+         stride (fn [(x : float)] (if (< (abs x) 0.5) 4.0 (/ 1.0 (abs x))))
+         jump [(stride d.x) (stride d.y) (stride d.z)]
+         nx s.nx ny s.ny nz s.nz
+         start {:i (int/mod cell nx) :j (int/mod (int/div cell nx) ny)
+                :k (int/div cell (int/mul nx ny)) :next (* 0.5 jump) :done false :hit false}
+         end (iterate (int/add 1 (int/add nx (int/add ny nz))) start (fn [q]
+                (let* [crossing (min q.next.x (min q.next.y q.next.z))
+                       x (= crossing q.next.x) y (and (not x) (= crossing q.next.y))
+                       z (and (not x) (not y))
+                       step (fn [(go : bool) (axis : float)] (if go (if (< axis 0.0) -1 1) 0))
+                       i (int/add q.i (step x d.x)) j (int/add q.j (step y d.y)) k (int/add q.k (step z d.z))]
+                  (if (> crossing 1.0)
+                    (assoc q :done true)
+                    (if (or (or (< i 0) (>= i nx))
+                            (or (or (< j 0) (>= j ny)) (or (< k 0) (>= k nz))))
+                      (assoc (assoc q :done true) :hit true)
+                      (if (>= (grid_cell s solid i j k) 0.5)
+                        (assoc (assoc q :done true) :hit true)
+                        {:i i :j j :k k :done false :hit false
+                         :next (+ q.next [(if x jump.x 0.0) (if y jump.y 0.0) (if z jump.z 0.0)])})))))
+                :until (fn [prev next] next.done))]
+    {:cell (grid_index s end.i end.j end.k) :hit end.hit}))
 
-(defn fluid_advect :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array float)) (velocity : (array vec3)) (dt : float)]
-  (grid_map s (fn [(p : vec3)] (volume_sample s g (fluid_departure s velocity p dt)))))
+(defn fluid_has_solids :context value [(solid : (array float))]
+  (>= (reduce (fn [(a : float) (b : float)] (max a b)) 0.0 (exact solid)) 0.5))
 
-(defn fluid_advect_vec3 :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array vec3)) (velocity : (array vec3)) (dt : float)]
-  (grid_map s (fn [(p : vec3)] (volume_sample_vec3 s g (fluid_departure s velocity p dt)))))
+; Eight donor indices, in x-fastest order.
+(defn fluid_donors :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (p : vec3)]
+  (let* [c (volume_corners s p)]
+    {:a (grid_index s c.i c.j c.k) :b (grid_index s c.i1 c.j c.k)
+     :c (grid_index s c.i c.j1 c.k) :d (grid_index s c.i1 c.j1 c.k)
+     :e (grid_index s c.i c.j c.k1) :f (grid_index s c.i1 c.j c.k1)
+     :g (grid_index s c.i c.j1 c.k1) :h (grid_index s c.i1 c.j1 c.k1)}))
+
+(defn fluid_departure :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (velocity : (array vec3)) (solid : (array float))
+   (masked : bool) (cell : int) (dt : float)]
+  (let* [p (grid_position s cell) delta (* (- 0.0 dt) (array/nth velocity cell)) target (+ p delta)
+         traced (if masked (fluid_trace s solid cell delta) {:cell cell :hit false})
+         d (fluid_donors s target)
+         is_solid (fn [(i : int)] (>= (array/nth solid i) 0.5))
+         blocked (if masked
+                   (or traced.hit (or (or (or (is_solid d.a) (is_solid d.b)) (or (is_solid d.c) (is_solid d.d)))
+                                      (or (or (is_solid d.e) (is_solid d.f)) (or (is_solid d.g) (is_solid d.h)))))
+                   false)]
+    {:p target :fallback traced.cell :blocked blocked :donors d}))
 
 (defn fluid_curl :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (velocity : (array vec3))]
   (let* [h (* 2.0 (fluid_spacing s))]
@@ -105,41 +148,76 @@
                                   (solid : (array float)) (dt : float)]
   (fluid_map_cells s (fn [(c : int)]
     (if (< (array/nth solid c) 0.5) (+ (array/nth g c) (* dt (array/nth rate c))) 0.0))))
-; Catmull-Rom interpolation through b and c, with centred tangent estimates.
-(defn fluid_cubic :context value [(a : float) (b : float) (c : float) (d : float) (w : float)]
-  (let* [m (* 0.5 (- c a)) n (* 0.5 (- d b)) delta (- c b)
-         q (- (* 3.0 delta) (+ (* 2.0 m) n)) r (- (+ m n) (* 2.0 delta))]
-    (+ b (* w (+ m (* w (+ q (* w r))))))))
+; The same cubic and limiter arithmetic applies component by component to a vec3 grid.
+(defmacro fluid_cubic_sampler [kind s q pos]
+  `(let* [shape# ~s grid# ~q c# (volume_corners shape# ~pos)
+          cubic# (fn [(a# : ~kind) (b# : ~kind) (cval# : ~kind) (d# : ~kind) (w# : float)]
+                   (let* [m# (* 0.5 (- cval# a#)) n# (* 0.5 (- d# b#)) delta# (- cval# b#)
+                          q# (- (* 3.0 delta#) (+ (* 2.0 m#) n#)) r# (- (+ m# n#) (* 2.0 delta#))]
+                     (+ b# (* w# (+ m# (* w# (+ q# (* w# r#))))))))
+          at# (fn [(i# : int) (j# : int) (k# : int)] (array/nth grid# (grid_index shape# i# j# k#)))
+          row# (fn [(j# : int) (k# : int)]
+                 (let* [i# (get c# :i)]
+                   (cubic# (at# (int/sub i# 1) j# k#) (at# i# j# k#)
+                     (at# (int/add i# 1) j# k#) (at# (int/add i# 2) j# k#) (get c# :tx))))
+          plane# (fn [(k# : int)]
+                   (let* [j# (get c# :j)]
+                     (cubic# (row# (int/sub j# 1) k#) (row# j# k#)
+                       (row# (int/add j# 1) k#) (row# (int/add j# 2) k#) (get c# :ty))))
+          k# (get c# :k)]
+     (cubic# (plane# (int/sub k# 1)) (plane# k#)
+       (plane# (int/add k# 1)) (plane# (int/add k# 2)) (get c# :tz))))
 
-(defn fluid_sample_cubic :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array float)) (p : vec3)]
-  (if (volume_finite p)
-    (let* [c (volume_corners s p)
-           row (fn [(j : int) (k : int)]
-                 (fluid_cubic (grid_cell s g (int/sub c.i 1) j k) (grid_cell s g c.i j k)
-                   (grid_cell s g (int/add c.i 1) j k) (grid_cell s g (int/add c.i 2) j k) c.tx))
-           plane (fn [(k : int)]
-                   (fluid_cubic (row (int/sub c.j 1) k) (row c.j k)
-                     (row (int/add c.j 1) k) (row (int/add c.j 2) k) c.ty))]
-      (fluid_cubic (plane (int/sub c.k 1)) (plane c.k)
-        (plane (int/add c.k 1)) (plane (int/add c.k 2)) c.tz))
-    NaN))
+(defmacro fluid_limit [g donors corrected]
+  `(let* [grid# ~g d# ~donors
+          a# (array/nth grid# (get d# :a)) b# (array/nth grid# (get d# :b))
+          c# (array/nth grid# (get d# :c)) fourth# (array/nth grid# (get d# :d))
+          e# (array/nth grid# (get d# :e)) f# (array/nth grid# (get d# :f))
+          g# (array/nth grid# (get d# :g)) h# (array/nth grid# (get d# :h))
+          lo# (min (min (min a# b#) (min c# fourth#)) (min (min e# f#) (min g# h#)))
+          hi# (max (max (max a# b#) (max c# fourth#)) (max (max e# f#) (max g# h#)))]
+     (min hi# (max lo# ~corrected))))
 
-(defn fluid_maccormack :context value
-  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array float)) (velocity : (array vec3)) (dt : float)]
-  (let* [pass (fn [(q : (array float)) (step : float)]
-                (grid_map s (fn [(p : vec3)] (fluid_sample_cubic s q (fluid_departure s velocity p step)))))
-         forward (pass g dt)
-         reverse (pass forward (- 0.0 dt))]
-    (fluid_map_cells s (fn [(i : int)]
-      (let* [p (fluid_departure s velocity (grid_position s i) dt)
-             c (volume_corners s p)
-             a (grid_cell s g c.i c.j c.k) b (grid_cell s g c.i1 c.j c.k)
-             d (grid_cell s g c.i c.j1 c.k) e (grid_cell s g c.i1 c.j1 c.k)
-             f (grid_cell s g c.i c.j c.k1) h (grid_cell s g c.i1 c.j c.k1)
-             j (grid_cell s g c.i c.j1 c.k1) k (grid_cell s g c.i1 c.j1 c.k1)
-             lo (min (min (min a b) (min d e)) (min (min f h) (min j k))) hi (max (max (max a b) (max d e)) (max (max f h) (max j k)))
-             corrected (+ (array/nth forward i) (* 0.5 (- (array/nth g i) (array/nth reverse i))))]
-        (min hi (max lo corrected)))))))
+; ponytail: in masked boxes use the local trilinear stencil and fall back to the last fluid
+; centre when a donor lies in a solid cell. Add wall-aware cubic weights if this diffuses thin layers.
+(defmacro fluid_transport [kind linear zero s g velocity solid masked dt tier_b]
+  `(let* [shape# ~s grid# ~g velocity# ~velocity solid# ~solid masked# ~masked
+          step# ~dt sharp# ~tier_b
+          depart# (fn [(i# : int) (dt# : float)]
+                    (fluid_departure shape# velocity# solid# masked# i# dt#))
+          pass# (fn [(q# : (array ~kind)) (dt# : float)]
+                  (fluid_map_cells shape# (fn [(i# : int)]
+                    (if (and masked# (>= (array/nth solid# i#) 0.5))
+                      ~zero
+                      (let* [dep# (depart# i# dt#) p# (get dep# :p)]
+                        (if (get dep# :blocked)
+                          (array/nth q# (get dep# :fallback))
+                          (if (and sharp# (not masked#))
+                            (fluid_cubic_sampler ~kind shape# q# p#)
+                            (~linear shape# q# p#))))))))
+          forward# (pass# grid# step#)]
+     (if sharp#
+       (let* [reverse# (pass# forward# (- 0.0 step#))]
+         (fluid_map_cells shape# (fn [(i# : int)]
+           (if (and masked# (>= (array/nth solid# i#) 0.5))
+             ~zero
+             (let* [dep# (depart# i# step#) advected# (array/nth forward# i#)]
+               (if (or (get dep# :blocked)
+                       (and masked# (get (depart# i# (- 0.0 step#)) :blocked)))
+                 advected#
+                 (fluid_limit grid# (get dep# :donors)
+                   (+ advected# (* 0.5 (- (array/nth grid# i#) (array/nth reverse# i#)))))))))))
+       forward#)))
+
+(defn fluid_advect :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array float)) (velocity : (array vec3))
+   (solid : (array float)) (masked : bool) (dt : float) (tier_b : bool)]
+  (fluid_transport float volume_sample 0.0 s g velocity solid masked dt tier_b))
+
+(defn fluid_advect_vec3 :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array vec3)) (velocity : (array vec3))
+   (solid : (array float)) (masked : bool) (dt : float) (tier_b : bool)]
+  (fluid_transport vec3 volume_sample_vec3 [0.0 0.0 0.0] s g velocity solid masked dt tier_b))
 
 (defn fluid_residual :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float)) (p : (array float))]
@@ -185,12 +263,11 @@
     (fluid_vcycle_postsmooth s faces rhs pre middle mp)))
 
 (defn fluid_project_step :context value
-  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (solid : (array float))
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (masked : bool)
    (faces : (array vec3)) (flux : (array vec3)) (sweeps : int) (tier_b : bool)]
   (let* [can_coarsen (fn [(n : int)] (or (= n 1) (= (int/mod n 4) 0)))
-         use_vcycle (if (and tier_b (and (can_coarsen s.nx) (and (can_coarsen s.ny) (can_coarsen s.nz))))
-                      (< (reduce (fn [(a : float) (b : float)] (max a b)) 0.0 (exact solid)) 0.5)
-                      false)]
+         use_vcycle (and (and tier_b (not masked))
+                         (and (can_coarsen s.nx) (and (can_coarsen s.ny) (can_coarsen s.nz))))]
     (if use_vcycle
       (fluid_subtract_pressure s faces flux (fluid_vcycle s faces (fluid_divergence s flux)))
       (fluid_project s faces flux sweeps))))

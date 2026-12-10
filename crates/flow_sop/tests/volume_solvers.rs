@@ -121,7 +121,7 @@ fn smoke_emits_and_maccormack_clamps_a_translated_step() {
          wind (array/vec3 n [(* scale 0.5) 0 0]) zero (array/float n 0.0)
          seed (assoc (assoc (assoc s :density zero) :temperature zero) :velocity wind)
          emitted (smoke_solve seed {:velocity wind :density q :temperature q} zero 0.1 0.2 0.1 16 true)
-         adv (fluid_maccormack s q wind 0.1)]
+         adv (fluid_advect s q wind zero false 0.1 true)]
       (fluid_map_cells s (fn [(i : int)]
         [(array/nth adv i) (array/nth emitted.density i) (array/nth q i)])))",
     );
@@ -130,4 +130,48 @@ fn smoke_emits_and_maccormack_clamps_a_translated_step() {
         assert_eq!(*density, 0.1 * source);
     }
     assert!(rows.iter().any(|&(advected, _, source)| advected != source));
+}
+
+#[test]
+fn long_backtraces_stop_at_a_thin_wall_even_with_a_fluid_endpoint() {
+    let rows = probe(
+        "(let* [s (volume_shape [8 4 2] [0 0 0] [8 4 2]) n (grid_count s)
+         wall (grid_map s (fn [(p : vec3)] (if (and (> p.x 3.0) (< p.x 4.0)) 1.0 0.0)))
+         q (grid_map s (fn [(p : vec3)] (if (> p.x 4.0) 9.0 1.0)))
+         g (map (fn [(d : float)] [d (* d 2.0) d]) q)
+         wind (array/vec3 n [scale 0.125 0.0625])
+         scalar (fluid_advect s q wind wall true 4.0 false)
+         vector (fluid_advect_vec3 s g wind wall true 4.0 true)
+         open (fluid_advect s q wind wall false 4.0 false)]
+      (fluid_map_cells s (fn [(i : int)]
+        (let* [v (array/nth vector i)] [(array/nth scalar i) v.y (array/nth open i)]))))",
+    );
+    // Cell (6, 1, 1) traces to (2.5, 1, 1.25), in fluid across the wall.
+    let (scalar, vector_y, unmasked) = rows[8 * 4 + 8 + 6];
+    assert_eq!((scalar, vector_y, unmasked), (9.0, 18.0, 1.0));
+    // No scalar or vector result survives inside the solid column.
+    assert!(
+        rows.iter()
+            .skip(3)
+            .step_by(8)
+            .all(|&(q, y, _)| q == 0.0 && y == 0.0)
+    );
+}
+
+#[test]
+fn velocity_maccormack_corrects_and_limits_each_component() {
+    let rows = probe(
+        "(let* [s (volume_shape [8 1 1] [0 0 0] [8 1 1]) n (grid_count s)
+         v (grid_map s (fn [(p : vec3)] (if (> p.x 4.0) [1 0 -2] [0 1 0])))
+         wind (array/vec3 n [(* scale 0.4) 0 0]) solid (array/float n 0.0)]
+      (fluid_advect_vec3 s v wind solid false 1.0 true))",
+    );
+    // At x = 4.5, the cubic forward sample is 0.624 and the reverse sample is 0.83584.
+    let (x, y, z) = rows[4];
+    assert!(
+        (x - 0.70608).abs() < 1e-12 && (y - 0.29392).abs() < 1e-12 && (z + 1.41216).abs() < 1e-12
+    );
+    assert!(rows.iter().all(|&(x, y, z)| (0.0..=1.0).contains(&x)
+        && (0.0..=1.0).contains(&y)
+        && (-2.0..=0.0).contains(&z)));
 }

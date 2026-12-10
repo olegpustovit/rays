@@ -1,22 +1,20 @@
 ; One step for a V0 volume with centre velocity, density and temperature.
 ; The source grids are rates per second. +Y is up. All grids share the state's shape.
-; ponytail: the mask closes pressure faces. Trace clipping and obstacle-aware sampling are
-; needed for scalar advection near thin internal walls, especially when a trace spans several cells.
 (defn smoke_solve :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)
          :density (array float) :temperature (array float)})
    (source : {:velocity (array vec3) :density (array float) :temperature (array float)})
    (solid : (array float)) (dt : float) (buoyancy : float) (confinement : float) (sweeps : int) (tier_b : bool)]
-  (let* [faces (fluid_faces v solid)
-         adv (fluid_advect_vec3 v v.velocity v.velocity dt)
+  (let* [faces (fluid_faces v solid) masked (fluid_has_solids solid)
+         adv (fluid_advect_vec3 v v.velocity v.velocity solid masked dt tier_b)
          forced (fluid_map_cells v (fn [(c : int)]
                   (+ (array/nth adv c) (* dt (+ (array/nth source.velocity c)
                     [0.0 (* buoyancy (array/nth v.temperature c)) 0.0])))))
          confined (if (= confinement 0.0) forced (fluid_confine v forced (* dt confinement)))
-         flux (fluid_project_step v solid faces (fluid_at_faces v confined faces) sweeps tier_b)
+         flux (fluid_project_step v masked faces (fluid_at_faces v confined faces) sweeps tier_b)
          velocity (fluid_at_centres v flux)
          advect (fn [(q : (array float))]
-                  (if tier_b (fluid_maccormack v q velocity dt) (fluid_advect v q velocity dt)))
+                  (fluid_advect v q velocity solid masked dt tier_b))
          density (fluid_emit v (advect v.density) source.density solid dt)
          temperature (fluid_emit v (advect v.temperature) source.temperature solid dt)]
     {:nx v.nx :ny v.ny :nz v.nz :origin v.origin :size v.size

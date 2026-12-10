@@ -26,12 +26,12 @@
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3) :dye (array vec3)})
    (source : {:velocity (array vec3) :dye (array vec3)})
    (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
-  (let* [faces (fluid_faces v solid)
-         adv (fluid_advect_vec3 v v.velocity v.velocity dt)
+  (let* [faces (fluid_faces v solid) masked (fluid_has_solids solid)
+         adv (fluid_advect_vec3 v v.velocity v.velocity solid masked dt tier_b)
          forced (fluid_map_cells v (fn [(c : int)]
                   (+ (array/nth adv c) (* dt (+ (array/nth source.velocity c)
                     [0.0 (* (- 0.0 weight) (dot (array/nth v.dye c) [1.0 1.0 1.0])) 0.0])))))
-         flux (fluid_project_step v solid faces (fluid_at_faces v forced faces) sweeps tier_b)
+         flux (fluid_project_step v masked faces (fluid_at_faces v forced faces) sweeps tier_b)
          transported (ink_transport v v.dye flux dt)
          dye (fluid_map_cells v (fn [(c : int)]
                (if (< (array/nth solid c) 0.5)
