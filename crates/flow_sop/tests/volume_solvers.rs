@@ -289,9 +289,13 @@ fn fused_linear_transport_matches_the_staged_linear_correction() {
                           s q v solid false 0.4 true false (fn [(i : int) (a : vec3)] a))
                 fused (fluid_transport vec3 fluid_sample_vec3 [0.0 0.0 0.0]
                          s q v solid false 0.4 true false)]
-           (map (fn [(a : vec3) (b : vec3)] (- a b)) fused staged))",
+           (map (fn [(i : int)]
+                  (let* [cell (int/div i 3) axis (int/mod i 3)
+                         a (array/nth fused cell) b (array/nth staged cell)]
+                    (case axis 0 [a.x b.x 0.0] 1 [a.y b.y 0.0] :else [a.z b.z 0.0])))
+                (array/range (int/mul 3 n) :type int)))",
     );
-    assert!(rows.iter().all(|&(x, y, z)| x == 0.0 && y == 0.0 && z == 0.0));
+    assert!(rows.iter().all(|&(actual, expected, _)| actual.to_bits() == expected.to_bits()));
 }
 
 #[test]
@@ -487,5 +491,5 @@ fn smoke_cpu_step_timing() {
     session::close(&mut session);
     samples.sort_by(f64::total_cmp);
     let median = (samples[9] + samples[10]) / 2.0;
-    println!("CPU smoke {size}Â³, 8 domains, 20 cooks: median {median:.3} ms, p90 {:.3} ms", samples[17]);
+    println!("CPU smoke {size}Ã‚Â³, 8 domains, 20 cooks: median {median:.3} ms, p90 {:.3} ms", samples[17]);
 }
