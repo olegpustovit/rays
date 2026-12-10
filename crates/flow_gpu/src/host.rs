@@ -1232,6 +1232,9 @@ impl Scope {
     fn placeholder_count(&self, p: &Placeholder) -> Option<(Buffer, i64, i64)> {
         match &p.origin {
             Some(origin) if self.s.borrow().post => Some(origin.clone()),
+            // A fixed-size map carries a count cell for consumers that need
+            // one. Its exact length already sizes solver dispatches.
+            _ if p.known && self.resolve.is_some() => None,
             _ => p.cell.as_ref().map(|(c, _)| (c.clone(), p.mul, p.div)),
         }
     }
