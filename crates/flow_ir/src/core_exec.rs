@@ -86,6 +86,26 @@ pub fn host_value(resident: &dyn Resident, value: &Value) -> Result<Value, Diagn
     })
 }
 
+/// Record coercions preserve fields omitted from the requested type. A shape
+/// view can therefore carry its extra solver arrays through unchanged.
+fn coerce_record_fields(resident: &dyn Resident, want: &Ty, value: &Value) -> Result<Value, Diagnostic> {
+    match (want, value) {
+        (Ty::Record(wanted), Value::Record(fields)) => {
+            let fields = fields.iter().map(|(name, value)| {
+                let value = match wanted.iter().find(|(field, _)| field == name) {
+                    Some((_, ty)) => coerce_record_fields(resident, ty, value)?,
+                    None => value.clone(),
+                };
+                Ok((*name, value))
+            }).collect::<Result<Vec<_>, Diagnostic>>()?;
+            Ok(Value::Record(fields.into()))
+        }
+        (Ty::Array(_), _) if v::ty_is(value, want) => Ok(value.clone()),
+        (Ty::Any, _) => Ok(value.clone()),
+        _ => v::coerce_to(want, &host_value(resident, value)?),
+    }
+}
+
 /// A validated constant-array descriptor can be filled by the resident backend directly.
 pub fn fill_constant(resident: &dyn Resident, value: &Value) -> Result<Option<Value>, Diagnostic> {
     let Value::Source(g) = value else { return Ok(None) };
@@ -1702,10 +1722,17 @@ impl Ctx {
                 let run = primitive(self.track, &program.locals, operation, args);
                 let constant = matches!(operation, Primitive::ArrayInt | Primitive::ArrayFloat | Primitive::ArrayVec3 | Primitive::ArrayVec4).then(|| c::primitive_name(operation));
                 let named_args = if constant.is_some() { args.clone() } else { Vec::new() };
+                let record_type = match operation {
+                    Primitive::Coerce(ty @ Ty::Record(_)) => Some(ty.clone()),
+                    _ => None,
+                };
                 let args: Vec<i64> = args.iter().map(|(_, n)| *n).collect();
                 Arc::new(move |st| {
                     if let Some(r) = st.resident.clone() {
                         if st.resident_on {
+                            if let Some(ty) = &record_type {
+                                return coerce_record_fields(&*r, ty, &st.values[ix(args[0])]);
+                            }
                             if let Some(name) = constant {
                                 let given: Vec<(Symbol, Value)> = named_args.iter().map(|(name, n)| (name.clone(), st.values[ix(*n)].clone())).collect();
                                 let descriptor = op::constant_array_descriptor(name, &given)?;
