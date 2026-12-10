@@ -61,7 +61,7 @@ where this file is silent.
 | V0 | done (`vol-v0`). Landed: this contract; `specification/volume.md`; `Payload::Volume` (`sop::volume`, `E_PAYLOAD`/`E_VOLUME`, per-grid accounting); `volume.rays` helpers (`volume_sample`, `volume_sample_vec3`, `volume_gradient`, `grid_map`, `grid_cell`, `grid_neighbour`, `grid_index`, `grid_position`, `grid_count`, `volume_shape`) listed by `rays doc`; fixtures ramp and sphere; finding F1. Tests: `cargo t -p sop` 58/58, `cargo t -p flow_sop` 506/506 (26 s wall), `flow_sop_catalog` 14/14, gate deps passed, workspace `--all-targets` check. Not run, no GPU here: `resident_state_stencil` (V4 request), GPU/window suites. Not run: `rays doc volume_sample` through the binary, because the `rays` link needs `SDL3_image`, which this box lacks; a `flow_sop` test covers the doc entries and their examples. Left: the payload to record bridge and the volume pool (V1). |
 | V1 | not started |
 | V2 | not started |
-| V3 | not started |
+| V3 | CPU solver increment on `vol-v3`. Tier A smoke and ink steps, masked face projection, conservative three-channel ink transport, cubic clamped MacCormack for smoke scalars, and one three-level pressure V-cycle for obstacle-free boxes. Tests: four focused cases pass bit for bit at one and eight domains (2.68 s wall). Mean absolute face divergence < 0.01, per-channel dye mass error < 1e-10, one V-cycle beats 40 Jacobi sweeps on the low-frequency case. Workspace all-targets check passed. Full flow_sop: 509/510 in 54.08 s. The V0 stencil probe differed from its CPU reference in frame 2 during the suite and passed in isolation. See V1's request for the integration API. Open: catalog and state wrappers, obstacle-aware smoke backtraces, a deeper/masked hierarchy, sharp conservative ink transport and a separate dye resolution. No solver MSL/SPIR-V qualification, real-device tests, or window tests on WSL2. |
 | V4 | not started |
 | V5 | not started |
 | V6 | not started |
@@ -112,6 +112,10 @@ index sources (`specification/volume.md`, "Tiers").
 ### V0
 ### V1
 - (V0) The payload to Lisp record bridge, and a volume pool and memory budget (`specification/volume.md` section 7).
+- (V3) Embed `crates/flow_sop/solvers/{fluid,smoke,ink}.rays` in the catalog and register the two stateful nodes over the volume bridge. The solver files stay in `solvers/` until the catalog can embed them, so the existing embedded-directory parity test stays green. The regression includes their sources directly.
+  - `(smoke_solve v source solid dt buoyancy confinement sweeps tier_b)` returns a V0 volume record with centre `:velocity` (vec3), `:density` and `:temperature` (float). `source` supplies those same three grids as rates per second. Positive buoyancy accelerates warm smoke along +Y.
+  - `(ink_solve v source solid dt weight sweeps tier_b)` uses `:velocity` and `:dye` (both vec3) in state and source, returns both grids plus `:density` (the channel sum). Seed `:density` in the state for a stable record shape. Positive dye weight accelerates along -Y. There is no confinement force in the ink step.
+  - Each array has one element per cell of the input shape. `solid` is a scalar occupancy grid (0 fluid, 1 solid). Supply zero-valued rate grids for absent emissions. Use finite inputs, a nonnegative timestep in seconds and a positive Jacobi sweep budget. `tier_b` selects one V-cycle for boxes without internal solids whose dimensions are each 1 or a multiple of 4, with Jacobi elsewhere. In smoke it also selects cubic MacCormack for density and temperature.
 ### V2
 ### V3
 ### V4
