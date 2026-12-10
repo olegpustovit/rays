@@ -98,3 +98,18 @@
          phi (* 6.28318530717959 v) b (basis d)]
     (normalize (+ (* d (if (< g 0.) (- 0. cos-t) cos-t))
                   (+ (* b.tan (* sin-t (cos phi))) (* b.b (* sin-t (sin phi))))))))
+
+(defn medium-phase-pdf :context value [(g : float) (cos-t : float)]
+  (let* [a (abs g) forward (if (< g 0.) (- 0. cos-t) cos-t)
+         k (- 1. a) denom (+ (* k k) (* (* 2. a) (- 1. (min 1. forward))))]
+    (/ (* k (+ 1. a)) (* 12.56637061435917 (* denom (sqrt denom))))))
+
+(defn medium-shadow :context value
+  [(m : {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float)
+         :majorants (array float) :absorption vec3 :scattering float :g float})
+   (visible : bool) (o : vec3) (d : vec3) (limit : float) (rng : int)]
+  (if visible
+    (let* [sigma (+ m.absorption [m.scattering m.scattering m.scattering])
+           trans (medium-transmittance m.shape m.density m.majorants sigma o d limit rng)]
+      {:tr trans.tr :rng trans.rng})
+    {:tr [1. 1. 1.] :rng rng}))

@@ -197,12 +197,20 @@ fn validate_device(body: &str, name: &str) {
     .unwrap();
     assert_eq!(kernel.gathers.len(), 2);
     assert!(kernel.source.contains("log("));
+    validate_spirv(&kernel, name);
+}
+
+fn validate_spirv(kernel: &emit::Kernel, name: &str) {
     let (words, _, _) = kernel.spirv.force().unwrap();
     let path = std::env::temp_dir().join(format!("rays-volume-{name}-{}.spv", std::process::id()));
     std::fs::write(&path, words).unwrap();
     let status = Command::new("spirv-val")
         .arg("--target-env")
-        .arg("vulkan1.1")
+        .arg(if name == "trace" {
+            "vulkan1.1spv1.4"
+        } else {
+            "vulkan1.1"
+        })
         .arg(&path)
         .status();
     std::fs::remove_file(path).unwrap();
@@ -293,6 +301,187 @@ fn volume_binding_inputs() {
     assert!(volume.majorants().is_err());
 }
 
+fn trace_box(
+    scene: &lisp_kernel::Facts,
+    v: &rays_pathtracer::volume::Volume,
+    eye: [f64; 3],
+    n: i64,
+    background: [f64; 3],
+) -> Arc<Vec<f64>> {
+    let t = lisp_kernel::compile(scene).unwrap();
+    let mut words = lisp_kernel::uniforms()
+        .into_iter()
+        .map(|(name, ty)| {
+            let values = match name {
+                "eye" => eye.to_vec(),
+                "fwd" => vec![1., 0., 0.],
+                "rgt" => vec![0., 1., 0.],
+                "up" => vec![0., 0., 1.],
+                "width" | "hi" => vec![n as f64],
+                "height" | "aspect" => vec![1.],
+                "sky" | "ground" => background.to_vec(),
+                _ if ty == Ty::Vec3 => vec![0.; 3],
+                _ => vec![0.],
+            };
+            (name.to_owned(), values)
+        })
+        .collect::<Vec<_>>();
+    words.extend([
+        ("volres".into(), v.resolution.map(|d| d as f64).to_vec()),
+        ("volorigin".into(), v.origin.to_vec()),
+        ("volsize".into(), v.size.to_vec()),
+        ("volabsorption".into(), v.absorption.to_vec()),
+        ("volscattering".into(), vec![v.scattering]),
+        ("volg".into(), vec![v.anisotropy]),
+    ]);
+    let bounds = Arc::new(v.majorants().unwrap());
+    let values = lisp_kernel::table_types(scene)
+        .map(|(name, ty)| {
+            let value = match name {
+                "lights" => Value::Floats(
+                    4,
+                    Arc::new(vec![
+                        -3., 0.495, 0.495, 0., 0., 0.01, 0., 0., 0., 0., 0.01, 0., 1., 1., 1.,
+                        0.0001,
+                    ]),
+                ),
+                "mats" => Value::Floats(
+                    4,
+                    Arc::new(vec![1., 1., 1., 0.5, 0., 0., 0., 0., 0., 0., 0., 0.]),
+                ),
+                "nrm" => Value::Floats(3, Arc::new(vec![1., 0., 0., 1., 0., 0., 1., 0., 0.])),
+                "voldensity" => Value::Floats(1, v.density.clone()),
+                "volmajorants" => Value::Floats(1, bounds.clone()),
+                "accum" => Value::Floats(4, Arc::new(vec![0.; 4 * n as usize])),
+                _ => lisp_kernel::placeholder(&ty),
+            };
+            (flow_syntax::symbol::intern(name), value)
+        })
+        .collect();
+    let pixels = Value::IntArray(Arc::new((0..n).collect()));
+    let Value::Floats(4, film) = lisp_kernel::cpu(&t, words, values, pixels, "trace").unwrap()
+    else {
+        panic!("expected a vec4 film")
+    };
+    film
+}
+
+fn traced_medium() {
+    use flow_check::ray_host;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    ray_host::register(
+        1,
+        Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            ray_host::MISS
+        }),
+    );
+    let mut scene = facts();
+    scene.volume = true;
+    scene.lights = 0;
+    scene.bounces = 24;
+    let mut volume = rays_pathtracer::volume::Volume {
+        resolution: [17, 1, 1],
+        origin: [0.; 3],
+        size: [2., 1., 1.],
+        density: Arc::new(vec![1.; 17]),
+        absorption: [0.25, 0.6, 1.2],
+        scattering: 0.,
+        anisotropy: 0.35,
+    };
+    let n = 8192;
+    let eye = [-1., 0.5, 0.5];
+    let film = trace_box(&scene, &volume, eye, n, [1.; 3]);
+    let repeat = trace_box(&scene, &volume, eye, n, [1.; 3]);
+    assert!(
+        film.iter()
+            .zip(repeat.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    for (channel, sigma) in volume.absorption.into_iter().enumerate() {
+        let avg = film.chunks_exact(4).map(|p| p[channel]).sum::<f64>() / n as f64;
+        let expected = (-2. * sigma).exp();
+        assert!(
+            (avg - expected).abs() < 0.015,
+            "channel {channel}: {avg} vs {expected}"
+        );
+    }
+    volume.absorption = [0.; 3];
+    volume.scattering = 0.8;
+    calls.store(0, Ordering::Relaxed);
+    let film = trace_box(&scene, &volume, [1., 0.5, 0.5], 512, [0.25, 0.5, 1.]);
+    assert!(film.chunks_exact(4).all(|p| p == [0.25, 0.5, 1., 1.]));
+    assert!(
+        calls.load(Ordering::Relaxed) > 712,
+        "the furnace must exercise scattering bounces"
+    );
+}
+
+fn traced_medium_shadow() {
+    use flow_check::ray_host::{self, Hit};
+    ray_host::register(
+        1,
+        Arc::new(|r| {
+            if r[3] > 0. && r[0] < 0. {
+                Hit {
+                    t: -r[0] / r[3],
+                    prim: -2,
+                    u: 0.,
+                    v: 0.,
+                    nx: -1.,
+                    ny: 0.,
+                    nz: 0.,
+                    hit: true,
+                    instance: 0,
+                }
+            } else {
+                ray_host::MISS
+            }
+        }),
+    );
+    let mut scene = facts();
+    scene.volume = true;
+    scene.bounces = 1;
+    let mut volume = rays_pathtracer::volume::Volume {
+        resolution: [9, 1, 1],
+        origin: [-2., 0., 0.],
+        size: [1., 1., 1.],
+        density: Arc::new(vec![1.; 9]),
+        absorption: [0.; 3],
+        scattering: 0.,
+        anisotropy: 0.,
+    };
+    let eye = [-0.5, 0.5, 0.5];
+    let n = 8192;
+    let clear = trace_box(&scene, &volume, eye, n, [0.; 3]);
+    volume.absorption = [0.25, 0.6, 1.2];
+    let shadowed = trace_box(&scene, &volume, eye, n, [0.; 3]);
+    for (channel, sigma) in volume.absorption.into_iter().enumerate() {
+        let sum = |pixels: &[f64]| pixels.chunks_exact(4).map(|p| p[channel]).sum::<f64>();
+        let clear = sum(&clear);
+        assert!(clear > 0.01, "the plane must receive light");
+        let observed = sum(&shadowed) / clear;
+        let expected = (-sigma).exp();
+        assert!(
+            (observed - expected).abs() < 0.015,
+            "channel {channel}: {observed} vs {expected}"
+        );
+    }
+}
+
+fn volume_trace_shader() {
+    let mut scene = facts();
+    scene.volume = true;
+    let t = lisp_kernel::compile(&scene).unwrap();
+    let (kernel, _, slots) = lisp_kernel::print_kernel(&t, "trace").unwrap();
+    for expected in ["voldensity", "volmajorants"] {
+        assert!(slots.iter().flatten().any(|(name, _)| name == expected));
+    }
+    validate_spirv(&kernel, "trace");
+}
+
 fn main() {
     harness::run_groups(&[(
         "volume",
@@ -304,6 +493,9 @@ fn main() {
             ("device_kernels", device_kernels),
             ("volume_free_kernel_bytes", volume_free_kernel_bytes),
             ("volume_binding_inputs", volume_binding_inputs),
+            ("traced_medium", traced_medium),
+            ("traced_medium_shadow", traced_medium_shadow),
+            ("volume_trace_shader", volume_trace_shader),
         ],
     )]);
 }

@@ -19,8 +19,14 @@ use std::sync::Arc;
 
 pub const SOURCE: &str = concat!(
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/rays_pathtracer/pathtrace_helpers.rays")),
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/rays_pathtracer/pathtrace.rays")),
+    include_str!(concat!(env!("OUT_DIR"), "/pathtrace.rays")),
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/rays_pathtracer/resolve_preview.rays")),
+);
+
+const VOLUME_TRACE_SOURCE: &str = concat!(
+    include_str!("../pathtrace_helpers.rays"),
+    include_str!(concat!(env!("OUT_DIR"), "/pathtrace_volume.rays")),
+    include_str!("../resolve_preview.rays"),
 );
 
 /// Library for participating-medium kernel specializations.
@@ -204,9 +210,15 @@ pub const PREVIEWS: [&str; 3] = ["preview", "preview-geometry", "preview-resolve
 
 pub fn text(f: &Facts, preview_set: bool) -> String {
     let (metallic, emissive, round) = f.classes;
+    let with_volume = f.volume && !preview_set;
     let u = |preview: bool| {
+        let medium = if with_volume {
+            " :medium {:shape (volume_shape volres volorigin volsize) :density voldensity :majorants volmajorants :absorption volabsorption :scattering volscattering :g volg}"
+        } else {
+            ""
+        };
         format!(
-            "{{:eye eye :lens {} :fwd fwd :rgt rgt :up up :tan-half tanhalf :aspect aspect :focus focus :width width :height height :spp {} :bounces {} :frame frame :sky sky :ground ground :panels {} :lights {} :world {} :background {} :map-w {} :map-h {} :bg bg :sun-dir sundir :sun-cos suncos :sun-rad sunrad :sun-pdf {} :round-samples {} :preview {} :bsdf-only {} :instanced {} :colored {} :textured {} :lone {} :sphere-base spherebase :metallic {} :emissive {} :round {} :motion {} :inst-rows {} :strand-base strandbase}}",
+            "{{:eye eye :lens {} :fwd fwd :rgt rgt :up up :tan-half tanhalf :aspect aspect :focus focus :width width :height height :spp {} :bounces {} :frame frame :sky sky :ground ground :panels {} :lights {} :world {} :background {} :map-w {} :map-h {} :bg bg :sun-dir sundir :sun-cos suncos :sun-rad sunrad :sun-pdf {} :round-samples {} :preview {} :bsdf-only {} :instanced {} :colored {} :textured {} :lone {} :sphere-base spherebase :metallic {} :emissive {} :round {} :motion {} :inst-rows {} :strand-base strandbase{medium}}}",
             if preview { "0." } else { "lens" },
             if preview { 1 } else { f.spp },
             if preview { 1 } else { f.bounces },
@@ -256,8 +268,8 @@ pub fn text(f: &Facts, preview_set: bool) -> String {
         ]
     };
     let declarations: Vec<String> = inputs(f).map(|(name, _)| format!("{name} (pt/{name})")).collect();
-    let volume_source = if f.volume { VOLUME_SOURCE } else { "" };
-    format!("(workspace pt {SOURCE}{volume_source} (graph g :context value (let* [{} {}] 0.0)))", declarations.join(" "), kernels.join(" "))
+    let (source, library) = if with_volume { (VOLUME_TRACE_SOURCE, VOLUME_SOURCE) } else { (SOURCE, "") };
+    format!("(workspace pt {source}{library} (graph g :context value (let* [{} {}] 0.0)))", declarations.join(" "), kernels.join(" "))
 }
 
 pub struct Kernel {
@@ -377,11 +389,14 @@ pub fn check_library() -> Result<(), String> {
 }
 
 fn check_library_here() -> Result<(), String> {
-    let forms = syntax::parse(&format!("(workspace pt {SOURCE})")).map_err(|d| rays_diagnostic::to_string(&d))?;
-    match w::check(&[], true, false, None, &catalog(), &forms) {
-        (Some(_), ds) if ds.is_empty() => Ok(()),
-        (_, ds) => Err(diagnostics(&ds)),
+    for (source, library) in [(SOURCE, ""), (VOLUME_TRACE_SOURCE, VOLUME_SOURCE)] {
+        let forms = syntax::parse(&format!("(workspace pt {source}{library})")).map_err(|d| rays_diagnostic::to_string(&d))?;
+        match w::check(&[], true, false, None, &catalog(), &forms) {
+            (Some(_), ds) if ds.is_empty() => {},
+            (_, ds) => return Err(diagnostics(&ds)),
+        }
     }
+    Ok(())
 }
 
 /// The check of pathtracer.rays's accumulation set, alone: tools/bench_check times it.
