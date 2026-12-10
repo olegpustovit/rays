@@ -1151,6 +1151,21 @@ R window settings
 FILE gpu_sea.rays
 D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
 NONE
+FILE hero_ui.rays
+D E_UNKNOWN_KIND: Unknown operator “sop/attr”.
+D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
+D W_SOFT_RANGE: :fov 0.03490658503988659 is outside the slider range 0.08726646259971647–2.6179938779914944. Allowed, but check it
+D E_UNKNOWN_KIND: Unknown operator “text/glob_rewrite”.
+NONE
+FILE ink_drop.rays
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “grid_map”.
+D E_UNKNOWN_KIND: Unknown operator “grid_map”.
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “grid_count”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+NONE
 FILE isogrid.rays
 D E_UNKNOWN_KIND: Unknown operator “sop/mesh”. Did you mean sop/remesh?
 D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
@@ -1357,6 +1372,60 @@ N 16 sop/merge table/@result
 R table geometry
 R scene scene
 R world world
+FILE plume.rays
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “grid_map”.
+D E_UNKNOWN_KIND: Unknown operator “grid_map”.
+D E_UNKNOWN_KIND: Unknown operator “grid_map”.
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “grid_map”.
+D E_UNKNOWN_KIND: Unknown operator “grid_map”.
+D E_UNKNOWN_KIND: Unknown operator “grid_map”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+NONE
+FILE procedural_city.rays
+D E_UNKNOWN_KIND: Unknown operator “sop/mesh”. Did you mean sop/remesh?
+D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
+D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
+NONE
+FILE procedural_city_sop.rays
+D E_UNKNOWN_KIND: Unknown operator “sop/group”.
+D E_UNKNOWN_KIND: Unknown operator “sop/attr”.
+D E_UNKNOWN_KIND: Unknown operator “sop/with_group”.
+D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
+D E_UNKNOWN_KIND: Unknown operator “sop/group”.
+D E_UNKNOWN_KIND: Unknown operator “sop/group”.
+D E_UNKNOWN_KIND: Unknown operator “sop/with_group”.
+D W_SOFT_RANGE: :columns 66 is outside the slider range 1–64. Allowed, but check it
+D W_SOFT_RANGE: :width 14.52 is outside the slider range 0.01–10. Allowed, but check it
+D W_SOFT_RANGE: :height 12.96 is outside the slider range 0.01–10. Allowed, but check it
+D E_UNKNOWN_KIND: Unknown operator “sop/with_group”.
+D W_UNKNOWN_GROUP: Group "streets" is not made by any node upstream of blast.
+D E_UNKNOWN_KIND: Unknown operator “sop/attr”.
+D E_UNKNOWN_KIND: Unknown operator “sop/attr”.
+D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
+D E_UNKNOWN_KIND: Unknown operator “sop/with_group”.
+D W_UNKNOWN_GROUP: Group "built" is not made by any node upstream of blast.
+D W_UNKNOWN_GROUP: Group "high" is not made by any node upstream of poly_extrude.
+D W_UNKNOWN_GROUP: Group "podium_top" is not made by any node upstream of poly_extrude.
+D W_UNKNOWN_GROUP: Group "ledge1" is not made by any node upstream of poly_extrude.
+D W_UNKNOWN_GROUP: Group "shaft_top" is not made by any node upstream of poly_extrude.
+D W_UNKNOWN_GROUP: Group "ledge2" is not made by any node upstream of poly_extrude.
+D W_UNKNOWN_GROUP: Group "crown_top" is not made by any node upstream of poly_extrude.
+D W_UNKNOWN_GROUP: Group "roof_in" is not made by any node upstream of poly_extrude.
+D W_UNKNOWN_GROUP: Group "plant_base" is not made by any node upstream of poly_extrude.
+D W_UNKNOWN_GROUP: Group "walls" is not made by any node upstream of poly_extrude.
+D W_UNKNOWN_GROUP: Group "glass_walls" is not made by any node upstream of material.
+D W_UNKNOWN_GROUP: Group "windows" is not made by any node upstream of material.
+D W_UNKNOWN_GROUP: Group "deck" is not made by any node upstream of material.
+D W_UNKNOWN_GROUP: Group "plant_roof" is not made by any node upstream of material.
+D W_UNKNOWN_GROUP: Group "spire_sides" is not made by any node upstream of material.
+D W_UNKNOWN_GROUP: Group "parks" is not made by any node upstream of blast.
+D W_SOFT_RANGE: :size 14.9 is outside the slider range 0.01–10. Allowed, but check it
+D W_SOFT_RANGE: :size 13.3 is outside the slider range 0.01–10. Allowed, but check it
+D W_SOFT_RANGE: :size 400 is outside the slider range 0.01–10. Allowed, but check it
+NONE
 FILE procedural_modeling.rays
 W procedural_modeling graphs=6 defs=0 macros=0 nodes=0
 G tube sop geometry

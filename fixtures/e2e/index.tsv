@@ -184,6 +184,8 @@ sketches/flow_survey.rays	0	0
 sketches/flow_vectors.rays	0	0
 sketches/generative.rays	0	0
 sketches/gpu_sea.rays	0	0
+sketches/hero_ui.rays	0	0
+sketches/ink_drop.rays	0	0
 sketches/isogrid.rays	0	0
 sketches/isogrid_city.rays	0	0
 sketches/isogrid_drift.rays	0	0
@@ -191,6 +193,9 @@ sketches/million_marks.rays	0	0
 sketches/noise.rays	0	0
 sketches/particles.rays	0	0
 sketches/pathtracer.rays	0	0
+sketches/plume.rays	0	0
+sketches/procedural_city.rays	0	0
+sketches/procedural_city_sop.rays	0	0
 sketches/procedural_modeling.rays	0	0
 sketches/pxui.rays	0	0
 sketches/recursive_rectangles.rays	0	0
