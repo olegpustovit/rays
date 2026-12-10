@@ -167,6 +167,7 @@ crates/web_export/src/empty.rays	0	0
 sketches/audio.rays	0	0
 sketches/basic.rays	0	0
 sketches/drawing.rays	0	0
+sketches/figure_strands.rays	0	0
 sketches/file_dialog.rays	0	0
 sketches/flow_contours.rays	0	0
 sketches/flow_field.rays	0	0
@@ -192,6 +193,7 @@ sketches/recursive_rectangles.rays	0	0
 sketches/recursive_signals.rays	0	0
 sketches/shattered_cube.rays	0	0
 sketches/shattered_studio.rays	0	0
+sketches/smoke_strands.rays	0	0
 sketches/sop_gallery.rays	0	0
 sketches/swarm.rays	0	0
 sketches/swarm_crawling.rays	0	0

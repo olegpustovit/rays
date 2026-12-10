@@ -1,0 +1,146 @@
+; Parallel vertical strands displaced by a buoyant smoke plume from sop/smoke_solve, path traced over a dark studio.
+(workspace smoke_strands
+
+  ; Initial resting domain for sop/smoke_solve: warm puff near the base ready to rise and curl.
+  (defn smoke_seed :context value [(res : vec3) (origin : vec3) (size : vec3)]
+    (let* [s (volume_shape res origin size)
+           puff (fn [(p : vec3)]
+                  (let* [r (length [(- p.x 0.0) (* (- p.y -0.9) 1.25) (- p.z 0.0)])
+                         u (max 0.0 (min 1.0 (/ (- 0.42 r) 0.42)))]
+                    (* u (* u (- 3.0 (* 2.0 u))))))
+           d (exact (grid_map s (fn [(p : vec3)] (puff p))))
+           temp (exact (grid_map s (fn [(p : vec3)] (* 1.8 (puff p)))))
+           vel (exact (grid_map s (fn [(p : vec3)] [0.0 (* 0.45 (puff p)) 0.0])))]
+      {:nx s.nx
+       :ny s.ny
+       :nz s.nz
+       :origin s.origin
+       :size s.size
+       :velocity vel
+       :density d
+       :temperature temp}))
+
+  ; Continuous buoyant emitter at the base with subtle swirl so the plume curls across the strands.
+  (defn smoke_source :context value [(res : vec3) (origin : vec3) (size : vec3)]
+    (let* [s (volume_shape res origin size)
+           jet (fn [(p : vec3)]
+                 (let* [r (length [(- p.x 0.0) (* (- p.y -1.02) 1.4) (- p.z 0.0)])
+                        u (max 0.0 (min 1.0 (/ (- 0.34 r) 0.34)))]
+                   (* u (* u (- 3.0 (* 2.0 u))))))
+           d (exact (grid_map s (fn [(p : vec3)] (* 3.2 (jet p)))))
+           temp (exact (grid_map s (fn [(p : vec3)] (* 3.8 (jet p)))))
+           vel (exact (grid_map s
+                                (fn [(p : vec3)]
+                                  (let* [w (jet p)
+                                         swirl (noise3 (* p 3.2) :seed 23 :octaves 2)]
+                                    [(* w (* 0.65 swirl)) (* w 1.8) (* w (* 0.4 (- 0.5 swirl)))]))))]
+      {:nx s.nx
+       :ny s.ny
+       :nz s.nz
+       :origin s.origin
+       :size s.size
+       :velocity vel
+       :density d
+       :temperature temp}))
+
+  ; Buoyant plume solved with V3's clamped MacCormack + 3-level multigrid V-cycle (tier_b = true on multiples of 4).
+  ; ponytail: :steps is a static parameter because driving sop/smoke_solve :steps from t or (frame/index) fails
+  ; E_KERNEL_FORM at cook time; switch to stateful per-frame stepping once V1/V3 land state over cooked volumes.
+  (graph smoke :context sop [(steps : int 10) (buoyancy : float 2.8) (confinement : float 1.4) (sweeps : int 6)]
+    (let* [res [12.0 16.0 12.0]
+           origin [-1.0 -1.4 -1.0]
+           size [2.0 3.0 2.0]
+           seed (sop/volume_pack (smoke_seed res origin size))
+           src (sop/volume_pack (smoke_source res origin size))]
+      (sop/smoke_solve seed
+                       src
+                       :steps steps
+                       :dt 0.06
+                       :buoyancy buoyancy
+                       :confinement confinement
+                       :sweeps sweeps
+                       :tier_b true)))
+
+  ; Vertical curtain of strands lifted and parted by smoke density, its gradient, and plume velocity.
+  ; ponytail: sop/polywire builds triangulated tubes so both raster and path-traced renderers show strands
+  ; until editor_renderer::traced_scene bridges polylines directly to rays_pathtracer::Strand.
+  (graph strands :context sop [(count : int 96) (segments : int 120) (push : float 0.62) (spread : float 0.12) (drift : float 0.16) (radius : float 0.0055)]
+    (let* [anchors (sop/line :kind "Points"
+                             :origin [-1.1 -1.45 0.0]
+                             :direction [1.0 0.0 0.0]
+                             :length 2.2
+                             :points count)
+           strand (sop/resample (sop/line :origin [0.0 0.0 0.0]
+                                          :direction [0.0 1.0 0.0]
+                                          :length 3.0
+                                          :points 2)
+                                :segments segments)
+           curtain (sop/copy_to_points strand anchors)
+           plume (ref smoke)
+           shape (sop/volume_shape plume)
+           density (sop/volume_grid plume "density" :type "float")
+           velocity (sop/volume_grid plume "velocity" :type "vec3")
+           bent (sop/with_attr curtain
+                               "P"
+                               (exact (map (fn [(p : vec3)]
+                                             (let* [d (volume_sample shape density p)
+                                                    g (volume_gradient shape density p)
+                                                    v (volume_sample_vec3 shape velocity p)
+                                                    fade (max 0.0
+                                                              (min 1.0 (* (- 1.5 (abs (- p.y 0.05))) 2.5)))
+                                                    w (* (min d 1.5) fade)]
+                                               (+ p
+                                                  [(+ (* (- 0.0 spread) (* fade g.x)) (* drift (* fade v.x))) (* 0.05 (* fade v.y)) (+ (* push w) (* drift (* fade v.z)))])))
+                                           (sop/attr curtain "P"))))]
+      (sop/material (sop/polywire bent :radius radius :sides 6 :caps false)
+                    :material "smoke_strand"
+                    :color [0.85 0.87 0.9]
+                    :roughness 0.4)))
+
+  (graph scene :context scene
+    (let* [strands_geo (scene/geometry (ref strands) :name "smoke_strands")
+           camera (scene/camera :name "main"
+                                :eye [0.7 -0.05 4.6]
+                                :target [0.0 0.05 0.0]
+                                :fov 0.62)
+           key (scene/light :name "key"
+                            :shape "Area"
+                            :translate [-3.6 3.4 3.0]
+                            :target [0.0 0.05 0.0]
+                            :color "#fff2e2"
+                            :intensity 88.0
+                            :width 2.2
+                            :height 3.8)
+           rim (scene/light :name "rim"
+                            :shape "Area"
+                            :translate [4.0 1.6 -2.6]
+                            :target [0.0 0.05 0.0]
+                            :color "#b8d6ff"
+                            :intensity 52.0
+                            :width 2.0
+                            :height 4.4)
+           sky (scene/world (ref world) :name "studio" :exposure 0.0)]
+      (scene/root (scene/merge strands_geo camera key rim sky)
+                  :camera camera
+                  :renderer "Path traced"
+                  :bounces 4
+                  :width 720
+                  :height 1080
+                  :max_spp 128)))
+
+  (graph world :context world
+    (world/shape (world/gradient :name "studio"
+                                 :zenith [0.004 0.005 0.008]
+                                 :horizon [0.004 0.005 0.008]
+                                 :nadir [0.001 0.001 0.002]
+                                 :sharpness 1)
+                 :name "fill"
+                 :azimuth 3.141592653589793
+                 :elevation 0.2
+                 :width 1.6
+                 :height 1.2
+                 :softness 0.35
+                 :intensity 0.12))
+
+  (graph settings :context settings
+    (settings/config :title "Smoke strands" :width 720 :height 1080)))
