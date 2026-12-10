@@ -1,7 +1,7 @@
 //! The editor's cook: one geometry object's latest cook (its displayed SOP graph, the sketch's
 //! prepared value, and bounds in the object's own space), the async worker, the schedule, the probe
 //! footers and the framing jobs.
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -164,6 +164,8 @@ pub struct Cook {
     pub compiled: BTreeMap<i64, (edit_graph::T, Arc<edit_graph::Compiled>)>,
     pub value_lanes: BTreeMap<i64, Arc<value_lane::Lane>>,
     pub state: flow_eval::State,
+    state_epoch: Rc<Cell<i64>>,
+    seen_state_epoch: i64,
     pub applied: BTreeMap<i64, value_lane::Resolved>,
     pub graphs: Vec<(i64, node::T)>,
     /// the display node each graph compiles
@@ -298,6 +300,8 @@ pub fn create(
         compiled: BTreeMap::new(),
         value_lanes: BTreeMap::new(),
         state: flow_eval::create_state(),
+        state_epoch: Rc::new(Cell::new(0)),
+        seen_state_epoch: 0,
         applied: BTreeMap::new(),
         graphs: Vec::new(),
         displayed: Vec::new(),
@@ -443,6 +447,11 @@ pub fn reset_state(host_state: bool, value: &Cook) {
     for lane in value.value_lanes.values() {
         value_lane::reset(host_state, lane);
     }
+    reset_cooked_state(value);
+}
+
+fn reset_cooked_state(value: &Cook) {
+    value.state_epoch.set(value.state_epoch.get().wrapping_add(1));
 }
 
 pub fn context(value: &Cook, timeline: &timeline::Timeline, frame: &frame::Frame) -> Result<context::T, String> {
@@ -451,6 +460,7 @@ pub fn context(value: &Cook, timeline: &timeline::Timeline, frame: &frame::Frame
         grain: Some(value.grain),
         domains: Some(value.domains),
         frame: Some(timeline::frame(timeline)),
+        state_epoch: Some(value.state_epoch.get()),
         time: Some(timeline::time(timeline)),
         input: Some(flow_native::live_frame::of_frame(frame)),
         ..context::Options::default()
@@ -529,8 +539,12 @@ pub fn update(
     frame_request: Option<Key2>,
 ) -> UpdateResult {
     let _phase = flow_syntax::phase_timer::measure("cook");
-    if resets_state(timeline_changes) {
+    let reset = resets_state(timeline_changes);
+    let seek = timeline_changes.contains(&timeline::Change::Seeked);
+    if reset {
         reset_state(false, value);
+    } else if seek {
+        reset_cooked_state(value);
     }
     let mut input = input.unwrap_or_else(|| flow_native::live_frame::of_frame(frame));
     apply_timeline(&mut input, timeline);
@@ -658,7 +672,10 @@ pub fn update(
         Rc::make_mut(&mut pieces).retain(|p| compiled.contains_key(&p.id));
         prepared_changed = true;
     }
+    let state_epoch = value.state_epoch.get();
     let force_flag = changed
+        || (state_epoch != value.seen_state_epoch
+            && graphs.iter().any(|(_, g)| deps::mem(deps::Fact::CookState, node::graph_dependencies(g))))
         || value.force
         || (value.await_ && probes != value.probing.as_slice())
         || !matches!(&value.settings, Some(s) if settings::same_values(s, settings));
@@ -884,6 +901,8 @@ pub fn update(
         preparer: value.preparer.clone(),
         failure: value.failure.clone(),
         state: value.state.clone(),
+        state_epoch: value.state_epoch.clone(),
+        seen_state_epoch: state_epoch,
     };
     UpdateResult { cook, edit_error, prepared_changed, framed }
 }

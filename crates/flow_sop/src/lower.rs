@@ -27,7 +27,7 @@ use sop::zone as szone;
 mod fold;
 use fold::{fold_mesh_writes, fold_writes, template_flags};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
@@ -3412,7 +3412,7 @@ impl HostRun {
                     Arc::new(move |_, _, _| run.upgrade().ok_or_else(|| data_source("A cooked handle outlived its execution."))?.snapshot(&actual_c, id_c).map(|o| node::Cooked { payload: o.payload, instances: o.instances })),
                 ));
             }
-            let n = crate::volume_kernel::node(name, &args, &sources, &inputs, None, None, self.reference, true, &self.checked.approx, &format!("host{}", HOST_SERIAL.fetch_add(1, Ordering::SeqCst)))?;
+            let n = crate::volume_kernel::node(name, &args, &sources, &inputs, None, None, None, self.reference, true, &self.checked.approx, &format!("host{}", HOST_SERIAL.fetch_add(1, Ordering::SeqCst)))?;
             return Ok(self.register_node(ty, n));
         }
         let call_context = if ty == ty::image() { fctx::image() } else { fctx::sop() };
@@ -4214,12 +4214,13 @@ impl Lowerer {
             Kind::Volume => {
                 let operation = node.kind.clone();
                 let sources = self.deps(node)?;
+                let cooked_state = self.cooked_volume_state(node).is_some();
                 let (this, args_c, sources_c, op_c) = (self.services.clone(), args.to_vec(), sources.clone(), operation.clone());
                 let factory = edit::factory(
                     edit::factory_args(crate::volume_kernel::op_key(&operation), crate::volume_kernel::op_label(&operation), &["Flow", "Volume"]),
                     sources.len(),
                     Arc::new(move |inputs: &[node::T]| {
-                        crate::volume_kernel::node(&op_c, &args_c, &sources_c, inputs, None, None, this.o.reference, this.o.strict_body, &this.checked.approx, &(this.kernel_source)())
+                        crate::volume_kernel::node(&op_c, &args_c, &sources_c, inputs, None, None, cooked_state.then_some(&this.o.gpu), this.o.reference, this.o.strict_body, &this.checked.approx, &(this.kernel_source)())
                             .map_err(keep_diagnostic)
                     }),
                 );
@@ -4646,8 +4647,18 @@ impl CookServices {
 }
 
 impl Lowerer {
+    /// A state record consumed directly by volume_pack can advance during that cook,
+    /// with its cooked captures available to initialize and step it.
+    fn cooked_volume_state(&self, node: &ENode) -> Option<ResidualId> {
+        if node.kind != "sop/volume_pack" { return None; }
+        let state @ Value::Residual(id) = get(&node.args, "record")? else { return None; };
+        (self.evaluated.states.contains(state) && !ak::sources(state).is_empty()).then_some(*id)
+    }
+
     fn live_network(self: &Arc<Self>, network: network::Network, graph: &edit::T) -> R<network::Network> {
-        let mut network = network::with_approx(self.checked.approx.clone(), &network::with_reference(self.o.reference, &network::with_profile(self.profile.clone(), &network::with_states(self.evaluated.states.clone(), &network))));
+        let cooked: HashSet<_> = self.plan.nodes.iter().filter_map(|node| self.cooked_volume_state(node)).collect();
+        let states = self.evaluated.states.iter().filter(|state| !matches!(state, Value::Residual(id) if cooked.contains(id))).cloned().collect();
+        let mut network = network::with_approx(self.checked.approx.clone(), &network::with_reference(self.o.reference, &network::with_profile(self.profile.clone(), &network::with_states(states, &network))));
         let prepared: Vec<Prepared> = self.prepared.lock().unwrap().values().cloned().collect();
         let mut frame_nodes: BTreeMap<i64, network::FrameNode> = BTreeMap::new();
         for p in &prepared {

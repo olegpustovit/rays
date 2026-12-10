@@ -331,57 +331,78 @@ fn grid_bits(v: &volume::T, grids: &[&str]) -> Vec<u64> {
     grids.iter().flat_map(|g| volume::find(v, g).unwrap_or_else(|| panic!("grid {g}")).values.iter().map(|x| x.to_bits())).collect()
 }
 
-#[test]
-fn smoke_and_ink_solve_nodes_match_direct_solver_steps() {
-    // A 4x4x4 box with a warm, dense, swirling seed and constant emission: two node steps are two solver calls.
-    let source = r#"(workspace solve_nodes
+fn solve_nodes_match_direct_steps(solver: &str, grids: &[&str], seed: &str, knobs: &str, args: &str) {
+    // A small box with a swirling seed and a source that changes each frame.
+    let mut source = String::from(r#"(workspace solve_nodes
       (defn seed_box :context value []
-        (let* [s (volume_shape [4 4 4] [0 0 0] [1 1 1])
+        (let* [s (volume_shape [2 2 2] [0 0 0] [1 1 1])
                vel (exact (grid_map s (fn [(p : vec3)] [(- p.y 0.5) (- 0.5 p.x) (* 0.25 p.z)])))
                warm (exact (grid_map s (fn [(p : vec3)] (if (< p.y 0.5) 1.0 0.0))))]
           {:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size :velocity vel :density warm :temperature warm
            :dye (exact (grid_map s (fn [(p : vec3)] [p.x p.y p.z])))}))
-      (defn rate_box :context value []
-        (let* [s (volume_shape [4 4 4] [0 0 0] [1 1 1])]
+      (defn rate_box :context value [(rate : float)]
+        (let* [s (volume_shape [2 2 2] [0 0 0] [1 1 1])]
           {:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
-           :velocity (exact (grid_map s (fn [(p : vec3)] [0.0 (* 0.5 p.x) 0.0])))
-           :density (exact (grid_map s (fn [(p : vec3)] (if (< p.x 0.5) 2.0 0.0))))
-           :temperature (exact (grid_map s (fn [(p : vec3)] (if (< p.x 0.5) 1.0 0.0))))
-           :dye (exact (grid_map s (fn [(p : vec3)] (if (< p.z 0.5) [1.0 0.0 0.0] [0.0 0.0 0.0]))))}))
-      (graph smoke1 :context sop
-        (sop/smoke_solve (sop/volume_pack (seed_box)) (sop/volume_pack (rate_box)) :steps 1 :dt 0.05 :buoyancy 2.0 :confinement 0.5 :sweeps 4))
-      (graph smoke2 :context sop
-        (sop/smoke_solve (sop/volume_pack (seed_box)) (sop/volume_pack (rate_box)) :steps 2 :dt 0.05 :buoyancy 2.0 :confinement 0.5 :sweeps 4))
-      (graph ink1 :context sop
-        (sop/ink_solve (sop/volume_pack (seed_box)) (sop/volume_pack (rate_box)) :steps 1 :dt 0.05 :weight 1.5 :sweeps 4))
-      (graph ink2 :context sop
-        (sop/ink_solve (sop/volume_pack (seed_box)) (sop/volume_pack (rate_box)) :steps 2 :dt 0.05 :weight 1.5 :sweeps 4))
-      (graph smoke_direct :context sop
-        (let* [b (seed_box) r (rate_box)
-               v {:nx b.nx :ny b.ny :nz b.nz :origin b.origin :size b.size :velocity b.velocity :density b.density :temperature b.temperature}
-               src {:velocity r.velocity :density r.density :temperature r.temperature}
-               solid (exact (grid_map b (fn [(p : vec3)] 0.0)))]
-          (sop/volume_pack (exact (smoke_solve (exact (smoke_solve v src solid 0.05 2.0 0.5 4 false)) src solid 0.05 2.0 0.5 4 false)))))
-      (graph ink_direct :context sop
-        (let* [b (seed_box) r (rate_box)
-               v {:nx b.nx :ny b.ny :nz b.nz :origin b.origin :size b.size :velocity b.velocity :dye b.dye
-                  :density (exact (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) b.dye))}
-               src {:velocity r.velocity :dye r.dye}
-               solid (exact (grid_map b (fn [(p : vec3)] 0.0)))]
-          (sop/volume_pack (exact (ink_solve (exact (ink_solve v src solid 0.05 1.5 4 false)) src solid 0.05 1.5 4 false))))))"#;
-    let lowered = crate::lower::workspace(None, Vec::new(), crate::lower::Options::default(), &parse(source))
-        .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
-    let cook = |graph: &str, domains: i64| {
-        let g = lowered.graphs.iter().find(|g| g.name == graph).unwrap();
-        cook_volume(domains, &sop::edit_graph::compile_node(&g.network.geometry, g.root.unwrap()).unwrap())
-    };
-    for (node, grids) in [("smoke", &["velocity", "density", "temperature"][..]), ("ink", &["velocity", "dye", "density"][..])] {
-        let expected = grid_bits(&cook(&format!("{node}_direct"), 1), grids);
-        assert_ne!(grid_bits(&cook(&format!("{node}1"), 1), grids), expected, "{node}: one step equals two");
-        for domains in [1, 8] {
-            assert_eq!(grid_bits(&cook(&format!("{node}2"), domains), grids), expected, "{node} at {domains} domains");
-        }
+           :velocity (exact (grid_map s (fn [(p : vec3)] [0.0 (* rate p.x) 0.0])))
+           :density (exact (grid_map s (fn [(p : vec3)] (if (< p.x 0.5) (* 2.0 rate) 0.0))))
+           :temperature (exact (grid_map s (fn [(p : vec3)] (if (< p.x 0.5) rate 0.0))))
+           :dye (exact (grid_map s (fn [(p : vec3)] (if (< p.z 0.5) [rate 0.0 0.0] [0.0 0.0 0.0]))))}))
+      (defnode sop/test_rate :output volume []
+        (sop/volume_pack (rate_box (if (< (abs (- (sop/context_frame) 1.0)) 0.5) 2.0 1.0))))
+      "#);
+    source.push_str(&format!(r#"
+      (graph simulation :context sop
+        (sop/{solver}_solve (sop/volume_pack (seed_box)) (sop/test_rate) :dt 0.05 {knobs} :sweeps 3))"#));
+    for (reference, steps) in [("first", 1), ("second", 2)] {
+        source.push_str(&format!(r#"
+              (graph {solver}_{reference} :context sop
+                (let* [b (seed_box)
+                       v {{:nx b.nx :ny b.ny :nz b.nz :origin b.origin :size b.size :velocity b.velocity {seed}}}
+                       solid (exact (grid_map b (fn [(p : vec3)] 0.0)))]
+                  (sop/volume_pack
+                    (let* [result (iterate {steps} {{:field v :rate 1.0}}
+                      (fn [prev] {{:field (exact ({solver}_solve prev.field (rate_box prev.rate) solid {args})) :rate (+ prev.rate 1.0)}}))]
+                      result.field))))"#));
     }
+    source.push(')');
+    let workspace = crate::lower::workspace(None, Vec::new(), crate::lower::Options::default(), &parse(&source))
+        .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+
+    let compile = |graph: &str| {
+        let g = workspace.graphs.iter().find(|g| g.name == graph).unwrap();
+        assert!(g.network.states.is_empty());
+        sop::edit_graph::compile_node(&g.network.geometry, g.root.unwrap()).unwrap()
+    };
+    let reference = |name| grid_bits(&cook_volume(1, &compile(&format!("{solver}_{name}"))), grids);
+    let (first, second) = (reference("first"), reference("second"));
+    assert_ne!(first, second, "{solver} must evolve");
+    for (domains, generation) in [(1, 0), (8, 2)] {
+        let node = compile("simulation");
+        let mut session = new_session(64, 64 * 1024 * 1024);
+        for (frame, epoch, expected, steps) in [(0, 0, &first, 1), (1, 0, &second, 1), (1, 0, &second, 0),
+            (2, 1, &first, 1), (0, 1, &first, 1)] {
+            let context = sop::context::create(sop::context::Options { domains: Some(domains), frame: Some(frame),
+                state_epoch: Some(generation + epoch), ..Default::default() }).unwrap();
+            let out = sop::session::cook(&mut session, None, &context, &node)
+                .unwrap_or_else(|d| panic!("{}", rays_diagnostic::error_to_string(&d)));
+            assert_eq!(crate::volume_kernel::take_state_steps(), steps, "{solver}, frame {frame}, epoch {epoch}, domains {domains}");
+            assert_eq!(&grid_bits(&payload::volume(&out.payload).unwrap(), grids), expected,
+                "{solver}, frame {frame}, epoch {epoch}, domains {domains}");
+        }
+        sop::session::close(&mut session);
+    }
+}
+
+#[test]
+fn smoke_solve_node_matches_direct_steps() {
+    solve_nodes_match_direct_steps("smoke", &["velocity", "density", "temperature"],
+        ":density b.density :temperature b.temperature", ":buoyancy 2.0 :confinement 0.5", "0.05 2.0 0.5 3 false");
+}
+
+#[test]
+fn ink_solve_node_matches_direct_steps() {
+    solve_nodes_match_direct_steps("ink", &["velocity", "dye", "density"],
+        ":dye b.dye :density (exact (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) b.dye))", ":weight 1.5", "0.05 1.5 3 false");
 }
 
 #[test]
