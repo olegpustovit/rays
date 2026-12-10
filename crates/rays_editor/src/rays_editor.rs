@@ -613,6 +613,23 @@ pub mod workspace {
     }
 
     pub fn render_scene_png_at_width(camera: Option<&str>, size: Option<(i64, i64)>, width: Option<i64>, samples: Option<i64>, frame: i64, path: &str, doc: &workspace_doc::T) -> Result<(), Diagnostic> {
+        render_scene_frames(camera, size, width, samples, frame, 1, false, path, doc)
+    }
+
+    /// `frames` > 1 writes one PNG per frame, numbered: `out.png` becomes `out_0007.png`.
+    fn sequence_path(path: &str, frame: i64, frames: i64) -> String {
+        if frames == 1 { return path.to_string(); }
+        let (stem, extension) = match path.rsplit_once('.') {
+            Some((stem, extension)) if !extension.contains(['/', '\\']) => (stem, extension),
+            _ => (path, "png"),
+        };
+        format!("{stem}_{frame:04}.{extension}")
+    }
+
+    /// Render `frames` consecutive frames from `frame` in one cook session (stateful solvers step once
+    /// per frame), path traced or, with `raster`, through the viewport's raster renderer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene_frames(camera: Option<&str>, size: Option<(i64, i64)>, width: Option<i64>, samples: Option<i64>, frame: i64, frames: i64, raster: bool, path: &str, doc: &workspace_doc::T) -> Result<(), Diagnostic> {
         use editor_document::{kind_graph as kg, objects};
         use rays::scene3::walk;
         use rays_pathtracer::rays_pathtracer as trace;
@@ -652,6 +669,9 @@ pub mod workspace {
             let core = Rc::make_mut(&mut editor.core);
             core.timeline = crate::timeline::seek(&core.timeline, frame).0;
             let root = &core.doc.root;
+            if frames <= 0 || frame.checked_add(frames).is_none() {
+                return Err(fail("Frame count must be positive.".into()));
+            }
             let (width, height) = if let Some(width) = width {
                 let height = width.checked_mul(root.height).and_then(|n| n.checked_add(root.width / 2))
                     .map(|n| (n / root.width).max(1)).ok_or_else(|| fail("Render width is out of range.".into()))?;
@@ -668,6 +688,14 @@ pub mod workspace {
                 return Err(fail("Path-traced film supports up to 16,777,216 pixels.".into()));
             }
             editor.extra.renderer = crate::editor_renderer::empty();
+            for frame in frame..frame + frames {
+            // The first frame seeks (the cook steps a stateful solver from its seed up to it); each
+            // later frame advances the paused clock by one, so carried state steps once per frame.
+            if frame != crate::timeline::frame(&editor.core.timeline) {
+                let core = Rc::make_mut(&mut editor.core);
+                core.timeline = crate::timeline::Timeline { frame, time: frame as f64 / 60., ..core.timeline };
+            }
+            let path = &sequence_path(path, frame, frames);
             let live = input::Frame { dt: 1. / 60., frame, tick: frame, size: (width, height), ..input::at_time(frame as f64 / 60.) };
             let at = rays::frame::Frame { input: live, pixel_scale: (1., 1.), fps: 60., mouse_delta: (0., 0.) };
             editor_loop::update(&mut editor, &at);
@@ -683,6 +711,14 @@ pub mod workspace {
             let camera = camera_id.and_then(|id| kg::find(authored, id)).and_then(crate::viewport::node_camera)
                 .ok_or_else(|| fail(camera.map_or_else(|| "Scene needs a camera.".into(), |name| format!("Scene has no camera named {name:?}."))))?;
             let scene = editor.rendered.as_ref().ok_or_else(|| fail("Scene has no cooked geometry.".into()))?;
+            if raster {
+                // The viewport's raster renderer over the whole frame (volumes, lights, world).
+                let canvas = rays::canvas::create(width, height).map_err(fail)?;
+                let view = rays::scene::view3d(Some((0, 0, width, height)), &camera, scene.clone());
+                let result = rays::canvas::render(Some(1), &canvas, &[view]).and_then(|()| rays::canvas::save_png(&canvas, path));
+                result.and(rays::canvas::destroy(&canvas)).map_err(fail)?;
+                continue;
+            }
             let (_, mesh, first, volume) = crate::editor_renderer::traced_scene(&crate::editor_renderer::empty_meshes(), scene).map_err(fail)?;
             let batch = (1..=8).rev().find(|n| samples % n == 0);
             let options = trace::CreateOptions {
@@ -730,7 +766,9 @@ pub mod workspace {
                 result.and(rays::canvas::destroy(&canvas))
             })();
             trace::destroy(&mut tracer);
-            result.map_err(fail)
+            result.map_err(fail)?;
+            }
+            Ok(())
         })();
         editor_loop::close(&editor);
         result
