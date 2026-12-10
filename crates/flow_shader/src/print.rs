@@ -13,6 +13,8 @@ fn raster_table(owner: &str) -> Vec<(&'static str, &'static str, &'static str, &
             ("scene3_textured", "scene", "scene3-vertex", "scene3-textured-fragment", false),
             ("scene3_sun_depth", "scene", "sun-vertex", "sun-fragment", false),
             ("scene3_world", "scene", "scene3-vertex", "world-fragment", false),
+            ("scene3_volume", "volume", "volume-vertex", "volume-fragment", false),
+            ("scene3_volume_depth", "volume", "volume-depth-vertex", "volume-depth-fragment", false),
             ("geometry", "marks", "geometry-vertex", "geometry-fragment", false),
             ("quad", "marks", "quad-vertex", "quad-fragment", true),
             ("image_rgba8", "image", "image-vertex", "image-fragment", false),
@@ -25,6 +27,10 @@ fn raster_table(owner: &str) -> Vec<(&'static str, &'static str, &'static str, &
 /// (name, entry, grid, Metal threadgroup size, Vulkan workgroup size)
 fn compute_table(owner: &str) -> Vec<(&'static str, &'static str, &'static str, bool, i64, i64)> {
     match owner {
+        "renderer" => vec![
+            // per-voxel transmittance toward each light for Scene3Volume
+            ("volume_light", "volume_light", "volume-light", true, 256, 256),
+        ],
         "flow_gpu" => vec![
             // the resident fold's compaction
             ("compact", "compact", "compact-mask", true, 1024, 1024),

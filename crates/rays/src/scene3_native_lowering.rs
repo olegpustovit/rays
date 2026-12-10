@@ -8,6 +8,7 @@ use crate::material;
 use crate::mesh;
 use crate::num::{fmax, fmin, int_of_float};
 use crate::scene3;
+use crate::volume;
 use crate::world;
 use ogpu_core::pipeline::Blend;
 use ogpu_core::render_pass::{Comparison, Cull, Load, Primitive};
@@ -174,6 +175,7 @@ struct ContextData {
     instance_frames: Rc<RefCell<IdList>>,
     packed_meshes: Rc<RefCell<IdList>>,
     prepared_cache: Rc<RefCell<IdList>>,
+    volume_assets: Rc<RefCell<IdList>>,
 }
 
 #[derive(Clone)]
@@ -249,6 +251,15 @@ pub(crate) fn create_cache_context() -> CacheContext {
             PREPARED_CACHE_CAPACITY,
             Box::new(|a, b| match (a.downcast_ref::<(scene3::Scene3, camera::Camera, ViewportT)>(), b.downcast_ref::<(scene3::Scene3, camera::Camera, ViewportT)>()) {
                 (Some(x), Some(y)) => scene3::same(&x.0, &y.0) && x.1 == y.1 && x.2 == y.2,
+                _ => false,
+            }),
+            None,
+        ))),
+        volume_assets: Rc::new(RefCell::new(idlist::create(
+            lru::cache("rays.scene3_volumes"),
+            8,
+            Box::new(|a, b| match (a.downcast_ref::<VolumeAssetKey>(), b.downcast_ref::<VolumeAssetKey>()) {
+                (Some(x), Some(y)) => x == y,
                 _ => false,
             }),
             None,
@@ -522,6 +533,7 @@ fn world_of(baked: &world::Baked, sun: Option<(mat4::T, String)>) -> Rc<World> {
             texture: maps.specular.clone(),
             environment: Some(maps.camera.clone()),
             sun_shadow: sun.as_ref().map(|s| s.1.clone()),
+            volume_light: None,
         }),
         camera_map,
         lights,
@@ -1172,6 +1184,298 @@ fn packed_of_host(mode: scene3::RenderMode, m: &mesh::Mesh) -> Result<Rc<PackedM
     }
 }
 
+// ---- Scene3Volume lowering (proposal section 6.3) ----
+
+#[derive(Clone, PartialEq, Eq)]
+struct VolumeAssetKey {
+    density_ptr: usize,
+    temp_ptr: usize,
+    resolution: [i64; 3],
+    origin_bits: [u64; 3],
+    size_bits: [u64; 3],
+}
+
+struct PackedVolumeAssets {
+    _keep_alive: volume::Volume,
+    resolution: [i64; 3],
+    texture_3d: Rc<SampledTexture>,
+    density_key: String,
+    density_f32: Bytes,
+    box_mesh: se::Mesh,
+}
+
+fn volume_asset_key(v: &volume::Volume) -> VolumeAssetKey {
+    let o = volume::origin(v);
+    let s = volume::size(v);
+    VolumeAssetKey {
+        density_ptr: Arc::as_ptr(volume::density(v)) as usize,
+        temp_ptr: volume::temperature(v).map_or(0, |t| Arc::as_ptr(t) as usize),
+        resolution: volume::resolution(v),
+        origin_bits: [o.x.to_bits(), o.y.to_bits(), o.z.to_bits()],
+        size_bits: [s.x.to_bits(), s.y.to_bits(), s.z.to_bits()],
+    }
+}
+
+fn pack_volume_box(origin: vec3::T, size: vec3::T) -> se::Mesh {
+    let x0 = origin.x as f32;
+    let y0 = origin.y as f32;
+    let z0 = origin.z as f32;
+    let x1 = (origin.x + size.x) as f32;
+    let y1 = (origin.y + size.y) as f32;
+    let z1 = (origin.z + size.z) as f32;
+    let corners: [[f32; 3]; 8] = [
+        [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+        [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+    ];
+    let mut verts = Vec::with_capacity(8 * 12);
+    for c in corners {
+        for f in c {
+            verts.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    // Outward-facing CCW triangles: CullFront draws back faces so rays stay valid inside the box.
+    let indices: [u32; 36] = [
+        0, 3, 2, 0, 2, 1, // -Z
+        4, 5, 6, 4, 6, 7, // +Z
+        0, 1, 5, 0, 5, 4, // -Y
+        3, 7, 6, 3, 6, 2, // +Y
+        0, 4, 7, 0, 7, 3, // -X
+        1, 2, 6, 1, 6, 5, // +X
+    ];
+    let id = fresh_resource_id();
+    se::Mesh {
+        key: se::MeshKey::Host(format!("scene3:volume-box:{id}")),
+        vertices: new_bytes(verts),
+        shared_vertices: None,
+        vertex_count: 8,
+        indices: pack_indices(&indices),
+        index_count: 36,
+        primitive: Primitive::TriangleList,
+    }
+}
+
+fn volume_assets_of(v: &volume::Volume) -> Result<Rc<PackedVolumeAssets>, Error> {
+    let key: Item = Rc::new(volume_asset_key(v));
+    let cache = current();
+    if let Some(context) = &cache
+        && let Some(found) = idlist::peek(&mut context.0.volume_assets.borrow_mut(), &key)
+        && let Ok(assets) = found.downcast::<PackedVolumeAssets>()
+    {
+        return Ok(assets);
+    }
+    let res = volume::resolution(v);
+    let tex3d_bytes = volume::pack_rgba16f_3d(v).map_err(|_| Error::InvalidMesh)?;
+    let id = fresh_resource_id();
+    let texture_3d = Rc::new(SampledTexture {
+        key: format!("volume:tex3d:{id}"),
+        levels: Rc::new(vec![TextureLevel { width: res[0], height: res[1], bytes: new_bytes(tex3d_bytes) }]),
+        gpu: None,
+        sampler: SamplerDescriptor {
+            label: Some("scene-volume-3d".to_owned()),
+            min_filter: SamplerFilter::Linear,
+            mag_filter: SamplerFilter::Linear,
+            mip_filter: MipFilter::NoMip,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            lod_min: 0.0,
+            lod_max: 0.0,
+            max_anisotropy: 1,
+        },
+    });
+    let density = volume::density(v);
+    let mut density_bytes = Vec::with_capacity(density.len() * 4);
+    for &d in density.iter() {
+        density_bytes.extend_from_slice(&(d.max(0.0) as f32).to_le_bytes());
+    }
+    let assets = Rc::new(PackedVolumeAssets {
+        _keep_alive: v.clone(),
+        resolution: res,
+        texture_3d,
+        density_key: format!("volume:density:{id}"),
+        density_f32: new_bytes(density_bytes),
+        box_mesh: pack_volume_box(volume::origin(v), volume::size(v)),
+    });
+    if let Some(context) = &cache {
+        idlist::add(&mut context.0.volume_assets.borrow_mut(), 0, key, assets.clone());
+    }
+    Ok(assets)
+}
+
+fn det3(m: &mat4::T) -> f64 {
+    let g = |r, c| mat4::get(m, r, c).unwrap_or(0.0);
+    g(0, 0) * (g(1, 1) * g(2, 2) - g(1, 2) * g(2, 1))
+        - g(0, 1) * (g(1, 0) * g(2, 2) - g(1, 2) * g(2, 0))
+        + g(0, 2) * (g(1, 0) * g(2, 1) - g(1, 1) * g(2, 0))
+}
+
+fn put_vec3(b: &mut [u8], at: usize, v: vec3::T) {
+    put32(b, at, v.x);
+    put32(b, at + 1, v.y);
+    put32(b, at + 2, v.z);
+}
+
+fn encode_volume_lights(b: &mut [u8], scene: &scene3::Scene3, world: Option<&World>) -> usize {
+    let scene_lights = scene3::walk::lights(scene);
+    let mut count = 0usize;
+    for l in &scene_lights {
+        if count >= volume::MAX_VOLUME_LIGHTS {
+            break;
+        }
+        let o = 128 + count * 20;
+        put_color(b, o + 4, l.diffuse);
+        put32(b, o + 8, l.intensity);
+        match &l.kind {
+            light::Kind::Directional { direction } => {
+                put32(b, o, 0.0);
+                put_vec3(b, o + 1, *direction);
+            }
+            light::Kind::Point { position, attenuation } => {
+                put32(b, o, 1.0);
+                put_vec3(b, o + 1, *position);
+                put32(b, o + 9, attenuation.constant);
+                put32(b, o + 11, attenuation.quadratic);
+            }
+            light::Kind::Spot { position, direction, cutoff, concentration, attenuation } => {
+                put32(b, o, 2.0);
+                put_vec3(b, o + 1, *position);
+                put_vec3(b, o + 9, *direction);
+                put32(b, o + 12, cutoff.cos());
+                put32(b, o + 13, cutoff.cos());
+                put32(b, o + 14, *concentration);
+                put32(b, o + 15, attenuation.constant);
+                put32(b, o + 17, attenuation.quadratic);
+            }
+            light::Kind::Area { position, direction, width, height, samples, attenuation } => {
+                put32(b, o, 3.0);
+                put_vec3(b, o + 1, *position);
+                put_vec3(b, o + 9, *direction);
+                put32(b, o + 12, *width);
+                put32(b, o + 13, *height);
+                put32(b, o + 14, *samples as f64);
+                put32(b, o + 15, attenuation.constant);
+                put32(b, o + 17, attenuation.quadratic);
+            }
+        }
+        count += 1;
+    }
+    if let Some(w) = world {
+        if let Some(sun) = &w.baked.sun
+            && count < volume::MAX_VOLUME_LIGHTS
+        {
+            let o = 128 + count * 20;
+            let k = std::f64::consts::PI * sun.angular_radius * sun.angular_radius;
+            put32(b, o, 0.0);
+            put_vec3(b, o + 1, vec3::neg(sun.direction));
+            put32(b, o + 4, sun.radiance.r * k);
+            put32(b, o + 5, sun.radiance.g * k);
+            put32(b, o + 6, sun.radiance.b * k);
+            put32(b, o + 7, 1.0);
+            put32(b, o + 8, 1.0);
+            count += 1;
+        }
+        for l in &w.lights {
+            if count >= volume::MAX_VOLUME_LIGHTS {
+                break;
+            }
+            let o = 128 + count * 20;
+            let k = 4.0 * vec3::length(l.u) * vec3::length(l.v) / std::f64::consts::PI;
+            put32(b, o, 4.0);
+            put_vec3(b, o + 1, l.position);
+            put32(b, o + 4, l.radiance.r * k);
+            put32(b, o + 5, l.radiance.g * k);
+            put32(b, o + 6, l.radiance.b * k);
+            put32(b, o + 7, 1.0);
+            put32(b, o + 8, 1.0);
+            put_vec3(b, o + 9, l.u);
+            put_vec3(b, o + 12, l.v);
+            put_vec3(b, o + 15, l.normal);
+            count += 1;
+        }
+    }
+    count
+}
+
+fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        h ^= byte as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+/// Deterministic light-volume cache key: depends on volume identity, medium, model transform,
+/// and encoded lights — NOT on camera or viewport — so camera orbits reuse the GPU light volume.
+fn volume_light_cache_key(density_key: &str, params: &[u8], light_count: usize) -> String {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = fnv1a_bytes(h, density_key.as_bytes());
+    h = fnv1a_bytes(h, &params[16 * 4..48 * 4]); // model + inv_model
+    h = fnv1a_bytes(h, &params[64 * 4..84 * 4]); // box, density_scale, res, light_count, absorption, scattering, light_steps
+    h = fnv1a_bytes(h, &params[128 * 4..(128 + light_count * 20) * 4]);
+    format!("vol-light:{h:016x}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn volume_uniforms(
+    cam: &camera::Camera,
+    viewport: ViewportT,
+    scene: &scene3::Scene3,
+    world: Option<&World>,
+    vd: &scene3::walk::VolumeDrawing,
+    has_depth: bool,
+    pass_mode: f64,
+) -> Result<(Vec<u8>, usize), Error> {
+    let mut b = vec![0u8; se::VOLUME_UNIFORM_BYTES];
+    let projection = native_clip_projection(&view_projection(viewport, cam)?);
+    let inv_view_proj = mat4::inverse(&projection).ok_or(Error::InvalidViewport)?;
+    let inv_model = mat4::inverse(&vd.transform).ok_or(Error::InvalidMesh)?;
+    put_matrix(&mut b, 0, &mat4::mul(&projection, &vd.transform));
+    put_matrix(&mut b, 16, &vd.transform);
+    put_matrix(&mut b, 32, &inv_model);
+    put_matrix(&mut b, 48, &inv_view_proj);
+    let res = volume::resolution(&vd.volume);
+    put_vec3(&mut b, 64, volume::origin(&vd.volume));
+    put32(&mut b, 67, vd.medium.density_scale);
+    put_vec3(&mut b, 68, volume::size(&vd.volume));
+    put32(&mut b, 71, vd.medium.phase_g);
+    put32(&mut b, 72, res[0] as f64);
+    put32(&mut b, 73, res[1] as f64);
+    put32(&mut b, 74, res[2] as f64);
+    let light_count = encode_volume_lights(&mut b, scene, world);
+    put32(&mut b, 75, light_count as f64);
+    put_vec3(&mut b, 76, vd.medium.absorption);
+    put32(&mut b, 79, vd.medium.steps as f64);
+    put_vec3(&mut b, 80, vd.medium.scattering);
+    put32(&mut b, 83, vd.medium.light_steps as f64);
+    put_vec3(&mut b, 84, vd.medium.emission.color);
+    put32(&mut b, 87, vd.medium.emission.scale);
+    put32(&mut b, 88, vd.medium.emission.threshold);
+    put32(&mut b, 89, pass_mode);
+    put32(&mut b, 90, if has_depth { 1.0 } else { 0.0 });
+    put32(&mut b, 91, 1.0); // jitter enabled
+    put_vec3(&mut b, 92, camera::position(cam));
+    put32(&mut b, 95, if volume::temperature(&vd.volume).is_some() { 1.0 } else { 0.0 });
+    let ambient = scene3::walk::ambient(scene);
+    put32(&mut b, 96, ambient.r as f64 / 255.0);
+    put32(&mut b, 97, ambient.g as f64 / 255.0);
+    put32(&mut b, 98, ambient.b as f64 / 255.0);
+    // words 99..102 reserved
+    let (vx, vy, vw, vh) = viewport;
+    put32(&mut b, 103, vx as f64);
+    put32(&mut b, 104, vy as f64);
+    put32(&mut b, 105, vw as f64);
+    put32(&mut b, 106, vh as f64);
+    put32(&mut b, 107, (vx + vw).max(1) as f64);
+    put32(&mut b, 108, (vy + vh).max(1) as f64);
+    if let Some(w) = world {
+        put32(&mut b, 109, 1.0);
+        put32(&mut b, 110, 2.0_f64.powf(w.baked.exposure));
+    } else {
+        put32(&mut b, 109, 0.0);
+        put32(&mut b, 110, 1.0);
+    }
+    Ok((b, light_count))
+}
+
 /// Lower one `Scene3` view into prepared draws.
 pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: ViewportT, scene: &scene3::Scene3) -> Result<Prepared, Error> {
     let (x, y, width, height) = viewport;
@@ -1354,6 +1658,92 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
                     if mesh::vertex_count(&d.mesh) == 0
                         || (mesh::index_count(&d.mesh) < 3 && mesh::mode(&d.mesh) != mesh::Mode::Points) => {}
                 Err(_) => failure = Some(Error::InvalidMesh),
+            }
+        },
+        scene,
+    );
+    let has_opaque = entries.iter().any(|e| {
+        matches!(e.family, PipelineFamily::Scene3 | PipelineFamily::Scene3Textured | PipelineFamily::Scene3World)
+            && e.draw.state.depth_write
+            && e.draw.mesh.primitive == Primitive::TriangleList
+    });
+    scene3::walk::iter_volumes(
+        &mut |vd| {
+            if failure.is_some() {
+                return;
+            }
+            let assets = match volume_assets_of(&vd.volume) {
+                Ok(a) => a,
+                Err(e) => {
+                    failure = Some(e);
+                    return;
+                }
+            };
+            let (trans_u, light_count) = match volume_uniforms(cam, viewport, scene, world.as_deref(), vd, has_opaque, 1.0) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    failure = Some(e);
+                    return;
+                }
+            };
+            let light_key = volume_light_cache_key(&assets.density_key, &trans_u, light_count);
+            let fallback_depth = WHITE.with(|t| (**t).clone());
+            let auxiliary = Rc::new(AuxiliaryResource {
+                key: assets.density_key.clone(),
+                buffer: assets.density_f32.clone(),
+                texture: fallback_depth,
+                environment: None,
+                sun_shadow: None,
+                volume_light: Some(se::VolumeLightSpec {
+                    key: light_key,
+                    resolution: assets.resolution,
+                    voxel_count: volume::cells(&vd.volume) as i64,
+                    light_count: light_count as i64,
+                }),
+            });
+            // Draw back faces so rays stay valid when the camera moves inside the volume box.
+            let back_face_cull = if det3(&vd.transform) < 0.0 { Cull::CullBack } else { Cull::CullFront };
+            let make_state = |uniforms: Vec<u8>| se::State {
+                viewport: (x, y, width, height),
+                scissor: (x, y, width, height),
+                cull: back_face_cull,
+                depth_compare: Comparison::Always,
+                depth_write: false,
+                depth_load: Load::Clear,
+                depth_clear: scene3::walk::depth_clear(scene),
+                transform_uniforms: Some(new_bytes(uniforms)),
+            };
+            // ponytail: two draws using Blend::Multiply (per-channel Beer-Lambert transmittance) +
+            // Blend::Add (premultiplied in-scattered and emitted radiance) give exact per-channel
+            // compositing without modifying OGPU's Blend enum; upgrade to single-pass dual-source
+            // blend or Blend::Premultiplied + scene copy when OGPU adds it.
+            entries.push(Rc::new(SampledDraw {
+                ui: None,
+                family: PipelineFamily::Scene3Volume,
+                blend: Blend::Multiply,
+                texture: Some(assets.texture_3d.clone()),
+                auxiliary: Some(auxiliary.clone()),
+                vertex_attributes: None,
+                samples: scene3::walk::samples(scene),
+                draw: GeometryDraw { mesh: assets.box_mesh.clone(), state: make_state(trans_u.clone()) },
+            }));
+            let has_radiance = vd.medium.scattering.x > 0.0
+                || vd.medium.scattering.y > 0.0
+                || vd.medium.scattering.z > 0.0
+                || vd.medium.emission.scale > 0.0;
+            if has_radiance {
+                let mut add_u = trans_u;
+                put32(&mut add_u, 89, 2.0);
+                entries.push(Rc::new(SampledDraw {
+                    ui: None,
+                    family: PipelineFamily::Scene3Volume,
+                    blend: Blend::Add,
+                    texture: Some(assets.texture_3d.clone()),
+                    auxiliary: Some(auxiliary),
+                    vertex_attributes: None,
+                    samples: scene3::walk::samples(scene),
+                    draw: GeometryDraw { mesh: assets.box_mesh.clone(), state: make_state(add_u) },
+                }));
             }
         },
         scene,

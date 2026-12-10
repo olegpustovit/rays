@@ -7,7 +7,7 @@ license.workspace = true
 # Pure scene description (camera, light, world bake) shared by the runtime and the SDL-free
 # document/web crates; no runtime, renderer or SDL edge.
 [lib]
-test = false
+test = true
 
 [dependencies]
 rays_math = { path = "../rays_math" }
