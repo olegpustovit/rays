@@ -464,26 +464,42 @@ fn volume_from_geometry_and_points_are_global_catalog_volume_nodes() {
 
 // Operators passed bare as functions ((map + a b)) have no packed helper: the multigrid and ink mass
 // repair paths fell back to the budgeted interpreter, which a 12x16x12 sketch plume exceeded.
-#[test]
-fn tier_b_solver_steps_lower_to_kernels() {
-    for solver in ["smoke", "ink"] {
-        let source = format!(r#"(workspace tier_b
-          (defn box :context value [(k : float)]
-            (let* [s (volume_shape [4 4 4] [0 0 0] [1 1 1])]
-              {{:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
-               :velocity (exact (grid_map s (fn [(p : vec3)] [(* k (- p.y 0.5)) (* k p.x) 0.0])))
-               :density (exact (grid_map s (fn [(p : vec3)] (* k p.y))))
-               :temperature (exact (grid_map s (fn [(p : vec3)] (* k p.x))))
-               :dye (exact (grid_map s (fn [(p : vec3)] [(* k p.x) p.y 0.0])))}}))
-          (graph g :context sop
-            (sop/{solver}_solve (sop/volume_pack (box 1.0)) (sop/volume_pack (box 0.5)) :dt 0.05 :sweeps 2 :tier_b true)))"#);
-        flow_ir::fallback::reset();
-        cook_volume(1, &lisp_sop::workspace_node(&[], &source));
-        let interpreted: Vec<_> = flow_ir::fallback::seen().into_iter().filter(|(site, _, _)| site.contains("_solve")).collect();
-        assert!(interpreted.is_empty(), "{solver}: {interpreted:?}");
-    }
+fn assert_tier_b_solver_step_lowers_to_kernels(solver: &str, advection: &str) {
+    let source = format!(r#"(workspace tier_b
+      (defn box :context value [(k : float)]
+        (let* [s (volume_shape [4 4 4] [0 0 0] [1 1 1])]
+          {{:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
+           :velocity (exact (grid_map s (fn [(p : vec3)] [(* k (- p.y 0.5)) (* k p.x) 0.0])))
+           :density (exact (grid_map s (fn [(p : vec3)] (* k p.y))))
+           :temperature (exact (grid_map s (fn [(p : vec3)] (* k p.x))))
+           :dye (exact (grid_map s (fn [(p : vec3)] [(* k p.x) p.y 0.0])))}}))
+      (graph g :context sop
+        (sop/{solver}_solve (sop/volume_pack (box 1.0)) (sop/volume_pack (box 0.5)) :dt 0.05 :sweeps 2 :tier_b true :advection "{advection}")))"#);
+    flow_ir::fallback::reset();
+    cook_volume(1, &lisp_sop::workspace_node(&[], &source));
+    let interpreted: Vec<_> = flow_ir::fallback::seen().into_iter().filter(|(site, _, _)| site.contains("_solve")).collect();
+    assert!(interpreted.is_empty(), "{solver}: {interpreted:?}");
 }
 
+#[test]
+fn tier_b_smoke_linear_step_lowers_to_kernels() {
+    assert_tier_b_solver_step_lowers_to_kernels("smoke", "linear");
+}
+
+#[test]
+fn tier_b_smoke_cubic_step_lowers_to_kernels() {
+    assert_tier_b_solver_step_lowers_to_kernels("smoke", "cubic");
+}
+
+#[test]
+fn tier_b_ink_linear_step_lowers_to_kernels() {
+    assert_tier_b_solver_step_lowers_to_kernels("ink", "linear");
+}
+
+#[test]
+fn tier_b_ink_cubic_step_lowers_to_kernels() {
+    assert_tier_b_solver_step_lowers_to_kernels("ink", "cubic");
+}
 
 #[test]
 fn refined_ink_node_projects_and_cooks_both_output_grids() {
