@@ -181,6 +181,7 @@ struct Site {
 }
 
 pub(crate) struct Data {
+    dispatch_profile: RefCell<Option<Vec<String>>>,
     id: i64,
     gpu: renderer::renderer::Gpu,
     pipelines: pipelines::T,
@@ -333,6 +334,7 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
         resident_buffers: Cell::new(0),
         resident_payload_bytes: Cell::new(0),
         adopted_uploads: Cell::new(0),
+        dispatch_profile: RefCell::new(None),
         adopted_cache: RefCell::new(vec![]),
         adopted_uploaded_bytes: Cell::new(0),
         count_bytes: Cell::new(0),
@@ -1580,7 +1582,12 @@ impl Scope {
         inputs.count = n;
         let bound = |i: i64| bound_arrays.get(i as usize).cloned().flatten();
         let bound_table = |u: i64| bound_tables.get(u as usize).cloned().flatten();
-        let opts = Options { uint32_cpu: self.uint32, commands: Some(commands), encoder: Some(encoder.clone()), reset_status: Some(reset_status), count: count.clone(), into: Some((output.0.clone(), cell.0.clone())), into_more: more, ..Options::default() };
+        let profile_tag = self.t.0.dispatch_profile.borrow_mut().as_mut().map(|names| {
+            let (_, path, _) = flow_ir::packed::site(packed);
+            names.push(flow_syntax::symbol::join_path(&path, "/"));
+            names.len() as u64
+        });
+        let opts = Options { profile_tag, uint32_cpu: self.uint32, commands: Some(commands), encoder: Some(encoder.clone()), reset_status: Some(reset_status), count: count.clone(), into: Some((output.0.clone(), cell.0.clone())), into_more: more, ..Options::default() };
         let r = run::dispatch(&run_, &opts, Some(&bound), Some(&bound_table), &inputs);
         if r.is_ok() { self.t.0.dispatches.set(self.t.0.dispatches.get() + 1); }
         // the outputs past the first take a copy of its count cell, encoded after the dispatch
@@ -2890,6 +2897,15 @@ pub fn normals(t: &T, positions: &Buffer, count: i64, corners: &Arc<Vec<u32>>) -
 
 /// Cumulative successful operations, including evicted runners and closed owners. Inspect on the
 /// creating thread, outside measured frame work.
+/// Start labeling resident dispatches. Drain the queue before restarting a capture.
+pub fn start_dispatch_profile(t: &T) {
+    *t.0.dispatch_profile.borrow_mut() = Some(Vec::new());
+}
+
+pub fn finish_dispatch_profile(t: &T) -> Vec<String> {
+    t.0.dispatch_profile.borrow_mut().take().unwrap_or_default()
+}
+
 pub fn stats(t: &T) -> Stats {
     let d = &*t.0;
     assert!(me() == d.domain, "Host.stats: creating domain required");

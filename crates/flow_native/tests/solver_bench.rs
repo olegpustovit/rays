@@ -134,12 +134,17 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     sample_line("workload ready");
     let mut session = session::create(8, 2 << 30).unwrap();
     let probe = std::env::var("RAYS_BENCH_PROBE").as_deref() == Ok("1");
+    let profile = std::env::var("RAYS_BENCH_KERNELS").as_deref() == Ok("1");
     let mut wall_ms = Vec::new();
     let mut gpu_ms = Vec::new();
     flow_ir::fallback::reset();
     for frame in 0..if probe { 1 } else { 23 } {
         let before = host::stats(&host);
         let timing_before = ogpu::gpu_timing(&queue);
+        let profile_frame = profile && (frame == 3 || probe);
+        if profile_frame {
+            host::start_dispatch_profile(&host);
+        }
         let started = Instant::now();
         let cooked = cook(&mut session, &root, frame);
         let submitted = ogpu::gpu_timing(&queue).submitted_epoch;
@@ -158,6 +163,21 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
             after.status_reads - before.status_reads,
             timing_after.submitted_epoch - timing_before.submitted_epoch,
             timing_after.host_waits - timing_before.host_waits));
+        if profile_frame {
+            let names = host::finish_dispatch_profile(&host);
+            let samples = ogpu::take_dispatch_timings(&queue);
+            assert_eq!(samples.len() as i64, after.resident_dispatches - before.resident_dispatches);
+            let mut regions = std::collections::BTreeMap::<_, (usize, f64)>::new();
+            for sample in samples {
+                let name = &names[sample.tag as usize - 1];
+                let region = regions.entry(name).or_default();
+                region.0 += 1;
+                region.1 += sample.seconds * 1_000.0;
+            }
+            for (name, (count, ms)) in regions {
+                sample_line(&format!("frame {frame}: kernel {name}, {count} dispatches, {ms:.3} GPU ms"));
+            }
+        }
         if frame == 0 {
             for (site, reason, count) in flow_ir::fallback::seen() {
                 sample_line(&format!("{site}: {reason} ({count})"));

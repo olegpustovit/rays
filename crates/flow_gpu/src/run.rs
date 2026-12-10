@@ -786,6 +786,7 @@ pub fn dispatch_arguments(encoder: &ComputeEncoder, pipelines: &pipelines::T, ce
 /// The optional arguments of [`dispatch`] (`bound`/`bound_table` are separate parameters).
 #[derive(Clone, Default)]
 pub struct Options {
+    pub profile_tag: Option<u64>,
     /// default true; false leaves the dispatch in flight, without its status read
     pub wait: Option<bool>,
     /// default true; false keeps ORed error flags from earlier encodings on this runner
@@ -1137,6 +1138,9 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
                 used.extend(extras.prototypes.iter().cloned());
                 used.extend(o.resident.iter().cloned());
                 gpu(b::compute_use_accels(&encoder, &used))?;
+            }
+            if let Some(tag) = o.profile_tag {
+                gpu(b::profile_next_dispatch(&encoder, tag))?;
             }
             match groups {
                 Some(groups) => gpu(b::dispatch_threadgroups_indirect(&encoder, &groups, 0, (256, 1, 1))),
