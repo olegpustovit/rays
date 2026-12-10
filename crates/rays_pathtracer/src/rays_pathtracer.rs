@@ -148,6 +148,21 @@ pub enum Queued {
     Move(Mesh),
 }
 
+pub use crate::volume::Volume;
+
+struct VolumeTables {
+    description: Volume,
+    density: Buffer,
+    majorants: Buffer,
+}
+
+impl VolumeTables {
+    fn destroy(&self) {
+        let _ = b::destroy_buffer(&self.density);
+        let _ = b::destroy_buffer(&self.majorants);
+    }
+}
+
 pub struct PathTracer {
     pub lease: renderer::renderer::Gpu,
     pub device: Device,
@@ -175,6 +190,7 @@ pub struct PathTracer {
     pub light_count: i64,
     pub scene_lights: Vec<Light>,
     pub world: Option<rays::world::Baked>,
+    volume: Option<VolumeTables>,
     pub world_buffer: Buffer,
     /// the World's CDF alone, for the Lisp kernel
     pub cdf_buffer: Buffer,
@@ -578,6 +594,7 @@ fn create_tracer(o: &CreateOptions, width: i64, height: i64, scene_: &Scene) -> 
             light_count: scene_.lights.len() as i64,
             scene_lights: scene_.lights.clone(),
             world: None,
+            volume: None,
             world_buffer,
             cdf_buffer,
             bsdf_only: o.bsdf_only.unwrap_or(false),
@@ -1258,6 +1275,7 @@ fn lisp_facts(t: &PathTracer) -> lisp_kernel::Facts {
             Some(flow_shader::emit::Curves::Loop)
         },
         spheres: t.gpu.tables.sphere_count > 0,
+        volume: t.volume.is_some(),
     }
 }
 
@@ -1305,7 +1323,7 @@ fn lisp_words(t: &PathTracer, camera: &Camera, fov: f64, lo: i64, hi: i64) -> Ve
         }
         None => 0.,
     };
-    vec![
+    let mut result = vec![
         ("eye", v3(rays::camera::position(camera))),
         ("fwd", v3(forward)),
         ("rgt", v3(right)),
@@ -1362,7 +1380,19 @@ fn lisp_words(t: &PathTracer, camera: &Camera, fov: f64, lo: i64, hi: i64) -> Ve
         ("strandbase", vec![t.gpu.tables.triangle_ids as f64]),
         ("width", vec![t.width as f64]),
         ("height", vec![t.height as f64]),
-    ]
+    ];
+    if let Some(volume) = &t.volume {
+        let v = &volume.description;
+        result.extend([
+            ("volres", v.resolution.map(|n| n as f64).to_vec()),
+            ("volorigin", v.origin.to_vec()),
+            ("volsize", v.size.to_vec()),
+            ("volabsorption", v.absorption.to_vec()),
+            ("volscattering", vec![v.scattering]),
+            ("volg", vec![v.anisotropy]),
+        ]);
+    }
+    result
 }
 
 fn word_lookup(values: &[(&'static str, Vec<f64>)], name: &str) -> Vec<f64> {
@@ -1392,6 +1422,11 @@ fn lisp_table(t: &PathTracer, tables: &crate::mesh_build::Tables, geo: &Buffer, 
         "cols" => (t.gpu.colors.clone(), count(&t.gpu.colors, 12)),
         "uvs" => (tables.uv.clone(), count(&tables.uv, 8)),
         "texels" => (tables.textures.clone(), count(&tables.textures, 4)),
+        "voldensity" | "volmajorants" => {
+            let v = t.volume.as_ref().expect("volume table");
+            let table = if name == "voldensity" { &v.density } else { &v.majorants };
+            (table.clone(), count(table, 4))
+        }
         "accum" => (live_film(t).accum.clone(), n),
         "geo" => (geo.clone(), n),
         "pgeo" => (pgeo.clone(), n),
@@ -1637,6 +1672,38 @@ pub fn set_world(t: &mut PathTracer, baked: Option<&rays::world::Baked>) -> Resu
     }
 }
 
+/// Install or clear the participating medium. Upload both tables before replacing the old pair.
+/// ponytail: one axis-aligned box; extend the transport to merge overlapping intervals for multiple volumes.
+pub fn set_volume(t: &mut PathTracer, volume: Option<&Volume>) -> Result<(), String> {
+    let next = if let Some(v) = volume {
+        let bounds = v.majorants()?;
+        let upload = |name, values: &[f64]| {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(values.len() * 4).map_err(|_| "path tracer volume upload allocation failed")?;
+            for &value in values { add_f32(&mut bytes, value); }
+            shared(&t.device, name, &bytes)
+        };
+        let density = upload("pathtracer-density", &v.density)?;
+        let majorants = match upload("pathtracer-majorants", &bounds) {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                let _ = b::destroy_buffer(&density);
+                return Err(error);
+            }
+        };
+        Some(VolumeTables { description: v.clone(), density, majorants })
+    } else if t.volume.is_some() {
+        None
+    } else {
+        return Ok(());
+    };
+    if let Some(old) = std::mem::replace(&mut t.volume, next) {
+        retire(t, Box::new(move || old.destroy()));
+    }
+    edited(t);
+    Ok(())
+}
+
 /// Starts a replacement build without waiting for the GPU. `render` continues showing the old scene until
 /// the new structure is complete. A newer queued mesh supersedes one still building; at most one build and
 /// one queued mesh are retained. `flush` waits for the latest replacement. The queue holds three command
@@ -1694,6 +1761,7 @@ pub fn destroy(t: &mut PathTracer) {
     flow_gpu::image_sink::close(&t.convert);
     trace("sink");
     destroy_gpu(&t.gpu);
+    if let Some(v) = t.volume.take() { v.destroy(); }
     trace("geometry");
     for value in [&t.panels, &t.lights, &t.world_buffer, &t.cdf_buffer, &t.cell] {
         if let Err(e) = b::destroy_buffer(value)
@@ -1762,7 +1830,7 @@ pub mod private {
         let kernels = lisp_kernels(t, &facts)?;
         let n = t.width * t.height;
         let values = lisp_words(t, camera, fov, 0, n);
-        let types: Vec<(&str, flow_syntax::ty::Ty)> = lisp_kernel::tables();
+        let types: Vec<(&str, flow_syntax::ty::Ty)> = lisp_kernel::table_types(&facts).collect();
         let film_accum = live_film(t).accum.clone();
         let value = |name: &str| -> Value {
             if name == "accum" {

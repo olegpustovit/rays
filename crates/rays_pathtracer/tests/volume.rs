@@ -215,6 +215,84 @@ fn validate_device(body: &str, name: &str) {
     }
 }
 
+fn facts() -> lisp_kernel::Facts {
+    lisp_kernel::Facts {
+        spp: 1,
+        bounces: 5,
+        round_samples: 4,
+        panels: 0,
+        lights: 1,
+        world: false,
+        background: 0,
+        map_w: 1,
+        map_h: 1,
+        sun: false,
+        bsdf_only: false,
+        instanced: false,
+        colored: false,
+        textured: false,
+        lone: true,
+        classes: (false, false, false),
+        motion: false,
+        curves: None,
+        spheres: false,
+        volume: false,
+    }
+}
+
+fn volume_free_kernel_bytes() {
+    let t = lisp_kernel::compile(&facts()).unwrap();
+    let hash = |bytes: &[u8]| {
+        bytes.iter().fold(0xcbf29ce484222325_u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        })
+    };
+    // Captured at 71a844858, before the tracer had a volume specialization.
+    let expected = [
+        ("trace", 0x2faa1635c53a2178, 0x99260fe31a1e4f9f),
+        ("geometry", 0x85ced84fc80aa7c2, 0x6c2131ad3f1a7e53),
+        ("resolve", 0x938a0177c2460b97, 0x11fc67748d5a0f41),
+        ("preview", 0xd9ffaccf5c0c616c, 0xf6bcbf02158e7271),
+        ("preview-geometry", 0xd77aa3849fba0747, 0x9921163e6c9ceb99),
+        ("preview-resolve", 0x1dd4a75dd1b4bffb, 0xc7c052b65f9a4c5a),
+    ];
+    for (name, msl_hash, spirv_hash) in expected {
+        let (kernel, _, _) = lisp_kernel::print_kernel(&t, name).unwrap();
+        let (spirv, _, _) = kernel.spirv.force().unwrap();
+        assert_eq!(hash(kernel.source.as_bytes()), msl_hash, "{name} MSL");
+        assert_eq!(hash(&spirv), spirv_hash, "{name} SPIR-V");
+    }
+}
+
+fn volume_binding_inputs() {
+    let mut scene = facts();
+    let names = |f: &lisp_kernel::Facts| {
+        lisp_kernel::table_types(f)
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+    };
+    assert!(!names(&scene).contains(&"voldensity"));
+    scene.volume = true;
+    assert!(names(&scene).ends_with(&["voldensity", "volmajorants"]));
+    let source = lisp_kernel::text(&scene, false);
+    assert!(source.contains("voldensity (pt/voldensity) volmajorants (pt/volmajorants)"));
+    let mut volume = rays_pathtracer::volume::Volume {
+        resolution: [9, 1, 1],
+        origin: [0.; 3],
+        size: [1.; 3],
+        density: Arc::new(vec![1.; 9]),
+        absorption: [0.2; 3],
+        scattering: 0.1,
+        anisotropy: 0.5,
+    };
+    assert_eq!(volume.majorants().unwrap().len(), 2);
+    volume.anisotropy = 1.;
+    assert!(volume.majorants().is_err());
+    volume.anisotropy = 0.;
+    volume.size[1] = 0.;
+    assert!(volume.majorants().is_err());
+}
+
 fn main() {
     harness::run_groups(&[(
         "volume",
@@ -224,6 +302,8 @@ fn main() {
             ("sparse_brick_crossing", sparse_brick_crossing),
             ("white_furnace", white_furnace),
             ("device_kernels", device_kernels),
+            ("volume_free_kernel_bytes", volume_free_kernel_bytes),
+            ("volume_binding_inputs", volume_binding_inputs),
         ],
     )]);
 }

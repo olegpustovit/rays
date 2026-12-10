@@ -50,3 +50,53 @@ pub fn majorant_grid(resolution: [usize; 3], density: &[f64]) -> Result<Vec<f64>
     }
     Ok(bounds)
 }
+
+/// One V0-shaped density grid. Coefficients multiply density to give extinction per world unit.
+#[derive(Clone, Debug)]
+pub struct Volume {
+    pub resolution: [usize; 3],
+    pub origin: [f64; 3],
+    pub size: [f64; 3],
+    pub density: std::sync::Arc<Vec<f64>>,
+    pub absorption: [f64; 3],
+    pub scattering: f64,
+    pub anisotropy: f64,
+}
+
+impl Volume {
+    pub fn majorants(&self) -> Result<Vec<f64>, String> {
+        let usable_box = (0..3).all(|axis| {
+            let o = self.origin[axis] as f32;
+            let e = self.size[axis] as f32;
+            let hi = o + e;
+            o.is_finite()
+                && hi.is_finite()
+                && hi > o
+                && e >= f32::MIN_POSITIVE
+                && (self.resolution[axis] as f32 / e).is_finite()
+                && self.resolution[axis] <= (1 << 24)
+        });
+        if !usable_box {
+            return Err("path tracer volume bounds and resolution must fit in float32".into());
+        }
+        if !(self.scattering >= 0.
+            && (self.scattering as f32).is_finite()
+            && self
+                .absorption
+                .iter()
+                .all(|&a| a >= 0. && ((a + self.scattering) as f32).is_finite())
+            && (self.anisotropy as f32).abs() < 1.)
+        {
+            return Err(
+                "path tracer volume needs nonnegative finite coefficients and |anisotropy| < 1"
+                    .into(),
+            );
+        }
+        let bounds = majorant_grid(self.resolution, &self.density)?;
+        let sigma = self.absorption.iter().copied().fold(0., f64::max) + self.scattering;
+        if bounds.iter().any(|b| !((*b * sigma) as f32).is_finite()) {
+            return Err("path tracer volume extinction exceeds float32".into());
+        }
+        Ok(bounds)
+    }
+}

@@ -112,6 +112,28 @@ fn placeholder_op(name: &str, ty: Ty) -> Op {
     o
 }
 
+pub fn table_types(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
+    tables().into_iter().chain(f.volume.then(|| [
+        ("voldensity", array_of(Ty::Float)),
+        ("volmajorants", array_of(Ty::Float)),
+    ]).into_iter().flatten())
+}
+
+fn inputs(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
+    uniforms().into_iter().chain(table_types(f)).chain(f.volume.then(|| [
+        ("volres", Ty::Vec3),
+        ("volorigin", Ty::Vec3),
+        ("volsize", Ty::Vec3),
+        ("volabsorption", Ty::Vec3),
+        ("volscattering", Ty::Float),
+        ("volg", Ty::Float),
+    ]).into_iter().flatten())
+}
+
+fn scene_ops(f: &Facts) -> Vec<Op> {
+    inputs(f).map(|(name, ty)| placeholder_op(name, ty)).collect()
+}
+
 pub fn ops() -> Vec<Op> {
     uniforms().into_iter().chain(tables()).map(|(name, ty)| placeholder_op(name, ty)).collect()
 }
@@ -174,6 +196,7 @@ pub struct Facts {
     pub motion: bool,
     pub curves: Option<Curves>,
     pub spheres: bool,
+    pub volume: bool,
 }
 
 /// The kernels, in two sets checked apart: an accumulation frame's, and a preview's (when the camera moves).
@@ -232,8 +255,9 @@ pub fn text(f: &Facts, preview_set: bool) -> String {
             kernel(default, "resolve", format!("(resolve-accum (array/nth accum (array/nth order pixel)) exposure {clear} count grade contrast saturation vignette tint pixel width height)")),
         ]
     };
-    let declarations: Vec<String> = uniforms().into_iter().chain(tables()).map(|(name, _)| format!("{name} (pt/{name})")).collect();
-    format!("(workspace pt {SOURCE} (graph g :context value (let* [{} {}] 0.0)))", declarations.join(" "), kernels.join(" "))
+    let declarations: Vec<String> = inputs(f).map(|(name, _)| format!("{name} (pt/{name})")).collect();
+    let volume_source = if f.volume { VOLUME_SOURCE } else { "" };
+    format!("(workspace pt {SOURCE}{volume_source} (graph g :context value (let* [{} {}] 0.0)))", declarations.join(" "), kernels.join(" "))
 }
 
 pub struct Kernel {
@@ -274,7 +298,7 @@ fn functions(f: &Facts, preview_set: bool, checked: &mut Option<w::Workspace>) -
         Some(ws) => ws,
         None => {
             let forms = syntax::parse(&text(f, preview_set)).map_err(|d| rays_diagnostic::to_string(&d))?;
-            match w::check(&ops(), false, true, None, &catalog(), &forms) {
+            match w::check(&scene_ops(f), false, true, None, &catalog(), &forms) {
                 (None, ds) => return Err(diagnostics(&ds)),
                 (Some(_), ds) if !ds.is_empty() => return Err(diagnostics(&ds)),
                 (Some(ws), _) => {
@@ -312,7 +336,7 @@ pub fn compile(f: &Facts) -> Result<Rc<T>, String> {
         facts: f.clone(),
         fns: RefCell::new(vec![]),
         evals: RefCell::new(vec![]),
-        values: uniforms().into_iter().chain(tables()).map(|(name, ty)| (name.to_string(), (ty.clone(), placeholder(&ty)))).collect(),
+        values: inputs(f).map(|(name, ty)| (name.to_string(), (ty.clone(), placeholder(&ty)))).collect(),
         pixels: Value::IntArray(Arc::new(vec![0])),
         kernels: RefCell::new(vec![]),
         oracle: RefCell::new(None),
@@ -389,6 +413,7 @@ fn check_sketch_here() -> Result<(), String> {
         motion: false,
         curves: None,
         spheres: false,
+        volume: false,
     };
     let forms = syntax::parse(&text(&f, false)).map_err(|d| rays_diagnostic::to_string(&d))?;
     match w::check(&ops(), false, true, None, &catalog(), &forms) {
@@ -456,8 +481,13 @@ thread_local! {
 
 const FRONT_ENTRIES: usize = 24;
 
-fn front_big(t: &T, name: &str) -> Result<FrontResult, String> {
-    let mut job = FrontJob { facts: t.facts.clone(), values: t.values.clone(), pixels: t.pixels.clone(), fns: t.fns.borrow().clone(), evals: std::mem::take(&mut *t.evals.borrow_mut()), vulkan: ogpu_core::impl_::backend().map(|b| b == "vulkan").unwrap_or(false) };
+/// Print a kernel and inspect its bound tables without opening a device.
+pub fn print_kernel(t: &T, name: &str) -> Result<FrontResult, String> {
+    front_big(t, name, true)
+}
+
+fn front_big(t: &T, name: &str, vulkan: bool) -> Result<FrontResult, String> {
+    let mut job = FrontJob { facts: t.facts.clone(), values: t.values.clone(), pixels: t.pixels.clone(), fns: t.fns.borrow().clone(), evals: std::mem::take(&mut *t.evals.borrow_mut()), vulkan };
     let name = name.to_string();
     let handle = std::thread::Builder::new()
         .stack_size(BIG_STACK)
@@ -480,7 +510,7 @@ fn cached_front(t: &T, name: &str) -> Result<FrontResult, String> {
     if let Some(found) = FRONTS.with(|f| f.borrow().iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
         return Ok(found);
     }
-    let made = crate::lisp_kernel_cache::disk_cached(t, name, &|| front_big(t, name))?;
+    let made = crate::lisp_kernel_cache::disk_cached(t, name, &|| front_big(t, name, ogpu_core::impl_::backend().as_deref() == Ok("vulkan")))?;
     FRONTS.with(|f| {
         let mut f = f.borrow_mut();
         f.insert(0, (key, made.clone()));
@@ -667,7 +697,7 @@ fn cpu_run(facts: &Facts, checked: &mut Option<w::Workspace>, words: Vec<(String
     let value = |n: &str| values.iter().find(|(k, _)| k == n).expect("table").1.clone();
     let (fns, _keep) = functions(facts, PREVIEWS.contains(&name), checked)?;
     let f = fns.iter().find(|(n, _)| n == name).map(|(_, f)| *f).ok_or_else(|| format!("no path tracer kernel {name}"))?;
-    let types: Vec<(String, Ty)> = uniforms().into_iter().chain(tables()).map(|(n, ty)| (n.to_string(), ty)).collect();
+    let types: Vec<(String, Ty)> = inputs(facts).map(|(n, ty)| (n.to_string(), ty)).collect();
     let bound = e::bind_captures(f, &|v| match v {
         Value::Source(p) if p.name.starts_with("pt/") && p.fields.is_empty() => {
             let n = &p.name[3..];
