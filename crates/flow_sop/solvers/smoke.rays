@@ -9,8 +9,8 @@
          forced (fluid_transport_finish vec3 fluid_sample_vec3 [0.0 0.0 0.0]
                   v v.velocity v.velocity solid masked dt tier_b cubic
                   (fn [(c : int) (adv : vec3)]
-                    (+ adv (* dt (+ (array/nth source.velocity c)
-                      [0.0 (* buoyancy (array/nth v.temperature c)) 0.0])))))
+                    (fluid_finite3 (+ adv (* dt (+ (array/nth source.velocity c)
+                      [0.0 (* buoyancy (array/nth v.temperature c)) 0.0]))))))
          confined (if (= confinement 0.0) forced (fluid_confine v forced (* dt confinement)))
          pressure (fluid_step_pressure v masked faces (fluid_velocity_divergence_with_mask v confined faces masked) sweeps tier_b)
          velocity (fluid_project_centres_with_mask v faces confined pressure masked)
@@ -19,7 +19,8 @@
                     v scalars velocity solid masked dt tier_b cubic
                     (fn [(c : int) (q : vec2)]
                       (if (< (array/nth solid c) 0.5)
-                        (+ q (* dt [(array/nth source.density c) (array/nth source.temperature c)]))
+                        (let* [r (+ q (* dt [(array/nth source.density c) (array/nth source.temperature c)]))]
+                          [(fluid_finite r.x) (fluid_finite r.y)])
                         [0.0 0.0])))
          density (map (fn [(q : vec2)] q.x) advanced)
          temperature (map (fn [(q : vec2)] q.y) advanced)]

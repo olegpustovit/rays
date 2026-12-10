@@ -156,25 +156,52 @@
                    false)]
     {:p target :fallback traced.cell :blocked blocked :donors d}))
 
-(defn fluid_curl :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (velocity : (array vec3))]
-  (let* [h (* 2.0 (fluid_spacing s))]
-    (fluid_map_cells s (fn [(c : int)]
-      (let* [diff (fn [(i : int) (j : int) (k : int)]
-                    (- (array/nth velocity (fluid_neighbour s c i j k))
-                       (array/nth velocity (fluid_neighbour s c (int/sub 0 i) (int/sub 0 j) (int/sub 0 k)))))
-             x (/ (diff 1 0 0) h.x) y (/ (diff 0 1 0) h.y) z (/ (diff 0 0 1) h.z)]
-        [(- y.z z.y) (- z.x x.z) (- x.y y.x)])))))
+; A non-finite value (overflow after a blow-up, or a NaN carried in) becomes zero, so one bad
+; cell cannot poison the carried state: backtraces from a NaN velocity would sample nowhere.
+(defn fluid_finite :context value [(x : float)] (if (= (- x x) 0.0) x 0.0))
 
+(defn fluid_finite3 :context value [(v : vec3)] [(fluid_finite v.x) (fluid_finite v.y) (fluid_finite v.z)])
+
+; Central differences over the cells that exist: one-sided, over one spacing, at a box wall.
+(defn fluid_central_span :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (c : int)]
+  (let* [h (fluid_spacing s)
+         taps (fn [(i : int) (j : int) (k : int)]
+                (+ (if (= (fluid_neighbour s c i j k) c) 0.0 1.0)
+                   (if (= (fluid_neighbour s c (int/sub 0 i) (int/sub 0 j) (int/sub 0 k)) c) 0.0 1.0)))]
+    (* h [(max (taps 1 0 0) 1.0) (max (taps 0 1 0) 1.0) (max (taps 0 0 1) 1.0)])))
+
+(defn fluid_curl :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (velocity : (array vec3))]
+  (fluid_map_cells s (fn [(c : int)]
+    (let* [h (fluid_central_span s c)
+           diff (fn [(i : int) (j : int) (k : int)]
+                  (- (array/nth velocity (fluid_neighbour s c i j k))
+                     (array/nth velocity (fluid_neighbour s c (int/sub 0 i) (int/sub 0 j) (int/sub 0 k)))))
+           x (/ (diff 1 0 0) h.x) y (/ (diff 0 1 0) h.y) z (/ (diff 0 0 1) h.z)]
+      [(- y.z z.y) (- z.x x.z) (- x.y y.x)]))))
+
+; Vorticity confinement f = confinement * dx * (N x omega), N = grad|omega| / |grad|omega||
+; (Fedkiw, Stam and Jensen 2001). The dx factor keeps the force resolution consistent: grid-scale
+; vorticity grows like 1/dx, so without it the per-step gain dt*confinement/dx rises with the
+; resolution until confinement amplifies its own noise (speckle, then a non-finite blow-up).
+; The gradient is normalised in cell units (|omega| change per cell, 1/s). Where |omega| changes by
+; less than 2% of itself per cell (vortex cores, symmetric points, quiescent fluid), N fades to zero
+; instead of turning a near-cancelling difference into a unit direction: a bare max(|g|, 1e-12)
+; flips N on float32 roundoff, which put the device 1e-3 away from the CPU reference at tier B.
 (defn fluid_confine :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (velocity : (array vec3)) (strength_dt : float)]
   (let* [curl (fluid_curl s velocity) spin (map (fn [(v : vec3)] (length v)) curl)
-         h (* 2.0 (fluid_spacing s))]
+         spacing (fluid_spacing s)
+         dx (/ (+ spacing.x (+ spacing.y spacing.z)) 3.0)
+         gain (* strength_dt dx)]
     (fluid_map_cells s (fn [(c : int)]
-      (let* [diff (fn [(i : int) (j : int) (k : int)]
+      (let* [h (fluid_central_span s c)
+             diff (fn [(i : int) (j : int) (k : int)]
                     (- (grid_neighbour s spin c i j k)
                        (grid_neighbour s spin c (int/sub 0 i) (int/sub 0 j) (int/sub 0 k))))
-             grad (/ [(diff 1 0 0) (diff 0 1 0) (diff 0 0 1)] h)
-             direction (/ grad (max (length grad) 1e-12))]
-        (+ (array/nth velocity c) (* strength_dt (cross direction (array/nth curl c)))))))))
+             grad (* dx (/ [(diff 1 0 0) (diff 0 1 0) (diff 0 0 1)] h))
+             floor (max 1e-6 (* 0.02 (array/nth spin c)))
+             direction (/ grad (max (length grad) floor))]
+        (fluid_finite3 (+ (array/nth velocity c) (* gain (cross direction (array/nth curl c))))))))))
 
 ; Cell-centred, baked scalar source rates. Solid cells are cleared after transport.
 (defn fluid_emit :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array float)) (rate : (array float))

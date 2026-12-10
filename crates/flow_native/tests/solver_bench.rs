@@ -97,9 +97,25 @@ fn solver_source(solver: &str, [nx, ny, nz]: [i64; 3], sweeps: i64, tier_b: bool
           :dt 0.04 :sweeps {sweeps} :tier_b {tier_b})))"#)
 }
 
+// Smoke with vorticity confinement on a swirling seed (the uniform box above has no curl). With a bare
+// max(|grad|, 1e-12) normalisation, float32 roundoff flipped N at tier B (device 1e-3 from the CPU).
+fn confined_smoke_source([nx, ny, nz]: [i64; 3], tier_b: bool) -> String {
+    format!(r#"(workspace solver_bench
+      (defn box :context value [(k : float)]
+        (let* [s (volume_shape [{nx} {ny} {nz}] [-0.5 -0.5 -0.5] [1 1 1])
+               puff (fn [(p : vec3)] (max 0.0 (- 1.0 (* 2.5 (length (- p [0.0 -0.2 0.0]))))))]
+          {{:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
+            :velocity (exact (grid_map s (fn [(p : vec3)] (* k [(* -1.0 p.z) (* 0.3 (puff p)) p.x]))))
+            :density (exact (grid_map s (fn [(p : vec3)] (* k (puff p)))))
+            :temperature (exact (grid_map s (fn [(p : vec3)] (* k (puff p)))))}}))
+      (graph simulation :context sop
+        (sop/smoke_solve (sop/volume_pack (box 1.0)) (sop/volume_pack (box 0.5))
+          :dt 0.04 :buoyancy 2.0 :confinement 12.0 :sweeps 3 :tier_b {tier_b})))"#)
+}
+
 fn solver_parity(solver: &str, tier_b: bool) {
     let (host, _, config) = native();
-    let source = solver_source(solver, [8; 3], 3, tier_b);
+    let source = if solver == "confined" { confined_smoke_source([8; 3], tier_b) } else { solver_source(solver, [8; 3], 3, tier_b) };
     let cpu = root(&source, "simulation", gpu::default());
     let device = root(&source, "simulation", config);
     let mut cpu_session = session::create(8, 8 << 20).unwrap();
@@ -268,6 +284,8 @@ fn main() {
         ("gpu_smoke_strands_native", smoke_strands_native),
         ("gpu_smoke_a_step_native_parity", || solver_parity("smoke", false)),
         ("gpu_smoke_b_step_native_parity", || solver_parity("smoke", true)),
+        ("gpu_confined_smoke_a_step_native_parity", || solver_parity("confined", false)),
+        ("gpu_confined_smoke_b_step_native_parity", || solver_parity("confined", true)),
         ("gpu_ink_a_step_native_parity", || solver_parity("ink", false)),
         ("gpu_ink_b_step_native_parity", || solver_parity("ink", true)),
         ("gpu_smoke_64_96_64_a", || workload("smoke", [64, 96, 64], false)),
