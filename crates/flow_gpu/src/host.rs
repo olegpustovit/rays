@@ -178,6 +178,7 @@ struct Site {
     inputs: RefCell<Option<phost::Inputs>>,
     /// its kernel run n passes in a lane, by n
     unfolds: RefCell<Vec<(i64, Option<run::T>)>>,
+    constant_array: RefCell<Option<(i64, Value)>>,
 }
 
 pub(crate) struct Data {
@@ -679,6 +680,7 @@ struct SState {
     appended: Vec<(i64, i64)>,
     durables: Vec<usize>,
     adopted: Vec<usize>,
+    pending_adopted: Vec<Rc<Placeholder>>,
     range_slot: Option<Rc<HSlot>>,
 }
 
@@ -689,6 +691,7 @@ pub(crate) struct Scope {
     /// with `uint32`, its words are signed 32-bit Ints: [-2^31, 2^31 - 1] exact, else E_GPU_UINT32_RANGE
     signed: bool,
     queue: Queue,
+    work_stamp: Cell<u64>,
     resolve: Option<core_exec::ResolveFn>,
     s: RefCell<SState>,
 }
@@ -773,6 +776,7 @@ impl Scope {
 
     // a level's command buffer and its one compute encoder, which orders its dispatches
     fn commands(&self) -> Result<(Commands, ComputeEncoder), Diagnostic> {
+        self.work_stamp.set(self.work_stamp.get().wrapping_add(1));
         self.s.borrow_mut().settled = false;
         if let Some(c) = &self.s.borrow().pending {
             return Ok(c.clone());
@@ -794,6 +798,7 @@ impl Scope {
     // next; at most two in flight (the queue admits three)
     fn flush(&self) -> Result<(), Diagnostic> {
         let Some((c, encoder)) = self.s.borrow_mut().pending.take() else { return Ok(()) };
+        let pending_adopted = std::mem::take(&mut self.s.borrow_mut().pending_adopted);
         let _ = b::end_compute(&encoder);
         if let Err(d) = admit(&self.t) {
             // an index buffer filled in these commands was never written
@@ -802,6 +807,15 @@ impl Scope {
             return Err(d);
         }
         let r = gpu_r(b::commit(&c))?;
+        // A generated grid becomes reusable only after its fill is submitted.
+        // Later scopes use the same queue, so no additional wait is needed.
+        let mut cache = self.t.0.adopted_cache.borrow_mut();
+        for p in pending_adopted.into_iter().take(8usize.saturating_sub(cache.len())) {
+            let array = float_array(&p.hold).expect("a pending fill holds a host float array");
+            cache.push((Arc::downgrade(array), p.buffer.clone()));
+            p.owned.set(false);
+            p.slot.held.borrow_mut().retain(|held| !Rc::ptr_eq(held, &p));
+        }
         record(&self.t, r.epoch);
         self.s.borrow_mut().epoch = r.epoch;
         Ok(())
@@ -1054,8 +1068,8 @@ impl Scope {
         };
         let kind = kind_of(v);
         let width = kind as usize;
-        let (b_, owned) = match cached {
-            Some(x) => (x, false),
+        let (b_, owned, pending) = match cached {
+            Some(x) => (x, false, false),
             None => {
                 let b_ = self.alloc(&slot, 4 * f.len() as i64).ok()?;
                 let row = &f[..width];
@@ -1073,7 +1087,7 @@ impl Scope {
                         self.give_back(&slot, b_);
                         return None;
                     }
-                    (b_, true)
+                    (b_, true, true)
                 } else {
                     let mut bytes = vec![0u8; 4 * f.len()];
                     for (dst, x) in bytes.chunks_exact_mut(4).zip(f.iter()) {
@@ -1091,7 +1105,7 @@ impl Scope {
                     if !owned {
                         cache.push((Arc::downgrade(f), b_.clone()));
                     }
-                    (b_, owned)
+                    (b_, owned, false)
                 }
             }
         };
@@ -1119,6 +1133,9 @@ impl Scope {
             slot.held.borrow_mut().push(p.clone());
         }
         s.adopted.push(p.key);
+        if pending {
+            s.pending_adopted.push(p.clone());
+        }
         Some(p)
     }
 
@@ -1164,6 +1181,7 @@ impl Scope {
         let site = Rc::new(Site {
             run: run_,
             unfolds: RefCell::new(vec![]),
+            constant_array: RefCell::new(None),
             slots: RefCell::new(vec![]),
             shown: RefCell::new(None),
             plan: RefCell::new(None),
@@ -1509,6 +1527,31 @@ impl Scope {
             Ok(level) => level,
         };
         let Level { mut count, n, held: held_, inputs, bound_arrays, bound_tables } = level;
+        // A literal map needs no device evaluation. Keep its exact host value
+        // for scalar consumers (such as the solid-grid maximum), while later
+        // device regions bind the same immutable array through the fill cache.
+        if self.resolve.is_some() && steps == 0 && count.is_none() && n >= 256
+            && matches!(tys, [Ty::Array(element)] if **element == Ty::Float)
+        {
+            let literal = match (packed.code.as_slice(), packed.outputs.as_slice()) {
+                ([Instruction::Const(x)], [output]) if output.as_slice() == [0] => Some(*x),
+                ([Instruction::IntInput(0), Instruction::Const(x)], [output]) if output.as_slice() == [1] => Some(*x),
+                _ => None,
+            };
+            if let Some(x) = literal.filter(|x| x.is_finite() && *x as f32 as f64 == *x) {
+                let mut cached = site.constant_array.borrow_mut();
+                if let Some((length, value)) = cached.as_ref() {
+                    if *length == n {
+                        return Ok(Some(vec![value.clone()]));
+                    }
+                }
+                let mut values = value::array_buffer(n as usize)?;
+                values.resize(n as usize, x);
+                let value = Value::Floats(1, Arc::new(values));
+                *cached = Some((n, value.clone()));
+                return Ok(Some(vec![value]));
+            }
+        }
         // A mapped head can still carry a count cell although its length is exact.
         // Unfold needs the exact length, not an indirect dispatch from that cell.
         if steps > 0 && source.and_then(|v| self.find(v)).is_some_and(|p| p.known && p.length == n) {
@@ -2496,6 +2539,7 @@ fn new_scope(t: &T, uint32: bool, signed: bool, resolve: Option<core_exec::Resol
         signed,
         queue,
         resolve,
+        work_stamp: Cell::new(0),
         s: RefCell::new(SState {
             table: vec![],
             epoch: 0,
@@ -2514,6 +2558,7 @@ fn new_scope(t: &T, uint32: bool, signed: bool, resolve: Option<core_exec::Resol
             appended: vec![],
             durables: vec![],
             adopted: vec![],
+            pending_adopted: vec![],
             range_slot: None,
         }),
     });
@@ -2592,6 +2637,11 @@ impl core_exec::Resident for HostResident {
             s.t.0.showing.set(Some(s.id));
             Ok(())
         })
+    }
+    fn work_stamp(&self) -> Option<u64> {
+        let scope = scope_of(&self.0)?;
+        scope.resolve.as_ref()?;
+        Some(scope.work_stamp.get())
     }
     fn range(&self, ty: &Ty, v: &Value, div: i64, length: i64) -> Result<Option<Value>, Diagnostic> {
         scope_of(&self.0).map_or(Ok(None), |s| s.range(ty, v, div, length))

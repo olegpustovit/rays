@@ -60,6 +60,9 @@ pub trait Resident: Send + Sync {
     fn capacity(&self, _value: &Value) -> Option<i64> { None }
     fn close(&self) {}
     fn settle(&self) -> Result<(), Diagnostic> { Ok(()) }
+    /// Cooked scopes may report whether this evaluation encoded any work.
+    /// CPU-only nested evaluation can leave its caller's work queued.
+    fn work_stamp(&self) -> Option<u64> { None }
     fn range(&self, _ty: &Ty, _value: &Value, _div: i64, _length: i64) -> Result<Option<Value>, Diagnostic> { Ok(None) }
     /// a scope whose integer arrays are exact 32-bit words on the device (signed, [-2^31, 2^31 - 1];
     /// a value outside it is a typed error, never rounded), for a drawing with no resident loop
@@ -2792,9 +2795,14 @@ fn general_values(prepared: &Prepared, live: &Frame, o: &Options) -> Result<Valu
     };
     let arena = arena_for(prepared, o.resident.is_some());
     let mut st = new_state(prepared, values, arena, live, o);
+    let before = o.resident.as_ref().and_then(|r| r.work_stamp());
     let result = (|| -> Result<Value, Diagnostic> {
         (prepared.body)(&mut st)?;
-        if let Some(r) = &o.resident { r.settle()?; }
+        if let Some(r) = &o.resident {
+            if before.is_none() || r.work_stamp() != before {
+                r.settle()?;
+            }
+        }
         if program.results.len() != 1 { return Err(v::fail("E_CORE", "Expected one core result.")); }
         Ok(st.values[ix(program.results[0])].clone())
     })();
