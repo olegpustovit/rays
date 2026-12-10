@@ -102,3 +102,104 @@ fn documented_helpers_are_library_definitions_and_their_examples_check() {
         lower_text(lower::Options::default(), &source);
     }
 }
+
+/// The stencil finding (docs/fleet-volume.md): a six-neighbour map over a 64^3 float grid held in `state`, run
+/// through the real executor with a device that computes on the CPU and counts what crosses. Without a GPU this
+/// pins the executor's side: the step goes to the device, the previous grid arrives there as the device's own
+/// placeholder (never read back), and the result stays held. Whether flow_gpu then binds that placeholder as the
+/// gather table is its host's side (`bound_table_of`), which needs a device to run.
+mod stencil {
+    use flow_ir::{core_exec as c, packed, test_support as tp};
+    use flow_syntax::value::Value;
+    use rays_diagnostic::Diagnostic;
+    use std::sync::{Arc, Mutex};
+
+    /// One frame's device scope. `held` (placeholder allocation -> the array it stands for) outlives the scope, as a
+    /// state's device buffer does; `thaws` counts host reads of a kept state through its registered reader.
+    #[derive(Default)]
+    struct Cpu {
+        held: Arc<Mutex<Vec<(usize, Value)>>>,
+        thaws: Arc<Mutex<usize>>,
+        invokes: Mutex<Vec<(usize, usize)>>,
+        reads: Mutex<usize>,
+    }
+
+    fn key(v: &Value) -> Option<usize> {
+        match v { Value::Floats(1, a) if a.len() == 1 => Some(Arc::as_ptr(a) as usize), _ => None }
+    }
+
+    impl Cpu {
+        fn actual(&self, v: &Value) -> Option<Value> {
+            let k = key(v)?;
+            self.held.lock().unwrap().iter().find(|(h, _)| *h == k).map(|(_, a)| a.clone())
+        }
+        fn hold(&self, actual: Value) -> Value {
+            let placeholder = Value::Floats(1, Arc::new(vec![-999.0]));
+            self.held.lock().unwrap().push((key(&placeholder).unwrap(), actual));
+            placeholder
+        }
+    }
+
+    impl c::Resident for Cpu {
+        fn invoke(&self, region: &c::Packed, args: &[Value], _locals: &[Value], live: &input::Frame) -> Result<Option<Value>, Diagnostic> {
+            let held = args.iter().filter(|a| self.actual(a).is_some()).count();
+            let host = args.iter().filter(|a| matches!(a, Value::Floats(_, x) if x.len() > 1)).count();
+            self.invokes.lock().unwrap().push((held, host));
+            let args: Vec<Value> = args.iter().map(|a| self.actual(a).unwrap_or_else(|| a.clone())).collect();
+            let bound = packed::host::bind_arguments(region, &args, None)?;
+            let forced = packed::force(&bound, live, &packed::ForceOptions { strict: true, ..Default::default() })?;
+            Ok(Some(self.hold(forced)))
+        }
+        fn finish(&self, v: &Value) -> Result<Value, Diagnostic> {
+            Ok(match self.actual(v) { Some(a) => { *self.reads.lock().unwrap() += 1; a } None => v.clone() })
+        }
+        fn keep(&self, v: &Value) -> Result<Option<Value>, Diagnostic> {
+            let Some(actual) = self.actual(v) else { return Ok(None) };
+            let thaws = self.thaws.clone();
+            flow_eval::device::add(v, Arc::new(move || { *thaws.lock().unwrap() += 1; actual.clone() }))?;
+            Ok(Some(v.clone()))
+        }
+        fn count(&self, v: &Value) -> Result<Option<i64>, Diagnostic> {
+            Ok(self.actual(v).map(|a| flow_syntax::value::array_length(&a).unwrap() as i64))
+        }
+    }
+
+    const STEP: &str = "(state [prev (exact (map (fn [(i : int)] (float (int/mod (int/mul i 7919) 101))) (array/range 262144 :type int)))]
+      (map (fn [(i : int)]
+        (let* [x (int/mod i 64) y (int/mod (int/div i 64) 64) z (int/div i 4096)
+               at (fn [(a : int) (b : int) (c : int)]
+                    (array/nth prev (int/add (min (max a 0) 63) (int/mul 64 (int/add (min (max b 0) 63) (int/mul 64 (min (max c 0) 63)))))))]
+          (/ (+ (+ (+ (at (int/sub x 1) y z) (at (int/add x 1) y z)) (+ (at x (int/sub y 1) z) (at x (int/add y 1) z)))
+                (+ (at x y (int/sub z 1)) (at x y (int/add z 1))))
+             6.0)))
+        (array/range 262144 :type int)))";
+
+    fn frame(n: i64) -> input::Frame { input::Frame { frame: n, tick: n, ..input::at_time(n as f64 / 60.) } }
+
+    #[test]
+    fn a_stencil_step_over_a_state_grid_stays_held_between_frames() {
+        let value = tp::composition_value(STEP);
+        let (root, program) = tp::composition_core(&value);
+        let prepared = tp::prepare(&program);
+        let (device_state, cpu_state) = (flow_eval::create_state(), flow_eval::create_state());
+        let (store, thaws) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(0)));
+        for n in 0..4 {
+            let live = frame(n);
+            let cpu = Arc::new(Cpu { held: store.clone(), thaws: thaws.clone(), ..Default::default() });
+            tp::ok(flow_eval::residual::bind_live(root, &live, Some(&device_state)));
+            let held = tp::ok(c::execute(&prepared, &live, &c::Options { root: Some(root), strict: true, resident: Some(cpu.clone()), ..Default::default() }));
+            assert!(flow_eval::device::held_by_device(&held), "frame {n}: the step's grid left the device");
+            let invokes = cpu.invokes.lock().unwrap().clone();
+            assert!(!invokes.is_empty(), "frame {n}: the stencil step never reached the device");
+            if n > 0 {
+                // the previous grid is a device placeholder in the stencil kernel's arguments, no host array
+                assert!(invokes.iter().all(|(held, host)| *held >= 1 && *host == 0), "frame {n}: {invokes:?}");
+            }
+            assert_eq!((*cpu.reads.lock().unwrap(), *thaws.lock().unwrap()), (0, 0), "frame {n}: an array was read back");
+            tp::ok(flow_eval::residual::bind_live(root, &live, Some(&cpu_state)));
+            let reference = tp::ok(c::execute(&prepared, &live, &c::Options { root: Some(root), strict: true, ..Default::default() }));
+            assert_eq!(flow_eval::device::thaw(&held), reference, "frame {n}: device and CPU differ");
+            *thaws.lock().unwrap() = 0;
+        }
+    }
+}

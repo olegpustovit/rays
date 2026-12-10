@@ -58,7 +58,7 @@ where this file is silent.
 
 | Lane | State |
 |---|---|
-| V0 | in progress |
+| V0 | done (`vol-v0`). Landed: this contract; `specification/volume.md`; `Payload::Volume` (`sop::volume`, `E_PAYLOAD`/`E_VOLUME`, per-grid accounting); `volume.rays` helpers (`volume_sample`, `volume_sample_vec3`, `volume_gradient`, `grid_map`, `grid_cell`, `grid_neighbour`, `grid_index`, `grid_position`, `grid_count`, `volume_shape`) listed by `rays doc`; fixtures ramp and sphere; finding F1. Tests: `cargo t -p sop` 58/58, `cargo t -p flow_sop` 506/506 (26 s wall), `flow_sop_catalog` 14/14, gate deps passed, workspace `--all-targets` check. Not run, no GPU here: `resident_state_stencil` (V4 request), GPU/window suites. Not run: `rays doc volume_sample` through the binary, because the `rays` link needs `SDL3_image`, which this box lacks; a `flow_sop` test covers the doc entries and their examples. Left: the payload to record bridge and the volume pool (V1). |
 | V1 | not started |
 | V2 | not started |
 | V3 | not started |
@@ -71,13 +71,54 @@ where this file is silent.
 
 ## Findings
 
+### F1 (V0): a stencil map over a 64^3 grid in `state` stays on the device, as far as the executor and the printers decide
+
+Case: `(state [prev (exact <64^3 floats>)] (map (fn [(i : int)] <mean of six clamped array/nth neighbours of prev>)
+(array/range 262144 :type int)))`, fast precision. It is the inlined form of `grid_neighbour`.
+
+Established without a device:
+
+- **Executor.** `crates/flow_sop/src/lisp_sop/test_volume.rs` `stencil::a_stencil_step_over_a_state_grid_stays_held_between_frames`
+  runs the real `core_exec::execute` with a `Resident` that computes on the CPU and counts what crosses. Over 4 frames
+  the stencil step is one region per frame and is invoked on the device. From frame 1 on, its only array argument is
+  the previous frame's kept placeholder, with no host array. `finish` is never called and the kept state's host
+  reader is never called, so no array is read back. The result is device-held (`flow_eval::device::held_by_device`),
+  and it equals the CPU reference bit for bit each frame. Making `keep` decline fails the test, so the test does catch
+  a readback.
+- **Printers.** That region prints to one compute kernel (`emit::kernel`, fast). The previous grid is the single gather
+  table `gather0`, and the six neighbour reads are six clamped `gather0[...]` loads. The index source is `input0`, the
+  shared `array/range` buffer. MSL is 4,008 bytes with 7 bindings. SPIR-V is 9,364 bytes with 7 bindings and passes
+  `spirv-val --target-env vulkan1.1`. These numbers come from a scratch example that was not committed. V4 is asked to
+  keep it as a test.
+- **Host binding, read from code only.** `flow_gpu::host` binds a gather table that is a held or adopted placeholder as
+  its device buffer (`bound_table_of` → `held_or_adopted` → `adopt` of the state registered by `keep`). That is the
+  path `gpu_resident.rs` `resident_state` exercises for a pointwise `map` over the same 64^3 state, where the array is a
+  source and not a table.
+
+Not established, because there is no GPU here:
+
+- That `HostResident` accepts this region (no `E_GPU_FORM` decline) and binds the adopted buffer as `gather0` with
+  `payload_readback_bytes == 0`.
+- The cost of `keep`. `retain_float` calls `settle_inner`, so each frame waits for the GPU to finish the step. That is
+  a sync, not a readback. It matters for V4's 4 ms gate.
+- Device time.
+
+V4 closes this with `resident_state`'s twin: the same loop with the stencil body. See V4's Requests.
+Known ceiling: cell indices travel between kernels as floats, exact to 2^24 cells (256^3). A 512^3 grid needs integer
+index sources (`specification/volume.md`, "Tiers").
+
 ## Requests
 
 ### V0
 ### V1
+- (V0) The payload to Lisp record bridge, and a volume pool and memory budget (`specification/volume.md` section 7).
 ### V2
 ### V3
 ### V4
+- (V0, F1) Add `resident_state_stencil` to `crates/flow_gpu/tests/gpu_resident.rs`. It is `resident_state` with the body
+  `STEP` from `crates/flow_sop/src/lisp_sop/test_volume.rs`. Assert `held_by_device` and `payload_readback_bytes == 0` each
+  frame, and assert equality with the CPU reference. Keep the printed stencil kernel as a `spirv-val` test, as `gpu_raster.rs` does.
+- (V0) Measure the per-frame `settle_inner` wait in `keep` against the 4 ms tier A gate.
 ### V5
 ### V6
 ### V7
