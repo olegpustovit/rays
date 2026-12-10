@@ -247,8 +247,45 @@ fn bench(n: i64, host_route: bool) {
     }
 }
 
+/// `rays render --frame N` cooks frames 0..=N in one session: the editor restarts carried state on a
+/// seek, so a single seeking render must step the solver N times and equal frame N of a sequence from 0.
+/// Two editor sessions (~2 s each in a debug build) exceed the 5 s case limit: RAYS_SLOW=1 runs it (7.6 s).
+fn gpu_render_seek_steps_solver() {
+    if !common::gpu() || std::env::var("RAYS_SLOW").as_deref() != Ok("1") {
+        return;
+    }
+    let source = r#"(workspace seek
+      (defn seed :context value [(k : float)]
+        (let* [s (volume_shape [4 4 4] [-1 -1 -1] [2 2 2])
+               count (grid_count s)]
+          {:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
+           :velocity (array/vec3 count [0.0 0.0 0.0]) :density (array/float count k) :temperature (array/float count 0.0)}))
+      (graph smoke :context sop
+        (sop/smoke_solve (sop/volume_pack (seed 0.0)) (sop/volume_pack (seed 1.0)) :dt 0.25 :buoyancy 0.0 :sweeps 1))
+      (graph scene :context scene
+        (let* [cloud (scene/volume (ref smoke) :name "cloud" :absorption [0.5 0.5 0.5] :scattering [0.5 0.5 0.5] :density_scale 1.0)
+               camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0])
+               key (scene/light :name "key" :translate [2.0 3.0 2.0])]
+          (scene/root (scene/merge cloud camera key) :camera camera :renderer "Path traced"
+            :width 16 :height 16 :max_spp 1 :bounces 1))))"#;
+    let doc = rays_editor::workspace::load_file("seek.rays", source).unwrap_or_else(|ds| panic!("{ds:?}"));
+    let dir = std::env::temp_dir().join(format!("rays-seek-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let render = |frame, frames, name: &str| {
+        let path = dir.join(name);
+        ok(rays_editor::workspace::render_scene_frames(Some("main"), Some((16, 16)), None, None, frame, frames, true, path.to_str().unwrap(), &doc));
+    };
+    render(0, 3, "seq.png");
+    render(2, 1, "seek.png");
+    let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+    assert_eq!(read("seek.png"), read("seq_0002.png"), "--frame 2 must equal frame 2 of a sequence from 0");
+    assert_ne!(read("seek.png"), read("seq_0000.png"), "the smoke density grows between frame 0 and frame 2");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn main() {
     common::window::run(&[
+        ("gpu_render_seek_steps_solver", gpu_render_seek_steps_solver),
         ("gpu_volume_frame_stays_resident", gpu_volume_frame_stays_resident),
         ("gpu_volume_frame_bench_128_device", || bench(128, false)),
         ("gpu_volume_frame_bench_128_host", || bench(128, true)),
