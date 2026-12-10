@@ -49,9 +49,8 @@
                     :grid "density"))
 
   ; Vertical curtain of parallel strands parted laterally by volume_gradient and lifted forward by density.
-  ; ponytail: sop/polywire builds triangulated tubes so both raster and path-traced renderers show strands
-  ; until editor_renderer::traced_scene bridges polylines directly to rays_pathtracer::Strand.
-  (graph strands :context sop [(count : int 220) (segments : int 160) (push : float 0.54) (relief : float 0.14) (radius : float 0.004)]
+  ; Open polylines with a point float `width` (world-space diameter) are traced as strands.
+  (graph strands :context sop [(count : int 220) (segments : int 160) (push : float 0.54) (relief : float 0.14) (width : float 0.008)]
     (let* [anchors (sop/line :kind "Points"
                              :origin [-1.15 -1.65 0.0]
                              :direction [1.0 0.0 0.0]
@@ -77,7 +76,12 @@
                                                (+ p
                                                   [(* (- 0.0 relief) (* fade g.x)) (* -0.04 (* fade g.y)) (+ (* push w) (* 0.03 (* fade g.z)))])))
                                            (sop/attr curtain "P"))))]
-      (sop/material (sop/polywire bent :radius radius :sides 6 :caps false)
+      (sop/material (sop/with_attr bent
+                                   "width"
+                                   (exact (map (fn [(p : vec3)] width)
+                                               (sop/attr bent "P")))
+                                   :owner "point"
+                                   :type float)
                     :material "strand"
                     :color [0.86 0.88 0.91]
                     :roughness 0.28)))

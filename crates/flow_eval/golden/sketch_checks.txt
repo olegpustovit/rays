@@ -853,6 +853,7 @@ FILE figure_strands.rays
 D E_UNKNOWN_KIND: Unknown operator “sop/volume_shape”.
 D E_UNKNOWN_KIND: Unknown operator “sop/volume_grid”.
 D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
+D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
 NONE
 FILE file_dialog.rays
 W file_dialog graphs=5 defs=0 macros=0 nodes=0
@@ -2442,6 +2443,7 @@ D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
 D E_UNKNOWN_KIND: Unknown operator “sop/volume_shape”.
 D E_UNKNOWN_KIND: Unknown operator “sop/volume_grid”.
 D E_UNKNOWN_KIND: Unknown operator “sop/volume_grid”.
+D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
 D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
 NONE
 FILE sop_gallery.rays
