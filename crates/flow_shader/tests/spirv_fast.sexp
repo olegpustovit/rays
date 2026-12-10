@@ -6,7 +6,7 @@
 (fast_convert 4252 62da4661d6c71d8217a92ac69ef5e980)
 (fast_trace 18168 5e94ee80ab1b6bcf6ee8a85f65dfaea7)
 (fast_trace_instanced 25516 c17c38d9bcf71b569af997eb3d60c01f)
-(fast_trace_curves 39120 02df602d97d8f2865f26e09e22c8da07)
+(fast_trace_curves 39204 f3ece13402bbc058ee4a88084f50d256)
 (fast_gather 3592 4cd52d4de54988ccb3d784dad5fad0ee)
 (fast_list_gather 5564 64b4c13bfc56f130714e4505b97099cc)
 (fast_list_float_index 4284 b34cad6c686e375a0282bae3979d120a)
