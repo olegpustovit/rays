@@ -172,56 +172,106 @@ pub fn moving_scenes_and_unfolded_kernels_print() {
 }
 
 fn printed_state_stencil() {
-    use flow_ir::{core_exec as c, packed::host as phost};
+    use flow_ir::{core_exec as c, packed::{self, host as phost}};
     use flow_syntax::value::Value;
-    use std::{io::Write, process::{Command, Stdio}, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
+    use std::{io::Write, process::{Command, Stdio}, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}};
     const STENCIL: &str = include_str!("../../../flow_gpu/tests/stencil.rays");
-    struct Print(AtomicUsize);
-    impl c::Resident for Print {
-        fn invoke(&self, packed: &c::Packed, args: &[Value], _: &[Value], _: &flow_eval::Live)
-            -> Result<Option<Value>, rays_diagnostic::Diagnostic> {
-            let packed = tp::ok(phost::bind_arguments(packed, args, None));
-            let kernel = tp::ok(emit::kernel(&emit::Options { fast: true, uint32_inputs: vec![0], ..Default::default() }, &packed));
-            if kernel.gathers.is_empty() { return Ok(None); }
-            assert_eq!(kernel.gathers.len(), 1);
-            assert_eq!(kernel.source.matches("gather0[").count(), 6);
-            assert_eq!(kernel.input_uint32, [true]);
-            let (bytes, _, interface) = tp::ok(kernel.spirv.force());
-            assert_eq!(interface, kernel.interface);
-            match Command::new("spirv-val").args(["--target-env", "vulkan1.1", "-"]).stdin(Stdio::piped()).spawn() {
-                Ok(mut child) => {
-                    child.stdin.take().unwrap().write_all(&bytes).unwrap();
-                    assert!(child.wait().unwrap().success(), "spirv-val refused the stencil");
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("stencil: spirv-val unavailable"),
-                Err(e) => panic!("run spirv-val: {e}"),
-            }
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(None)
+
+    #[derive(Default)]
+    struct Probe {
+        held: Mutex<Vec<(Arc<Vec<f64>>, Value)>>,
+        stencils: AtomicUsize,
+        thaws: Arc<AtomicUsize>,
+    }
+    impl Probe {
+        fn actual(&self, v: &Value) -> Option<Value> {
+            let Value::Floats(1, a) = v else { return None };
+            self.held.lock().unwrap().iter().find(|(key, _)| Arc::ptr_eq(key, a)).map(|(_, v)| v.clone())
         }
     }
-    let (root, program) = tp::composition_core(&tp::composition_value(STENCIL));
-    let live = tp::live_at(0.0);
-    let state = flow_eval::create_state();
-    tp::ok(flow_eval::residual::bind_live(root, &live, Some(&state)));
-    let printer = Arc::new(Print(AtomicUsize::new(0)));
-    let result = tp::ok(c::execute(&tp::prepare(&program), &live, &c::Options {
-        root: Some(root), strict: true, resident: Some(printer.clone()), ..Default::default()
-    }));
-    assert_eq!(printer.0.load(Ordering::Relaxed), 2);
-    let Value::Floats(1, actual) = result else { panic!("expected a scalar grid") };
-    let mut grid: Vec<f64> = (0..64usize.pow(3)).map(|i| (i * 7919 % 101) as f64).collect();
-    for _ in 0..2 {
-        let at = |x: usize, y: usize, z: usize| grid[x + 64 * (y + 64 * z)];
-        grid = (0..grid.len()).map(|i| {
-            let (x, y, z) = (i % 64, i / 64 % 64, i / 4096);
-            let pair_x = at(x.saturating_sub(1), y, z) + at((x + 1).min(63), y, z);
-            let pair_y = at(x, y.saturating_sub(1), z) + at(x, (y + 1).min(63), z);
-            let pair_z = at(x, y, z.saturating_sub(1)) + at(x, y, (z + 1).min(63));
-            ((pair_x + pair_y) + pair_z) / 6.0
-        }).collect();
+    impl c::Resident for Probe {
+        fn invoke(&self, region: &c::Packed, args: &[Value], _: &[Value], live: &flow_eval::Live)
+            -> Result<Option<Value>, rays_diagnostic::Diagnostic> {
+            use flow_ir::core_ir::region::Instruction;
+            if !region.code.iter().any(|i| matches!(Instruction::unguarded(i), Instruction::Gather(..))) {
+                return Ok(None);
+            }
+            let step = self.stencils.fetch_add(1, Ordering::Relaxed);
+            let mut held = 0;
+            let args: Vec<_> = args.iter().map(|arg| match self.actual(arg) {
+                Some(actual) => { held += 1; actual }
+                None => arg.clone(),
+            }).collect();
+            assert_eq!(held, usize::from(step > 0), "stencil step {step}: previous grid residency");
+            let region = phost::bind_arguments(region, &args, None)?;
+            if step < 2 { validate_stencil(&region); }
+            let result = packed::force(&region, live, &packed::ForceOptions { strict: true, ..Default::default() })?;
+            let key = Arc::new(vec![f64::NAN]);
+            self.held.lock().unwrap().push((key.clone(), result));
+            Ok(Some(Value::Floats(1, key)))
+        }
+        fn finish(&self, v: &Value) -> Result<Value, rays_diagnostic::Diagnostic> {
+            assert!(self.actual(v).is_none(), "stencil grid read back through finish");
+            Ok(v.clone())
+        }
+        fn keep(&self, v: &Value) -> Result<Option<Value>, rays_diagnostic::Diagnostic> {
+            let Some(actual) = self.actual(v) else { return Ok(None) };
+            let thaws = self.thaws.clone();
+            flow_eval::device::add(v, Arc::new(move || {
+                thaws.fetch_add(1, Ordering::Relaxed);
+                actual.clone()
+            }))?;
+            Ok(Some(v.clone()))
+        }
+        fn count(&self, v: &Value) -> Result<Option<i64>, rays_diagnostic::Diagnostic> {
+            Ok(self.actual(v).map(|a| flow_syntax::value::array_length(&a).unwrap() as i64))
+        }
     }
-    assert!(actual.iter().map(|x| x.to_bits()).eq(grid.iter().map(|x| x.to_bits())));
+    fn validate_stencil(region: &c::Packed) {
+        let kernel = tp::ok(emit::kernel(&emit::Options { fast: true, uint32_inputs: vec![0], ..Default::default() }, region));
+        assert_eq!(kernel.gathers.len(), 1);
+        assert_eq!(kernel.source.matches("gather0[").count(), 6);
+        assert_eq!(kernel.input_uint32, [true]);
+        let (bytes, _, interface) = tp::ok(kernel.spirv.force());
+        assert_eq!(interface, kernel.interface);
+        match Command::new("spirv-val").args(["--target-env", "vulkan1.1", "-"]).stdin(Stdio::piped()).spawn() {
+            Ok(mut child) => {
+                child.stdin.take().unwrap().write_all(&bytes).unwrap();
+                assert!(child.wait().unwrap().success(), "spirv-val refused the stencil");
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("stencil: spirv-val unavailable"),
+            Err(e) => panic!("run spirv-val: {e}"),
+        }
+    }
+
+    let (root, program) = tp::composition_core(&tp::composition_value(STENCIL));
+    let state = flow_eval::create_state();
+    let probe = Arc::new(Probe::default());
+    let prepared = tp::prepare(&program);
+    let mut grid: Vec<f64> = (0..64usize.pow(3)).map(|i| (i * 7919 % 101) as f64).collect();
+    for frame in 0..4 {
+        let mut live = tp::live_frame(frame as f64 / 60.0, frame);
+        live.tick = frame;
+        tp::ok(flow_eval::residual::bind_live(root, &live, Some(&state)));
+        let result = tp::ok(c::execute(&prepared, &live, &c::Options {
+            root: Some(root), strict: true, resident: Some(probe.clone()), ..Default::default()
+        }));
+        assert!(flow_eval::device::held_by_device(&result));
+        assert_eq!(probe.stencils.load(Ordering::Relaxed), (frame as usize + 1) * 2);
+        assert_eq!(probe.thaws.load(Ordering::Relaxed), frame as usize, "frame {frame}: grid read back during execution");
+        for _ in 0..2 {
+            let at = |x: usize, y: usize, z: usize| grid[x + 64 * (y + 64 * z)];
+            grid = (0..grid.len()).map(|i| {
+                let (x, y, z) = (i % 64, i / 64 % 64, i / 4096);
+                let pair_x = at(x.saturating_sub(1), y, z) + at((x + 1).min(63), y, z);
+                let pair_y = at(x, y.saturating_sub(1), z) + at(x, (y + 1).min(63), z);
+                let pair_z = at(x, y, z.saturating_sub(1)) + at(x, y, (z + 1).min(63));
+                ((pair_x + pair_y) + pair_z) / 6.0
+            }).collect();
+        }
+        let Value::Floats(1, actual) = flow_eval::device::thaw(&result) else { panic!("expected a scalar grid") };
+        assert!(actual.iter().map(|x| x.to_bits()).eq(grid.iter().map(|x| x.to_bits())), "frame {frame}: stencil differs from the CPU reference");
+    }
 }
 
 pub const CASES: &[(&str, fn())] = &[
