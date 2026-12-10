@@ -402,16 +402,20 @@ pub fn brick_counts(resolution: [i64; 3]) -> [i64; 3] {
     resolution.map(|n| (n + BRICK - 1) / BRICK)
 }
 
-/// Empty-space table of the raster marcher, read from the packed `Rgba16Float` texels the device
-/// samples (`pack_rgba16f_3d`): per `BRICK`^3 brick (x fastest), the maximum density (R) and
+/// Empty-space table of the raster marcher, read from the packed binary16 texels the device
+/// samples (`pack_rgba16f_3d` or `pack_volume_texels`, `texel_bytes` apart): per `BRICK`^3 brick (x fastest), the maximum density (R) and
 /// temperature (G) over the brick's cells and a one-cell apron. A trilinear tap of a sample inside
 /// a brick reads only cells of that apron, so where the density maximum is 0 every tap reads 0
 /// and the sample adds nothing unless temperature emission reaches its threshold.
-pub fn brick_maxima(resolution: [i64; 3], texels: &[u8]) -> Vec<f32> {
+pub fn brick_maxima(resolution: [i64; 3], texels: &[u8], texel_bytes: i64) -> Vec<f32> {
     let [nx, ny, nz] = resolution;
     let [bx, by, bz] = brick_counts(resolution);
+    // binary16 channels: density first, then temperature when the texel holds it
     let at = |i: i64, j: i64, k: i64, channel: usize| -> f64 {
-        let o = ((i + nx * (j + ny * k)) * 8) as usize + channel * 2;
+        if channel as i64 * 2 >= texel_bytes {
+            return f64::NEG_INFINITY;
+        }
+        let o = ((i + nx * (j + ny * k)) * texel_bytes) as usize + channel * 2;
         float_of_half(u16::from_le_bytes([texels[o], texels[o + 1]]))
     };
     let mut out = vec![0f32; (2 * bx * by * bz) as usize];
@@ -455,6 +459,23 @@ pub fn occupied_cells(resolution: [i64; 3], bricks: &[f32]) -> Option<([i64; 3],
         }
     }
     found.map(|(lo, hi)| (lo.map(|b| b * BRICK), [0, 1, 2].map(|a| ((hi[a] + 1) * BRICK).min(resolution[a]))))
+}
+
+/// The raster volume texture's texels: binary16 density (R16Float, 2 bytes), or density and
+/// temperature (Rg16Float, 4 bytes) when the volume has temperature. Returns the bytes and the
+/// bytes a texel. The values are `pack_rgba16f_3d`'s, so the filtered samples are too.
+pub fn pack_volume_texels(v: &Volume) -> Result<(Vec<u8>, i64), String> {
+    let temperature = temperature(v);
+    let texel = if temperature.is_some() { 4 } else { 2 };
+    let total = cells(v).checked_mul(texel).ok_or_else(|| "Volume.pack_volume_texels: byte size overflow".to_owned())?;
+    let mut bytes = Vec::with_capacity(total);
+    for (idx, &raw_d) in density(v).iter().enumerate() {
+        bytes.extend_from_slice(&half_of_float(raw_d.clamp(0.0, 65504.0)).to_le_bytes());
+        if let Some(t) = temperature {
+            bytes.extend_from_slice(&half_of_float(t[idx].clamp(-65504.0, 65504.0)).to_le_bytes());
+        }
+    }
+    Ok((bytes, texel as i64))
 }
 
 /// CPU reference of hardware trilinear 3D `Rgba16Float` sampling (`gpu/sample_3d`) with
@@ -1060,7 +1081,15 @@ mod tests {
         let temperature = Arc::new(values.iter().map(|d| d * 3.0 - 0.5).collect::<Vec<_>>());
         let v = create(res, origin, size, Arc::new(values), Some(temperature)).unwrap();
         let texels = pack_rgba16f_3d(&v).unwrap();
-        let bricks = brick_maxima(res, &texels);
+        let bricks = brick_maxima(res, &texels, 8);
+        let (compact, texel) = pack_volume_texels(&v).unwrap();
+        assert_eq!(texel, 4);
+        assert_eq!(brick_maxima(res, &compact, texel), bricks, "Rg16 texels give the same table");
+        let density_only = create(res, origin, size, density(&v).clone(), None).unwrap();
+        let (r16, texel) = pack_volume_texels(&density_only).unwrap();
+        assert_eq!((texel, r16.len()), (2, 20 * 9 * 17 * 2));
+        let r16_bricks = brick_maxima(res, &r16, 2);
+        assert!(r16_bricks.chunks(2).zip(bricks.chunks(2)).all(|(a, b)| a[0] == b[0] && a[1] == f32::NEG_INFINITY));
         assert_eq!(brick_counts(res), [3, 2, 3]);
         assert_eq!(bricks.len(), 2 * 3 * 2 * 3);
         // Density in cells x 5..7, y 2..4, z 9: brick x 0 holds it and brick x 1 (cells 8..15)

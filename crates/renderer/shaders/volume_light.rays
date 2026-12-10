@@ -2,17 +2,18 @@
 ; (scene_core::volume::light_resolution, words 111..113) bakes, for each active light (up to 16),
 ; the light's radiance at the cell centre (tint, strength, attenuation, cone, area samples) times
 ; the per-channel transmittance of a march toward it. Rows are padded to word 114 cells so the
-; buffer blits into the Rgba32Float 3D light texture (lights stacked along z) that volume.rays
+; buffer blits into the Rgba16Float 3D light texture (lights stacked along z) that volume.rays
 ; samples with one filtered tap per light. scene_core::volume::compute_light_volume is the reference.
 ;
 ; Word 122 selects what the kernel does for a device-resident volume (renderer render_device_volumes):
-; 1 packs channel word 123 of buffer 1 (density 0, temperature 1) into an Rgba32Float texel buffer
-; (rows padded to word 124 texels), 2 reduces it to the brick table (maximum over each 8^3 brick and
+; 1 packs buffer 1 (density) and, when word 123 is set, buffer 3 (temperature) into an Rg16Float
+; texel buffer (one word a texel, rows padded to word 124 texels), 2 reduces it to the brick table (maximum over each 8^3 brick and
 ; a one-cell apron, scene_core::volume::brick_maxima), 0 bakes the lights.
 ;
 ; Buffer 0: params (same 448-float layout as volume.rays).
 ; Buffer 1: the brick table, then density from word params[102] (nx * ny * nz floats, x fastest).
-; Buffer 2: out (max(light_count, 1) * lnz * lny * pitch * 4 floats, writable).
+; Buffer 2: out (max(light_count, 1) * lnz * lny * pitch Rgba16Float texels, two words each, writable).
+; Buffer 3: temperature for mode 1 (any buffer otherwise).
 
 (defn dot3 :context value [(a : vec3) (b : vec3)] (fma a.z b.z (fma a.y b.y (* a.x b.x))))
 (defn len3 :context value [(v : vec3)] (sqrt (dot3 v v)))
@@ -118,22 +119,42 @@
                    (lerp1 (grid-at g base nx ny i0 j1 k1) (grid-at g base nx ny i1 j1 k1) tx) ty)]
     (lerp1 y0 y1 tz)))
 
-(defn store-rgb :context value [(out : (array float)) (at : int) (c : vec3)]
-  (int/add (int/add (gpu/store out at c.x) (gpu/store out (int/add at 1) c.y))
-           (int/add (gpu/store out (int/add at 2) c.z) (gpu/store out (int/add at 3) 1.))))
+; IEEE binary16 bits of x, rounded to nearest; |x| clamps to 65504 and values below 2^-25 flush to
+; zero. The language has no float-to-bits, so the exponent comes from log and is corrected.
+(defn half-bits :context value [(x : float)]
+  (let* [a (min (abs x) 65504.)
+         sign (if (< x 0.) 32768 0)
+         magnitude
+           (if (< a 0.00006103515625)
+             (int (round (* a 16777216.)))
+             (let* [e0 (floor (* (log a) 1.4426950408889634))
+                    p0 (pow 2. (float e0))
+                    e (cond (< a p0) (int/sub e0 1) (>= a (* 2. p0)) (int/add e0 1) :else e0)
+                    m (int (round (* (- (/ a (pow 2. (float e))) 1.) 1024.)))]
+               (if (int/ge m 1024)
+                 (int/shl (int/add e 16) 10)
+                 (int/add (int/shl (int/add e 15) 10) m))))]
+    (int/add sign magnitude)))
 
-(defn pack-cell :context value [(id : int) (params : (array float)) (g : (array float)) (out : (array float))]
+; Two binary16 values in one 32-bit word (lo in the low half), stored as its float bit pattern.
+(defn store-halves :context value [(out : (array float)) (at : int) (lo : float) (hi : float)]
+  (gpu/store out at (gpu/float_bits (int/add (half-bits lo) (int/shl (half-bits hi) 16)))))
+
+; An Rgba16Float texel (two words) of the light bake.
+(defn store-rgb :context value [(out : (array float)) (texel : int) (c : vec3)]
+  (let* [at (int/mul texel 2)]
+    (int/add (store-halves out at c.x c.y) (store-halves out (int/add at 1) c.z 1.))))
+
+(defn pack-cell :context value [(id : int) (params : (array float)) (g : (array float)) (temperature : (array float)) (out : (array float))]
   (let* [nx (int (array/nth params 72)) ny (int (array/nth params 73)) nz (int (array/nth params 74))
          count (int/mul nx (int/mul ny nz))]
     (if (int/lt id count)
       (let* [i (int/mod id nx)
              j (int/mod (int/div id nx) ny)
              k (int/div id (int/mul nx ny))
-             at (int/mul (int/add i (int/mul (int (array/nth params 124)) (int/add j (int/mul ny k)))) 4)
-             v (array/nth g id)]
-        (if (> (array/nth params 123) 0.5)
-          (gpu/store out (int/add at 1) v)
-          (store-rgb out at [v 0. 0.])))
+             at (int/add i (int/mul (int (array/nth params 124)) (int/add j (int/mul ny k))))]
+        ; Rg16Float texel: density, temperature (word 123 says buffer 3 holds it)
+        (store-halves out at (array/nth g id) (if (> (array/nth params 123) 0.5) (array/nth temperature id) 0.)))
       0)))
 
 (defn brick-max :context value [(id : int) (params : (array float)) (g : (array float)) (out : (array float))]
@@ -156,11 +177,11 @@
       0)))
 
 (defn volume-light :context value
-  [(id : int) (params : (array float)) (density : (array float)) (out : (array float)) (group-size : int)]
+  [(id : int) (params : (array float)) (density : (array float)) (out : (array float)) (temperature : (array float)) (group-size : int)]
   (let* [mode (array/nth params 122)]
     (cond
       (> mode 1.5) (brick-max id params density out)
-      (> mode 0.5) (pack-cell id params density out)
+      (> mode 0.5) (pack-cell id params density temperature out)
       :else (bake-light id params density out))))
 
 (defn bake-light :context value
@@ -186,7 +207,7 @@
              steps (let* [s (int (array/nth params 83))] (if (int/lt s 1) 1 (if (int/gt s 256) 256 s)))
              light-count (let* [c (int (array/nth params 75))] (if (int/lt c 0) 0 (if (int/gt c 16) 16 c)))]
         (if (int/eq light-count 0)
-          (store-rgb out (int/mul row 4) [0. 0. 0.])
+          (store-rgb out row [0. 0. 0.])
           (fold [done 0] [li (range light-count)]
             (let* [base (int/add 128 (int/mul li 20))
                    kind (array/nth params base)
@@ -217,5 +238,5 @@
                    transmitted [(* radiance.x (exp (* (* -1. optical) sigma-t.x)))
                                 (* radiance.y (exp (* (* -1. optical) sigma-t.y)))
                                 (* radiance.z (exp (* (* -1. optical) sigma-t.z)))]]
-              (int/add done (store-rgb out (int/mul (int/add (int/mul li layer) row) 4) transmitted))))))
+              (int/add done (store-rgb out (int/add (int/mul li layer) row) transmitted))))))
       0)))
