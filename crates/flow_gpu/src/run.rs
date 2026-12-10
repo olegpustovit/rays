@@ -2246,6 +2246,61 @@ pub fn pack_planes(queue: &Queue, pipelines: &pipelines::T, planes: [&Buffer; 3]
     })
 }
 
+fn encode_radix_order(
+    encoder: &ComputeEncoder, partition: &b::Pipeline, key_count: i64, (keys, count): (&Buffer, i64),
+    [sorted, scratch, blocks]: [&Buffer; 3],
+) -> Result<(), Diagnostic> {
+    if count == 0 { return Ok(()); }
+    // One bit also writes implicit iota when every key is zero.
+    let bits = (64 - (key_count - 1).max(0).leading_zeros()).max(1);
+    let groups = (count + 1023) / 1024;
+    gpu(b::set_pipeline(encoder, partition))?;
+    gpu(b::set_buffer(encoder, 0, keys))?;
+    gpu(b::set_buffer(encoder, 3, blocks))?;
+    for bit in 0..bits {
+        let (input, output) = if (bits - bit) % 2 == 1 { (scratch, sorted) } else { (sorted, scratch) };
+        gpu(b::set_buffer(encoder, 1, input))?;
+        gpu(b::set_buffer(encoder, 2, output))?;
+        for pass in 0..3 {
+            let mut bound = [0u8; 12];
+            for (i, n) in [count, bit as i64, pass].into_iter().enumerate() {
+                put_i32(&mut bound, i * 4, n as i32);
+            }
+            gpu(b::set_bytes(encoder, 4, &bound))?;
+            gpu(b::dispatch_threads(encoder, (1024 * if pass == 1 { 1 } else { groups }, 1, 1), (1024, 1, 1)))?;
+        }
+    }
+    Ok(())
+}
+
+/// Encode stable point order by cell key. Keys are caller-validated uint32 words in
+/// `0..cell_count`. The output holds original point indices, in input order within each
+/// cell. Consumers find each cell's interval by binary search over `keys[sorted[i]]`.
+/// Scratch holds one word per point and blocks needs `compact_blocks(count) + 4` bytes.
+/// Later dispatches in the same encoder can consume the order without a host wait.
+pub fn encode_cell_order(
+    encoder: &ComputeEncoder, pipelines: &pipelines::T, cell_count: i64, keys: (&Buffer, i64),
+    sorted: &Buffer, scratch: &Buffer, blocks: &Buffer,
+) -> Result<(), Diagnostic> {
+    let count = keys.1;
+    // ponytail: one-dimensional radix launches cap the count at 65,535 groups on Vulkan.
+    // Tile the group dispatch before raising the limit.
+    if !(1..=i32::MAX as i64).contains(&cell_count) || !(0..=65_535 * 1024).contains(&count)
+        || [keys.0, sorted, scratch].iter().any(|buffer| count > b::buffer_size(buffer) / 4)
+        || b::buffer_size(blocks) < compact_blocks(count) + 4
+    {
+        return Err(e_gpu("Point binning requires bounded cell keys and radix buffers."));
+    }
+    let mut identities = [keys.0, sorted, scratch, blocks].map(b::buffer_id);
+    identities.sort_unstable();
+    if identities.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(e_gpu("Point binning requires distinct radix buffers."));
+    }
+    if count == 0 { return Ok(()); }
+    let partition = pipelines::get(pipelines, kernels::incidence_partition())?;
+    encode_radix_order(encoder, &partition.pipeline, cell_count, keys, [sorted, scratch, blocks])
+}
+
 /// Device outputs of the point incidence CSR, plus fan data in the CSR's slot order.
 pub struct Incidence<'a> {
     pub point_offsets: &'a Buffer,
@@ -2280,29 +2335,10 @@ pub fn point_incidence(
     }
     let partition = pipelines::get(pipelines, kernels::incidence_partition())?;
     let tables = pipelines::get(pipelines, kernels::incidence_tables())?;
-    // At least one bit also writes implicit iota for a topology containing only point zero.
-    let bits = (64 - (point_count - 1).max(0).leading_zeros()).max(1);
-    let groups = (nv + 1023) / 1024;
     one_pass(queue, &|commands| {
         let encoder = gpu(b::compute_encoder(commands))?;
         let result = (|| {
-            if nv > 0 {
-                gpu(b::set_pipeline(&encoder, &partition.pipeline))?;
-                gpu(b::set_buffer(&encoder, 0, vertices.0))?;
-                gpu(b::set_buffer(&encoder, 3, blocks))?;
-                for bit in 0..bits {
-                    let output = if (bits - bit) % 2 == 1 { out.point_vertices } else { scratch };
-                    let input = if (bits - bit) % 2 == 1 { scratch } else { out.point_vertices };
-                    gpu(b::set_buffer(&encoder, 1, input))?;
-                    gpu(b::set_buffer(&encoder, 2, output))?;
-                    for pass in 0..3 {
-                        let mut bound = [0u8; 12];
-                        for (i, n) in [nv, bit as i64, pass].into_iter().enumerate() { put_i32(&mut bound, i * 4, n as i32); }
-                        gpu(b::set_bytes(&encoder, 4, &bound))?;
-                        gpu(b::dispatch_threads(&encoder, (1024 * if pass == 1 { 1 } else { groups }, 1, 1), (1024, 1, 1)))?;
-                    }
-                }
-            }
+            encode_radix_order(&encoder, &partition.pipeline, point_count, vertices, [out.point_vertices, scratch, blocks])?;
             gpu(b::set_pipeline(&encoder, &tables.pipeline))?;
             for (i, buffer) in [vertices.0, offsets.0, kinds.0, out.point_vertices, out.point_offsets,
                 out.primitive_of_vertex, out.first, out.corners].into_iter().enumerate()
