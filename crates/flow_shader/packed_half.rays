@@ -1,0 +1,11 @@
+; Read one finite IEEE binary16 sample from a flat uint32 grid. Even indices use the low
+; half. Words may be supplied as signed Ints because every field is masked after shifting.
+(defn packed_half_get :context value [(words : (array int)) (index : int)]
+  (let* [word (array/nth words (int/div index 2))
+         bits (int/and (int/shr word (int/mul (int/mod index 2) 16)) 65535)
+         exponent (int/and (int/shr bits 10) 31)
+         fraction (int/and bits 1023)
+         significand (if (int/eq exponent 0) fraction (int/add fraction 1024))
+         scale (int/shl 1 (max 0 (int/sub exponent 1)))
+         magnitude (* (float significand) (* (float scale) 0.000000059604644775390625))]
+    (if (int/eq (int/and bits 32768) 0) magnitude (* magnitude -1.0))))

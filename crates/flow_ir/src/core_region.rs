@@ -1256,7 +1256,10 @@ impl Lower {
         let texture = || -> Res<i64> {
             if let Some(arg) = args.iter().find(|arg| t.name(arg.name) == "texture") {
                 if let Node::Lit(id) = t.arena().row(arg.term).node {
-                    if let Literal::Int(n) = t.arena().literal(id) { return Ok(n); }
+                    if let Literal::Int(n) = t.arena().literal(id) {
+                        if (0..i64::from(u32::MAX)).contains(&n) { return Ok(n); }
+                        return Err(refusal(t, "E_PACKED_TYPE", &format!("{} names a texture slot outside the supported binding range.", op_name)));
+                    }
                 }
             }
             Err(refusal(t, "E_PACKED_TYPE", &format!("{} names its texture slot with an integer literal.", op_name)))
@@ -1299,11 +1302,17 @@ impl Lower {
                 }
                 Ok(regs(registers))
             }
-            "gpu/sample" | "gpu/sample_level" | "gpu/read" => {
+            "gpu/sample" | "gpu/sample_level" | "gpu/sample_3d" | "gpu/read" | "gpu/read_3d" => {
                 let tex = texture()?;
                 let mut registers = Vec::new();
                 for c in 0..4 {
-                    let s = match op_name { "gpu/sample" => Stage::Sample(tex, c), "gpu/read" => Stage::Read(tex, c), _ => Stage::SampleLevel(tex, c) };
+                    let s = match op_name {
+                        "gpu/sample" => Stage::Sample(tex, c),
+                        "gpu/sample_3d" => Stage::Sample3d(tex, c),
+                        "gpu/read" => Stage::Read(tex, c),
+                        "gpu/read_3d" => Stage::Read3d(tex, c),
+                        _ => Stage::SampleLevel(tex, c),
+                    };
                     registers.push(self.emit(I::Stage(s, operands.clone()))?);
                 }
                 Ok(regs(registers))
