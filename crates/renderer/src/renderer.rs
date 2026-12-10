@@ -297,6 +297,8 @@ pub struct Stats {
     pub retained_plan_misses: i64,
     pub sun_shadow_passes: i64,
     pub skipped_presents: i64,
+    /// Volume textures packed on the device from resident grids (no host upload).
+    pub device_volume_fills: i64,
 }
 
 pub const ZERO_STATS: Stats = Stats {
@@ -309,6 +311,7 @@ pub const ZERO_STATS: Stats = Stats {
     retained_plan_misses: 0,
     sun_shadow_passes: 0,
     skipped_presents: 0,
+    device_volume_fills: 0,
 };
 
 pub struct RendererData {
@@ -680,6 +683,7 @@ pub fn stats(value: &Renderer) -> Result<Stats, Error> {
         retained_plan_misses: retained.misses,
         sun_shadow_passes: scene_execution::sun_shadow_passes(&renderer),
         skipped_presents: counters.skipped_presents,
+        device_volume_fills: scene_execution::device_volume_fills(&renderer),
     })
 }
 

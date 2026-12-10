@@ -1,0 +1,231 @@
+//! A resident smoke step drawn into a raster frame: the volume stays on the device end to end
+//! (no payload readback, no host materialisation), matches the host route's image, and the
+//! end-to-end frame (cook + render + wait) is timed (RAYS_VOL_FRAME_BENCH=1, with RAYS_SLOW=1).
+#[allow(unused_imports)]
+#[path = "../../flow_gpu/tests/common/mod.rs"]
+mod common;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use flow_gpu::host;
+use flow_ir::flow_ir::gpu;
+use flow_sop::{lisp_sop, lower};
+use flow_syntax::syntax;
+use ogpu_core::backend as ogpu;
+use rays::{camera, canvas, scene, scene3 as d3};
+use rays_math::{color, vec3};
+use sop::{context, node, payload, session, volume};
+
+fn ok<T>(result: Result<T, rays_diagnostic::Diagnostic>) -> T {
+    result.unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)))
+}
+
+/// A smoke box seeded with a dense lower blob and a warm source, stepped by the production node.
+fn source(n: i64, sweeps: i64) -> String {
+    format!(r#"(workspace volume_frame
+      (defn seed :context value [(k : float)]
+        (let* [s (volume_shape [{n} {n} {n}] [-1 -1 -1] [2 2 2])
+               count (grid_count s)
+               blob (map (fn [(i : int)]
+                      (let* [p (grid_position s i) d (- 0.55 (length (- p [0.0 -0.4 0.0])))]
+                        (* k (max 0.0 (min 1.0 (* d 6.0))))))
+                    (array/range count :type int))]
+          {{:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
+            :velocity (array/vec3 count [0.0 0.0 0.0]) :density blob :temperature blob}}))
+      (graph simulation :context sop
+        (sop/smoke_solve (sop/volume_pack (seed 1.0)) (sop/volume_pack (seed 0.5))
+          :dt 0.04 :sweeps {sweeps} :buoyancy 2.0)))"#)
+}
+
+struct Rig {
+    host: host::T,
+    queue: ogpu::Queue,
+    root: node::T,
+    session: session::T,
+}
+
+fn rig(n: i64, sweeps: i64) -> Rig {
+    let lease = common::lease();
+    let host = host::create(&|| 0.0, &lease);
+    let config = gpu::Config { backend: Some(Arc::from(host::backend(&host))), fast: true, policy: gpu::Policy::Qualification, ..gpu::default() };
+    let forms = syntax::parse(&source(n, sweeps)).unwrap();
+    let workspace = ok(lower::workspace(None, vec![], lower::Options { gpu: config, ..Default::default() }, &forms));
+    let graph = workspace.graphs.iter().find(|g| g.name == "simulation").unwrap();
+    let root = lisp_sop::root(&workspace, graph).unwrap();
+    Rig { host, queue: renderer::renderer::gpu_queue(&lease), root, session: session::create(8, 2 << 30).unwrap() }
+}
+
+fn cook(rig: &mut Rig, frame: i64) -> volume::T {
+    let context = context::create(context::Options { frame: Some(frame), ..Default::default() }).unwrap();
+    payload::volume(&ok(session::cook(&mut rig.session, None, &context, &rig.root)).payload).unwrap()
+}
+
+fn frame_of(vol: &rays::volume::Volume) -> Vec<scene::Node> {
+    let cam = camera::perspective(None, None, None, vec3::create(0.4, 0.5, 3.4), vec3::create(0., -0.1, 0.)).expect("camera");
+    let key = rays::light::directional(None, Some(6.0), vec3::create(-0.6, -0.7, -0.4)).expect("light");
+    let medium = rays::volume::smoke(3.0, 0.5, 0.3).expect("smoke");
+    let s = d3::create(Some(vec![key]), Some(color::rgb(40, 40, 40)), None, None, vec![d3::volume(Some(medium), vol.clone())]).expect("scene");
+    vec![scene::clear(color::rgb(13, 13, 20)), scene::view3d(None, &cam, s)]
+}
+
+fn wait(rig: &Rig) {
+    let submitted = ogpu::gpu_timing(&rig.queue).submitted_epoch;
+    if submitted > ogpu::completed_epoch(&rig.queue) {
+        ogpu::complete_through(&rig.queue, submitted).unwrap();
+    }
+}
+
+fn pixels(c: &canvas::Canvas) -> Vec<u8> {
+    let image = canvas::to_image(c).expect("to_image");
+    let bytes = rays::image::pixels(&image).expect("pixels");
+    let _ = rays::image::destroy(&image);
+    bytes
+}
+
+fn close(mut rig: Rig) {
+    session::close(&mut rig.session);
+    host::close(&rig.host);
+}
+
+/// Four solver frames into a raster frame: from the packed step to the finished frame nothing is read
+/// back, nothing is materialised on the host and the volume texture is packed on the device; the
+/// device route's image matches the host route's (the same step read back and uploaded as before)
+/// within 3/255 per channel. Results are collected and the device closed before asserting, so a
+/// failure reports instead of hanging.
+/// ponytail: the solver step itself still reads its incoming state record to the host
+/// (flow_ir core_exec general_values -> host_value: 5 floats a cell from the second frame) and
+/// its exact solid grid (1 float a cell); assert zero for the whole frame once the device lane
+/// keeps both on the device.
+fn gpu_volume_frame_stays_resident() {
+    if !common::gpu() {
+        return;
+    }
+    let mut rig = rig(32, 8);
+    let c = canvas::create(160, 120).expect("canvas");
+    let mut failures = Vec::new();
+    let mut compared = None;
+    for frame in 0..4 {
+        let readback = host::stats(&rig.host).payload_readback_bytes;
+        let materialised = volume::materialisations();
+        let fills = canvas::private::native_stats(&c).map_or(0, |s| s.device_volume_fills);
+        let cooked = cook(&mut rig, frame);
+        let read_by_cook = host::stats(&rig.host).payload_readback_bytes - readback;
+        let vol = match rays_editor::cook::volume_of_sop(&cooked) {
+            Ok(vol) => vol,
+            Err(e) => {
+                failures.push(format!("frame {frame}: {e}"));
+                break;
+            }
+        };
+        if rays::volume::device(&vol).is_none() {
+            failures.push(format!("frame {frame}: the solver step is not on the device"));
+        }
+        if let Err(e) = canvas::render(None, &c, &frame_of(&vol)) {
+            failures.push(format!("frame {frame}: {e}"));
+            break;
+        }
+        wait(&rig);
+        let read = host::stats(&rig.host).payload_readback_bytes - readback - read_by_cook;
+        let made = volume::materialisations() - materialised;
+        let filled = canvas::private::native_stats(&c).map_or(0, |s| s.device_volume_fills) - fills;
+        println!("frame {frame}: readback after the cook {read} bytes (inside the solver step {read_by_cook}), {made} host materialisations, {filled} device fills");
+        if read != 0 || made != 0 || filled != 1 {
+            failures.push(format!("frame {frame}: readback after the cook {read} bytes, {made} host materialisations, {filled} device fills"));
+        }
+        if frame == 3 {
+            let device = pixels(&c);
+            // The host route: the same step read to the host, packed and uploaded.
+            volume::materialise(&cooked).expect("read the step");
+            let host_vol = rays_editor::cook::volume_of_sop(&cooked).expect("host scene volume");
+            if canvas::render(None, &c, &frame_of(&host_vol)).is_ok() {
+                let host_px = pixels(&c);
+                let worst = device.iter().zip(&host_px).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(255);
+                let lit = device.chunks(4).filter(|p| p[0] > 30).count();
+                compared = Some((worst, lit));
+            }
+        }
+    }
+    let _ = canvas::destroy(&c);
+    close(rig);
+    match compared {
+        Some((worst, lit)) => {
+            println!("device vs host route: max channel difference {worst}/255, {lit} lit pixels");
+            if lit <= 200 {
+                failures.push(format!("the plume must be visible ({lit} lit pixels)"));
+            }
+            if worst > 3 {
+                failures.push(format!("device route differs from the host route by {worst}/255"));
+            }
+        }
+        None if failures.is_empty() => failures.push("no image comparison".to_owned()),
+        None => {}
+    }
+    assert!(failures.is_empty(), "{}", failures.join("; "));
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+}
+
+/// End-to-end wall per frame (cook + 1080p render + wait) for the device route and the host route
+/// (each step read back and uploaded, as before), with GPU time from queue timestamps.
+fn bench(n: i64, host_route: bool) {
+    if !common::gpu() || std::env::var("RAYS_VOL_FRAME_BENCH").as_deref() != Ok("1") {
+        return;
+    }
+    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+    {
+        let mut rig = rig(n, 40);
+        let c = canvas::create(1920, 1080).expect("canvas");
+        let (mut wall, mut cook_ms, mut gpu_ms) = (Vec::new(), Vec::new(), Vec::new());
+        let (readback0, materialised0) = (host::stats(&rig.host).payload_readback_bytes, volume::materialisations());
+        // 256^3 debug steps take seconds: 10 measured frames keep the case inside its limit
+        let measured = if n >= 256 { 10 } else { 20 };
+        for frame in 0..3 + measured {
+            let timing = ogpu::gpu_timing(&rig.queue);
+            let start = Instant::now();
+            let cooked = cook(&mut rig, frame);
+            if host_route {
+                volume::materialise(&cooked).expect("read the step");
+            }
+            let vol = rays_editor::cook::volume_of_sop(&cooked).expect("scene volume");
+            let cooked_at = start.elapsed().as_secs_f64() * 1e3;
+            canvas::render(None, &c, &frame_of(&vol)).expect("render");
+            wait(&rig);
+            if frame >= 3 {
+                wall.push(start.elapsed().as_secs_f64() * 1e3);
+                cook_ms.push(cooked_at);
+                gpu_ms.push((ogpu::gpu_timing(&rig.queue).gpu_seconds - timing.gpu_seconds) * 1e3);
+            }
+        }
+        let readback = (host::stats(&rig.host).payload_readback_bytes - readback0) as f64 / (3 + measured) as f64 / (1 << 20) as f64;
+        let materialised = volume::materialisations() - materialised0;
+        for v in [&mut wall, &mut cook_ms, &mut gpu_ms] {
+            v.sort_by(f64::total_cmp);
+        }
+        let line = format!(
+            "{profile} smoke {n}^3 {} route: wall median {:.2} p90 {:.2} ms, cook median {:.2} ms, GPU median {:.2} p90 {:.2} ms, payload readback {:.1} MiB/frame, {materialised} host materialisations / {} frames ({measured} measured)",
+            if host_route { "host" } else { "device" },
+            percentile(&wall, 0.5), percentile(&wall, 0.9), percentile(&cook_ms, 0.5), percentile(&gpu_ms, 0.5), percentile(&gpu_ms, 0.9), readback, 3 + measured
+        );
+        println!("VOLFRAME {line}");
+        if let Ok(path) = std::env::var("RAYS_VOL_PERF_OUT") {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+            writeln!(f, "{line}").unwrap();
+        }
+        let _ = canvas::destroy(&c);
+        close(rig);
+    }
+}
+
+fn main() {
+    common::window::run(&[
+        ("gpu_volume_frame_stays_resident", gpu_volume_frame_stays_resident),
+        ("gpu_volume_frame_bench_128_device", || bench(128, false)),
+        ("gpu_volume_frame_bench_128_host", || bench(128, true)),
+        ("gpu_volume_frame_bench_256_device", || bench(256, false)),
+        ("gpu_volume_frame_bench_256_host", || bench(256, true)),
+    ]);
+}

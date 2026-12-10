@@ -534,6 +534,7 @@ fn world_of(baked: &world::Baked, sun: Option<(mat4::T, String)>) -> Rc<World> {
             environment: Some(maps.camera.clone()),
             sun_shadow: sun.as_ref().map(|s| s.1.clone()),
             volume_light: None,
+            device_volume: None,
         }),
         camera_map,
         lights,
@@ -1196,9 +1197,13 @@ struct VolumeAssetKey {
 }
 
 struct PackedVolumeAssets {
-    _keep_alive: volume::Volume,
+    /// the host volume whose grids the packed bytes came from (`None` for a device volume: its
+    /// grids must not be held past the frame, or the next solver step reads them to the host)
+    _keep_alive: Option<volume::Volume>,
     resolution: [i64; 3],
-    texture_3d: Rc<SampledTexture>,
+    /// `None` for a device volume: the renderer packs `device` into its texture
+    texture_3d: Option<Rc<SampledTexture>>,
+    device: Option<se::DeviceVolumeSource>,
     density_key: String,
     /// `volume::brick_maxima` (2 words a brick), then the f32 density (the light kernel's input).
     bricks_density_f32: Bytes,
@@ -1210,9 +1215,13 @@ struct PackedVolumeAssets {
 fn volume_asset_key(v: &volume::Volume) -> VolumeAssetKey {
     let o = volume::origin(v);
     let s = volume::size(v);
+    let (density_ptr, temp_ptr) = match volume::device(v) {
+        Some(device) => (Arc::as_ptr(device) as *const () as usize, 0),
+        None => (Arc::as_ptr(volume::density(v)) as usize, volume::temperature(v).map_or(0, |t| Arc::as_ptr(t) as usize)),
+    };
     VolumeAssetKey {
-        density_ptr: Arc::as_ptr(volume::density(v)) as usize,
-        temp_ptr: volume::temperature(v).map_or(0, |t| Arc::as_ptr(t) as usize),
+        density_ptr,
+        temp_ptr,
         resolution: volume::resolution(v),
         origin_bits: [o.x.to_bits(), o.y.to_bits(), o.z.to_bits()],
         size_bits: [s.x.to_bits(), s.y.to_bits(), s.z.to_bits()],
@@ -1267,10 +1276,33 @@ fn volume_assets_of(v: &volume::Volume) -> Result<Rc<PackedVolumeAssets>, Error>
         return Ok(assets);
     }
     let res = volume::resolution(v);
+    // A device volume (a resident solver step) stays where it is: the renderer packs its texture
+    // and brick table from these buffers. Off its device thread it reads to the host instead.
+    let device = volume::device(v)
+        .and_then(|d| d.buffers())
+        .and_then(|b| b.downcast::<(ogpu_core::backend::Buffer, Option<ogpu_core::backend::Buffer>)>().ok())
+        .map(|b| se::DeviceVolumeSource { density: b.0, temperature: b.1 });
+    if let Some(device) = device {
+        let id = fresh_resource_id();
+        let assets = Rc::new(PackedVolumeAssets {
+            _keep_alive: None,
+            resolution: res,
+            texture_3d: None,
+            device: Some(device),
+            density_key: format!("volume:device:{id}"),
+            bricks_density_f32: new_bytes(vec![0; 16]),
+            occupied: None,
+            box_mesh: pack_volume_box(volume::origin(v), volume::size(v)),
+        });
+        if let Some(context) = &cache {
+            idlist::add(&mut context.0.volume_assets.borrow_mut(), 0, key, assets.clone());
+        }
+        return Ok(assets);
+    }
     let tex3d_bytes = volume::pack_rgba16f_3d(v).map_err(|_| Error::InvalidMesh)?;
     let brick_table = volume::brick_maxima(res, &tex3d_bytes);
     let id = fresh_resource_id();
-    let texture_3d = Rc::new(SampledTexture {
+    let texture_3d = Some(Rc::new(SampledTexture {
         key: format!("volume:tex3d:{id}"),
         levels: Rc::new(vec![TextureLevel { width: res[0], height: res[1], bytes: new_bytes(tex3d_bytes) }]),
         gpu: None,
@@ -1285,7 +1317,7 @@ fn volume_assets_of(v: &volume::Volume) -> Result<Rc<PackedVolumeAssets>, Error>
             lod_max: 0.0,
             max_anisotropy: 1,
         },
-    });
+    }));
     let density = volume::density(v);
     let mut density_bytes = Vec::with_capacity((brick_table.len() + density.len()) * 4);
     for b in &brick_table {
@@ -1295,9 +1327,10 @@ fn volume_assets_of(v: &volume::Volume) -> Result<Rc<PackedVolumeAssets>, Error>
         density_bytes.extend_from_slice(&(d.max(0.0) as f32).to_le_bytes());
     }
     let assets = Rc::new(PackedVolumeAssets {
-        _keep_alive: v.clone(),
+        _keep_alive: Some(v.clone()),
         resolution: res,
         texture_3d,
+        device: None,
         density_key: format!("volume:density:{id}"),
         bricks_density_f32: new_bytes(density_bytes),
         occupied: volume::occupied_cells(res, &brick_table),
@@ -1461,7 +1494,7 @@ fn volume_uniforms(
     put32(&mut b, 90, if has_depth { 1.0 } else { 0.0 });
     put32(&mut b, 91, 1.0); // jitter enabled
     put_vec3(&mut b, 92, camera::position(cam));
-    put32(&mut b, 95, if volume::temperature(&vd.volume).is_some() { 1.0 } else { 0.0 });
+    put32(&mut b, 95, if volume::has_temperature(&vd.volume) { 1.0 } else { 0.0 });
     let ambient = scene3::walk::ambient(scene);
     put32(&mut b, 96, ambient.r as f64 / 255.0);
     put32(&mut b, 97, ambient.g as f64 / 255.0);
@@ -1709,13 +1742,18 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
             // whether to clamp to them; temperature emission or a negative threshold can light
             // cells without density, so those march the whole box.
             let emission = &vd.medium.emission;
-            let lights_empty = emission.scale > 0.0 && (volume::temperature(&vd.volume).is_some() || emission.threshold < 0.0);
+            let lights_empty = emission.scale > 0.0 && (volume::has_temperature(&vd.volume) || emission.threshold < 0.0);
             let (lo, hi) = assets.occupied.unwrap_or(([1, 1, 1], [0, 0, 0]));
             for axis in 0..3 {
                 put32(&mut trans_u, 115 + axis, lo[axis] as f64);
                 put32(&mut trans_u, 118 + axis, hi[axis] as f64);
             }
             put32(&mut trans_u, 121, if lights_empty { 0.0 } else { 1.0 });
+            if assets.device.is_some() {
+                // the light bake reads the device density buffer from word 0; no occupied box is known
+                put32(&mut trans_u, 102, 0.0);
+                put32(&mut trans_u, 121, 0.0);
+            }
             let light_key = volume_light_cache_key(&assets.density_key, &trans_u, light_count);
             let fallback_depth = WHITE.with(|t| (**t).clone());
             let auxiliary = Rc::new(AuxiliaryResource {
@@ -1724,6 +1762,7 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
                 texture: fallback_depth,
                 environment: None,
                 sun_shadow: None,
+                device_volume: assets.device.clone(),
                 volume_light: Some(se::VolumeLightSpec {
                     key: light_key,
                     resolution: assets.resolution,
@@ -1752,7 +1791,7 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
                 ui: None,
                 family: PipelineFamily::Scene3Volume,
                 blend: Blend::Multiply,
-                texture: Some(assets.texture_3d.clone()),
+                texture: assets.texture_3d.clone(),
                 auxiliary: Some(auxiliary.clone()),
                 vertex_attributes: None,
                 samples: scene3::walk::samples(scene),
@@ -1769,7 +1808,7 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
                     ui: None,
                     family: PipelineFamily::Scene3Volume,
                     blend: Blend::Add,
-                    texture: Some(assets.texture_3d.clone()),
+                    texture: assets.texture_3d.clone(),
                     auxiliary: Some(auxiliary),
                     vertex_attributes: None,
                     samples: scene3::walk::samples(scene),

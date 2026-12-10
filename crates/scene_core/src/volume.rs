@@ -3,7 +3,7 @@
 use crate::{camera, light};
 use rays_math::{color, mat4, vec3};
 use std::f64::consts::PI;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Maximum lights evaluated per volume draw and light-volume dispatch.
 /// ponytail: 16 lights fit in the 1792-byte volume uniform block; raise or move to a separate
@@ -38,12 +38,31 @@ pub struct Medium {
     pub light_steps: i64,
 }
 
+/// Density (and temperature) a device holds, from a resident solver step. `read` copies them to
+/// the host (once, on first CPU use); `buffers`, on the thread that owns the device, gives the
+/// native storage a renderer fills its volume texture from (`renderer`'s own handle type).
+pub trait DeviceVolume: Send + Sync {
+    fn has_temperature(&self) -> bool;
+    fn read(&self) -> Result<(Arc<Vec<f64>>, Option<Arc<Vec<f64>>>), String>;
+    fn buffers(&self) -> Option<Box<dyn std::any::Any>>;
+}
+
 struct VolumeData {
     resolution: [i64; 3],
     origin: vec3::T,
     size: vec3::T,
-    density: Arc<Vec<f64>>,
-    temperature: Option<Arc<Vec<f64>>>,
+    /// given at creation, or read once from `device` on first CPU use (empty if that read failed)
+    host: OnceLock<(Arc<Vec<f64>>, Option<Arc<Vec<f64>>>)>,
+    device: Option<Arc<dyn DeviceVolume>>,
+}
+
+impl VolumeData {
+    fn host(&self) -> &(Arc<Vec<f64>>, Option<Arc<Vec<f64>>>) {
+        self.host.get_or_init(|| match self.device.as_ref().map(|d| d.read()) {
+            Some(Ok(read)) => read,
+            _ => (Arc::new(Vec::new()), None),
+        })
+    }
 }
 
 /// Immutable 3D grid payload for `scene/volume`. Shares grid storage by `Arc` with cooked SOP
@@ -193,7 +212,33 @@ pub fn create(
             return Err("Volume.create: temperature values must be finite".to_owned());
         }
     }
-    Ok(Volume(Arc::new(VolumeData { resolution, origin, size, density, temperature })))
+    Ok(Volume(Arc::new(VolumeData { resolution, origin, size, host: OnceLock::from((density, temperature)), device: None })))
+}
+
+/// A volume whose grids a device holds: shape and identity need no read; `density` and
+/// `temperature` read them once.
+pub fn create_device(resolution: [i64; 3], origin: vec3::T, size: vec3::T, device: Arc<dyn DeviceVolume>) -> Result<Volume, String> {
+    if resolution.iter().any(|&n| n <= 0) {
+        return Err("Volume.create: resolution must be positive on every axis".to_owned());
+    }
+    if !finite_vec3(origin) || !finite_vec3(size) || size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0 {
+        return Err("Volume.create: origin must be finite and size finite and positive".to_owned());
+    }
+    Ok(Volume(Arc::new(VolumeData { resolution, origin, size, host: OnceLock::new(), device: Some(device) })))
+}
+
+/// The device storage of a volume not yet read to the host.
+pub fn device(v: &Volume) -> Option<&Arc<dyn DeviceVolume>> {
+    v.0.device.as_ref().filter(|_| v.0.host.get().is_none())
+}
+
+/// Whether the volume has a temperature grid, without reading a device volume.
+pub fn has_temperature(v: &Volume) -> bool {
+    match (v.0.host.get(), &v.0.device) {
+        (Some((_, t)), _) => t.is_some(),
+        (None, Some(d)) => d.has_temperature(),
+        (None, None) => false,
+    }
 }
 
 pub fn resolution(v: &Volume) -> [i64; 3] {
@@ -213,11 +258,11 @@ pub fn cells(v: &Volume) -> usize {
 }
 
 pub fn density(v: &Volume) -> &Arc<Vec<f64>> {
-    &v.0.density
+    &v.0.host().0
 }
 
 pub fn temperature(v: &Volume) -> Option<&Arc<Vec<f64>>> {
-    v.0.temperature.as_ref()
+    v.0.host().1.as_ref()
 }
 
 pub fn same(a: &Volume, b: &Volume) -> bool {
@@ -262,6 +307,9 @@ fn sample_grid(resolution: [i64; 3], origin: vec3::T, size: vec3::T, grid: &[f64
         return f64::NAN;
     }
     let [nx, ny, nz] = resolution;
+    if grid.len() != (nx * ny * nz) as usize {
+        return 0.0; // a device volume whose read failed holds no cells
+    }
     let ux = (((p.x - origin.x) * nx as f64) / size.x - 0.5).max(0.0).min((nx - 1) as f64);
     let uy = (((p.y - origin.y) * ny as f64) / size.y - 0.5).max(0.0).min((ny - 1) as f64);
     let uz = (((p.z - origin.z) * nz as f64) / size.z - 0.5).max(0.0).min((nz - 1) as f64);
@@ -276,11 +324,11 @@ fn sample_grid(resolution: [i64; 3], origin: vec3::T, size: vec3::T, grid: &[f64
 }
 
 pub fn sample_density(v: &Volume, p: vec3::T) -> f64 {
-    sample_grid(v.0.resolution, v.0.origin, v.0.size, &v.0.density, p)
+    sample_grid(v.0.resolution, v.0.origin, v.0.size, density(v), p)
 }
 
 pub fn sample_temperature(v: &Volume, p: vec3::T) -> f64 {
-    match &v.0.temperature {
+    match temperature(v) {
         Some(grid) => sample_grid(v.0.resolution, v.0.origin, v.0.size, grid, p),
         None => 0.0,
     }
@@ -333,8 +381,8 @@ pub fn pack_rgba16f_3d(v: &Volume) -> Result<Vec<u8>, String> {
     let mut bytes = vec![0u8; total];
     let one = half_of_float(1.0).to_le_bytes();
     let zero = 0u16.to_le_bytes();
-    let temp = v.0.temperature.as_ref();
-    for (idx, &raw_d) in v.0.density.iter().enumerate() {
+    let temp = temperature(v);
+    for (idx, &raw_d) in density(v).iter().enumerate() {
         let d = raw_d.clamp(0.0, 65504.0);
         let t = temp.map_or(0.0, |g| g[idx].clamp(-65504.0, 65504.0));
         let dst = idx * 8;
@@ -726,7 +774,7 @@ pub fn march_ray(
         let p_local = vec3::add(origin_l, vec3::scale(dir_l, t));
         let rho = sample_density(v, p_local).max(0.0) * medium.density_scale;
         let emit_temp = if medium.emission.scale > 0.0 {
-            let temp = if v.0.temperature.is_some() { sample_temperature(v, p_local) } else { rho };
+            let temp = if temperature(v).is_some() { sample_temperature(v, p_local) } else { rho };
             (temp - medium.emission.threshold).max(0.0) * medium.emission.scale
         } else {
             0.0
@@ -1049,6 +1097,30 @@ mod tests {
             }
         }
         assert!(checked > 0);
+    }
+
+    /// A device volume answers shape and temperature presence without a read, reads once on first
+    /// CPU use, and from then on is the host volume it read (`device` no longer offers it).
+    #[test]
+    fn device_volume_reads_once_on_cpu_use() {
+        struct Fake(std::sync::atomic::AtomicUsize);
+        impl DeviceVolume for Fake {
+            fn has_temperature(&self) -> bool { true }
+            fn read(&self) -> Result<(Arc<Vec<f64>>, Option<Arc<Vec<f64>>>), String> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok((Arc::new(vec![0.5; 8]), Some(Arc::new(vec![2.0; 8]))))
+            }
+            fn buffers(&self) -> Option<Box<dyn std::any::Any>> { None }
+        }
+        let fake = Arc::new(Fake(std::sync::atomic::AtomicUsize::new(0)));
+        let v = create_device([2, 2, 2], vec3::zero(), vec3::create(1.0, 1.0, 1.0), fake.clone()).unwrap();
+        assert!(device(&v).is_some() && has_temperature(&v) && cells(&v) == 8);
+        assert_eq!(fake.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(sample_density(&v, vec3::create(0.5, 0.5, 0.5)), 0.5);
+        assert_eq!(temperature(&v).unwrap()[3], 2.0);
+        assert_eq!(fake.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(device(&v).is_none());
+        assert!(create_device([0, 2, 2], vec3::zero(), vec3::create(1.0, 1.0, 1.0), fake).is_err());
     }
 
     #[test]

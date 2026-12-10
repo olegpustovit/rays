@@ -108,10 +108,10 @@ pub fn resolve(volumes: &VolumeLookup, value: &Value) -> Option<Result<Value, Di
             };
             let v = match volumes(id) { Some(v) => v, None => return Some(not_cooked()) };
             let requested = args.get_str("type").and_then(text_of);
-            let found = volume::find(&v, &name).is_some_and(|grid| match requested.as_deref() {
+            let found = volume::grid_types(&v).iter().any(|(n, components)| n == &name && match requested.as_deref() {
                 None => true,
-                Some("float") => grid.components == 1,
-                Some("vec3") => grid.components == 3,
+                Some("float") => *components == 1,
+                Some("vec3") => *components == 3,
                 Some(_) => false,
             });
             Some(Ok(Value::Bool(found)))
@@ -122,9 +122,9 @@ pub fn resolve(volumes: &VolumeLookup, value: &Value) -> Option<Result<Value, Di
                 return Some(err("E_VOLUME", "sop/volume_grid_type needs a volume and grid name."));
             };
             let v = match volumes(id) { Some(v) => v, None => return Some(not_cooked()) };
-            let label = match volume::find(&v, &name) {
-                Some(grid) if grid.components == 1 => "float",
-                Some(grid) if grid.components == 3 => "vec3",
+            let label = match volume::grid_types(&v).iter().find(|(n, _)| n == &name) {
+                Some((_, 1)) => "float",
+                Some((_, 3)) => "vec3",
                 _ => "",
             };
             Some(Ok(Value::Text(label.as_bytes().into())))
@@ -135,7 +135,7 @@ pub fn resolve(volumes: &VolumeLookup, value: &Value) -> Option<Result<Value, Di
                 return Some(err("E_VOLUME", "sop/volume_grid_names needs a cooked volume."));
             };
             let v = match volumes(id) { Some(v) => v, None => return Some(not_cooked()) };
-            let names: Vec<Vec<u8>> = volume::grids(&v).iter().map(|(n, _)| n.as_bytes().to_vec()).collect();
+            let names: Vec<Vec<u8>> = volume::grid_types(&v).iter().map(|(n, _)| n.as_bytes().to_vec()).collect();
             Some(Ok(Value::TextArray(Arc::new(TextArray::from(names)))))
         }
         Value::Source(g) if g.name == "$core/cooked" && ty::is_volume(&g.ty) && g.fields.len() == 1 && g.fields[0].0 == "id" => {
@@ -194,6 +194,30 @@ fn pack_record(fields: &V::Record) -> Result<volume::T, Diagnostic> {
     let resolution = [int_field("nx")?, int_field("ny")?, int_field("nz")?];
     let origin = vec3_field("origin")?;
     let size = vec3_field("size")?;
+    let on_device = fields.iter().any(|(_, val)| E::device::held_by_device(val));
+    if on_device {
+        let cells = volume::cell_count(resolution)?;
+        let mut grids = Vec::new();
+        for (name, val) in fields.iter() {
+            if matches!(name.as_str(), "nx" | "ny" | "nz" | "origin" | "size") {
+                continue;
+            }
+            let (components, handle) = match val {
+                Value::Floats(components @ (1 | 3), xs) => (*components, xs.clone()),
+                _ => return err("E_VOLUME", &format!("Volume grid {name} must be (array float) or (array vec3).")),
+            };
+            if !E::device::held_by_device(val) && handle.len() != cells * components {
+                return err("E_VOLUME", &format!("Volume grid {name} must hold {components} values per cell."));
+            }
+            let held = val.clone();
+            let read: Arc<dyn Fn() -> Result<Arc<Vec<f64>>, Diagnostic> + Send + Sync> = Arc::new(move || match E::device::thaw(&held) {
+                Value::Floats(_, xs) => Ok(xs),
+                _ => err("E_VOLUME", "A device volume grid did not read back as a float array."),
+            });
+            grids.push((name.as_str().to_owned(), volume::device_grid(components, handle, read)?));
+        }
+        return volume::create_device(resolution, origin, size, grids);
+    }
     let mut grids = Vec::new();
     for (name, val) in fields.iter() {
         if matches!(name.as_str(), "nx" | "ny" | "nz" | "origin" | "size") {
@@ -264,6 +288,23 @@ pub fn cook_op(
         }
         _ => err("E_VOLUME", &format!("Unknown volume operator {operation}.")),
     }
+}
+
+/// A volume record whose array fields stay on the device: each is kept past the scope as a placeholder
+/// with a lazy host reader (`flow_eval::device`); arrays the device does not hold are read as usual.
+
+fn resident_record(resident: &dyn flow_ir::core_exec::Resident, value: &Value) -> Result<Value, Diagnostic> {
+    Ok(match value {
+        Value::Record(fields) => {
+            let kept = fields.iter().map(|(name, field)| Ok((*name, resident_record(resident, field)?)));
+            Value::Record(kept.collect::<Result<Vec<_>, Diagnostic>>()?.into())
+        }
+        Value::Floats(1 | 3, _) => match resident.keep(value)? {
+            Some(placeholder) if E::device::held_by_device(&placeholder) => placeholder,
+            _ => resident.finish(value)?,
+        },
+        other => flow_ir::core_exec::host_value(resident, other)?,
+    })
 }
 
 struct CookState {
@@ -353,10 +394,14 @@ pub fn node(
                     forced = executor::force(&program, options, context::input(ctx));
                 });
                 let value = forced?;
-                // Pack the host copy while the state keeps its executor-owned grids.
-                let value = if let Some(resident) = &options.resident {
-                    flow_ir::core_exec::host_value(resident.as_ref(), &value)?
-                } else { value };
+                // A packed volume keeps its grids where the step left them (read to the host only when a
+                // CPU consumer asks); anything else is packed from its host copy while the state keeps
+                // its executor-owned grids.
+                let value = match &options.resident {
+                    Some(resident) if op_owned == "sop/volume_pack" => resident_record(resident.as_ref(), &value)?,
+                    Some(resident) => flow_ir::core_exec::host_value(resident.as_ref(), &value)?,
+                    None => value,
+                };
                 match value {
                     Value::Record(fields) => cook_op(&op_owned, &args_owned, &fields, &vols, ctx),
                     _ => err("E_VOLUME", "Volume kernel data must be a record."),
@@ -374,6 +419,9 @@ pub fn node(
             if let Some((_, payload)) = cooked.last.as_ref().filter(|(previous, _)| frame == *previous) {
                 return Ok(Cooked { payload: payload.clone(), instances: None });
             }
+            // The step replaces the last frame's payload: let go of it first, so its device grids
+            // are not held across the step (a held state grid is read to the host to keep it).
+            cooked.last = None;
             let scope = if gpu.fast && !reference {
                 gpu.backend.as_ref().and_then(|b| b.residency_with_resolver(true, options.resolve.clone()))
             } else {
