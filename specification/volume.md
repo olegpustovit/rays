@@ -133,6 +133,11 @@ The regression is `crates/flow_sop/src/lisp_sop/test_volume.rs` (`cargo t -p flo
 | `sop/smoke_solve`, `sop/ink_solve` | sources, obstacles; stateful | volume | V3 |
 | `scene/volume` | volume, medium parameters | scene object | V5 (raster), V6 (path tracer) |
 
+`sop/smoke_solve` vorticity confinement adds `confinement * dx * (N x omega)` per unit time, with `omega` the
+centre curl, `N` the normalised gradient of `|omega|` (faded to zero where `|omega|` changes by less than 2% of itself
+per cell) and `dx` the cell size, so one `confinement` value gives the same look at every resolution. Derivatives at
+the box walls are one-sided over one cell. A step writes zero for any non-finite velocity, density or temperature.
+
 Graph projection of these nodes (the volume port type and colour, the slice preview, function zones with a typed
 `p` rail, inspector rows listing grids, resolution, bounds, value range and memory) is V2's.
 

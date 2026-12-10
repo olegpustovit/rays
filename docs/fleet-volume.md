@@ -126,7 +126,7 @@ index sources (`specification/volume.md`, "Tiers").
   `flow_manifest.sexp`. Open: no shared Rust slice helper; V1 slices through the Lisp op `sop/volume_slice_image`, the
   editor keeps its own `editor_volume.rs` slicing.
 - (V3) Embed `crates/flow_sop/solvers/{fluid,smoke,ink}.rays` in the catalog and register the two stateful nodes over the volume bridge. The solver files stay in `solvers/` until the catalog can embed them, so the existing embedded-directory parity test stays green. The regression includes their sources directly.
-  - `(smoke_solve v source solid dt buoyancy confinement sweeps tier_b)` returns a V0 volume record with centre `:velocity` (vec3), `:density` and `:temperature` (float). `source` supplies those same three grids as rates per second. Positive buoyancy accelerates warm smoke along +Y.
+  - `(smoke_solve v source solid dt buoyancy confinement sweeps tier_b)` returns a V0 volume record with centre `:velocity` (vec3), `:density` and `:temperature` (float). `source` supplies those same three grids as rates per second. Positive buoyancy accelerates warm smoke along +Y. Confinement is scaled by the cell size (`confinement * dx * (N x omega)`, specification/volume.md section 6; RTX solver round 5, e57087dd5): before that fix the force had no `dx`, so its per-step gain on grid noise grew with resolution and overflowed to NaN at 128^3+. Old values convert as `new = old / dx` at the sketch's resolution (plume 1.8 -> 28.8, smoke_strands 1.4 -> 8.4).
   - `(ink_solve v source solid dt weight sweeps tier_b)` uses `:velocity` and `:dye` (both vec3) in state and source, returns both grids plus `:density` (the channel sum). Seed `:density` in the state for a stable record shape. Positive dye weight accelerates along -Y. There is no confinement force in the ink step.
   - Each array has one element per cell of the input shape. `solid` is a scalar occupancy grid (0 fluid, 1 solid). Supply zero-valued rate grids for absent emissions. Use finite inputs, a nonnegative timestep in seconds and a positive Jacobi sweep budget. `tier_b` selects one V-cycle for boxes without internal solids whose dimensions are each 1 or a multiple of 4, with Jacobi elsewhere. It also selects clamped MacCormack for velocity in both solvers and density and temperature in smoke. In unmasked boxes those passes sample cubically. With internal solids they sample trilinearly, stop on a blocked face and fall back to the last fluid centre if a donor is solid.
   Satisfied by integration and SV. `(sop/volume_pack (state ...))` with cooked captures runs during the pack,
@@ -207,3 +207,21 @@ Not written: `scene/volume` is on `vol-v5`/`vol-v6`, not on dev. Intended graphs
   (raster preview, path traced export). Same render loop, 1080x1350.
 - Both need per-frame solver stepping (V1 request) for a clip; a still works with static `:steps`.
 - Each ships with `rays check`, e2e and sketch-check goldens and a `showcase.rs` cook case like the strand sketches.
+
+## RTX qualification (vol-rtx, Windows 11 + RTX 2080 Ti, Vulkan, 2026-12-10)
+
+Lanes (worktrees rays-vol-<lane>, branches vol-rtx-<lane>), merged into vol-rtx: sketch (ink_drop, plume), solver
+r1-r5, pt, raster r1-r4, device r1-r4c, lead. Records: rays-vol-out/report.md (summary, quiet-machine perf and test
+tables, renders, open issues) and rays-vol-out/<lane>/perf.md.
+
+- Solver: red-black multigrid, fused projection, trilinear MacCormack default, two 1+1 V-cycles meeting the 0.01
+  divergence bound at 64-256^3; resolution-consistent confinement `confinement * dx * (N x omega)` (r5).
+- Device: per-dispatch Vulkan timestamps, R16Float/Rg16Float (pxui), zero warm uploads and zero warm readback for
+  smoke and ink (GPU extent fold for ink's CFL count), pure host regions reused, residual hashes memoised, MRU region
+  sites. Release 256^3 smoke tier A: 76 ms wall / 65 ms GPU per step (round 1: 955 / 71).
+- Raster: the solver's device grids feed `scene/volume` directly (half-float textures, GPU brick skipping); 1080p
+  frame including a 256^3 step 90.5 ms (base data path 683 ms).
+- Path tracer: decomposition walk, shared NEE, legs between crossed lights; 128^3 smoke 1080p 1 spp 28.9 ms GPU
+  (base 60.8 ms), films byte-identical across the kept stages.
+- `rays render`: `--frame N` cooks frames 0..N, `--frames COUNT` writes sequences from one session (one canvas
+  and one tracer), `--raster` for the viewport renderer; editor cook budget 4 GiB.

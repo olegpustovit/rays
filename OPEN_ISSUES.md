@@ -151,12 +151,8 @@ it reruns every frame.
 All lanes (V0-V9, SV) are merged into `dev`; `docs/fleet-volume.md` has each lane's record. The
 integration box was WSL2 without a GPU. Open or unverified:
 
-- **No GPU, Mac or Windows runs.** Not run: the raster fixture-sphere golden
-  (`gpu_rays_volume_sphere_and_beer_lambert`), mixed surface/volume rendering, no-volume frame byte and
-  timing parity, native editor gesture and zero-allocation gates for volume cards and `scene/volume`,
-  curve/capsule strand execution on the device (CPU tracer cases pass), viewport paint, PNG export
-  with `rays render` for `figure_strands`/`smoke_strands`, the M1 tier A 4 ms timing, and the
-  `resident_state_stencil` native run.
+- **Windows/Vulkan qualified on an RTX 2080 Ti (vol-rtx, see "RTX qualification" below); Mac/Metal not run.**
+  Still unrun anywhere: native editor gesture and zero-allocation gates for volume cards, viewport paint.
 - **`smoke_strands` does not cook without a device.** `sop/smoke_solve` steps through
   `volume_kernel`'s cooked state. `flow_ir` `force_mode` lowers a state-dependent record only
   with a resident executor. On the CPU the step is walked by the interpreter under the 600,000-step
@@ -165,16 +161,16 @@ integration box was WSL2 without a GPU. Open or unverified:
   a 2^3 box. Fix: a CPU core_exec path for state-writing records, or seed the walk from compiled
   regions. Integration fixed the other cause (bare `+`/`-` passed as functions had no packed helper;
   regression `tier_b_solver_steps_lower_to_kernels`).
-- **R16Float is missing in OGPU**, and so is explicit one-slice Texture3d creation. Volumes upload as
-  Rgba16Float, and a one-slice volume is duplicated.
+- **Explicit one-slice Texture3d creation is missing in OGPU**; a one-slice volume is duplicated. (R16Float /
+  Rg16Float landed on vol-rtx, pxui 060eae80; Metal mapping not exercised.)
 - **512^3 needs integer index sources.** Cell indices travel between kernels as floats, which are exact
   only to 2^24 cells (256^3). Refined grids above that return `E_GPU_FLOAT_RANGE`.
-- **The smoke/ink solver nodes copy the volume back to the host every frame** (`host_value` before
-  `cook_op`). Device-resident output to `scene/volume` is open.
+- Fixed on vol-rtx: solver nodes keep state and output on the device (zero warm readback), and `scene/volume`
+  consumes the device grids directly.
 - **Not implemented:** spectral volume scattering (RGB ratio tracking only), a moving-camera volume
   preview (accumulation resets), flow maps, sparse stepping (needs an active-neighbour expansion),
   device particle binning, and the V8 `ink_refined_solve` node.
-- **Sketches `ink_drop` and `plume` were not written** (V9 follow-ups).
+- Sketches `ink_drop` and `plume` were written on vol-rtx.
 - **Cases near the 5 s cap:** `rays_editor` `sopcat_manifest` (4.0 s), `sopcat_membership` (3.7 s),
   `flow_sop` `tier_b_solver_steps_lower_to_kernels` (3.75 s) and
   `smoke_solve_node_matches_direct_steps` (3.2 s). `source_vocabulary_refresh` already times out
@@ -184,3 +180,25 @@ integration box was WSL2 without a GPU. Open or unverified:
   workspace. Touching `pxui/crates/public/pxui/build.rs` and `tools/gate/src/main.rs` rebuilt them.
   On WSL with nix SDL, SDL-linked test binaries need `patchelf` (nix loader, forced RPATH) before
   `cargo t` can run them.
+
+### RTX qualification (vol-rtx, 2026-12-10; full record in rays-vol-out/report.md)
+
+Fixed on vol-rtx: `rays render --frame N` now steps stateful solvers N times; smoke confinement is
+resolution-consistent (`confinement * dx * (N x omega)`, old values convert as `old / dx`; it overflowed to NaN at
+128^3+); warm smoke/ink steps read nothing back (release 256^3 smoke A 76 ms wall / 65 ms GPU, was 955 / 71);
+`rays render` steps at bench speed (editor cook budget 4 GiB, MRU region sites, offline renders skip the viewport);
+Vulkan ICB re-encoding rebinds its slot. Open:
+- **flow_sop CPU-reference cases over the 5 s cap since solver r4/r5:** showcase `plume_rises_and_matches_across_domains`
+  (5.2 s) and `ink_drop_sinks_conserves_mass_and_matches_across_domains` (7.1 s), `smoke_solve_node_matches_direct_steps`
+  / `ink_solve_node_matches_direct_steps` (6.5 / 7.4 s); all pass with RAYS_SLOW=1. Needs cheaper fixtures.
+- **Run caps on Windows:** `flow_sop --lib` and `rays_editor` exceed the 60 s run. `rays_editor` also fails ~20 grouped
+  UI/inspector cases (run_ui_frames, run_movers, inspector/spreadsheet/text cases) at base 41e69474a on Windows.
+- **Solver host gap 9-25 ms per step** (dispatch-count bound encoding, validation layer 3-13 ms); ink needs 2
+  submissions (data-dependent transport substeps).
+- **The path tracer reads the device volume back per written frame** (`traced_scene`) and re-uploads it.
+- **Session accounting charges device grids as host f64**; the 4 GiB editor ceiling is a ponytail (editor_setup.rs).
+- **Solver lowering 3.3 s (smoke) / 4.6 s (ink)** in release; render startup ~4 s.
+- **Ink at 192x272x192 shows faint centre-line streaks** in the wake from about frame 26.
+- **A failing GPU parity assert hangs to the 60 s cap; one solver .rays parse error silently drops the node library.**
+- **smoke_strands' strand bend uses the density gradient (scales with 1/dx)**; at 192^3 `spread` needs x dx ratio.
+- **Warm solver steps allocate 4-7 device buffers** (alternating state outputs).
