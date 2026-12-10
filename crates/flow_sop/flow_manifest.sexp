@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "ecfae46918479afc02b85d4f7cf3d071")
+  (digest "d2bc78a76171f44981f89c9603fd533f")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -3862,14 +3862,15 @@
       (key "ink_solve")
       (operation "ink_solve")
       (label "Ink Solve")
-      (description "Advance the ink simulation once per frame. The volume's velocity and dye grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles. The output adds density, the dye channel sum.")
+      (description "Advance the ink simulation once per frame. The volume's velocity and dye grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles. The output adds density, the dye channel sum. Linear and cubic select the velocity sampler. Multigrid also enables a clamped MacCormack correction for velocity. Dye uses conservative face fluxes.")
       (category "Volume" "Solver")
       (slots (slot "volume" required volume) (slot "source" required volume))
       (fields
         (field "dt" "Time step" (folder) (float (soft 0 1) (hard 0 nil)) (float 0.04) (primary true) (vec3) (unit "s"))
         (field "weight" "Dye weight" (folder) (float (soft -10 10) (hard nil nil)) (float 1) (primary false) (vec3))
         (field "sweeps" "Pressure sweeps" (folder) (int (soft 1 400) (hard 1 nil)) (int 40) (primary false) (vec3))
-        (field "tier_b" "Multigrid" (folder) (bool) (bool false) (primary false) (vec3)))
+        (field "tier_b" "Multigrid" (folder) (bool) (bool false) (primary false) (vec3))
+        (field "advection" "Advection" (folder) (choice "linear" "cubic") (choice "linear") (primary false) (vec3)))
       (outputs (output "vol" volume))
       (body lisp)
       (calls))
@@ -3893,7 +3894,7 @@
       (key "smoke_solve")
       (operation "smoke_solve")
       (label "Smoke Solve")
-      (description "Advance the smoke simulation once per frame. The volume's velocity, density and temperature grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles.")
+      (description "Advance the smoke simulation once per frame. The volume's velocity, density and temperature grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles. Linear and cubic select the velocity and scalar sampler. Multigrid also enables a clamped MacCormack correction.")
       (category "Volume" "Solver")
       (slots (slot "volume" required volume) (slot "source" required volume))
       (fields
@@ -3901,7 +3902,8 @@
         (field "buoyancy" "Buoyancy" (folder) (float (soft -10 10) (hard nil nil)) (float 1) (primary false) (vec3))
         (field "confinement" "Confinement" (folder) (float (soft 0 10) (hard nil nil)) (float 0) (primary false) (vec3))
         (field "sweeps" "Pressure sweeps" (folder) (int (soft 1 400) (hard 1 nil)) (int 40) (primary false) (vec3))
-        (field "tier_b" "Multigrid" (folder) (bool) (bool false) (primary false) (vec3)))
+        (field "tier_b" "Multigrid" (folder) (bool) (bool false) (primary false) (vec3))
+        (field "advection" "Advection" (folder) (choice "linear" "cubic") (choice "linear") (primary false) (vec3)))
       (outputs (output "vol" volume))
       (body lisp)
       (calls))

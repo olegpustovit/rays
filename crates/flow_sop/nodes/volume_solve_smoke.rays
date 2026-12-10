@@ -1,14 +1,16 @@
 (defnode sop/smoke_solve :label "Smoke Solve" :category ["Volume" "Solver"] :output volume
-  :validate (and (int/ge sweeps 1) (and (vol_finite dt) (and (>= dt 0.0) (and (vol_finite buoyancy) (vol_finite confinement)))))
-  :code "E_PARAM" :message "sop/smoke_solve: sweeps >= 1, dt finite and nonnegative, buoyancy and confinement finite"
-  :description "Advance the smoke simulation once per frame. The volume's velocity, density and temperature grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles."
+  :validate (and (or (equal? advection "linear") (equal? advection "cubic"))
+                (and (int/ge sweeps 1) (and (vol_finite dt) (and (>= dt 0.0) (and (vol_finite buoyancy) (vol_finite confinement))))))
+  :code "E_PARAM" :message "sop/smoke_solve: sweeps >= 1, dt finite and nonnegative, buoyancy and confinement finite, advection linear or cubic"
+  :description "Advance the smoke simulation once per frame. The volume's velocity, density and temperature grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles. Linear and cubic select the velocity and scalar sampler. Multigrid also enables a clamped MacCormack correction."
   [(volume : volume)
    (source : volume)
    (dt : float 0.04 :unit "s" :label "Time step" :min 0 :max 1 :hard_min 0 :primary true)
    (buoyancy : float 1.0 :label "Buoyancy" :min -10 :max 10)
    (confinement : float 0.0 :label "Confinement" :min 0 :max 10)
    (sweeps : int 40 :label "Pressure sweeps" :min 1 :max 400 :hard_min 1)
-   (tier_b : bool false :label "Multigrid")]
+   (tier_b : bool false :label "Multigrid")
+   (advection : text "linear" :label "Advection" :choices ["linear" "cubic"])]
   (let* [s (sop/volume_shape volume)
          solid (if (sop/volume_has_grid volume "solid")
                  (sop/volume_grid volume "solid" :type "float")
@@ -20,4 +22,4 @@
                :velocity (sop/volume_grid volume "velocity" :type "vec3")
                :density (sop/volume_grid volume "density" :type "float")
                :temperature (sop/volume_grid volume "temperature" :type "float")}]
-    (sop/volume_pack (state [v seed] (smoke_solve v src solid dt buoyancy confinement sweeps tier_b)))))
+    (sop/volume_pack (state [v seed] (smoke_solve_with_advection v src solid dt buoyancy confinement sweeps tier_b (equal? advection "cubic"))))))
