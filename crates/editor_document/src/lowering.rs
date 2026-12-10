@@ -48,7 +48,7 @@ pub struct Options {
 
 // ---- lowering a struct ----
 
-const SLOT_NAMES: [&str; 12] = ["geometry", "texture", "material", "layers", "below", "name", "parent", "active", "world", "scene", "camera", "film"];
+const SLOT_NAMES: [&str; 13] = ["geometry", "volume", "texture", "material", "layers", "below", "name", "parent", "active", "world", "scene", "camera", "film"];
 
 /// The field changes a struct's keywords make, checked against the schema's bounds.
 fn changes(qualified: &str, args: &Record) -> R<Vec<(String, PV)>> {
@@ -175,7 +175,7 @@ struct Call {
     via: Option<String>,
 }
 
-const SLOT_ARGS: [&str; 5] = ["geometry", "layers", "below", "scene", "world"];
+const SLOT_ARGS: [&str; 6] = ["geometry", "volume", "layers", "below", "scene", "world"];
 
 /// Argument `i` of a call as an edit addresses it: positional for a slot, else its keyword.
 fn arg_key(arena: &TermArena, args: &[Field], i: usize) -> ArgKey {
@@ -477,12 +477,12 @@ fn item_of(lowered: &lower_mod::T, call: &Call) -> R<Item> {
     let args = forced_args(forced);
     let kind_of = scene_kind(kind);
     let values = changes(kind, &args)?;
-    let geometry = match args.iter().find(|(n, _)| n == "geometry") {
-        Some((_, E::Deferred(Ty::Named(t), id))) if t == "geometry" => {
+    let geometry = match args.iter().find(|(n, _)| n == "geometry" || n == "volume") {
+        Some((_, E::Deferred(Ty::Named(t), id))) if t == "geometry" || t == "volume" => {
             let inst = lowered.plan.nodes[*id as usize].inst;
             match lowered.graphs.iter().find(|g| g.instance as i64 == inst) {
                 Some(g) => Some(g.clone()),
-                None => return Err(diag("E_LOWER", "A scene object's geometry comes from a sop graph.")),
+                None => return Err(diag("E_LOWER", "A scene object's geometry or volume comes from a sop graph.")),
             }
         }
         _ => None,
@@ -1114,7 +1114,7 @@ pub(crate) fn lower_workspace(options: &Options, factories: Option<&[Factory]>, 
     let has_scene = graph_ref(workspace, context::scene()).is_some();
     // the World is a merge member (`scene/world`)
     let scene_world: Option<Item> = items.iter().find(|item| item.group.is_none() && item.kind_of.key == "world").cloned();
-    let owned = |operation: &str| operation == "geometry" || has_scene;
+    let owned = |operation: &str| matches!(operation, "geometry" | "volume") || has_scene;
     // claim or create a node per item, then drop the owned nodes nothing claimed
     let mut graph = scene;
     let mut used: Vec<i64> = Vec::new();
@@ -1180,7 +1180,7 @@ pub(crate) fn lower_workspace(options: &Options, factories: Option<&[Factory]>, 
         Some(doc) => doc.networks.iter().filter(|(id, _)| alive(**id)).map(|(k, v)| (*k, v.clone())).collect(),
     };
     for (id, item) in &objects_ {
-        if item.kind_of.key != "geometry" {
+        if !matches!(item.kind_of.key.as_str(), "geometry" | "volume") {
             continue;
         }
         let network = match &item.geometry {

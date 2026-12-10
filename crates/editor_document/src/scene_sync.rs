@@ -429,7 +429,7 @@ fn refs(name: &str, e: &S) -> usize {
 fn source_graph_of(doc: &document::T, id: i64) -> Option<String> {
     let home = doc.homes.objects.iter().find(|(i, _)| *i == id).map(|(_, h)| h)?;
     let e = document::syntax_of(&doc.workspace.ws.source, home)?;
-    if !matches!(s::head(&e), Some("scene/geometry" | "scene/world")) { return None; }
+    if !matches!(s::head(&e), Some("scene/geometry" | "scene/volume" | "scene/world")) { return None; }
     e.children()[1..].iter().find_map(|id| {
         let Node::List(range) = e.arena().row(*id).node else { return None };
         let [head, name] = e.range(range) else { return None };
@@ -636,7 +636,7 @@ fn object_binding(doc: &document::T, used: &mut Vec<String>, id: i64, info: &g::
     let graph = document::scene_graph(doc);
     let parent = objects::parent(&graph, id);
     let mut default = default_label(info);
-    let slots = if info.kind == "geometry" {
+    let slots = if matches!(info.kind.as_str(), "geometry" | "volume") {
         let Some(name) = document::object_graph(doc, id) else { return stop(format!("{} has no graph of its own to place.", info.label)); };
         default = name.clone();
         vec![list(vec![sym_id("ref", builder), sym_id(&name, builder)], builder)]
@@ -1227,15 +1227,16 @@ fn scene_name(workspace: &workspace_doc::T) -> String {
 /// The ops of adding geometry to the scene's merge, one gesture: a new SOP graph, a
 /// `scene/geometry` binding of it and the merge input; with `existing` the object of an existing
 /// SOP graph only (two objects share it).
-pub fn add_geometry(doc: &document::T, existing: Option<&str>) -> Vec<Op> {
+fn add_sop_object(doc: &document::T, existing: Option<&str>, scene_kind: &str, base_graph: &str, default_sop: &str) -> Vec<Op> {
     let workspace = &doc.workspace.ws;
     let mut used = owned(workspace);
     let mut builder = SyntaxBuilder::new();
     let (new_graph, graph) = match existing {
         Some(graph) => (None, graph.to_owned()),
         None => {
-            let graph = f::fresh_among(&mut used, "shape");
-            let form = graph_form(&graph, "sop", list(vec![sym_id("sop/box", &mut builder)], &mut builder), &mut builder);
+            let graph = f::fresh_among(&mut used, base_graph);
+            let body = builder.import(&s::parse(default_sop).expect("default SOP expression")[0]);
+            let form = graph_form(&graph, "sop", body, &mut builder);
             (Some(form), graph)
         }
     };
@@ -1254,7 +1255,7 @@ pub fn add_geometry(doc: &document::T, existing: Option<&str>) -> Vec<Op> {
         };
         vec![kw_id("name", &mut builder), string_id(&free, &mut builder)]
     };
-    let mut items = vec![sym_id("scene/geometry", &mut builder), list(vec![sym_id("ref", &mut builder), sym_id(&graph, &mut builder)], &mut builder)];
+    let mut items = vec![sym_id(scene_kind, &mut builder), list(vec![sym_id("ref", &mut builder), sym_id(&graph, &mut builder)], &mut builder)];
     items.extend(name);
     let expression = list(items, &mut builder);
     let arena = builder.freeze();
@@ -1263,6 +1264,17 @@ pub fn add_geometry(doc: &document::T, existing: Option<&str>) -> Vec<Op> {
     let scene = scene_name(workspace);
     ops.push(Op::AddNode { scope: vec![scene.clone().into()], name: f::fresh_name(&workspace.source, &scene, "object"), expr: arena.handle(expression) });
     ops
+}
+
+pub fn add_geometry(doc: &document::T, existing: Option<&str>) -> Vec<Op> {
+    add_sop_object(doc, existing, "scene/geometry", "shape", "(sop/box)")
+}
+
+/// The ops of adding a volume to the scene's merge, one gesture: a new SOP volume graph, a
+/// scene/volume binding of it and the merge input; with existing the object of an existing SOP
+/// graph only.
+pub fn add_volume(doc: &document::T, existing: Option<&str>) -> Vec<Op> {
+    add_sop_object(doc, existing, "scene/volume", "volume", "(sop/volume :field (fn [p] (max 0.0 (- 1.0 (length p)))))")
 }
 
 /// The ops of adding a World (a world graph and a `scene/world` member); refused when the scene

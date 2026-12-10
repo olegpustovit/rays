@@ -119,6 +119,7 @@ fn kind_slots(qualified: &str) -> Vec<(String, InputRequirement)> {
     let s = |n: &str, r: InputRequirement| (n.to_owned(), r);
     match qualified {
         "scene/geometry" => vec![s("geometry", InputRequirement::Required), s("texture", InputRequirement::Optional), s("material", InputRequirement::Optional)],
+        "scene/volume" => vec![s("volume", InputRequirement::Required)],
         "scene/world" => vec![s("world", InputRequirement::Required)],
         "scene/root" => vec![s("scene", InputRequirement::Required), s("camera", InputRequirement::Optional), s("film", InputRequirement::Optional)],
         q if q.starts_with("world/") => vec![s("below", InputRequirement::Optional)],
@@ -129,7 +130,7 @@ fn kind_slots(qualified: &str) -> Vec<(String, InputRequirement)> {
 fn extra_fields(qualified: &str) -> Vec<FieldView> {
     match qualified {
         "scene/camera" => vec![active_field()],
-        "scene/geometry" | "scene/light" => vec![parent_field()],
+        "scene/geometry" | "scene/volume" | "scene/light" => vec![parent_field()],
         _ => Vec::new(),
     }
 }
@@ -149,6 +150,7 @@ pub fn descriptors() -> Vec<Descriptor> {
                 slots: kind_slots(&qualified),
                 slot_types: match qualified.as_str() {
                     "scene/geometry" => vec!["geometry".into(), "image".into(), "material".into()],
+                    "scene/volume" => vec!["volume".into()],
                     "scene/root" => vec!["scene".into(), "scene".into(), "material".into()],
                     _ => Vec::new(),
                 },

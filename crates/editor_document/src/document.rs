@@ -341,28 +341,28 @@ pub fn validate(value: &T) -> Result<(), String> {
     validate_kinds("scene", &value.scene)?;
     for node in &value.scene {
         match (node.kind.as_str(), value.networks.contains_key(&node.id), value.layers.contains_key(&node.id)) {
-            ("geometry", true, false) | ("world", false, true) | ("camera" | "light", false, false) => {}
-            ("geometry" | "world", _, _) => return Err(format!("object {} (#{}) has no network", format!("{:?}", &node.label), node.id)),
+            ("geometry" | "volume", true, false) | ("world", false, true) | ("camera" | "light", false, false) => {}
+            ("geometry" | "volume" | "world", _, _) => return Err(format!("object {} (#{}) has no network", format!("{:?}", &node.label), node.id)),
             ("camera" | "light", _, _) => return Err(format!("object #{} cannot own a network", node.id)),
             _ => return Err(format!("invalid scene object {}", format!("{:?}", &node.kind))),
         }
     }
-    let owner = |id: i64, kind: &str| -> Result<(), String> {
+    let owner = |id: i64, kinds: &[&str]| -> Result<(), String> {
         match kg::find(&value.scene, id) {
             None => Err(format!("network has missing owner #{id}")),
-            Some(node) if node.kind != kind => Err(format!("network #{id} has the wrong context")),
+            Some(node) if !kinds.contains(&node.kind.as_str()) => Err(format!("network #{id} has the wrong context")),
             Some(_) => Ok(()),
         }
     };
     for (id, network) in value.networks.iter() {
-        owner(*id, "geometry")?;
+        owner(*id, &["geometry", "volume"])?;
         if network.context != context::sop() {
             return Err(format!("network #{id} has the wrong context"));
         }
         validate_network(&format!("network of object #{id}"), network)?;
     }
     for (id, layers) in &value.layers {
-        owner(*id, "world")?;
+        owner(*id, &["world"])?;
         validate_kinds(&format!("layers of object #{id}"), layers)?;
     }
     if !finite_fields(&settings::fields(&value.settings)) {

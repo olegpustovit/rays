@@ -175,6 +175,8 @@ pub fn entries_with_ops(catalog: &catalog::Catalog, extra: &[op::Op]) -> Vec<Ent
         doc: kind.description.clone(),
         example: if kind.qualified == "scene/world" {
             "(workspace world_example (graph sky :context world (world/gradient)) (graph scene :context scene (scene/world (ref sky))))".into()
+        } else if kind.qualified == "scene/volume" {
+            "(workspace volume_example (graph smoke :context sop (sop/volume :resolution [8 8 8] :field (fn [p] 0.5))) (graph scene :context scene (scene/volume (ref smoke) :absorption [0.1 0.1 0.1] :scattering [0.8 0.8 0.8] :phase 0.2 :steps 64)))".into()
         } else { format!("({}{}{})", kind.qualified,
             kind.slots.iter().filter(|slot| slot.required && !slot.rest).map(|slot| format!(" {}", sample(&crate::workspace::slot_ty(Some(slot), kind)))).collect::<String>(),
             kind.parameters.iter().filter_map(|parameter| match &parameter.ty {
