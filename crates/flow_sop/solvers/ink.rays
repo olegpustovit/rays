@@ -24,10 +24,11 @@
    (force : (array vec3)) (dye : (array vec3))
    (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
   (let* [faces (fluid_faces v solid) masked (fluid_has_solids solid)
-         adv (fluid_advect_vec3 v v.velocity v.velocity solid masked dt tier_b)
-         forced (fluid_map_cells v (fn [(c : int)]
-                  (+ (array/nth adv c) (* dt (+ (array/nth force c)
-                    [0.0 (* (- 0.0 weight) (dot (array/nth dye c) [1.0 1.0 1.0])) 0.0])))))]
+         forced (fluid_transport_finish vec3 fluid_sample_vec3 [0.0 0.0 0.0]
+                  v v.velocity v.velocity solid masked dt tier_b tier_b
+                  (fn [(c : int) (adv : vec3)]
+                    (+ adv (* dt (+ (array/nth force c)
+                      [0.0 (* (- 0.0 weight) (dot (array/nth dye c) [1.0 1.0 1.0])) 0.0])))))]
     (fluid_project_step v masked faces (fluid_at_faces v forced faces) sweeps tier_b)))
 
 ; One step on a shared velocity/dye shape. Three independently transported concentrations are
@@ -123,7 +124,7 @@
              flux (ink_project_flux v source.velocity coarse_dye coarse_solid dt weight sweeps tier_b)
              velocity (fluid_at_centres v flux)
              fine_velocity (grid_map d (fn [(p : vec3)] (fluid_cubic_sampler vec3 v velocity p)))
-             advected (fluid_transport vec3 volume_sample_vec3 [0.0 0.0 0.0] d d.dye
+             advected (fluid_transport vec3 fluid_sample_vec3 [0.0 0.0 0.0] d d.dye
                         fine_velocity (array/float 0) false dt true false)
              conserved (ink_rebalance d.dye advected)
              dye (map (fn [(q : vec3) (rate : vec3)] (+ q (* dt rate))) conserved source.dye)]

@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "e1aa4a38cb432a791c52de3723c98863")
+  (digest "09f95b4d660d72bf94474b9bdee51056")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -3870,6 +3870,22 @@
         (field "weight" "Dye weight" (folder) (float (soft -10 10) (hard nil nil)) (float 1) (primary false) (vec3))
         (field "sweeps" "Pressure sweeps" (folder) (int (soft 1 400) (hard 1 nil)) (int 40) (primary false) (vec3))
         (field "tier_b" "Multigrid" (folder) (bool) (bool false) (primary false) (vec3)))
+      (outputs (output "vol" volume))
+      (body lisp)
+      (calls))
+    (kind "sop/ink_solve_refined"
+      (key "ink_solve_refined")
+      (operation "ink_solve_refined")
+      (label "Refined Ink Solve")
+      (description "Compute one step from the supplied coarse velocity and fine dye. The two volumes must share bounds, with two to four fine cells per coarse cell on each axis. Source grids are rates per second. The output shows fine dye and density by default.")
+      (category "Volume" "Solver")
+      (slots (slot "flow" required volume) (slot "dye" required volume) (slot "flow_source" required volume) (slot "dye_source" required volume))
+      (fields
+        (field "dt" "Time step" (folder) (float (soft 0 1) (hard 0 nil)) (float 0.04) (primary true) (vec3) (unit "s"))
+        (field "weight" "Dye weight" (folder) (float (soft -10 10) (hard nil nil)) (float 1) (primary false) (vec3))
+        (field "sweeps" "Pressure sweeps" (folder) (int (soft 1 400) (hard 1 nil)) (int 40) (primary false) (vec3))
+        (field "tier_b" "Multigrid" (folder) (bool) (bool false) (primary false) (vec3))
+        (field "show_velocity" "Output velocity" (folder) (bool) (bool false) (primary false) (vec3)))
       (outputs (output "vol" volume))
       (body lisp)
       (calls))
