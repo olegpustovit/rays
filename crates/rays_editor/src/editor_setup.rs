@@ -220,7 +220,7 @@ pub fn create(opts: CreateOpts, workspace: &workspace_doc::T, prepare: cook::Pre
         notice_at: 0.0,
         filed: document::text(&doc),
         gpu,
-        panes: panel_map::make(GraphPane { view: scope::create(None, None), laid: None, shown: None, route: Vec::new(), views: level_map_empty(), at: level, picked: selection::empty() }),
+        panes: panel_map::make(GraphPane { view: scope::create(None, None), volume_preview: Default::default(), laid: None, shown: None, route: Vec::new(), views: level_map_empty(), at: level, picked: selection::empty() }),
         text: text_pane::initial(),
         map_view: false,
         rows: Rc::new(Vec::new()),

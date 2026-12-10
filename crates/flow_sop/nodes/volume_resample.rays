@@ -1,0 +1,46 @@
+; Resample a volume grid to a new resolution, optionally cropping or padding to new bounds.
+(defn vol_inside_box :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (p : vec3)]
+  (let* [o s.origin hi (+ o s.size)]
+    (and (and (>= p.x o.x) (<= p.x hi.x))
+         (and (and (>= p.y o.y) (<= p.y hi.y))
+              (and (>= p.z o.z) (<= p.z hi.z))))))
+
+(defnode sop/volume_resample :label "Volume Resample" :category ["Volume"] :output volume
+  :validate (and (not (text/blank? grid)) (vol_valid_box resolution_x resolution_y resolution_z min_x min_y min_z max_x max_y max_z))
+  :code "E_PARAM" :message "sop/volume_resample: invalid parameters"
+  :description "Resample a volume grid to a new resolution, optionally cropping or padding to new bounds."
+  [(volume : volume)
+   (resolution_x : float 16.0 :label "Resolution x" :min 1 :max 256 :primary true :vec3 ["resolution" 0])
+   (resolution_y : float 16.0 :label "Resolution y" :min 1 :max 256 :vec3 ["resolution" 1])
+   (resolution_z : float 16.0 :label "Resolution z" :min 1 :max 256 :vec3 ["resolution" 2])
+   (override_bounds : bool false :label "Override bounds")
+   (min_x : float -1.0 :unit "m" :label "Min x" :min -10 :max 10 :vec3 ["min" 0])
+   (min_y : float -1.0 :unit "m" :label "Min y" :min -10 :max 10 :vec3 ["min" 1])
+   (min_z : float -1.0 :unit "m" :label "Min z" :min -10 :max 10 :vec3 ["min" 2])
+   (max_x : float 1.0 :unit "m" :label "Max x" :min -10 :max 10 :vec3 ["max" 0])
+   (max_y : float 1.0 :unit "m" :label "Max y" :min -10 :max 10 :vec3 ["max" 1])
+   (max_z : float 1.0 :unit "m" :label "Max z" :min -10 :max 10 :vec3 ["max" 2])
+   (grid : text "density" :label "Grid" :primary true)
+   (pad : bool false :label "Pad outside")
+   (pad_value : float 0.0 :label "Pad value")]
+  (let* [src_s (sop/volume_shape volume)
+         dst_origin (if override_bounds [min_x min_y min_z] src_s.origin)
+         dst_size (if override_bounds [(- max_x min_x) (- max_y min_y) (- max_z min_z)] src_s.size)
+         dst_s (volume_shape [resolution_x resolution_y resolution_z] dst_origin dst_size)
+         base (sop/volume_pack dst_s)
+         indices (array/range (grid_count dst_s) :type int)
+         kind (sop/volume_grid_type volume grid)]
+    (if (equal? kind "vec3")
+      (let* [g (sop/volume_grid volume grid :type "vec3")
+             pv [pad_value pad_value pad_value]
+             vals (exact (map (fn [(i : int)]
+                                (let* [p (grid_position dst_s i)]
+                                  (if (and pad (not (vol_inside_box src_s p))) pv (volume_sample_vec3 src_s g p))))
+                              indices))]
+        (sop/volume_with_grid base grid vals))
+      (let* [g (sop/volume_grid volume grid :type "float")
+             vals (exact (map (fn [(i : int)]
+                                (let* [p (grid_position dst_s i)]
+                                  (if (and pad (not (vol_inside_box src_s p))) pad_value (volume_sample src_s g p))))
+                              indices))]
+        (sop/volume_with_grid base grid vals)))))

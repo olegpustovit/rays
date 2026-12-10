@@ -44,6 +44,8 @@ fn build_all() -> Vec<Factory> {
         attributes::attribute_transfer_all::factory(),
         shapes::null::factory(),
         shapes::exploded_view::factory(),
+        crate::volume_raster_nodes::volume_from_geometry(),
+        crate::volume_raster_nodes::volume_from_points(),
     ]
 }
 

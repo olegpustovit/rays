@@ -1,0 +1,414 @@
+//! V1 volume bridge and SOP node regressions through lisp_sop.
+use super::support::*;
+use crate::lisp_sop;
+use sop::payload;
+use sop::volume;
+
+const FIXTURES: &str = include_str!("../../../../fixtures/volume/volumes.rays");
+
+fn cook_payload(domains: i64, n: &sop::node::T) -> payload::T {
+    let mut session = new_session(64, 64 * 1024 * 1024);
+    let out = sop::session::cook(&mut session, None, &context(domains, 257), n)
+        .unwrap_or_else(|d| panic!("{}", rays_diagnostic::error_to_string(&d)));
+    sop::session::close(&mut session);
+    out.payload
+}
+
+fn cook_volume(domains: i64, n: &sop::node::T) -> volume::T {
+    payload::volume(&cook_payload(domains, n))
+        .unwrap_or_else(|d| panic!("{}", rays_diagnostic::error_to_string(&d)))
+}
+
+fn cook_image(domains: i64, n: &sop::node::T) -> sop::image::T {
+    payload::image(&cook_payload(domains, n))
+        .unwrap_or_else(|d| panic!("{}", rays_diagnostic::error_to_string(&d)))
+}
+
+#[test]
+fn volume_bridge_round_trips_fixture_and_shares_unchanged_grids() {
+    let source = format!(
+        r#"(workspace bridge {FIXTURES}
+          (graph g :context sop
+            (let* [v0 (sop/volume_pack (volume_fixture_ramp [5 4 6]))
+                   s (sop/volume_shape v0)
+                   d (sop/volume_grid v0 "density" :type "float")
+                   vel (sop/volume_grid v0 "velocity" :type "vec3")
+                   scaled (exact (map (fn [(x : float)] (* x 2.0)) d))
+                   v1 (sop/volume_with_grid v0 "density" scaled)]
+              v1)))"#
+    );
+    let node = lisp_sop::workspace_node(&[], &source);
+    let v1 = cook_volume(1, &node);
+    let v8 = cook_volume(8, &node);
+    assert_eq!(volume::resolution(&v1), [5, 4, 6]);
+    assert_eq!(volume::origin(&v1), [-1.0, -0.5, 0.25]);
+    assert_eq!(volume::size(&v1), [2.0, 1.5, 3.0]);
+    let expected = volume::ramp([5, 4, 6]).unwrap();
+    let d1 = &volume::find(&v1, "density").unwrap().values;
+    let d8 = &volume::find(&v8, "density").unwrap().values;
+    let d_exp = &volume::find(&expected, "density").unwrap().values;
+    assert_eq!(d1.len(), 120);
+    for i in 0..120 {
+        assert_eq!(d1[i].to_bits(), d8[i].to_bits(), "cell {i} differs across domains");
+        assert_eq!(d1[i].to_bits(), (d_exp[i] * 2.0).to_bits(), "cell {i}");
+    }
+    let vel = &volume::find(&v1, "velocity").unwrap().values;
+    assert_eq!(vel.len(), 360);
+    assert_eq!(&vel[0..3], &[1.0, 0.5, -0.25]);
+}
+
+#[test]
+fn volume_with_grid_shares_unchanged_grid_data_ids() {
+    let source = format!(
+        r#"(workspace shared_ids {FIXTURES}
+          (graph base :context sop (sop/volume_pack (volume_fixture_ramp [4 4 4])))
+          (graph updated :context sop
+            (let* [v (ref base)
+                   d (sop/volume_grid v "density" :type "float")]
+              (sop/volume_with_grid v "density" (exact (map (fn [(x : float)] (+ x 1.0)) d))))))"#
+    );
+    let lowered = crate::lower::workspace(None, Vec::new(), crate::lower::Options::default(), &parse(&source))
+        .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+    let base_g = lowered.graphs.iter().find(|g| g.name == "base").unwrap();
+    let upd_g = lowered.graphs.iter().find(|g| g.name == "updated").unwrap();
+    let base_n = sop::edit_graph::compile_node(&base_g.network.geometry, base_g.root.unwrap()).unwrap();
+    let upd_n = sop::edit_graph::compile_node(&upd_g.network.geometry, upd_g.root.unwrap()).unwrap();
+    let mut session = new_session(64, 64 * 1024 * 1024);
+    let ctx = context(1, 257);
+    let v_base = payload::volume(&sop::session::cook(&mut session, None, &ctx, &base_n).unwrap().payload).unwrap();
+    let v_upd = payload::volume(&sop::session::cook(&mut session, None, &ctx, &upd_n).unwrap().payload).unwrap();
+    sop::session::close(&mut session);
+    let c_base = volume::payload_components(&v_base);
+    let c_upd = volume::payload_components(&v_upd);
+    assert_ne!(c_base[0].0, c_upd[0].0, "rewritten density gets a fresh data_id");
+    assert_eq!(c_base[1], c_upd[1], "unchanged velocity shares its data_id and byte count");
+}
+
+#[test]
+fn volume_metadata_and_slice_image_bridge_work() {
+    let source = format!(
+        r#"(workspace meta_img {FIXTURES}
+          (graph slice :context sop
+            (let* [v (sop/volume_pack (volume_fixture_sphere [4 4 4]))
+                   has_d (sop/volume_has_grid v "density")
+                   ty_d (sop/volume_grid_type v "density")
+                   names (sop/volume_grid_names v)
+                   ok (if (and has_d (and (equal? ty_d "float") (int/eq (array/count names) 2))) 1.0 0.0)
+                   pixels (array/vec4 4 [ok 0.5 0.25 1.0])]
+              (sop/volume_slice_image 2 2 pixels))))"#
+    );
+    let node = lisp_sop::workspace_node(&[], &source);
+    let img = cook_image(1, &node);
+    assert_eq!((sop::image::width(&img), sop::image::height(&img)), (2, 2));
+    let rgba8 = sop::image::rgba8(&img).unwrap();
+    assert_eq!(&rgba8[0..4], &[255, 128, 64, 255]);
+}
+
+#[test]
+fn sop_volume_bakes_field_and_matches_across_domains() {
+    let node = lisp_sop::node(
+        &[],
+        r#"(sop/volume :field (fn [(p : vec3)] (+ (* 2.0 p.x) (- (* 0.5 p.z) p.y)))
+                       :grid "density"
+                       :resolution [5 4 6]
+                       :min [-1.0 -0.5 0.25]
+                       :max [1.0 1.0 3.25])"#,
+    );
+    let v1 = cook_volume(1, &node);
+    let v8 = cook_volume(8, &node);
+    assert_eq!(volume::resolution(&v1), [5, 4, 6]);
+    assert_eq!(volume::origin(&v1), [-1.0, -0.5, 0.25]);
+    assert_eq!(volume::size(&v1), [2.0, 1.5, 3.0]);
+    let g1 = &volume::find(&v1, "density").unwrap().values;
+    let g8 = &volume::find(&v8, "density").unwrap().values;
+    assert_eq!(g1.len(), 120);
+    for i in 0..120 {
+        assert_eq!(g1[i].to_bits(), g8[i].to_bits());
+        let p = volume::position(&v1, i as i64);
+        let analytic = 2.0 * p[0] + (0.5 * p[2] - p[1]);
+        assert!((g1[i] - analytic).abs() <= 1e-12, "cell {i}: {} vs {analytic}", g1[i]);
+    }
+}
+
+#[test]
+fn sop_volume_map_transforms_grid_and_preserves_other_grids() {
+    let source = format!(
+        r#"(workspace w {FIXTURES}
+          (graph g :context sop
+            (let* [v (sop/volume_pack (volume_fixture_ramp [4 4 4]))]
+              (sop/volume_map v :function (fn [(p : vec3) (d : float)] (+ (* d 0.5) p.x)) :grid "density"))))"#
+    );
+    let node = lisp_sop::workspace_node(&[], &source);
+    let v1 = cook_volume(1, &node);
+    let v8 = cook_volume(8, &node);
+    let base = volume::ramp([4, 4, 4]).unwrap();
+    let d_base = &volume::find(&base, "density").unwrap().values;
+    let d1 = &volume::find(&v1, "density").unwrap().values;
+    let d8 = &volume::find(&v8, "density").unwrap().values;
+    assert!(volume::find(&v1, "velocity").is_some(), "unchanged velocity grid preserved");
+    for i in 0..64 {
+        assert_eq!(d1[i].to_bits(), d8[i].to_bits());
+        let p = volume::position(&base, i as i64);
+        let expected = d_base[i] * 0.5 + p[0];
+        assert!((d1[i] - expected).abs() <= 1e-12, "cell {i}");
+    }
+}
+
+#[test]
+fn sop_volume_mix_covers_add_max_min_blend_and_sdf_csg() {
+    let make = |mode: &str| {
+        lisp_sop::node(
+            &[],
+            &format!(
+                r#"(let* [a (sop/volume :field (fn [(p : vec3)] 2.0) :resolution [3 3 3])
+                          b (sop/volume :field (fn [(p : vec3)] 6.0) :resolution [3 3 3])]
+                     (sop/volume_mix a b :mode "{mode}" :blend 0.25))"#
+            ),
+        )
+    };
+    for (mode, expected) in [
+        ("add", 8.0),
+        ("max", 6.0),
+        ("min", 2.0),
+        ("blend", 3.0),
+        ("union", 2.0),
+        ("intersect", 6.0),
+        ("subtract", 2.0),
+    ] {
+        let v = cook_volume(1, &make(mode));
+        let vals = &volume::find(&v, "density").unwrap().values;
+        assert!(vals.iter().all(|x| (*x - expected).abs() <= 1e-12), "mode {mode}: got {}", vals[0]);
+    }
+}
+
+#[test]
+fn sop_volume_resample_preserves_linear_field_and_pads_outside_bounds() {
+    let node = lisp_sop::node(
+        &[],
+        r#"(let* [v (sop/volume :field (fn [(p : vec3)] (+ p.x (* 2.0 p.y))) :resolution [4 4 4] :min [-1 -1 -1] :max [1 1 1])]
+             (sop/volume_resample v :resolution [8 6 4]))"#,
+    );
+    let v = cook_volume(1, &node);
+    assert_eq!(volume::resolution(&v), [8, 6, 4]);
+    let vals = &volume::find(&v, "density").unwrap().values;
+    // Check an interior cell where source trilinear is exact for a linear field.
+    let idx = (3 + 8 * (2 + 6 * 2)) as usize;
+    let p = volume::position(&v, idx as i64);
+    assert!((vals[idx] - (p[0] + 2.0 * p[1])).abs() <= 1e-12);
+
+    // Padding outside bounds fills with pad_value.
+    let padded = lisp_sop::node(
+        &[],
+        r#"(let* [v (sop/volume :field (fn [(p : vec3)] 1.0) :resolution [2 2 2] :min [-1 -1 -1] :max [1 1 1])]
+             (sop/volume_resample v :resolution [4 4 4] :override_bounds true :min [-2 -2 -2] :max [2 2 2] :pad true :pad_value -3.0))"#,
+    );
+    let vp = cook_volume(1, &padded);
+    let pvals = &volume::find(&vp, "density").unwrap().values;
+    assert_eq!(pvals[0], -3.0, "corner outside source box gets pad_value");
+    let center_idx = 1 + 4 * (1 + 4 * 1);
+    assert_eq!(pvals[center_idx], 1.0, "cell inside source box keeps source value");
+}
+
+#[test]
+fn sop_volume_slice_extracts_axis_image() {
+    let node = lisp_sop::node(
+        &[],
+        r#"(let* [v (sop/volume :field (fn [(p : vec3)] (+ 0.5 (* 0.5 p.x))) :resolution [4 3 2] :min [-1 -1 -1] :max [1 1 1])]
+             (sop/volume_slice v :grid "density" :axis "z" :index 1 :min_value 0.0 :max_value 1.0))"#,
+    );
+    let img1 = cook_image(1, &node);
+    let img8 = cook_image(8, &node);
+    assert_eq!((sop::image::width(&img1), sop::image::height(&img1)), (4, 3));
+    let b1 = sop::image::rgba8(&img1).unwrap();
+    let b8 = sop::image::rgba8(&img8).unwrap();
+    assert_eq!(b1, b8);
+    // Row increases in x: pixel 0 has x = -0.75 -> 0.125 (~32), pixel 3 has x = 0.75 -> 0.875 (~223)
+    assert!(b1[0] < b1[12] && b1[3] == 255 && b1[15] == 255);
+
+    // X-axis slice has dimensions ny x nz = 3 x 2
+    let x_node = lisp_sop::node(
+        &[],
+        r#"(let* [v (sop/volume :field (fn [(p : vec3)] 0.5) :resolution [4 3 2])]
+             (sop/volume_slice v :grid "density" :axis "x" :index 0))"#,
+    );
+    let img_x = cook_image(1, &x_node);
+    assert_eq!((sop::image::width(&img_x), sop::image::height(&img_x)), (3, 2));
+}
+
+#[test]
+fn sop_attribute_from_volume_samples_float_and_vec3_grids_onto_points() {
+    let source = format!(
+        r#"(workspace afv {FIXTURES}
+          (graph g :context sop
+            (let* [vol (sop/volume_pack (volume_fixture_ramp [5 4 6]))
+                   pts (sop/line :origin [-0.4 -0.2 0.8] :direction [0.8 0.6 1.4] :length 1.0 :points 9)
+                   with_d (sop/attribute_from_volume pts vol :grid "density")
+                   with_v (sop/attribute_from_volume with_d vol :grid "velocity" :attribute "v")]
+              with_v)))"#
+    );
+    let node = lisp_sop::workspace_node(&[], &source);
+    let g1 = cook_once(1, &node);
+    let g8 = cook_once(8, &node);
+    assert_eq!(geometry_bytes(&g1), geometry_bytes(&g8));
+    let pos = rdk_core::geometry::positions(&g1);
+    let d_attr = rdk_core::geometry::find_attribute(rdk_core::attribute::Owner::Point, "density", &g1).expect("density");
+    let v_attr = rdk_core::geometry::find_attribute(rdk_core::attribute::Owner::Point, "v", &g1).expect("v");
+    let rdk_core::attribute::Storage::Float(ds) = rdk_core::attribute::storage(&d_attr).unwrap() else { panic!("float") };
+    let rdk_core::attribute::Storage::Float3(vs) = rdk_core::attribute::storage(&v_attr).unwrap() else { panic!("vec3") };
+    assert_eq!(ds.len(), 9);
+    for i in 0..9 {
+        let (x, y, z) = rdk_core::packed::float3::get(pos, i).unwrap();
+        let expected_d = volume::ramp_field([x, y, z]);
+        assert!((ds[i as usize] - expected_d).abs() <= 1e-12, "point {i}: {} vs {expected_d}", ds[i as usize]);
+        let (vx, vy, vz) = rdk_core::packed::float3::get(&vs, i).unwrap();
+        assert_eq!((vx, vy, vz), (1.0, 0.5, -0.25));
+    }
+}
+
+#[test]
+fn sop_volume_advect_points_moves_by_exact_velocity_times_time() {
+    // V1 gate: points moved through a constant velocity move by exactly velocity * time.
+    for steps in [1, 4] {
+        let source = format!(
+            r#"(workspace advect {FIXTURES}
+              (graph g :context sop
+                (let* [vol (sop/volume_pack (volume_fixture_ramp [4 4 4]))
+                       pts (sop/line :origin [-0.5 -0.25 0.5] :direction [1.0 0.5 1.0] :length 1.0 :points 7)]
+                  (sop/volume_advect_points pts vol :grid "velocity" :time 0.4 :steps {steps}))))"#
+        );
+        let node = lisp_sop::workspace_node(&[], &source);
+        let g1 = cook_once(1, &node);
+        let g8 = cook_once(8, &node);
+        assert_eq!(geometry_bytes(&g1), geometry_bytes(&g8));
+        let base_node = lisp_sop::node(&[], r#"(sop/line :origin [-0.5 -0.25 0.5] :direction [1.0 0.5 1.0] :length 1.0 :points 7)"#);
+        let base = cook_once(1, &base_node);
+        let p0 = rdk_core::geometry::positions(&base);
+        let p1 = rdk_core::geometry::positions(&g1);
+        let (vx, vy, vz) = (1.0_f64, 0.5_f64, -0.25_f64);
+        let dt = 0.4_f64;
+        for i in 0..7 {
+            let (x0, y0, z0) = rdk_core::packed::float3::get(p0, i).unwrap();
+            let (x1, y1, z1) = rdk_core::packed::float3::get(p1, i).unwrap();
+            assert!((x1 - (x0 + vx * dt)).abs() <= 1e-12, "steps={steps} pt {i} x: {x1} vs {}", x0 + vx * dt);
+            assert!((y1 - (y0 + vy * dt)).abs() <= 1e-12, "steps={steps} pt {i} y: {y1} vs {}", y0 + vy * dt);
+            assert!((z1 - (z0 + vz * dt)).abs() <= 1e-12, "steps={steps} pt {i} z: {z1} vs {}", z0 + vz * dt);
+        }
+    }
+}
+
+#[test]
+fn sop_iso_surface_accepts_volume_grid_directly_and_via_volume_field() {
+    let direct_src = format!(
+        r#"(workspace iso_direct {FIXTURES}
+          (graph g :context sop
+            (let* [vol (sop/volume_pack (volume_fixture_sphere [12 12 12]))]
+              (sop/iso_surface vol :grid "sdf" :resolution [10 10 10] :min [-1 -1 -1] :max [1 1 1] :iso 0.0))))"#
+    );
+    let field_src = format!(
+        r#"(workspace iso_field {FIXTURES}
+          (graph g :context sop
+            (let* [vol (sop/volume_pack (volume_fixture_sphere [12 12 12]))
+                   vs (sop/volume_shape vol)
+                   vg (sop/volume_grid vol "sdf" :type "float")]
+              (sop/iso_surface :field (fn [(p : vec3)] (volume_sample vs vg p)) :resolution [10 10 10] :min [-1 -1 -1] :max [1 1 1] :iso 0.0))))"#
+    );
+    let g_direct = cook_once(1, &lisp_sop::workspace_node(&[], &direct_src));
+    let g_direct_8 = cook_once(8, &lisp_sop::workspace_node(&[], &direct_src));
+    let g_field = cook_once(1, &lisp_sop::workspace_node(&[], &field_src));
+    assert_eq!(geometry_bytes(&g_direct), geometry_bytes(&g_direct_8));
+    assert_eq!(geometry_bytes(&g_direct), geometry_bytes(&g_field), "direct volume input matches volume_field");
+    let prims = rdk_core::geometry::primitive_count(&g_direct);
+    assert!(prims > 50, "expected sphere isosurface triangles, got {prims}");
+    let pos = rdk_core::geometry::positions(&g_direct);
+    for i in 0..rdk_core::packed::float3::length(pos) {
+        let (x, y, z) = rdk_core::packed::float3::get(pos, i).unwrap();
+        let r = (x * x + y * y + z * z).sqrt();
+        assert!((r - 0.6).abs() < 0.12, "vertex {i} radius {r} far from 0.6");
+    }
+}
+
+fn grid_bits(v: &volume::T, grids: &[&str]) -> Vec<u64> {
+    grids.iter().flat_map(|g| volume::find(v, g).unwrap_or_else(|| panic!("grid {g}")).values.iter().map(|x| x.to_bits())).collect()
+}
+
+#[test]
+fn smoke_and_ink_solve_nodes_match_direct_solver_steps() {
+    // A 4x4x4 box with a warm, dense, swirling seed and constant emission: two node steps are two solver calls.
+    let source = r#"(workspace solve_nodes
+      (defn seed_box :context value []
+        (let* [s (volume_shape [4 4 4] [0 0 0] [1 1 1])
+               vel (exact (grid_map s (fn [(p : vec3)] [(- p.y 0.5) (- 0.5 p.x) (* 0.25 p.z)])))
+               warm (exact (grid_map s (fn [(p : vec3)] (if (< p.y 0.5) 1.0 0.0))))]
+          {:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size :velocity vel :density warm :temperature warm
+           :dye (exact (grid_map s (fn [(p : vec3)] [p.x p.y p.z])))}))
+      (defn rate_box :context value []
+        (let* [s (volume_shape [4 4 4] [0 0 0] [1 1 1])]
+          {:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
+           :velocity (exact (grid_map s (fn [(p : vec3)] [0.0 (* 0.5 p.x) 0.0])))
+           :density (exact (grid_map s (fn [(p : vec3)] (if (< p.x 0.5) 2.0 0.0))))
+           :temperature (exact (grid_map s (fn [(p : vec3)] (if (< p.x 0.5) 1.0 0.0))))
+           :dye (exact (grid_map s (fn [(p : vec3)] (if (< p.z 0.5) [1.0 0.0 0.0] [0.0 0.0 0.0]))))}))
+      (graph smoke1 :context sop
+        (sop/smoke_solve (sop/volume_pack (seed_box)) (sop/volume_pack (rate_box)) :steps 1 :dt 0.05 :buoyancy 2.0 :confinement 0.5 :sweeps 4))
+      (graph smoke2 :context sop
+        (sop/smoke_solve (sop/volume_pack (seed_box)) (sop/volume_pack (rate_box)) :steps 2 :dt 0.05 :buoyancy 2.0 :confinement 0.5 :sweeps 4))
+      (graph ink1 :context sop
+        (sop/ink_solve (sop/volume_pack (seed_box)) (sop/volume_pack (rate_box)) :steps 1 :dt 0.05 :weight 1.5 :sweeps 4))
+      (graph ink2 :context sop
+        (sop/ink_solve (sop/volume_pack (seed_box)) (sop/volume_pack (rate_box)) :steps 2 :dt 0.05 :weight 1.5 :sweeps 4))
+      (graph smoke_direct :context sop
+        (let* [b (seed_box) r (rate_box)
+               v {:nx b.nx :ny b.ny :nz b.nz :origin b.origin :size b.size :velocity b.velocity :density b.density :temperature b.temperature}
+               src {:velocity r.velocity :density r.density :temperature r.temperature}
+               solid (exact (grid_map b (fn [(p : vec3)] 0.0)))]
+          (sop/volume_pack (exact (smoke_solve (exact (smoke_solve v src solid 0.05 2.0 0.5 4 false)) src solid 0.05 2.0 0.5 4 false)))))
+      (graph ink_direct :context sop
+        (let* [b (seed_box) r (rate_box)
+               v {:nx b.nx :ny b.ny :nz b.nz :origin b.origin :size b.size :velocity b.velocity :dye b.dye
+                  :density (exact (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) b.dye))}
+               src {:velocity r.velocity :dye r.dye}
+               solid (exact (grid_map b (fn [(p : vec3)] 0.0)))]
+          (sop/volume_pack (exact (ink_solve (exact (ink_solve v src solid 0.05 1.5 4 false)) src solid 0.05 1.5 4 false))))))"#;
+    let lowered = crate::lower::workspace(None, Vec::new(), crate::lower::Options::default(), &parse(source))
+        .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+    let cook = |graph: &str, domains: i64| {
+        let g = lowered.graphs.iter().find(|g| g.name == graph).unwrap();
+        cook_volume(domains, &sop::edit_graph::compile_node(&g.network.geometry, g.root.unwrap()).unwrap())
+    };
+    for (node, grids) in [("smoke", &["velocity", "density", "temperature"][..]), ("ink", &["velocity", "dye", "density"][..])] {
+        let expected = grid_bits(&cook(&format!("{node}_direct"), 1), grids);
+        assert_ne!(grid_bits(&cook(&format!("{node}1"), 1), grids), expected, "{node}: one step equals two");
+        for domains in [1, 8] {
+            assert_eq!(grid_bits(&cook(&format!("{node}2"), domains), grids), expected, "{node} at {domains} domains");
+        }
+    }
+}
+
+#[test]
+fn volume_from_geometry_and_points_are_global_catalog_volume_nodes() {
+    // V7's native factories, through the global catalog into V1's bridge ops.
+    let source = r#"(workspace v7_global
+      (graph counted :context sop
+        (let* [v (sop/volume_from_points (sop/line :points 2) :resolution [1 1 1] :origin [-2 -2 -2] :size [4 4 4])
+               d (sop/volume_grid v "density" :type "float")]
+          (sop/volume_with_grid v "twice" (exact (map (fn [(x : float)] (* 2.0 x)) d)))))
+      (graph inside :context sop
+        (let* [v (sop/volume_from_geometry (sop/box) :resolution [4 4 4])
+               d (sop/volume_grid v "density" :type "float")]
+          (sop/volume_with_grid v "outside" (exact (map (fn [(x : float)] (- 1.0 x)) d))))))"#;
+    let lowered = crate::lower::workspace(None, Vec::new(), crate::lower::Options::default(), &parse(source))
+        .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+    let cook = |graph: &str, domains: i64| {
+        let g = lowered.graphs.iter().find(|g| g.name == graph).unwrap();
+        cook_volume(domains, &sop::edit_graph::compile_node(&g.network.geometry, g.root.unwrap()).unwrap())
+    };
+    for domains in [1, 8] {
+        let counted = cook("counted", domains);
+        assert_eq!(volume::find(&counted, "density").unwrap().values.as_slice(), &[2.0]);
+        assert_eq!(volume::find(&counted, "twice").unwrap().values.as_slice(), &[4.0]);
+        let inside = cook("inside", domains);
+        let d = &volume::find(&inside, "density").unwrap().values;
+        let o = &volume::find(&inside, "outside").unwrap().values;
+        assert!(d.iter().any(|&x| x == 1.0) && d.iter().zip(o.iter()).all(|(a, b)| (*a == 0.0 || *a == 1.0) && a + b == 1.0));
+    }
+}

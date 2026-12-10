@@ -158,6 +158,7 @@ pub fn descriptors() -> Vec<Descriptor> {
                 operation: kind.key.clone(),
                 label: kind.label.clone(),
                 category: kind.category.clone(),
+                output: None,
                 qualified,
             });
         }
@@ -172,6 +173,7 @@ pub fn descriptors() -> Vec<Descriptor> {
             slot_types: Vec::new(),
             keyword_inputs: Vec::new(),
             fields: window_fields(),
+            output: None,
         });
         out
     })

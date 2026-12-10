@@ -79,6 +79,8 @@ pub struct Meta {
     pub validate: Option<Validate>,
     /// The record type's name: the schema name.
     pub schema_name: &'static str,
+    /// The cooked payload type when it is not geometry (`volume`).
+    pub output: Option<&'static str>,
 }
 
 pub const META: Meta = Meta {
@@ -96,6 +98,7 @@ pub const META: Meta = Meta {
     facts: None,
     validate: None,
     schema_name: "parameters",
+    output: None,
 };
 
 /// One `[@sop.*]`-annotated record field (`Param.field`). Build with `spec` and struct update.
@@ -303,7 +306,11 @@ pub fn build(decl: &Decl, label: &str, inputs: &[Option<node::T>], values: &[Val
 
 /// A native node with a static schema; construction and rebuilds share the declaration path.
 pub fn native(meta: &Meta, specs: Vec<Spec>, operator: Operator) -> Factory {
-    factory(&Decl { meta: *meta, schema: schema(meta, specs), operator, dynamic_schema: None })
+    let made = factory(&Decl { meta: *meta, schema: schema(meta, specs), operator, dynamic_schema: None });
+    match meta.output {
+        Some(output) => edit_graph::with_output(made, output),
+        None => made,
+    }
 }
 
 /// `<t>_factory`: the editor factory of a declaration, built at the default parameter values.

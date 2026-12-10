@@ -1,0 +1,308 @@
+use flow_sop::lisp_sop::workspace_node_result;
+use rdk_core::packed::float3;
+use sop::{context, payload, session};
+
+// The solver sources (crates/flow_sop/solvers) are in the embedded node library.
+
+fn probe_node(body: &str) -> sop::node::T {
+    let source = format!(
+        "(workspace solver_probe
+           (defnode sop/solver_probe [(scale : float 1.0)]
+             (sop/mesh :points (exact {body}) :vertex_points (array/int 0)
+               :primitive_offsets (array/int 1 0) :kinds (array/int 0 0)))
+           (graph probe :context sop (sop/solver_probe)))"
+    );
+    workspace_node_result(&[], &source).expect("check and lower solver workspace")
+}
+
+fn probe(body: &str) -> Vec<(f64, f64, f64)> {
+    let root = probe_node(body);
+    let cook = |domains| {
+        let mut session = session::create(64, 64 * 1024 * 1024).unwrap();
+        let context = context::create(context::Options {
+            domains: Some(domains),
+            grain: Some(64),
+            ..Default::default()
+        })
+        .unwrap();
+        let output = session::cook(&mut session, None, &context, &root)
+            .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+        let geometry = payload::geometry(&output.payload).unwrap();
+        let p = rdk_core::geometry::positions(&geometry);
+        let result: Vec<_> = (0..float3::length(p))
+            .map(|i| float3::get(p, i).unwrap())
+            .collect();
+        session::close(&mut session);
+        result
+    };
+    let one = cook(1);
+    let bits = |rows: &[(f64, f64, f64)]| {
+        rows.iter()
+            .map(|&(x, y, z)| (x.to_bits(), y.to_bits(), z.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(bits(&one), bits(&cook(8)));
+    one
+}
+
+#[test]
+fn jacobi_projects_a_rectangular_box_with_a_solid_wall() {
+    let rows = probe(
+        "(let* [s (volume_shape [7 5 4] [0 0 0] [2 3 4])
+       solid (grid_map s (fn [(p : vec3)] (if (and (> p.x 0.85) (< p.x 1.15)) 1.0 0.0)))
+       faces (fluid_faces s solid)
+       velocity (grid_map s (fn [(p : vec3)] (* scale [(* p.x p.y) (* p.y p.z) (- p.x p.z)])))
+       flux (fluid_at_faces s velocity faces)
+       projected (fluid_project s faces flux 240)
+       before (fluid_divergence s flux) after (fluid_divergence s projected)]
+      (fluid_map_cells s (fn [(i : int)]
+        [(abs (array/nth before i)) (abs (array/nth after i))
+         (length (* (array/nth projected i) (- [1 1 1] (array/nth faces i))))])))",
+    );
+    let mean = |i| {
+        rows.iter()
+            .map(|&(a, b, _)| if i == 0 { a } else { b })
+            .sum::<f64>()
+            / rows.len() as f64
+    };
+    assert!(
+        mean(0) > 1.0 && mean(1) < 0.01,
+        "divergence {} -> {}",
+        mean(0),
+        mean(1)
+    );
+    assert!(rows.iter().all(|&(_, _, leak)| leak == 0.0));
+}
+
+#[test]
+fn closed_box_retains_each_dye_channel_under_buoyancy() {
+    let rows = probe(
+        "(let* [s (volume_shape [5 5 3] [0 0 0] [1 1 1]) n (grid_count s)
+       dye (grid_map s (fn [(p : vec3)] (if (> p.y 0.6) [p.x p.y p.z] [0 0 0])))
+       zero (array/vec3 n [0 0 0]) solid (array/float n 0.0)
+       seed (assoc (assoc s :velocity zero) :dye dye)
+       step (ink_solve seed {:velocity zero :dye zero} solid 0.12 (* scale 5.0) 40 false)]
+      (fluid_map_cells s (fn [(i : int)]
+        (- (array/nth step.dye i) (array/nth dye i)))))",
+    );
+    let mass_error = rows
+        .iter()
+        .fold([0.0; 3], |a, &(x, y, z)| [a[0] + x, a[1] + y, a[2] + z]);
+    assert!(
+        mass_error.iter().all(|m| m.abs() < 1e-10),
+        "mass error {mass_error:?}"
+    );
+    assert!(
+        rows.iter().any(|&(x, _, _)| x.abs() > 0.01),
+        "dye did not move"
+    );
+}
+
+#[test]
+fn one_vcycle_beats_forty_jacobi_sweeps_on_a_low_frequency_mode() {
+    let rows = probe(
+        "(let* [s (volume_shape [16 4 4] [0 0 0] [16 4 4]) n (grid_count s)
+         faces (fluid_faces s (array/float n 0.0))
+         rhs (grid_map s (fn [(p : vec3)] (* scale (cos (* p.x 0.19634954084936207)))))
+         jacobi (fluid_jacobi s faces rhs (array/float n 0.0) 40)
+         multigrid (fluid_vcycle s faces rhs)
+         a (fluid_residual s faces rhs jacobi) b (fluid_residual s faces rhs multigrid)]
+      (fluid_map_cells s (fn [(i : int)] [(array/nth a i) (array/nth b i) 0.0])))",
+    );
+    let (a, b) = rows
+        .iter()
+        .fold((0.0, 0.0), |(a, b), &(x, y, _)| (a + x * x, b + y * y));
+    assert!(b < a, "sum of squared residuals: V-cycle {b}, Jacobi {a}");
+}
+
+#[test]
+fn smoke_emits_and_maccormack_clamps_a_translated_step() {
+    let rows = probe(
+        "(let* [s (volume_shape [8 4 4] [0 0 0] [1 1 1]) n (grid_count s)
+         q (grid_map s (fn [(p : vec3)] (if (> p.x 0.5) 1.0 0.0)))
+         wind (array/vec3 n [(* scale 0.5) 0 0]) zero (array/float n 0.0)
+         seed (assoc (assoc (assoc s :density zero) :temperature zero) :velocity wind)
+         emitted (smoke_solve seed {:velocity wind :density q :temperature q} zero 0.1 0.2 0.1 16 true)
+         adv (fluid_advect s q wind zero false 0.1 true)]
+      (fluid_map_cells s (fn [(i : int)]
+        [(array/nth adv i) (array/nth emitted.density i) (array/nth q i)])))",
+    );
+    for (advected, density, source) in &rows {
+        assert!((0.0..=1.0).contains(advected));
+        assert_eq!(*density, 0.1 * source);
+    }
+    assert!(rows.iter().any(|&(advected, _, source)| advected != source));
+}
+
+#[test]
+fn long_backtraces_stop_at_a_thin_wall_even_with_a_fluid_endpoint() {
+    let rows = probe(
+        "(let* [s (volume_shape [8 4 2] [0 0 0] [8 4 2]) n (grid_count s)
+         wall (grid_map s (fn [(p : vec3)] (if (and (> p.x 3.0) (< p.x 4.0)) 1.0 0.0)))
+         q (grid_map s (fn [(p : vec3)] (if (> p.x 4.0) 9.0 1.0)))
+         g (map (fn [(d : float)] [d (* d 2.0) d]) q)
+         wind (array/vec3 n [scale 0.125 0.0625])
+         scalar (fluid_advect s q wind wall true 4.0 false)
+         vector (fluid_advect_vec3 s g wind wall true 4.0 true)
+         open (fluid_advect s q wind wall false 4.0 false)]
+      (fluid_map_cells s (fn [(i : int)]
+        (let* [v (array/nth vector i)] [(array/nth scalar i) v.y (array/nth open i)]))))",
+    );
+    // Cell (6, 1, 1) traces to (2.5, 1, 1.25), in fluid across the wall.
+    let (scalar, vector_y, unmasked) = rows[8 * 4 + 8 + 6];
+    assert_eq!((scalar, vector_y, unmasked), (9.0, 18.0, 1.0));
+    // No scalar or vector result survives inside the solid column.
+    assert!(
+        rows.iter()
+            .skip(3)
+            .step_by(8)
+            .all(|&(q, y, _)| q == 0.0 && y == 0.0)
+    );
+}
+
+#[test]
+fn velocity_maccormack_corrects_and_limits_each_component() {
+    let rows = probe(
+        "(let* [s (volume_shape [8 1 1] [0 0 0] [8 1 1]) n (grid_count s)
+         v (grid_map s (fn [(p : vec3)] (if (> p.x 4.0) [1 0 -2] [0 1 0])))
+         wind (array/vec3 n [(* scale 0.4) 0 0]) solid (array/float n 0.0)]
+      (fluid_advect_vec3 s v wind solid false 1.0 true))",
+    );
+    // At x = 4.5, the cubic forward sample is 0.624 and the reverse sample is 0.83584.
+    let (x, y, z) = rows[4];
+    assert!(
+        (x - 0.70608).abs() < 1e-12 && (y - 0.29392).abs() < 1e-12 && (z + 1.41216).abs() < 1e-12
+    );
+    assert!(rows.iter().all(|&(x, y, z)| (0.0..=1.0).contains(&x)
+        && (0.0..=1.0).contains(&y)
+        && (-2.0..=0.0).contains(&z)));
+}
+
+#[test]
+fn refined_ink_restricts_buoyancy_and_conserves_each_channel() {
+    let rows = probe(
+        "(let* [s (volume_shape [2 2 1] [0 0 0] [2 2 1])
+         d (volume_shape [4 6 4] s.origin s.size) n (grid_count d)
+         dye (grid_map d (fn [(p : vec3)]
+               [(if (> p.x 1.0) (* scale p.y) 0.0) p.z (* p.x p.y)]))
+         zero (array/vec3 (grid_count s) [0 0 0])
+         fine (assoc d :dye dye) flow (assoc s :velocity zero)
+         coarse (array/nth (ink_restrict_dye s fine) 3)
+         source {:velocity zero :dye (array/vec3 n [0 0 0])}
+         step (ink_refined_solve flow fine source 0.16 2.0 24 false)
+         stats (fn [(i : int)]
+                 (if (< i n)
+                   (- (array/nth step.volume.dye i) (array/nth dye i))
+                   [(length (array/nth step.flow.velocity 1))
+                    (- coarse.y 0.5)
+                    (- coarse.z 2.25)]))]
+       (map stats (array/range (int/add n 1) :type int)))",
+    );
+    let (stats, delta) = rows.split_last().unwrap();
+    assert!(stats.0 > 0.01, "dye buoyancy did not drive coarse flow");
+    assert!(
+        stats.1.abs() < 1e-12 && stats.2.abs() < 1e-12,
+        "block average {stats:?}"
+    );
+    assert!(
+        delta.iter().any(|&(x, _, _)| x.abs() > 0.01),
+        "dye did not move"
+    );
+    let error = delta
+        .iter()
+        .fold([0.0; 3], |a, &(x, y, z)| [a[0] + x, a[1] + y, a[2] + z]);
+    assert!(
+        error.iter().all(|v| v.abs() < 1e-10),
+        "mass error {error:?}"
+    );
+}
+
+#[test]
+fn refined_ink_budget_and_index_refusal_need_no_large_arrays() {
+    let rows = probe(
+        "(let* [v (volume_shape [256 256 256] [0 0 0] [1 1 1])
+         d (volume_shape [512 512 512] v.origin v.size)
+         one (ink_half_budget v d (int scale)) rgb (ink_half_budget v d 3)]
+      (map (fn [(i : int)]
+             (case i
+               0 [(float one.velocity_bytes) (float one.dye_bytes) (float one.total_bytes)]
+               1 [(float rgb.velocity_bytes) (float rgb.dye_bytes) (float rgb.total_bytes)]
+               :else [(float (ink_float_index_grid v)) 0.0 0.0]))
+           (array/range 3 :type int)))",
+    );
+    assert_eq!(rows[0], (335_544_320.0, 536_870_912.0, 872_415_232.0));
+    assert_eq!(rows[1], (335_544_320.0, 1_610_612_736.0, 1_946_157_056.0));
+    assert_eq!(rows[2], (16_777_216.0, 0.0, 0.0));
+
+    let root = probe_node(
+        "(let* [v (volume_shape [256 256 256] [0 0 0] [1 1 1])
+         d (volume_shape [512 512 512] v.origin v.size)
+         empty (array/vec3 0) source {:velocity empty :dye empty}
+         step (ink_refined_solve (assoc v :velocity empty) (assoc d :dye empty)
+                source 0.1 1.0 16 false)]
+      (array/vec3 1 [(float step.volume.nx) 0.0 0.0]))",
+    );
+    let mut session = session::create(64, 64 * 1024 * 1024).unwrap();
+    let context = context::create(context::Options::default()).unwrap();
+    let Err(error) = session::cook(&mut session, None, &context, &root) else {
+        panic!("expected a typed float-index refusal before constructing the grids");
+    };
+    session::close(&mut session);
+    assert_eq!(error.code, "E_GPU_FLOAT_RANGE");
+}
+
+#[test]
+fn ink_particles_advect_then_gather_cells_in_particle_order() {
+    let rows = probe(
+        "(let* [s (volume_shape [4 2 1] [0 0 0] [4 2 1])
+         v (volume_shape [2 2 1] s.origin s.size)
+         flow (assoc v :velocity (array/vec3 (grid_count v) [scale 0 0]))
+         ids (array/range 6 :type int)
+         points (map (fn [(i : int)]
+                  (case i 0 [1.7 0.5 0.5] 1 [0.25 0.5 0.5] 2 [1.5 0.5 0.5]
+                          3 [1.8 0.5 0.5] 4 [4 0.5 0.5] :else [3.75 0.5 0.5])) ids)
+         mass (map (fn [(i : int)]
+                (case i 0 [1e16 2 1] 1 [5 3 1] 2 [1 4 3] 3 [1 8 2] 4 [7 1 5] :else [9 1 4])) ids)
+         step (ink_particles_step flow s points mass 0.5)
+         empty (array/vec3 0)]
+      (array/concat (exact step.points)
+        (array/concat (exact step.volume.dye) (exact (ink_bin_particles s empty empty)))))",
+    );
+    let (positions, grids) = rows.split_at(6);
+    assert_eq!(positions[1], (0.75, 0.5, 0.5));
+    assert_eq!(positions[2], (2.0, 0.5, 0.5));
+    assert_eq!(positions[5], (4.0, 0.5, 0.5));
+    let (dye, empty) = grids.split_at(8);
+    assert_eq!(
+        dye,
+        &[
+            (5.0, 3.0, 1.0),
+            (0.0, 0.0, 0.0),
+            (1e16, 14.0, 6.0),
+            (16.0, 2.0, 9.0),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+        ]
+    );
+    assert_eq!(empty, &[(0.0, 0.0, 0.0); 8]);
+}
+
+#[test]
+fn sparse_ink_matches_dense_across_an_inactive_and_partial_edge_brick() {
+    let rows = probe(
+        "(let* [s (volume_shape [10 4 2] [0 0 0] [10 4 2]) n (grid_count s)
+         dense (grid_map s (fn [(p : vec3)] (if (> p.x 8.0) [(* scale p.x) p.y p.z] [0 0 0])))
+         sparse (ink_pack_sparse_dye s dense)
+         queried (ink_sparse_dye_at s sparse (array/range n :type int))
+         stats [(float (array/count sparse.active)) (float (array/nth sparse.active 0))
+                (length (array/nth sparse.tiles 511))]]
+      (array/concat (array/vec3 1 stats) (array/concat (exact queried) (exact dense))))",
+    );
+    let (&stats, fields) = rows.split_first().unwrap();
+    assert_eq!(stats, (1.0, 1.0, 0.0));
+    let (sparse, dense) = fields.split_at(fields.len() / 2);
+    assert_eq!(sparse, dense);
+    assert_eq!(dense.len(), 80);
+}

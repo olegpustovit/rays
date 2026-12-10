@@ -341,7 +341,10 @@ pub fn sync_scope(value: &mut EditorModel) {
         let lookup: flow_sop::attribute_kernel::GeometryLookup = Arc::new(move |id: i64| {
             let node_id = *lowered.compiled.get(&id)?;
             let object_id = owner(node_id)?;
-            sources.iter().find(|(k, _)| *k == (object_id, node_id)).map(|(_, g)| g.clone())
+            sources.iter().find_map(|(k, data)| match data {
+                crate::cook::SourceValue::Geometry(g) if *k == (object_id, node_id) => Some(g.clone()),
+                _ => None,
+            })
         });
         Arc::new(move |v: &Value| attribute_kernel::resolve(None, &lookup, v))
     };
@@ -433,7 +436,7 @@ pub fn sync_scope(value: &mut EditorModel) {
     if !first {
         set_records(value);
     }
-    let targets: Vec<(Path, (i64, i64))> = match (&records, &previous) {
+    let targets = match (&records, &previous) {
         (Some(_), Some(k))
             if !moved
                 && (k.evaluated.as_ref().map_or(false, |e| Arc::ptr_eq(e, &evaluated))
@@ -445,11 +448,11 @@ pub fn sync_scope(value: &mut EditorModel) {
             let probes = value.probes.clone();
             records
                 .borrow()
-                .geometry_targets(&scope_proj, &move |path: &[Symbol]| probes.get(path).copied().unwrap_or(0))
+                .cook_targets(&scope_proj, &move |path: &[Symbol]| probes.get(path).copied().unwrap_or(0))
                 .into_iter()
-                .filter_map(|(path, id)| {
+                .filter_map(|(path, id, volume)| {
                     let node_id = *lowered.compiled.get(&id)?;
-                    node_owner(&(&*value).into(), node_id).map(|object_id| (path, (object_id, node_id)))
+                    node_owner(&(&*value).into(), node_id).map(|object_id| (path, (object_id, node_id), volume))
                 })
                 .collect()
         }

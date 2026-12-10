@@ -1,0 +1,3 @@
+exit 1
+File "crates/flow_sop/solvers/smoke.rays", line 3, characters 0-32:
+Error [E_NAME]: Invalid, reserved or duplicate name: smoke_solve.

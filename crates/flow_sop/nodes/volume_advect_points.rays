@@ -1,0 +1,24 @@
+; Advect geometry points through a volume velocity grid using midpoint RK2.
+(defn vol_rk2_step :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (vel : (array vec3)) (dt : float) (half_dt : float) (p : vec3)]
+  (let* [v1 (volume_sample_vec3 s vel p)
+         mid (+ p (* half_dt v1))
+         v2 (volume_sample_vec3 s vel mid)]
+    (+ p (* dt v2))))
+
+(defnode sop/volume_advect_points :label "Volume Advect Points" :category ["Attribute" "Volume"]
+  :validate (and (not (text/blank? grid)) (and (int/ge steps 1) (vol_finite time)))
+  :code "E_PARAM" :message "sop/volume_advect_points: grid must be nonblank, steps >= 1, time finite"
+  :description "Advect geometry points through a volume velocity grid using midpoint RK2."
+  [(geometry : geometry)
+   (volume : volume)
+   (grid : text "velocity" :label "Velocity grid" :primary true)
+   (time : float 0.1 :label "Time" :min -10 :max 10 :primary true)
+   (steps : int 1 :label "Steps" :min 1 :max 64 :hard_min 1 :primary true)]
+  (let* [shape (sop/volume_shape volume)
+         vel (sop/volume_grid volume grid :type "vec3")
+         dt (/ time (float steps))
+         half_dt (* 0.5 dt)
+         moved (iterate steps (sop/attr geometry "P")
+                 (fn [pts] (exact (map (fn [(p : vec3)] (vol_rk2_step shape vel dt half_dt p)) pts))))]
+    (sop/with_attr geometry "P" moved :owner "point" :type "vec3")))

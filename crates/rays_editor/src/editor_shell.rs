@@ -401,7 +401,7 @@ pub fn start_views(doc: &Document, level: Level, path: &[usize]) -> LevelMap {
 }
 
 fn new_pane(doc: &Document, at: Level, path: &[usize]) -> GraphPane {
-    GraphPane { view: scope::create(None, None), laid: None, shown: None, route: Vec::new(), views: start_views(doc, at, path), at, picked: selection::empty() }
+    GraphPane { view: scope::create(None, None), volume_preview: Default::default(), laid: None, shown: None, route: Vec::new(), views: start_views(doc, at, path), at, picked: selection::empty() }
 }
 
 /// The pane's graph state, borrowed unless it is new or its level disappeared.

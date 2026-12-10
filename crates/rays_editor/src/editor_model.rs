@@ -112,8 +112,8 @@ pub struct ScopeKey {
     pub records: Option<Rc<RefCell<Probe>>>,
     pub force: probe::Force,
     pub scope: Rc<fprojection::Scope>,
-    /// every geometry node with its (object, compiled node): what a footer could ask the cook to count
-    pub targets: Vec<(w::Path, (i64, i64))>,
+    /// Every geometry or volume node, its (object, compiled node), and whether it is a volume.
+    pub targets: Vec<(w::Path, (i64, i64), bool)>,
     /// when the probes were last forced
     pub stamp: f64,
     /// the quiet time a moving clock alone must leave after that: a few frames of the cost
@@ -126,6 +126,7 @@ pub struct ScopeKey {
 #[derive(Clone)]
 pub struct GraphPane {
     pub view: scope::Pane,
+    pub(crate) volume_preview: std::cell::OnceCell<Rc<RefCell<crate::editor_volume::Preview>>>,
     pub laid: Option<Rc<ScopeKey>>,
     pub shown: Option<String>,
     /// level and pane graph, latest first

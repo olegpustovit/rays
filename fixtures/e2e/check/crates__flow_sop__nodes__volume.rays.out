@@ -1,0 +1,25 @@
+exit 1
+File "crates/flow_sop/nodes/volume.rays", line 7, characters 0-85:
+Error [E_NAME]: Invalid, reserved or duplicate name: volume_shape.
+File "crates/flow_sop/nodes/volume.rays", line 9, characters 0-125:
+Error [E_NAME]: Invalid, reserved or duplicate name: grid_count.
+File "crates/flow_sop/nodes/volume.rays", line 11, characters 0-119:
+Error [E_NAME]: Invalid, reserved or duplicate name: grid_index.
+File "crates/flow_sop/nodes/volume.rays", line 14, characters 0-138:
+Error [E_NAME]: Invalid, reserved or duplicate name: grid_cell.
+File "crates/flow_sop/nodes/volume.rays", line 17, characters 0-160:
+Error [E_NAME]: Invalid, reserved or duplicate name: grid_neighbour.
+File "crates/flow_sop/nodes/volume.rays", line 22, characters 0-106:
+Error [E_NAME]: Invalid, reserved or duplicate name: grid_position.
+File "crates/flow_sop/nodes/volume.rays", line 30, characters 0-24:
+Error [E_NAME]: Invalid, reserved or duplicate name: grid_map.
+File "crates/flow_sop/nodes/volume.rays", line 35, characters 0-104:
+Error [E_NAME]: Invalid, reserved or duplicate name: volume_corners.
+File "crates/flow_sop/nodes/volume.rays", line 44, characters 0-47:
+Error [E_NAME]: Invalid, reserved or duplicate name: volume_finite.
+File "crates/flow_sop/nodes/volume.rays", line 47, characters 0-123:
+Error [E_NAME]: Invalid, reserved or duplicate name: volume_sample.
+File "crates/flow_sop/nodes/volume.rays", line 57, characters 0-127:
+Error [E_NAME]: Invalid, reserved or duplicate name: volume_sample_vec3.
+File "crates/flow_sop/nodes/volume.rays", line 68, characters 0-125:
+Error [E_NAME]: Invalid, reserved or duplicate name: volume_gradient.

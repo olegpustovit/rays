@@ -1208,6 +1208,179 @@ fn concat() -> Op {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// volumes (cooked Payload::Volume <-> Lisp records and packed grid arrays)
+
+fn volume_shape_type() -> Ty {
+    rec(&[("nx", Ty::Int), ("ny", Ty::Int), ("nz", Ty::Int), ("origin", Ty::Vec3), ("size", Ty::Vec3)])
+}
+
+fn volume_grid_type_arg(args: &Named) -> Result<Ty, Diagnostic> {
+    match find_named(args, "type") {
+        None => Ok(ar(Ty::Float)),
+        Some((_, _, Some(param::Value::Text(kind)))) => match std::str::from_utf8(kind) {
+            Ok("float") => Ok(ar(Ty::Float)),
+            Ok("vec3") => Ok(ar(Ty::Vec3)),
+            _ => fail("E_VOLUME", "Volume grid :type must be float or vec3."),
+        },
+        Some(_) => fail("E_VOLUME", "Volume grid :type must be literal float or vec3."),
+    }
+}
+
+fn volume_shape_op() -> Op {
+    let Ty::Record(fields) = volume_shape_type() else { unreachable!("volume_shape_type is a record") };
+    Op {
+        doc: "".into(), example: "".into(),
+        name: "sop/volume_shape".into(),
+        ctx: context::sop(),
+        signature: sig(&[("volume", ty::volume())], &[]),
+        out: constant(volume_shape_type()),
+        out_args: None,
+        any_num: false,
+        choices: Vec::new(),
+        shape: Shape::Struct { splice: false },
+        live: false,
+        category: "Volume".into(),
+        arithmetic: None,
+        packed_extension: None,
+        check: noop(),
+        body: record_body("sop/volume_shape", fields),
+    }
+}
+
+fn volume_grid_op() -> Op {
+    Op {
+        doc: "".into(), example: "".into(),
+        name: "sop/volume_grid".into(),
+        signature: sig(&[("volume", ty::volume()), ("grid", Ty::Text)], &[("type", Ty::Text)]),
+        out: constant(ar(Ty::Float)),
+        out_args: Some(Arc::new(|args| volume_grid_type_arg(args))),
+        check: Arc::new(|args| {
+            if let Some(kind) = text_arg(args, "type") {
+                if kind != "float" && kind != "vec3" {
+                    return fail("E_VOLUME", "Volume grid :type must be float or vec3.");
+                }
+            }
+            Ok(())
+        }),
+        body: Arc::new(|_, _, args| {
+            let ty = volume_grid_type_arg(&named(args))?;
+            Ok(value::source_value("sop/volume_grid", ty, args.to_vec().into()))
+        }),
+        ..volume_shape_op()
+    }
+}
+
+fn volume_has_grid_op() -> Op {
+    Op {
+        doc: "".into(), example: "".into(),
+        name: "sop/volume_has_grid".into(),
+        signature: sig(&[("volume", ty::volume()), ("grid", Ty::Text)], &[("type", Ty::Text)]),
+        out: constant(Ty::Bool),
+        out_args: Some(Arc::new(|args| {
+            if find_named(args, "type").is_some() {
+                volume_grid_type_arg(args)?;
+            }
+            Ok(Ty::Bool)
+        })),
+        body: source_body("sop/volume_has_grid", Ty::Bool),
+        ..volume_shape_op()
+    }
+}
+
+fn volume_grid_type_op() -> Op {
+    Op {
+        doc: "".into(), example: "".into(),
+        name: "sop/volume_grid_type".into(),
+        signature: sig(&[("volume", ty::volume()), ("grid", Ty::Text)], &[]),
+        out: constant(Ty::Text),
+        body: source_body("sop/volume_grid_type", Ty::Text),
+        ..volume_shape_op()
+    }
+}
+
+fn volume_grid_names_op() -> Op {
+    Op {
+        doc: "".into(), example: "".into(),
+        name: "sop/volume_grid_names".into(),
+        signature: sig(&[("volume", ty::volume())], &[]),
+        out: constant(ar(Ty::Text)),
+        body: source_body("sop/volume_grid_names", ar(Ty::Text)),
+        ..volume_shape_op()
+    }
+}
+
+fn volume_pack_op() -> Op {
+    Op {
+        doc: "".into(), example: "".into(),
+        name: "sop/volume_pack".into(),
+        signature: sig(&[("record", Ty::Any)], &[]),
+        out: constant(ty::volume()),
+        out_args: Some(Arc::new(|args| {
+            let Some((_, actual, _)) = find_named(args, "record") else {
+                return fail("E_VOLUME", "sop/volume_pack needs a volume record.");
+            };
+            let Ty::Record(fields) = actual else {
+                if *actual == Ty::Any {
+                    return Ok(ty::volume());
+                }
+                return fail("E_VOLUME", "sop/volume_pack needs a record {:nx int :ny int :nz int :origin vec3 :size vec3 ...}.");
+            };
+            for (req, req_ty) in [("nx", Ty::Int), ("ny", Ty::Int), ("nz", Ty::Int), ("origin", Ty::Vec3), ("size", Ty::Vec3)] {
+                match fields.iter().find(|(k, _)| *k == req) {
+                    Some((_, t)) if ty::fits(t, &req_ty) => {}
+                    _ => return fail("E_VOLUME", &format!("sop/volume_pack record needs :{req} of type {}.", ty::to_string(&req_ty))),
+                }
+            }
+            for (k, t) in fields {
+                if matches!(k.as_str(), "nx" | "ny" | "nz" | "origin" | "size") {
+                    continue;
+                }
+                if !ty::fits(t, &ar(Ty::Float)) && !ty::fits(t, &ar(Ty::Vec3)) {
+                    return fail("E_VOLUME", &format!("Volume grid :{k} must be (array float) or (array vec3)."));
+                }
+            }
+            Ok(ty::volume())
+        })),
+        shape: Shape::Scalar,
+        body: node_body("sop/volume_pack"),
+        ..volume_shape_op()
+    }
+}
+
+fn volume_with_grid_op() -> Op {
+    Op {
+        doc: "".into(), example: "".into(),
+        name: "sop/volume_with_grid".into(),
+        signature: sig(&[("volume", ty::volume()), ("grid", Ty::Text), ("values", Ty::Any)], &[]),
+        out: constant(ty::volume()),
+        out_args: Some(Arc::new(|args| {
+            if let Some((_, actual, _)) = find_named(args, "values") {
+                if !ty::fits(actual, &ar(Ty::Float)) && !ty::fits(actual, &ar(Ty::Vec3)) {
+                    return fail("E_VOLUME", "sop/volume_with_grid values must be (array float) or (array vec3).");
+                }
+            }
+            Ok(ty::volume())
+        })),
+        shape: Shape::Scalar,
+        body: node_body("sop/volume_with_grid"),
+        ..volume_shape_op()
+    }
+}
+
+fn volume_slice_image_op() -> Op {
+    Op {
+        doc: "".into(), example: "".into(),
+        name: "sop/volume_slice_image".into(),
+        signature: sig(&[("width", Ty::Int), ("height", Ty::Int), ("rgba", ar(Ty::Vec4))], &[]),
+        out: constant(ty::image()),
+        out_args: None,
+        shape: Shape::Scalar,
+        body: node_body("sop/volume_slice_image"),
+        ..volume_shape_op()
+    }
+}
+
 static ALL: LazyLock<Vec<Op>> = LazyLock::new(|| {
     let mut ops = vec![
         flow_check::table::operator(std::path::PathBuf::new()),
@@ -1261,6 +1434,14 @@ static ALL: LazyLock<Vec<Op>> = LazyLock::new(|| {
         glob_literal(),
         group_name_valid(),
         group_name_forced(),
+        volume_shape_op(),
+        volume_grid_op(),
+        volume_has_grid_op(),
+        volume_grid_type_op(),
+        volume_grid_names_op(),
+        volume_pack_op(),
+        volume_with_grid_op(),
+        volume_slice_image_op(),
     ];
     for operator in &mut ops {
         operator.doc = flow_check::registry::description(&operator.name, &operator.signature).into();
@@ -1285,6 +1466,7 @@ pub enum Lowering {
     Curve,
     Zone,
     Resource,
+    Volume,
 }
 
 pub fn lowering(name: &str) -> Option<Lowering> {
@@ -1299,6 +1481,7 @@ pub fn lowering(name: &str) -> Option<Lowering> {
         "sop/curve" => Some(Lowering::Curve),
         "zone/points" | "zone/pieces" => Some(Lowering::Zone),
         "image/load" | "image/render" | "image/map" | "exact" => Some(Lowering::Resource),
+        "sop/volume_pack" | "sop/volume_with_grid" | "sop/volume_slice_image" => Some(Lowering::Volume),
         _ => None,
     }
 }
@@ -1314,11 +1497,13 @@ mod tests {
     #[test]
     fn declares_the_authored_operator_list_in_order() {
         let names: Vec<&str> = all().iter().map(|op| op.name.as_str()).collect();
-        assert_eq!(names.len(), 51);
+        assert_eq!(names.len(), 59);
         assert_eq!(names[0], "table/load");
         assert_eq!(names[1], "sop/attr");
         assert_eq!(names[29], "sop/provenance_base");
         assert_eq!(names[50], "text/group_name_forced");
+        assert_eq!(names[51], "sop/volume_shape");
+        assert_eq!(names[58], "sop/volume_slice_image");
     }
 
     #[test]

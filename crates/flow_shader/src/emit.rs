@@ -133,6 +133,10 @@ fn stage_intrinsic(stage: &Stage, operands: &[String]) -> String {
         Stage::SampleLevel(t, c) => {
             format!("texture{t}.sample(sampler{},float2({},{}),level({})).{}", t + 1, operands[0], operands[1], operands[2], xyzw(*c))
         }
+        Stage::Sample3d(t, c) => format!("texture{t}.sample(sampler{},float3({},{},{}),level(0.0f)).{}",
+            t + 1, operands[0], operands[1], operands[2], xyzw(*c)),
+        Stage::Read3d(t, c) => format!("texture{t}.read(uint3({},{},{})).{}",
+            operands[0], operands[1], operands[2], xyzw(*c)),
         Stage::Read(t, c) => format!("texture{t}.read(uint2({},{})).{}", operands[0], operands[1], xyzw(*c)),
         Stage::TextureSize(t, c) => format!("float(texture{t}.get_{}())", if *c == 0 { "width" } else { "height" }),
         _ => panic!("Emit.stage_intrinsic"),

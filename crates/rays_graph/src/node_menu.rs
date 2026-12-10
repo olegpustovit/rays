@@ -183,6 +183,9 @@ pub fn color(theme: &Theme, role: ColorKind) -> Color {
 /// The colour of a type's port: a kind's square here, the ports, squares and wires of the graph pane.
 /// A list is its elements' colour.
 pub fn port_color(theme: &Theme, ty: &Ty) -> Color {
+    if flow_graph::projection::is_volume(ty) {
+        return crate::scope_paint::volume_port(theme);
+    }
     let ports = crate::scope_paint::ports(theme);
     match ty {
         Ty::Named(_) => color(theme, ty::color(ty)),

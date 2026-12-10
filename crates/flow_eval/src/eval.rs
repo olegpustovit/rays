@@ -922,9 +922,10 @@ fn push_node(a: &mut Arena, c: &ExecCtx, authored: i64, ty: Ty, kind: String, ar
     a.nodes.push(node);a.authored.push(authored);Ok(Value::Deferred(ty,i))
 }
 fn context_result(ctx:Context)->Ty{flow_syntax::context::result(ctx)}
-fn catalog_call(a:&mut Arena,c:&ExecCtx,authored:i64,kind:String,ctx:Context,args:Vec<(Symbol,Value)>)->Result<Value,Diagnostic>{
-    if !flow_syntax::context::supports_values(ctx)||ctx==flow_syntax::context::material(){return Ok(value::struct_value(kind,context_result(ctx),args.into()))}
-    mk_node(a,c,authored,context_result(ctx),kind,args)
+fn catalog_call(a:&mut Arena,c:&ExecCtx,authored:i64,out_ty:&Ty,kind:String,ctx:Context,args:Vec<(Symbol,Value)>)->Result<Value,Diagnostic>{
+    let result_ty = if flow_syntax::ty::is_cooked(out_ty) { out_ty.clone() } else { context_result(ctx) };
+    if !flow_syntax::context::supports_values(ctx)||ctx==flow_syntax::context::material(){return Ok(value::struct_value(kind,result_ty,args.into()))}
+    mk_node(a,c,authored,result_ty,kind,args)
 }
 fn literal_case(x: &flow_syntax::syntax::Syntax) -> Result<Value, Diagnostic> {
     use flow_syntax::syntax::Node as S;
@@ -1481,8 +1482,9 @@ fn inline_node(a: &mut Arena, c: &ExecCtx, _authored: i64, policy: &InlineParame
     let authored = call.form().id;
     let definition = &policy.definition;
     // the policy reads and rebinds residual arguments (with_bindings): it runs with this arena lent, as every host callback does
+    let card_ty = if flow_syntax::ty::is_cooked(call.ty()) { call.ty().clone() } else { flow_syntax::ty::geometry() };
     let Some(mut parameters) = lend(a, || (policy.canonicalize)(args))? else {
-        return catalog_call(a, c, authored, definition.kind.qualified.clone(), definition.kind.context.clone(), args.to_vec());
+        return catalog_call(a, c, authored, &card_ty, definition.kind.qualified.clone(), definition.kind.context.clone(), args.to_vec());
     };
     let live = args.iter().any(|(_, value)| live_in(value, a));
     let mut context = c.clone();
@@ -1515,7 +1517,7 @@ fn inline_node(a: &mut Arena, c: &ExecCtx, _authored: i64, policy: &InlineParame
         match body? {
             Some(evaluated) => evaluated,
             // A validation that reads an unavailable live value keeps the ordinary catalog node.
-            None => return catalog_call(a, c, authored, definition.kind.qualified.clone(), definition.kind.context.clone(), args.to_vec()),
+            None => return catalog_call(a, c, authored, &card_ty, definition.kind.qualified.clone(), definition.kind.context.clone(), args.to_vec()),
         }
     };
     // Context captures bind the inline body; card metadata contains public parameters only.
@@ -1537,11 +1539,11 @@ fn inline_node(a: &mut Arena, c: &ExecCtx, _authored: i64, policy: &InlineParame
                 ("slots".into(), Value::Record(slots.into())),
             ];
             marker_args.extend(args.iter().filter(|(_, value)| function_value(value)).cloned());
-            let Value::Deferred(_, id) = push_node(a, c, authored, flow_syntax::ty::geometry(), "$card".into(), marker_args)? else {
-                return eval_error("E_TYPE", "A failed node definition must produce a geometry marker.");
+            let Value::Deferred(_, id) = push_node(a, c, authored, card_ty.clone(), "$card".into(), marker_args)? else {
+                return eval_error("E_TYPE", "A failed node definition must produce a cooked marker.");
             };
             if let Some(node) = a.nodes.iter_mut().find(|node| node.id == id) { node.error = Some(Box::new(diagnostic)); }
-            return Ok(Value::Deferred(flow_syntax::ty::geometry(), id))
+            return Ok(Value::Deferred(card_ty, id))
         }
         Err(diagnostic) => return Err(diagnostic),
     };
@@ -1550,17 +1552,17 @@ fn inline_node(a: &mut Arena, c: &ExecCtx, _authored: i64, policy: &InlineParame
     let takes_nodes = made.len() == body_nodes || { let hook = live_kernels_get(); lend(a, || hook(&made[body_nodes..])) };
     drop(made);
     let geometry = match &result {
-        Value::Deferred(ty, _) if flow_syntax::ty::is_geometry(ty) => true,
-        Value::Residual(id) => get_res(a, *id).is_ok_and(|residual| flow_syntax::ty::is_geometry(residual.term.ty())),
+        Value::Deferred(ty, _) if flow_syntax::ty::is_cooked(ty) => true,
+        Value::Residual(id) => get_res(a, *id).is_ok_and(|residual| flow_syntax::ty::is_cooked(residual.term.ty())),
         _ => false,
     };
     // A construction host retains deferred cooked decisions in its prepared body.
-    // Outside that host, a live geometry result remains an ordinary catalog call.
+    // Outside that host, a live cooked result remains an ordinary catalog call.
     let keeps_deferred = geometry && current_residual_handlers().is_some_and(|handlers| handlers.shape.is_some());
     if live && (!takes_nodes || (matches!(&result, Value::Residual(_)) && !keeps_deferred)) {
         a.nodes.truncate(body_nodes);
         a.authored.truncate(body_authored);
-        return catalog_call(a, c, authored, definition.kind.qualified.clone(), definition.kind.context.clone(), args.to_vec());
+        return catalog_call(a, c, authored, &card_ty, definition.kind.qualified.clone(), definition.kind.context.clone(), args.to_vec());
     }
     if !was_replayed && a.approx == region.approx && a.decisions == region.decisions && a.states.len() == region.states && a.cells.len() == region.cells {
         if let Some((key, entry)) = key.and_then(|key| inline_entry(a, c, &region, &result, inputs, &guards).map(|entry| (key, entry))) { inline_store(definition.body.body.form().id, key, entry); }
@@ -1585,7 +1587,7 @@ fn inline_node(a: &mut Arena, c: &ExecCtx, _authored: i64, policy: &InlineParame
         ].into())).collect()))));
     }
     marker_args.extend(args.iter().filter(|(_, value)| function_value(value)).cloned());
-    push_node(a, c, authored, flow_syntax::ty::geometry(), "$card".into(), marker_args)
+    push_node(a, c, authored, card_ty, "$card".into(), marker_args)
 }
 // Evaluate an inline body with bound inputs and collected deferred checks. Return None when a validation requires a live value that cannot be deferred.
 fn inline_body(a: &mut Arena, context: &ExecCtx, definition: &W::NodeDefinition, parameters: &[(Symbol, Value)], args: &[(Symbol, Value)], body_nodes: &mut usize, body_authored: &mut usize) -> Result<Option<Result<Value, Diagnostic>>, Diagnostic> {
@@ -1780,7 +1782,7 @@ fn eval_raw_body(a: &mut Arena, c: &ExecCtx, env: &Env, t: &Term) -> Result<Valu
             }
             match inline_policy_for(a, kind) {
                 Some(policy) => inline_node(a, c, t.form().id, &policy, &args, t),
-                None => catalog_call(a, c, t.form().id, kind.to_owned(), node.ctx, args),
+                None => catalog_call(a, c, t.form().id, t.ty(), kind.to_owned(), node.ctx, args),
             }
         })(),
         TermNode::Op(id) => (|| -> Result<Value, Diagnostic> {
@@ -2325,7 +2327,7 @@ fn call_fn_walked(a: &mut Arena, c: &ExecCtx, id: FnId, values: &[Value], body: 
                 let name = slots.get(index).map(|slot| slot.name.clone()).or_else(|| slots.last().filter(|slot| slot.rest).map(|slot| slot.name.clone())).ok_or_else(|| errorf("E_ARITY", format!("{} takes at most {} inputs.", kind, slots.len())))?;
                 args.push((name.into(), value.clone()));
             }
-            catalog_call(a, c, 0, kind, context, args)
+            catalog_call(a, c, 0, &Ty::Any, kind, context, args)
         }
     }
 }
@@ -4024,7 +4026,7 @@ fn rewrite_value(
 }
 fn remap_value(arena: &mut Arena, value: &Value, sources: &[(i64, i64)], residuals: &mut HashSet<ResidualId>, functions: &mut HashSet<FnId>) -> Value {
     match value {
-        Value::Deferred(ty, id) if flow_syntax::ty::is_geometry(ty) => Value::Deferred(ty.clone(), sources.iter().find(|(source, _)| source == id).map_or(*id, |(_, target)| *target)),
+        Value::Deferred(ty, id) if flow_syntax::ty::is_cooked(ty) => Value::Deferred(ty.clone(), sources.iter().find(|(source, _)| source == id).map_or(*id, |(_, target)| *target)),
         Value::Residual(id) => {
             if id.1 != arena.id || !residuals.insert(*id) { return value.clone(); }
             if let Some(mut residual) = arena.residuals.get(id).cloned() {

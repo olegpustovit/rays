@@ -1,7 +1,7 @@
 // b0: warm incremental smoke (shared target/, dev profile)
 //! adapt native factories and embedded Lisp declarations to the
 //! context-generic Flow checker/printer descriptor, and check workspaces with the embedded node
-//! library in scope. The library is `crates/flow_sop/nodes/*.rays`, read in place with `include_str!`
+//! library in scope. The library is `crates/flow_sop/nodes/*.rays` then `crates/flow_sop/solvers/*.rays`, read in place with `include_str!`
 //! and sorted by file name (as ``); each form's id range is fixed by its place in
 //! the whole library.
 use flow_check::catalog::{self as flow_catalog, Catalog, Kind, Parameter, Slot};
@@ -40,6 +40,8 @@ pub struct Descriptor {
     /// Required fn/image inputs exposed as keyword parameters.
     pub keyword_inputs: Vec<String>,
     pub fields: Vec<FieldView>,
+    /// The output payload type when it is not geometry (`volume`, `image`).
+    pub output: Option<String>,
 }
 
 fn catalog_error(message: String) -> Diagnostic {
@@ -64,6 +66,7 @@ pub fn descriptor(factory: &Factory) -> Descriptor {
         slot_types: edit_graph::factory_input_types(factory).to_vec(),
         keyword_inputs: edit_graph::factory_keyword_inputs(factory).to_vec(),
         fields: edit_graph::factory_fields(factory).to_vec(),
+        output: edit_graph::factory_output(factory).map(str::to_owned),
     }
 }
 
@@ -99,6 +102,11 @@ fn of_defnode(node: &Defnode) -> Descriptor {
             .collect(),
         keyword_inputs: node.keyword_inputs.clone(),
         fields: node.fields.clone(),
+        output: match node.kind.outputs.first() {
+            Some((_, PortType::Volume)) => Some("volume".to_owned()),
+            Some((_, PortType::Image)) => Some("image".to_owned()),
+            _ => None,
+        },
     }
 }
 
@@ -145,7 +153,7 @@ fn size(form: &Syntax) -> i64 {
 }
 
 
-const NODE_FILES: [(&str, &str); 130] = [
+const NODE_FILES: [(&str, &str); 142] = [
     ("attr_from_image.rays", include_str!("../../flow_sop/nodes/attr_from_image.rays")),
     ("attribute_blur.rays", include_str!("../../flow_sop/nodes/attribute_blur.rays")),
     ("attribute_composite.rays", include_str!("../../flow_sop/nodes/attribute_composite.rays")),
@@ -276,6 +284,19 @@ const NODE_FILES: [(&str, &str); 130] = [
     ("uv_transform.rays", include_str!("../../flow_sop/nodes/uv_transform.rays")),
     ("uv_unitize.rays", include_str!("../../flow_sop/nodes/uv_unitize.rays")),
     ("volume.rays", include_str!("../../flow_sop/nodes/volume.rays")),
+    ("volume_advect_points.rays", include_str!("../../flow_sop/nodes/volume_advect_points.rays")),
+    ("volume_attribute_from_volume.rays", include_str!("../../flow_sop/nodes/volume_attribute_from_volume.rays")),
+    ("volume_create.rays", include_str!("../../flow_sop/nodes/volume_create.rays")),
+    ("volume_map.rays", include_str!("../../flow_sop/nodes/volume_map.rays")),
+    ("volume_mix.rays", include_str!("../../flow_sop/nodes/volume_mix.rays")),
+    ("volume_resample.rays", include_str!("../../flow_sop/nodes/volume_resample.rays")),
+    ("volume_slice.rays", include_str!("../../flow_sop/nodes/volume_slice.rays")),
+    ("volume_solve_ink.rays", include_str!("../../flow_sop/nodes/volume_solve_ink.rays")),
+    ("volume_solve_smoke.rays", include_str!("../../flow_sop/nodes/volume_solve_smoke.rays")),
+    // The V3 solver library (crates/flow_sop/solvers), after the nodes so their ids keep their places.
+    ("solvers/fluid.rays", include_str!("../../flow_sop/solvers/fluid.rays")),
+    ("solvers/ink.rays", include_str!("../../flow_sop/solvers/ink.rays")),
+    ("solvers/smoke.rays", include_str!("../../flow_sop/solvers/smoke.rays")),
 ];
 
 struct Library {
@@ -780,7 +801,7 @@ fn keyword_error(entry: &Descriptor) -> Option<Diagnostic> {
                 entry.slots[index].1 != InputRequirement::Required
                     || match entry.slot_types.get(index).and_then(|t| ty::of_string(t)) {
                         Some(Ty::Fn(Some(_))) => false,
-                        Some(t) if t == ty::image() => false,
+                        Some(t) if t == ty::image() || t == ty::volume() => false,
                         _ => true,
                     }
             }
@@ -812,7 +833,8 @@ fn kind_of_descriptor(entry: &Descriptor, facts: Option<flow_catalog::KernelFact
         let ty = match &s.ty {
             Some(Ty::Fn(Some(signature))) => PortType::Fn((**signature).clone()),
             Some(t) if *t == ty::image() => PortType::Image,
-            _ => return Err(catalog_error(format!("Typed keyword input must be fn or image: {}", s.name))),
+            Some(t) if *t == ty::volume() => PortType::Volume,
+            _ => return Err(catalog_error(format!("Typed keyword input must be fn, image or volume: {}", s.name))),
         };
         keywords.push(Parameter {
             name: s.name.clone(),
@@ -845,8 +867,18 @@ fn kind_of_descriptor(entry: &Descriptor, facts: Option<flow_catalog::KernelFact
         .collect();
     parameters.extend(keywords);
     let context = context::of_qualified(&entry.qualified).expect("checked by the caller");
-    let outputs = if context == context::sop() { vec![("geo".to_owned(), PortType::Geometry)] } else { Vec::new() };
+    let outputs = descriptor_outputs(entry);
     Ok(Kind { qualified: entry.qualified.clone(), description: entry.description.clone(), context, slots, parameters, outputs, facts })
+}
+
+/// A `sop/` kind's output port: geometry unless the descriptor names a volume or image payload.
+pub fn descriptor_outputs(entry: &Descriptor) -> Vec<(String, PortType)> {
+    match (entry.qualified.starts_with("sop/"), entry.output.as_deref()) {
+        (false, _) => Vec::new(),
+        (true, Some("volume")) => vec![("vol".to_owned(), PortType::Volume)],
+        (true, Some("image")) => vec![("image".to_owned(), PortType::Image)],
+        (true, _) => vec![("geo".to_owned(), PortType::Geometry)],
+    }
 }
 
 pub fn of_factories(
@@ -995,7 +1027,9 @@ mod tests {
             .expect("nodes directory")
             .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
             .collect();
-        on_disk.sort();
+        on_disk.extend(std::fs::read_dir(format!("{}/../solvers", nodes_dir())).expect("solvers directory")
+            .map(|entry| format!("solvers/{}", entry.expect("entry").file_name().to_string_lossy())));
+        on_disk.sort_by_key(|name| (name.starts_with("solvers/"), name.clone()));
         let listed: Vec<String> = NODE_FILES.iter().map(|(name, _)| (*name).to_owned()).collect();
         assert_eq!(listed, on_disk);
     }
@@ -1047,6 +1081,7 @@ mod tests {
             slot_types: Vec::new(),
             keyword_inputs: Vec::new(),
             fields: Vec::new(),
+            output: None,
         };
         assert!(of_factories(1, std::slice::from_ref(&ok), Some(&[]), &[]).is_ok());
         let duplicate = [ok.clone(), ok.clone()];

@@ -970,15 +970,21 @@ impl Probe {
 
     /// The plan nodes of every geometry node of the scope at its probes, with the node's path.
     pub fn geometry_targets(&self, sc: &p::Scope, probe: &dyn Fn(&[Symbol]) -> i64) -> Vec<(Path, i64)> {
+        self.cook_targets(sc, probe).into_iter().filter_map(|(path, id, volume)| (!volume).then_some((path, id))).collect()
+    }
+
+    /// Also include cooked volume targets, marked separately from geometry.
+    pub fn cook_targets(&self, sc: &p::Scope, probe: &dyn Fn(&[Symbol]) -> i64) -> Vec<(Path, i64, bool)> {
         let chain = chains(sc);
-        fn go(this: &Probe, sc: &p::Scope, chain: &HashMap<Path, Vec<Path>>, probe: &dyn Fn(&[Symbol]) -> i64, out: &mut Vec<(Path, i64)>) {
+        fn go(this: &Probe, sc: &p::Scope, chain: &HashMap<Path, Vec<Path>>, probe: &dyn Fn(&[Symbol]) -> i64, out: &mut Vec<(Path, i64, bool)>) {
             for n in &sc.nodes {
+                let volume = ty::is_volume(&n.ty);
                 match &n.zone {
                     Some(z) => go(this, &z.scope, chain, probe, out),
-                    None if n.ty == ty::geometry() => {
+                    None if volume || matches!(&n.ty, Ty::Named(name) if name == "geometry") => {
                         let probes: Vec<i64> = chain.get(&n.path).cloned().unwrap_or_default().iter().map(|c| probe(c)).collect();
-                        if let Some(id) = this.plan_node(None, &n.path, &probes) {
-                            out.push((n.path.clone(), id));
+                        if let Some(id) = this.plan_node(Some(&n.ty), &n.path, &probes) {
+                            out.push((n.path.clone(), id, volume));
                         }
                     }
                     None => {}

@@ -114,29 +114,25 @@ mod stencil {
     use rays_diagnostic::Diagnostic;
     use std::sync::{Arc, Mutex};
 
-    /// One frame's device scope. `held` (placeholder allocation -> the array it stands for) outlives the scope, as a
-    /// state's device buffer does; `thaws` counts host reads of a kept state through its registered reader.
+    /// One frame's device scope. The shared store owns each placeholder so its allocation cannot be recycled
+    /// while registered. `thaws` counts host reads of a kept state through its registered reader.
     #[derive(Default)]
     struct Cpu {
-        held: Arc<Mutex<Vec<(usize, Value)>>>,
+        held: Arc<Mutex<Vec<(Arc<Vec<f64>>, Value)>>>,
         thaws: Arc<Mutex<usize>>,
         invokes: Mutex<Vec<(usize, usize)>>,
         reads: Mutex<usize>,
     }
 
-    fn key(v: &Value) -> Option<usize> {
-        match v { Value::Floats(1, a) if a.len() == 1 => Some(Arc::as_ptr(a) as usize), _ => None }
-    }
-
     impl Cpu {
         fn actual(&self, v: &Value) -> Option<Value> {
-            let k = key(v)?;
-            self.held.lock().unwrap().iter().find(|(h, _)| *h == k).map(|(_, a)| a.clone())
+            let Value::Floats(1, data) = v else { return None };
+            self.held.lock().unwrap().iter().find(|(h, _)| Arc::ptr_eq(h, data)).map(|(_, a)| a.clone())
         }
         fn hold(&self, actual: Value) -> Value {
-            let placeholder = Value::Floats(1, Arc::new(vec![-999.0]));
-            self.held.lock().unwrap().push((key(&placeholder).unwrap(), actual));
-            placeholder
+            let data = Arc::new(vec![-999.0]);
+            self.held.lock().unwrap().push((data.clone(), actual));
+            Value::Floats(1, data)
         }
     }
 
@@ -175,6 +171,15 @@ mod stencil {
         (array/range 262144 :type int)))";
 
     fn frame(n: i64) -> input::Frame { input::Frame { frame: n, tick: n, ..input::at_time(n as f64 / 60.) } }
+
+    #[test]
+    fn mock_retains_the_allocation_while_its_identity_is_registered() {
+        let cpu = Cpu::default();
+        let Value::Floats(_, data) = cpu.hold(Value::Floats(1, Arc::new(vec![1.0, 2.0]))) else { unreachable!() };
+        let allocation = Arc::downgrade(&data);
+        drop(data);
+        assert!(allocation.upgrade().is_some(), "mock identity outlives its placeholder allocation");
+    }
 
     #[test]
     fn a_stencil_step_over_a_state_grid_stays_held_between_frames() {

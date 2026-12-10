@@ -166,7 +166,9 @@ pub mod region {
         FloatBits,
         Sample(i64, i64),
         SampleLevel(i64, i64),
+        Sample3d(i64, i64),
         Read(i64, i64),
+        Read3d(i64, i64),
         TextureSize(i64, i64),
         TraceTriangles(i64),
         TraceAny,
@@ -179,6 +181,28 @@ pub mod region {
         GroupScan(i64),
         Store,
         NoiseTable(i64),
+    }
+
+    /// Texture bindings shared by the raster printers. The key is the texture slot and a
+    /// sampled slot also needs its sampler at slot + 1.
+    pub fn texture_bindings<'a>(code: impl IntoIterator<Item = &'a Instruction>) -> Result<std::collections::BTreeMap<i64, (i64, bool)>, Diagnostic> {
+        let mut bindings = std::collections::BTreeMap::new();
+        for instruction in code {
+            let Instruction::Stage(stage, _) = Instruction::unguarded(instruction) else { continue };
+            let (slot, dimension, sampled) = match *stage {
+                Stage::Sample(t, _) | Stage::SampleLevel(t, _) | Stage::TextureSize(t, _) => (t, 2, true),
+                Stage::Read(t, _) => (t, 2, false),
+                Stage::Sample3d(t, _) => (t, 3, true),
+                Stage::Read3d(t, _) => (t, 3, false),
+                _ => continue,
+            };
+            let binding = bindings.entry(slot).or_insert((dimension, false));
+            if binding.0 != dimension {
+                return Err(value::fail("E_GPU_FORM", &format!("Texture binding {slot} is used with both 2D and 3D coordinates.")));
+            }
+            binding.1 |= sampled;
+        }
+        Ok(bindings)
     }
 
     #[derive(Clone, Debug, PartialEq)]

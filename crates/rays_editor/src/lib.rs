@@ -26,6 +26,7 @@ pub mod editor_shell;
 pub mod editor_status;
 pub mod editor_text;
 pub mod editor_viewport_pane;
+mod editor_volume;
 pub mod lisp_text;
 pub mod loop_model;
 pub mod loop_source;

@@ -63,7 +63,11 @@ pub struct Piece {
 
 /// What a footer shows of a geometry value: its object and compiled node.
 pub type Summary = (Key2, probe::Geometry);
-pub type Source = (Key2, gv::T);
+pub enum SourceValue {
+    Geometry(gv::T),
+    Volume(sop::volume::T),
+}
+pub type Source = (Key2, SourceValue);
 
 pub enum Cooked {
     Displayed(Vec<Piece>, Vec<Summary>, Vec<Source>),
@@ -424,7 +428,10 @@ pub fn geometry(value: &Cook, object_id: i64, node_id: i64) -> Option<&probe::Ge
 }
 
 pub fn source(value: &Cook, object_id: i64, node_id: i64) -> Option<&gv::T> {
-    value.sources.iter().find(|(k, _)| *k == (object_id, node_id)).map(|(_, g)| g)
+    value.sources.iter().find_map(|(k, data)| match data {
+        SourceValue::Geometry(g) if *k == (object_id, node_id) => Some(g),
+        _ => None,
+    })
 }
 
 pub fn applied(value: &Cook, id: i64) -> Option<&value_lane::Resolved> {
@@ -610,6 +617,8 @@ pub fn update(
                 // a display cook that counted nothing keeps the counts it has
                 if !found.is_empty() {
                     summaries = Rc::new(found);
+                }
+                if !data.is_empty() {
                     sources = Arc::new(data);
                 }
                 // a late completion cooked from graphs that have since changed shows nothing of them:
@@ -920,8 +929,10 @@ impl Job {
         }
         for ((key, _), output) in self.probed.iter().zip(optional.iter()) {
             if let Some(output) = output {
-                if let Ok(geometry) = sop::payload::geometry(&output.payload) {
-                    data.push((*key, geometry));
+                match &output.payload {
+                    sop::payload::T::Geometry(g) => data.push((*key, SourceValue::Geometry(g.clone()))),
+                    sop::payload::T::Volume(v) => data.push((*key, SourceValue::Volume(v.clone()))),
+                    _ => {}
                 }
             }
         }

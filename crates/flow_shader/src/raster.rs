@@ -70,51 +70,17 @@ fn body(stage: &LStage, input: Box<dyn Fn(i64, i64) -> String>, int_input: Box<d
     emit::stage_body(raster_for(stage, input, int_input, store), &stage.program)
 }
 
-/// The textures a fragment's intrinsics read: texture t with its sampler at t + 1 (none when it is
-/// only read by texel), or (an argument-buffer pipeline) both in the argument buffer at buffer t.
-fn textures(stage: &LStage) -> Vec<(i64, bool)> {
-    use region::Stage as S;
-    let used: Vec<(i64, bool)> = stage
-        .program
-        .code
-        .iter()
-        .filter_map(|i| match Instruction::unguarded(i) {
-            Instruction::Stage(S::Sample(t, _) | S::SampleLevel(t, _) | S::TextureSize(t, _), _) => Some((*t, true)),
-            Instruction::Stage(S::Read(t, _), _) => Some((*t, false)),
-            _ => None,
-        })
-        .collect();
-    let mut out: Vec<(i64, bool)> = used.iter().map(|(t, _)| (*t, used.contains(&(*t, true)))).collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
-fn texture_arguments(arguments: bool, stage: &LStage) -> Vec<String> {
-    textures(stage)
-        .into_iter()
-        .flat_map(|(t, sampled)| {
-            if arguments {
-                vec![format!("constant raster_texture& arguments{t} [[buffer({t})]]")]
-            } else {
-                let mut v = vec![format!("texture2d<float> texture{t} [[texture({t})]]")];
-                if sampled {
-                    v.push(format!("sampler sampler{} [[sampler({})]]", t + 1, t + 1));
-                }
-                v
-            }
-        })
-        .collect()
-}
-
-fn texture_locals(arguments: bool, stage: &LStage) -> String {
-    if !arguments {
-        return String::new();
-    }
-    textures(stage)
-        .into_iter()
-        .map(|(t, _)| format!("  texture2d<float> texture{t}=arguments{t}.image;\n  sampler sampler{}=arguments{t}.sampling;\n", t + 1))
-        .collect()
+fn texture_arguments(arguments: bool, textures: &std::collections::BTreeMap<i64, (i64, bool)>) -> Vec<String> {
+    textures.iter().flat_map(|(&t, &(dimension, sampled))| {
+        if arguments {
+            let name = if dimension == 3 { "raster_texture3d" } else { "raster_texture" };
+            vec![format!("constant {name}& arguments{t} [[buffer({t})]]")]
+        } else {
+            let mut v = vec![format!("texture{dimension}d<float> texture{t} [[texture({t})]]")];
+            if sampled { v.push(format!("sampler sampler{} [[sampler({})]]", t + 1, t + 1)); }
+            v
+        }
+    }).collect()
 }
 
 /// A built-in argument, only when the stage reads its fact (Frame or Int_frame `name`).
@@ -216,10 +182,14 @@ pub fn msl(arguments: bool, declarations: &str, vertex: &str, fragment: &str) ->
     vertex_extra.extend(builtin(&v, "gpu/instance_id", "uint iid [[instance_id]]"));
     let mut fragment_extra = vec![format!("{out} in [[stage_in]]")];
     fragment_extra.extend(builtin(&f, "gpu/front_facing", "bool front [[front_facing]]"));
-    fragment_extra.extend(texture_arguments(arguments, &f));
+    let textures = region::texture_bindings(f.program.code.iter())?;
+    fragment_extra.extend(texture_arguments(arguments, &textures));
     let mut text = String::from("#include <metal_stdlib>\nusing namespace metal;\n");
     if arguments {
         text.push_str("struct raster_texture { texture2d<float, access::sample> image [[id(0)]]; sampler sampling [[id(1)]]; };\n");
+    }
+    if arguments && textures.values().any(|&(dimension, _)| dimension == 3) {
+        text.push_str("struct raster_texture3d { texture3d<float, access::sample> image [[id(0)]]; sampler sampling [[id(1)]]; };\n");
     }
     text.push_str(&format!("struct {out} {{\n"));
     for field in fields {
@@ -230,7 +200,14 @@ pub fn msl(arguments: bool, declarations: &str, vertex: &str, fragment: &str) ->
     text.push_str(&vertex_body);
     text.push_str("  return o;\n}\n");
     text.push_str(&format!("fragment float4 {}(\n    {}) {{\n  float4 colour;\n", identifier(fragment), signature(&f, fragment_extra)));
-    text.push_str(&texture_locals(arguments, &f));
+    if arguments {
+        for (&t, &(dimension, sampled)) in &textures {
+            text.push_str(&format!("  texture{dimension}d<float> texture{t}=arguments{t}.image;\n"));
+            if dimension == 2 || sampled {
+                text.push_str(&format!("  sampler sampler{}=arguments{t}.sampling;\n", t + 1));
+            }
+        }
+    }
     text.push_str(&fragment_body);
     text.push_str("  return colour;\n}\n");
     Ok(text)
