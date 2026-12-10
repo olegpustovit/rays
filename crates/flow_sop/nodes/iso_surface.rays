@@ -39,7 +39,9 @@
   :validate (iso_valid resolution_x resolution_y resolution_z min_x min_y min_z max_x max_y max_z iso)
   :code "E_PARAM" :message "sop/iso_surface: invalid parameters"
   :description "Extract a polygon isosurface from a sampled scalar field."
-  [(field : (fn [vec3] float) :keyword true)
+  [(volume : volume :required false)
+   (field : (fn [vec3] float) :keyword true)
+   (grid : text "density" :label "Grid")
    (resolution_x : float 64.0 :label "Resolution x" :min 1 :max 128 :primary true :vec3 ["resolution" 0])
    (resolution_y : float 64.0 :label "Resolution y" :min 1 :max 128 :vec3 ["resolution" 1])
    (resolution_z : float 64.0 :label "Resolution z" :min 1 :max 128 :vec3 ["resolution" 2])
@@ -60,10 +62,15 @@
              [(fma (float x) dx min_x) (fma (float y) dy min_y) (fma (float z) dz min_z)]))
            (array/range total :type int)))
          ; the field is sampled by a mesh kernel (sample in the x lane of a point cloud), so a field that reads
-         ; time, state or cooked geometry runs there and the rest of the body only reads cooked samples
-         carrier (sop/mesh :points (exact (map (fn [(p : vec3)] [(field p) 0.0 0.0]) lattice))
-                   :vertex_points (array/int 0) :primitive_offsets (array/int 1 0) :kinds (array/int 0 0))
-         samples (exact (map (fn [(p : vec3)] p.x) (sop/attr carrier "P")))
+         ; time, state or cooked geometry runs there and the rest of the body only reads cooked samples; when a
+         ; cooked volume is connected, sample its grid directly.
+         samples (if (equal? volume nil)
+                   (let* [carrier (sop/mesh :points (exact (map (fn [(p : vec3)] [(field p) 0.0 0.0]) lattice))
+                                    :vertex_points (array/int 0) :primitive_offsets (array/int 1 0) :kinds (array/int 0 0))]
+                     (exact (map (fn [(p : vec3)] p.x) (sop/attr carrier "P"))))
+                   (let* [vs (sop/volume_shape volume)
+                          vg (sop/volume_grid volume grid :type "float")]
+                     (exact (map (fn [(p : vec3)] (volume_sample vs vg p)) lattice))))
          indices (array/range total :type int)
          gx (exact (map (fn [(i : int)]
            (let* [x (int/mod i nx)

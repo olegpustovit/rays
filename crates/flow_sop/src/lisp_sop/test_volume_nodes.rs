@@ -234,3 +234,95 @@ fn sop_volume_slice_extracts_axis_image() {
     let img_x = cook_image(1, &x_node);
     assert_eq!((sop::image::width(&img_x), sop::image::height(&img_x)), (3, 2));
 }
+
+#[test]
+fn sop_attribute_from_volume_samples_float_and_vec3_grids_onto_points() {
+    let source = format!(
+        r#"(workspace afv {FIXTURES}
+          (graph g :context sop
+            (let* [vol (sop/volume_pack (volume_fixture_ramp [5 4 6]))
+                   pts (sop/line :origin [-0.4 -0.2 0.8] :direction [0.8 0.6 1.4] :length 1.0 :points 9)
+                   with_d (sop/attribute_from_volume pts vol :grid "density")
+                   with_v (sop/attribute_from_volume with_d vol :grid "velocity" :attribute "v")]
+              with_v)))"#
+    );
+    let node = lisp_sop::workspace_node(&[], &source);
+    let g1 = cook_once(1, &node);
+    let g8 = cook_once(8, &node);
+    assert_eq!(geometry_bytes(&g1), geometry_bytes(&g8));
+    let pos = rdk_core::geometry::positions(&g1);
+    let d_attr = rdk_core::geometry::find_attribute(rdk_core::attribute::Owner::Point, "density", &g1).expect("density");
+    let v_attr = rdk_core::geometry::find_attribute(rdk_core::attribute::Owner::Point, "v", &g1).expect("v");
+    let rdk_core::attribute::Storage::Float(ds) = rdk_core::attribute::storage(&d_attr).unwrap() else { panic!("float") };
+    let rdk_core::attribute::Storage::Float3(vs) = rdk_core::attribute::storage(&v_attr).unwrap() else { panic!("vec3") };
+    assert_eq!(ds.len(), 9);
+    for i in 0..9 {
+        let (x, y, z) = rdk_core::packed::float3::get(pos, i).unwrap();
+        let expected_d = volume::ramp_field([x, y, z]);
+        assert!((ds[i as usize] - expected_d).abs() <= 1e-12, "point {i}: {} vs {expected_d}", ds[i as usize]);
+        let (vx, vy, vz) = rdk_core::packed::float3::get(&vs, i).unwrap();
+        assert_eq!((vx, vy, vz), (1.0, 0.5, -0.25));
+    }
+}
+
+#[test]
+fn sop_volume_advect_points_moves_by_exact_velocity_times_time() {
+    // V1 gate: points moved through a constant velocity move by exactly velocity * time.
+    for steps in [1, 4] {
+        let source = format!(
+            r#"(workspace advect {FIXTURES}
+              (graph g :context sop
+                (let* [vol (sop/volume_pack (volume_fixture_ramp [4 4 4]))
+                       pts (sop/line :origin [-0.5 -0.25 0.5] :direction [1.0 0.5 1.0] :length 1.0 :points 7)]
+                  (sop/volume_advect_points pts vol :grid "velocity" :time 0.4 :steps {steps}))))"#
+        );
+        let node = lisp_sop::workspace_node(&[], &source);
+        let g1 = cook_once(1, &node);
+        let g8 = cook_once(8, &node);
+        assert_eq!(geometry_bytes(&g1), geometry_bytes(&g8));
+        let base_node = lisp_sop::node(&[], r#"(sop/line :origin [-0.5 -0.25 0.5] :direction [1.0 0.5 1.0] :length 1.0 :points 7)"#);
+        let base = cook_once(1, &base_node);
+        let p0 = rdk_core::geometry::positions(&base);
+        let p1 = rdk_core::geometry::positions(&g1);
+        let (vx, vy, vz) = (1.0_f64, 0.5_f64, -0.25_f64);
+        let dt = 0.4_f64;
+        for i in 0..7 {
+            let (x0, y0, z0) = rdk_core::packed::float3::get(p0, i).unwrap();
+            let (x1, y1, z1) = rdk_core::packed::float3::get(p1, i).unwrap();
+            assert!((x1 - (x0 + vx * dt)).abs() <= 1e-12, "steps={steps} pt {i} x: {x1} vs {}", x0 + vx * dt);
+            assert!((y1 - (y0 + vy * dt)).abs() <= 1e-12, "steps={steps} pt {i} y: {y1} vs {}", y0 + vy * dt);
+            assert!((z1 - (z0 + vz * dt)).abs() <= 1e-12, "steps={steps} pt {i} z: {z1} vs {}", z0 + vz * dt);
+        }
+    }
+}
+
+#[test]
+fn sop_iso_surface_accepts_volume_grid_directly_and_via_volume_field() {
+    let direct_src = format!(
+        r#"(workspace iso_direct {FIXTURES}
+          (graph g :context sop
+            (let* [vol (sop/volume_pack (volume_fixture_sphere [12 12 12]))]
+              (sop/iso_surface vol :grid "sdf" :resolution [10 10 10] :min [-1 -1 -1] :max [1 1 1] :iso 0.0))))"#
+    );
+    let field_src = format!(
+        r#"(workspace iso_field {FIXTURES}
+          (graph g :context sop
+            (let* [vol (sop/volume_pack (volume_fixture_sphere [12 12 12]))
+                   vs (sop/volume_shape vol)
+                   vg (sop/volume_grid vol "sdf" :type "float")]
+              (sop/iso_surface :field (fn [(p : vec3)] (volume_sample vs vg p)) :resolution [10 10 10] :min [-1 -1 -1] :max [1 1 1] :iso 0.0))))"#
+    );
+    let g_direct = cook_once(1, &lisp_sop::workspace_node(&[], &direct_src));
+    let g_direct_8 = cook_once(8, &lisp_sop::workspace_node(&[], &direct_src));
+    let g_field = cook_once(1, &lisp_sop::workspace_node(&[], &field_src));
+    assert_eq!(geometry_bytes(&g_direct), geometry_bytes(&g_direct_8));
+    assert_eq!(geometry_bytes(&g_direct), geometry_bytes(&g_field), "direct volume input matches volume_field");
+    let prims = rdk_core::geometry::primitive_count(&g_direct);
+    assert!(prims > 50, "expected sphere isosurface triangles, got {prims}");
+    let pos = rdk_core::geometry::positions(&g_direct);
+    for i in 0..rdk_core::packed::float3::length(pos) {
+        let (x, y, z) = rdk_core::packed::float3::get(pos, i).unwrap();
+        let r = (x * x + y * y + z * z).sqrt();
+        assert!((r - 0.6).abs() < 0.12, "vertex {i} radius {r} far from 0.6");
+    }
+}

@@ -1699,15 +1699,18 @@ pub fn build_call(
                 Arc::new({
                     let key = key.clone();
                     move |_| {
-                        Ok(build::make_geometry(
+                        Ok(build::make(
                             build::Args { parameters: input_id.to_string().into_bytes(), cook_mode: CookMode::Generator, ..build::args(&key) },
                             None,
                             Arc::new(move |_, _, _| {
                                 let payload = ln::input(index)?;
                                 let kernel = payload::kernel(&payload)?;
-                                match sop::kernel::geometry_capture(&kernel)(source) {
-                                    Some(geometry) => Ok(node::GeometryCooked { geometry, instances: None }),
-                                    None => Err(fail("E_DATA_SOURCE", "A forwarded function geometry capture is unavailable")),
+                                if let Some(geometry) = sop::kernel::geometry_capture(&kernel)(source) {
+                                    Ok(node::Cooked { payload: payload::T::Geometry(geometry), instances: None })
+                                } else if let Some(volume) = sop::kernel::volume_capture(&kernel)(source) {
+                                    Ok(node::Cooked { payload: payload::T::Volume(volume), instances: None })
+                                } else {
+                                    Err(fail("E_DATA_SOURCE", "A forwarded function capture is unavailable"))
                                 }
                             }),
                         ))

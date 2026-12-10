@@ -145,7 +145,7 @@ fn size(form: &Syntax) -> i64 {
 }
 
 
-const NODE_FILES: [(&str, &str); 135] = [
+const NODE_FILES: [(&str, &str); 137] = [
     ("attr_from_image.rays", include_str!("../../flow_sop/nodes/attr_from_image.rays")),
     ("attribute_blur.rays", include_str!("../../flow_sop/nodes/attribute_blur.rays")),
     ("attribute_composite.rays", include_str!("../../flow_sop/nodes/attribute_composite.rays")),
@@ -276,6 +276,8 @@ const NODE_FILES: [(&str, &str); 135] = [
     ("uv_transform.rays", include_str!("../../flow_sop/nodes/uv_transform.rays")),
     ("uv_unitize.rays", include_str!("../../flow_sop/nodes/uv_unitize.rays")),
     ("volume.rays", include_str!("../../flow_sop/nodes/volume.rays")),
+    ("volume_advect_points.rays", include_str!("../../flow_sop/nodes/volume_advect_points.rays")),
+    ("volume_attribute_from_volume.rays", include_str!("../../flow_sop/nodes/volume_attribute_from_volume.rays")),
     ("volume_create.rays", include_str!("../../flow_sop/nodes/volume_create.rays")),
     ("volume_map.rays", include_str!("../../flow_sop/nodes/volume_map.rays")),
     ("volume_mix.rays", include_str!("../../flow_sop/nodes/volume_mix.rays")),

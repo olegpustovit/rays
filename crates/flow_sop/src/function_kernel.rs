@@ -103,8 +103,9 @@ pub fn node(
             let volume_capture = crate::volume_kernel::lookup(payloads, &sources_owned);
             let resolve: packed::Resolve = {
                 let capture = geometry_capture.clone();
+                let vcapture = volume_capture.clone();
                 let lookup: attribute_kernel::GeometryLookup = capture;
-                crate::lisp_node::resolver(Arc::new(move |v| crate::volume_kernel::resolve(&volume_capture, v).unwrap_or_else(|| attribute_kernel::resolve(None, &lookup, v))))
+                crate::lisp_node::resolver(Arc::new(move |v| crate::volume_kernel::resolve(&vcapture, v).unwrap_or_else(|| attribute_kernel::resolve(None, &lookup, v))))
             };
             let prepare: kernel::Prepare = {
                 let (signature, sources, inputs, state, elems, resolve) =
@@ -164,7 +165,7 @@ pub fn node(
                     bytes = add_bytes(bytes, size);
                 }
             }
-            let made = kernel::create(Some(geometry_capture), bytes, prepare);
+            let made = kernel::with_volume_capture(volume_capture, &kernel::create(Some(geometry_capture), bytes, prepare));
             Ok(Cooked { payload: payload::T::Kernel(made), instances: None })
         }),
     )

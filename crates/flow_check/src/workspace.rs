@@ -2744,6 +2744,19 @@ fn apply_kind(&mut self, cx: &Cx, form: &Syntax, kind: &catalog::Kind, args: &[A
              && matches!(parameter.ty, Some(port_type::PortType::Fn(_) | port_type::PortType::Image | port_type::PortType::Volume))
              && !seen.contains(&parameter.name)
          {
+             if kind.qualified == "sop/iso_surface" && parameter.name == "field" && seen.contains("volume") {
+                 if let Some(port_type::PortType::Fn(signature)) = &parameter.ty {
+                     let zero = self.make_term(form, Ty::Float, Draft::Lit(param::Value::Float(0.0)));
+                     let placeholder = self.make_term(form, Ty::Fn(Some(Box::new(signature.clone()))), Draft::Fn {
+                         params: vec![(Pattern::Name("__volume_p".into()), Some(Ty::Vec3))],
+                         body: zero,
+                         zone: self.path_names(cx.path).to_vec(),
+                         capture: None,
+                     });
+                     named.push((symbol::intern(&parameter.name), placeholder));
+                     continue;
+                 }
+             }
              self.error(form, "E_MISSING_INPUT", &format!("{} needs its :{} input", catalog::short(&kind.qualified), parameter.name));
          }
      }
