@@ -309,7 +309,30 @@ pub struct AuxiliaryResource {
     /// is not cached, reading `buffer` as raw f32 density and binding the transmittance output
     /// buffer at fragment slot 2.
     pub volume_light: Option<VolumeLightSpec>,
+    /// `Some`: a `Scene3Volume` whose grids a device holds (a resident solver step). The draw
+    /// carries no host texture: `render_device_volumes` packs these buffers into the volume
+    /// texture and the brick table on the device, and the light bake reads `density`.
+    pub device_volume: Option<DeviceVolumeSource>,
 }
+
+/// Device storage of a volume's grids: one f32 per cell, x fastest.
+#[derive(Clone)]
+pub struct DeviceVolumeSource {
+    pub density: Buffer,
+    pub temperature: Option<Buffer>,
+}
+
+/// A device volume's texture (Rgba32Float: density, temperature) and brick table, reused by the
+/// next device volume of the same shape.
+struct DeviceVolumeTexture {
+    key: String,
+    resolution: [i64; 3],
+    texture: Texture,
+    bricks: Buffer,
+    texels: Buffer,
+}
+
+const DEVICE_VOLUME_CAPACITY: usize = 4;
 
 /// `texture` and `auxiliary` are `Rc`s: draws are merged only when they share the same ones.
 #[derive(Clone)]
@@ -913,6 +936,8 @@ pub struct SceneExecution {
     volume_light_factory: Option<VolumeLightFactory>,
     volume_light: Option<VolumeLightCompute>,
     volume_light_passes: i64,
+    device_volumes: Vec<DeviceVolumeTexture>,
+    device_volume_fills: i64,
     in_flight: Option<i64>,
     /// the serial (`encoded_frame`) of the frame in flight, in `IN_FLIGHT` too
     in_flight_serial: Option<u64>,
@@ -1110,6 +1135,18 @@ pub fn prepare_scene3(clear: (f64, f64, f64, f64), clear_depth: f64, entries: &[
         (Scene3, None, None) | (Scene3Points, None, None) => true,
         (Scene3Textured, Some(_), None) => true,
         (Scene3World, Some(_), Some(auxiliary)) => auxiliary.environment.is_some(),
+        (Scene3Volume, None, Some(auxiliary)) if auxiliary.device_volume.is_some() => {
+            auxiliary.volume_light.as_ref().is_some_and(|spec| {
+                let [nx, ny, nz] = spec.resolution;
+                !spec.key.is_empty()
+                    && nx > 0
+                    && ny > 0
+                    && nz > 0
+                    && nx.checked_mul(ny).and_then(|n| n.checked_mul(nz)) == Some(spec.voxel_count)
+                    && (0..=16).contains(&spec.light_count)
+                    && spec.light_resolution.iter().all(|n| (2..=4096).contains(n))
+            }) && entry.draw.state.transform_uniforms.as_ref().is_some_and(|b| blen(b) == VOLUME_UNIFORM_BYTES)
+        }
         (Scene3Volume, Some(texture), Some(auxiliary)) => {
             auxiliary.volume_light.as_ref().is_some_and(|spec| {
                 let [nx, ny, nz] = spec.resolution;
@@ -1370,6 +1407,8 @@ pub fn create(
                 volume_light_factory: volume_factories.map(|(_, l)| l),
                 volume_light: None,
                 volume_light_passes: 0,
+                device_volumes: Vec::new(),
+                device_volume_fills: 0,
                 in_flight: None,
                 in_flight_serial: None,
                 encoded_frame: 0,
@@ -3828,6 +3867,162 @@ fn render_volume_depth(value: &mut SceneExecution) -> Result<(), Error> {
 /// Dispatches the `volume_light` compute kernel for any `Scene3Volume` slot whose light-volume
 /// cache key is not already cached. Static volumes + static lights hit the cache across camera
 /// orbits with zero compute dispatches.
+fn volume_compute_pipeline(value: &mut SceneExecution) -> Result<Pipeline, Error> {
+    if value.volume_light.is_none() {
+        let Some(factory) = value.volume_light_factory.clone() else {
+            return Err(failure_error("Renderer.submit", ErrorKind::Unsupported, "renderer has no volume light compute pipeline"));
+        };
+        let (library, pipeline) = factory(&value.device)?;
+        value.volume_light = Some(VolumeLightCompute { library, pipeline, outputs: Vec::new() });
+    }
+    Ok(value.volume_light.as_ref().expect("volume light").pipeline.clone())
+}
+
+/// A params block for one fill dispatch: `volume_light` mode (word 122), channel (123) and the
+/// texel row pitch (124).
+fn fill_params(params: &Bytes, mode: f32, channel: f32, pitch: i64) -> Bytes {
+    let mut bytes = (**params).clone();
+    for (word, x) in [(122, mode), (123, channel), (124, pitch as f32)] {
+        bytes[word * 4..word * 4 + 4].copy_from_slice(&x.to_le_bytes());
+    }
+    new_bytes(bytes)
+}
+
+/// Device volume textures filled so far (a raster frame of a resident solver step fills one).
+pub fn device_volume_fills(value: &SceneExecution) -> i64 {
+    value.device_volume_fills
+}
+
+/// Packs each device-resident volume of the frame not packed yet into its Rgba32Float texture and
+/// brick table, on the device: two `volume_light` modes per channel, then a blit. A texture of the
+/// same shape whose volume left the frame is reused, so a solver frame allocates nothing.
+fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
+    let mut requests: Vec<(String, [i64; 3], Bytes, DeviceVolumeSource)> = Vec::new();
+    for index in 0..value.prepared_scratch.length {
+        let slot = &value.prepared_scratch.slots[index];
+        let (Some((aux, _, _)), Some(state)) = (&slot.auxiliary, &slot.state) else { continue };
+        let (Some(device), Some(spec), Some(params)) = (&aux.device_volume, &aux.volume_light, &state.transform_uniforms) else { continue };
+        if value.device_volumes.iter().any(|d| d.key == aux.key) || requests.iter().any(|(k, ..)| *k == aux.key) {
+            continue;
+        }
+        requests.push((aux.key.clone(), spec.resolution, params.clone(), device.clone()));
+    }
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let pipeline = volume_compute_pipeline(value)?;
+    drop_plans(value);
+    let live: Vec<String> = (0..value.prepared_scratch.length)
+        .filter_map(|i| value.prepared_scratch.slots[i].auxiliary.as_ref().filter(|(a, ..)| a.device_volume.is_some()).map(|(a, ..)| a.key.clone()))
+        .collect();
+    let mut targets: Vec<usize> = Vec::new();
+    for (key, resolution, ..) in &requests {
+        let [nx, ny, nz] = *resolution;
+        let reusable = value.device_volumes.iter().position(|d| d.resolution == *resolution && !live.contains(&d.key) && !targets.iter().any(|t| value.device_volumes[*t].key == d.key));
+        let at = match reusable {
+            Some(at) => at,
+            None => {
+                let overflow = || failure_error("Renderer.submit", ErrorKind::Capacity, "device volume size overflow");
+                let pitch = light_row_pitch(nx);
+                let depth = nz.max(2);
+                let texel_bytes = pitch.checked_mul(ny).and_then(|n| n.checked_mul(nz)).and_then(|n| n.checked_mul(16)).ok_or_else(overflow)?;
+                let [bx, by, bz] = resolution.map(|n| (n + 7) / 8);
+                let texture = backend::create_texture(&value.device, TextureDescriptor {
+                    label: Some("scene-volume-device".to_owned()),
+                    width: nx,
+                    height: ny,
+                    depth,
+                    mip_levels: 1,
+                    sample_count: 1,
+                    format: TextureFormat::Rgba32Float,
+                    usage: vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst],
+                })?;
+                let buffer = |label: &str, size: i64, usage: Vec<BufferUsage>| backend::create_buffer(&value.device, BufferDescriptor { label: Some(label.to_owned()), size, usage }, None);
+                let bricks = match buffer("scene-volume-device-bricks", (bx * by * bz * 8).max(16), vec![BufferUsage::Storage]) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = backend::destroy_texture(&texture);
+                        return Err(e);
+                    }
+                };
+                let texels = match buffer("scene-volume-device-texels", texel_bytes, vec![BufferUsage::Storage, BufferUsage::CopySrc]) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = backend::destroy_texture(&texture);
+                        let _ = backend::destroy_buffer(&bricks);
+                        return Err(e);
+                    }
+                };
+                value.device_volumes.push(DeviceVolumeTexture { key: String::new(), resolution: *resolution, texture, bricks, texels });
+                value.device_volumes.len() - 1
+            }
+        };
+        value.device_volumes[at].key = key.clone();
+        targets.push(at);
+    }
+    let commands = backend::begin_commands(&value.queue)?;
+    let encoded = (|| -> Result<(), Error> {
+        let encoder = backend::compute_encoder(&commands)?;
+        backend::set_pipeline(&encoder, &pipeline)?;
+        for ((_, resolution, params, device), at) in requests.iter().zip(&targets) {
+            let target = &value.device_volumes[*at];
+            let [nx, ny, nz] = *resolution;
+            let pitch = light_row_pitch(nx);
+            let bricks = resolution.map(|n| (n + 7) / 8).iter().product::<i64>();
+            let channels: Vec<(f32, &Buffer)> = std::iter::once((0.0, &device.density)).chain(device.temperature.as_ref().map(|t| (1.0, t))).collect();
+            for (channel, source) in &channels {
+                for (mode, out, threads) in [(1.0, &target.texels, nx * ny * nz), (2.0, &target.bricks, bricks)] {
+                    backend::set_bytes(&encoder, 0, &fill_params(params, mode, *channel, pitch))?;
+                    backend::set_buffer(&encoder, 1, source)?;
+                    backend::set_buffer(&encoder, 2, out)?;
+                    backend::dispatch_threads(&encoder, (threads, 1, 1), (256, 1, 1))?;
+                }
+            }
+            if device.temperature.is_none() {
+                // no temperature: the brick table's temperature maxima stay below any threshold
+                backend::set_bytes(&encoder, 0, &fill_params(params, 2.0, 1.0, pitch))?;
+                backend::set_buffer(&encoder, 1, &device.density)?;
+                backend::set_buffer(&encoder, 2, &target.bricks)?;
+                backend::dispatch_threads(&encoder, (bricks, 1, 1), (256, 1, 1))?;
+            }
+        }
+        backend::end_compute(&encoder)?;
+        let blit = backend::blit_encoder(&commands)?;
+        for ((_, resolution, ..), at) in requests.iter().zip(&targets) {
+            let target = &value.device_volumes[*at];
+            let [nx, ny, nz] = *resolution;
+            let row = light_row_pitch(nx) * 16;
+            backend::buffer_to_texture(&blit, &target.texels, Some(0), row, row * ny, &target.texture, Some(0), None, Extent { width: nx, height: ny, depth: nz })?;
+            // a one-slice volume fills both slices of its (3D) texture
+            if nz == 1 {
+                backend::buffer_to_texture(&blit, &target.texels, Some(0), row, row * ny, &target.texture, Some(0), Some(Origin { x: 0, y: 0, z: 1 }), Extent { width: nx, height: ny, depth: 1 })?;
+            }
+        }
+        backend::end_blit(&blit)
+    })();
+    match encoded.and_then(|()| backend::commit(&commands)) {
+        Err(e) => {
+            let _ = backend::abandon(&commands);
+            for at in targets {
+                value.device_volumes[at].key = String::new();
+            }
+            Err(e)
+        }
+        Ok(receipt) => {
+            backend::complete_through(&value.queue, receipt.epoch)?;
+            value.device_volume_fills += requests.len() as i64;
+            while value.device_volumes.len() > DEVICE_VOLUME_CAPACITY {
+                let Some(at) = value.device_volumes.iter().position(|d| !live.contains(&d.key)) else { break };
+                let old = value.device_volumes.remove(at);
+                let _ = backend::destroy_texture(&old.texture);
+                let _ = backend::destroy_buffer(&old.bricks);
+                let _ = backend::destroy_buffer(&old.texels);
+            }
+            Ok(())
+        }
+    }
+}
+
 fn render_volume_lights(value: &mut SceneExecution) -> Result<(), Error> {
     let mut requests: Vec<(VolumeLightSpec, Bytes, Buffer)> = Vec::new();
     for index in 0..value.prepared_scratch.length {
@@ -3848,18 +4043,13 @@ fn render_volume_lights(value: &mut SceneExecution) -> Result<(), Error> {
         if cached || requests.iter().any(|(s, ..)| s.key == spec.key) {
             continue;
         }
-        requests.push((spec.clone(), params_bytes.clone(), density_buf.borrow().buffer.clone()));
+        let density = aux.device_volume.as_ref().map_or_else(|| density_buf.borrow().buffer.clone(), |d| d.density.clone());
+        requests.push((spec.clone(), params_bytes.clone(), density));
     }
     if requests.is_empty() {
         return Ok(());
     }
-    if value.volume_light.is_none() {
-        let Some(factory) = value.volume_light_factory.clone() else {
-            return Err(failure_error("Renderer.submit", ErrorKind::Unsupported, "renderer has no volume light compute pipeline"));
-        };
-        let (library, pipeline) = factory(&value.device)?;
-        value.volume_light = Some(VolumeLightCompute { library, pipeline, outputs: Vec::new() });
-    }
+    volume_compute_pipeline(value)?;
     drop_plans(value);
     let pipeline = value.volume_light.as_ref().expect("volume light").pipeline.clone();
     let overflow = || failure_error("Renderer.submit", ErrorKind::Capacity, "light volume size overflow");
@@ -4029,11 +4219,27 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
     let vertex_stage = ShaderStage::Vertex;
     let fragment_stage = ShaderStage::Fragment;
     if family == Scene3Volume {
-        let Some((atlas_source, atlas_cached)) = &slot_texture else {
-            return Err(failure_error("Renderer.submit", ErrorKind::InvalidArgument, "Scene3Volume requires a 3D volume texture"));
-        };
         let Some((aux_source, aux_cached, fallback_depth_cached)) = &slot_auxiliary else {
             return Err(failure_error("Renderer.submit", ErrorKind::InvalidArgument, "Scene3Volume requires auxiliary volume resources"));
+        };
+        // the volume texture and brick table: uploaded from the host, or packed on the device
+        let (atlas_tex, atlas_sampler, bricks) = match (&slot_texture, &aux_source.device_volume) {
+            (_, Some(_)) => {
+                let target = value
+                    .device_volumes
+                    .iter()
+                    .find(|d| d.key == aux_source.key)
+                    .ok_or_else(|| failure_error("Renderer.submit", ErrorKind::InvalidState, "device volume texture missing"))?;
+                let (texture, bricks) = (target.texture.clone(), target.bricks.clone());
+                let (_, sampler) = sampler_for(value, &volume_light_sampler())?;
+                (texture, sampler, bricks)
+            }
+            (Some((atlas_source, atlas_cached)), None) => {
+                let texture = atlas_cached.borrow().texture.clone();
+                let (_, sampler) = sampler_for(value, &atlas_source.sampler)?;
+                (texture, sampler, aux_cached.borrow().buffer.clone())
+            }
+            (None, None) => return Err(failure_error("Renderer.submit", ErrorKind::InvalidArgument, "Scene3Volume requires a 3D volume texture")),
         };
         let Some(uniform) = &slot_uniform else {
             return Err(failure_error("Renderer.submit", ErrorKind::InvalidArgument, "Scene3Volume requires volume params uniform"));
@@ -4049,8 +4255,6 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
             .and_then(|vl| vl.outputs.iter().find(|(k, _)| k == light_key).map(|(_, t)| t.clone()))
             .ok_or_else(|| failure_error("Renderer.submit", ErrorKind::InvalidState, "volume light texture missing"))?;
         let (_, light_sampler) = sampler_for(value, &volume_light_sampler())?;
-        let atlas_tex = atlas_cached.borrow().texture.clone();
-        let (_, atlas_sampler) = sampler_for(value, &atlas_source.sampler)?;
         let depth_tex = if value.volume_depth_valid {
             value
                 .volume_depth
@@ -4064,7 +4268,7 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
             (vertex_stage, 0, item.buffer.clone(), 0),
             (vertex_stage, 1, uniform.buffer.clone(), uniform.offset),
             (fragment_stage, 1, uniform.buffer.clone(), uniform.offset),
-            (fragment_stage, 2, aux_cached.borrow().buffer.clone(), 0),
+            (fragment_stage, 2, bricks, 0),
         ];
         let textures = vec![(fragment_stage, 4, atlas_tex), (fragment_stage, 6, depth_tex), (fragment_stage, 7, light_tex)];
         let samplers = vec![(fragment_stage, 5, atlas_sampler), (fragment_stage, 8, light_sampler)];
@@ -4756,6 +4960,11 @@ fn submit_prepared(
         discard(&frame);
         return Err(e);
     }
+    if let Err(e) = render_device_volumes(value) {
+        after_prepare();
+        discard(&frame);
+        return Err(e);
+    }
     if let Err(e) = render_volume_lights(value) {
         after_prepare();
         discard(&frame);
@@ -5116,6 +5325,11 @@ pub fn destroy(value: &mut SceneExecution) -> Result<(), Error> {
     if let Some(vl) = value.volume_light.take() {
         for (_, texture) in vl.outputs {
             record(backend::destroy_texture(&texture), &mut first);
+        }
+        for d in std::mem::take(&mut value.device_volumes) {
+            record(backend::destroy_texture(&d.texture), &mut first);
+            record(backend::destroy_buffer(&d.bricks), &mut first);
+            record(backend::destroy_buffer(&d.texels), &mut first);
         }
         record(backend::destroy_pipeline(&vl.pipeline), &mut first);
         record(backend::destroy_library(&vl.library), &mut first);

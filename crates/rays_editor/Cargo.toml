@@ -81,3 +81,7 @@ harness = false
 [[test]]
 name = "gpu_flow_integration"
 harness = false
+
+[[test]]
+name = "gpu_volume_frame"
+harness = false

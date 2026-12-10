@@ -1099,9 +1099,54 @@ pub fn pick_material(piece: &Piece, origin: vec3::T, direction: vec3::T) -> Opti
     }
 }
 
+/// A cooked SOP volume whose grids a device holds, as a scene volume: the renderer packs its
+/// texture from the grids' device buffers (on this, the device's thread); a CPU consumer (the path
+/// tracer, an inspector) reads them to the host once.
+struct SopDeviceVolume(sop::volume::T);
+
+impl SopDeviceVolume {
+    fn grid(&self, name: &str) -> Option<&sop::volume::DeviceGrid> {
+        sop::volume::device(&self.0).iter().find(|(n, g)| n == name && g.components == 1).map(|(_, g)| g)
+    }
+}
+
+impl rays::volume::DeviceVolume for SopDeviceVolume {
+    fn has_temperature(&self) -> bool {
+        self.grid("temperature").is_some()
+    }
+    fn read(&self) -> Result<(Arc<Vec<f64>>, Option<Arc<Vec<f64>>>), String> {
+        let grids = sop::volume::materialise(&self.0).map_err(|d| rays_diagnostic::error_to_string(&d))?;
+        let scalar = |name: &str| grids.iter().find(|(n, g)| n == name && g.components == 1).map(|(_, g)| g.values.clone());
+        Ok((scalar("density").ok_or("scene/volume requires a scalar density grid")?, scalar("temperature")))
+    }
+    fn buffers(&self) -> Option<Box<dyn std::any::Any>> {
+        let cells = sop::volume::cells(&self.0);
+        let held = |grid: &sop::volume::DeviceGrid| flow_gpu::run::held(&grid.handle).filter(|(_, words)| *words >= cells).map(|(buffer, _)| buffer);
+        let density = held(self.grid("density")?)?;
+        let temperature = match self.grid("temperature") {
+            Some(grid) => Some(held(grid)?),
+            None => None,
+        };
+        Some(Box::new((density, temperature)))
+    }
+}
+
 /// Bridge a cooked SOP volume (sop::volume::T) into a rays::volume::Volume, sharing grid
-/// Arc<Vec<f64>> storage with zero copy.
-fn volume_of_sop(v: &sop::volume::T) -> Result<rays::volume::Volume, String> {
+/// Arc<Vec<f64>> storage with zero copy, or the device grids of a resident solver step.
+pub fn volume_of_sop(v: &sop::volume::T) -> Result<rays::volume::Volume, String> {
+    let [ox, oy, oz] = sop::volume::origin(v);
+    let [sx, sy, sz] = sop::volume::size(v);
+    if !sop::volume::on_host(v) && !sop::volume::device(v).is_empty() {
+        let types = sop::volume::grid_types(v);
+        let scalar = |name: &str| types.iter().find(|(n, _)| n == name).map(|(_, c)| *c == 1);
+        if scalar("density") != Some(true) {
+            return Err("scene/volume requires a scalar density grid".to_owned());
+        }
+        if scalar("temperature") == Some(false) {
+            return Err("scene/volume requires a scalar temperature grid when present".to_owned());
+        }
+        return rays::volume::create_device(sop::volume::resolution(v), vec3::create(ox, oy, oz), vec3::create(sx, sy, sz), Arc::new(SopDeviceVolume(v.clone())));
+    }
     let density = sop::volume::find(v, "density")
         .filter(|g| g.components == 1)
         .ok_or_else(|| "scene/volume requires a scalar density grid".to_owned())?;
@@ -1110,8 +1155,6 @@ fn volume_of_sop(v: &sop::volume::T) -> Result<rays::volume::Volume, String> {
         Some(_) => return Err("scene/volume requires a scalar temperature grid when present".to_owned()),
         None => None,
     };
-    let [ox, oy, oz] = sop::volume::origin(v);
-    let [sx, sy, sz] = sop::volume::size(v);
     rays::volume::create(
         sop::volume::resolution(v),
         vec3::create(ox, oy, oz),

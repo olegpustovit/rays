@@ -5,6 +5,11 @@
 ; buffer blits into the Rgba32Float 3D light texture (lights stacked along z) that volume.rays
 ; samples with one filtered tap per light. scene_core::volume::compute_light_volume is the reference.
 ;
+; Word 122 selects what the kernel does for a device-resident volume (renderer render_device_volumes):
+; 1 packs channel word 123 of buffer 1 (density 0, temperature 1) into an Rgba32Float texel buffer
+; (rows padded to word 124 texels), 2 reduces it to the brick table (maximum over each 8^3 brick and
+; a one-cell apron, scene_core::volume::brick_maxima), 0 bakes the lights.
+;
 ; Buffer 0: params (same 448-float layout as volume.rays).
 ; Buffer 1: the brick table, then density from word params[102] (nx * ny * nz floats, x fastest).
 ; Buffer 2: out (max(light_count, 1) * lnz * lny * pitch * 4 floats, writable).
@@ -117,8 +122,49 @@
   (int/add (int/add (gpu/store out at c.x) (gpu/store out (int/add at 1) c.y))
            (int/add (gpu/store out (int/add at 2) c.z) (gpu/store out (int/add at 3) 1.))))
 
+(defn pack-cell :context value [(id : int) (params : (array float)) (g : (array float)) (out : (array float))]
+  (let* [nx (int (array/nth params 72)) ny (int (array/nth params 73)) nz (int (array/nth params 74))
+         count (int/mul nx (int/mul ny nz))]
+    (if (int/lt id count)
+      (let* [i (int/mod id nx)
+             j (int/mod (int/div id nx) ny)
+             k (int/div id (int/mul nx ny))
+             at (int/mul (int/add i (int/mul (int (array/nth params 124)) (int/add j (int/mul ny k)))) 4)
+             v (array/nth g id)]
+        (if (> (array/nth params 123) 0.5)
+          (gpu/store out (int/add at 1) v)
+          (store-rgb out at [v 0. 0.])))
+      0)))
+
+(defn brick-max :context value [(id : int) (params : (array float)) (g : (array float)) (out : (array float))]
+  (let* [nx (int (array/nth params 72)) ny (int (array/nth params 73)) nz (int (array/nth params 74))
+         bx (int (array/nth params 99)) by (int (array/nth params 100)) bz (int (array/nth params 101))
+         temperature (> (array/nth params 123) 0.5)]
+    (if (int/lt id (int/mul bx (int/mul by bz)))
+      (let* [span (fn [(b : int) (n : int)]
+                    (let* [lo (let* [x (int/sub (int/mul b 8) 1)] (if (int/lt x 0) 0 x))
+                           hi (let* [x (int/add (int/mul b 8) 8) last (int/sub n 1)] (if (int/gt x last) last x))]
+                      {:lo lo :n (int/add (int/sub hi lo) 1)}))
+             sx (span (int/mod id bx) nx)
+             sy (span (int/mod (int/div id bx) by) ny)
+             sz (span (int/div id (int/mul bx by)) nz)
+             m (fold [mz (if temperature -1e30 0.)] [z (range sz.n)]
+                 (fold [my mz] [y (range sy.n)]
+                   (fold [mx my] [x (range sx.n)]
+                     (max mx (array/nth g (int/add (int/add sx.lo x) (int/mul nx (int/add (int/add sy.lo y) (int/mul ny (int/add sz.lo z))))))))))]
+        (gpu/store out (int/add (int/mul id 2) (if temperature 1 0)) m))
+      0)))
+
 (defn volume-light :context value
   [(id : int) (params : (array float)) (density : (array float)) (out : (array float)) (group-size : int)]
+  (let* [mode (array/nth params 122)]
+    (cond
+      (> mode 1.5) (brick-max id params density out)
+      (> mode 0.5) (pack-cell id params density out)
+      :else (bake-light id params density out))))
+
+(defn bake-light :context value
+  [(id : int) (params : (array float)) (density : (array float)) (out : (array float))]
   (let* [lx-f (array/nth params 111) ly-f (array/nth params 112) lz-f (array/nth params 113)
          lx (int lx-f) ly (int ly-f) lz (int lz-f)
          pitch (int (array/nth params 114))
