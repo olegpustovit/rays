@@ -323,8 +323,8 @@ pub const CASES: &[(&str, fn())] = &[
     ("window_resources_display_list_images", window_resources_display_list_images),
 ];
 
-/// A failed check ends the process with its message (these targets run on the main thread).
+/// A failed check panics: the window harness releases the shared Vulkan device, then exits 101.
+/// (process::exit with the device still leased hangs in driver teardown on Windows/NVIDIA.)
 fn fail(message: &str) -> ! {
-    eprintln!("{message}");
-    std::process::exit(101)
+    panic!("{message}")
 }

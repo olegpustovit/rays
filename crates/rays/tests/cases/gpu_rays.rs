@@ -830,8 +830,8 @@ pub const CASES: &[(&str, fn())] = &[
     ("gpu_rays_volume_perf", gpu_rays_volume_perf),
 ];
 
-/// A failed check ends the process with its message (these targets run on the main thread).
+/// A failed check panics: the window harness releases the shared Vulkan device, then exits 101.
+/// (process::exit with the device still leased hangs in driver teardown on Windows/NVIDIA.)
 fn fail(message: &str) -> ! {
-    eprintln!("{message}");
-    std::process::exit(101)
+    panic!("{message}")
 }
