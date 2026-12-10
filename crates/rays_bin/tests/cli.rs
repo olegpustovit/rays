@@ -277,3 +277,35 @@ fn gpu_cli_named_camera_uses_export_settings_and_locks_width_to_aspect() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn gpu_cli_render_scene_sequence_raster_and_traced() {
+    // --frames writes numbered PNGs from one cook session; --raster uses the viewport renderer.
+    let dir = std::env::temp_dir().join(format!("rays-cli-seq-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("moving.rays");
+    std::fs::write(&source, r#"(workspace moving
+      (graph mesh :context sop (sop/transform (sop/box) :translate [(* 0.25 (float (frame/index))) 0.0 0.0]))
+      (graph scene :context scene
+        (let* [camera (scene/camera :name "main" :eye [0.0 0.5 4.0] :target [0.0 0.0 0.0])
+               box (scene/geometry (ref mesh))
+               key (scene/light :name "key" :translate [2.0 3.0 2.0])]
+          (scene/root (scene/merge box camera key) :camera camera :renderer "Path traced"
+            :width 64 :height 48 :max_spp 1 :bounces 1))))"#).unwrap();
+    let png = dir.join("out.png");
+    for raster in [true, false] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rays"));
+        command.current_dir(root()).arg("render").arg(&source).args(["--camera", "main", "--size", "32x24", "--frame", "3", "--frames", "2", "-o"]).arg(&png);
+        if raster { command.arg("--raster"); }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let frames: Vec<Vec<u8>> = ["out_0003.png", "out_0004.png"].iter().map(|name| std::fs::read(dir.join(name)).unwrap()).collect();
+        for png in &frames {
+            let dimensions = (u32::from_be_bytes(png[16..20].try_into().unwrap()), u32::from_be_bytes(png[20..24].try_into().unwrap()));
+            assert_eq!(dimensions, (32, 24));
+        }
+        assert_ne!(frames[0], frames[1], "the box moves between frames (raster: {raster})");
+        assert!(!dir.join("out.png").exists());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

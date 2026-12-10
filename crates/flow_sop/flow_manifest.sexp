@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "09f95b4d660d72bf94474b9bdee51056")
+  (digest "ecfae46918479afc02b85d4f7cf3d071")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -3877,7 +3877,7 @@
       (key "ink_solve_refined")
       (operation "ink_solve_refined")
       (label "Refined Ink Solve")
-      (description "Compute one step from the supplied coarse velocity and fine dye. The two volumes must share bounds, with two to four fine cells per coarse cell on each axis. Source grids are rates per second. The output shows fine dye and density by default.")
+      (description "Advance coarse velocity and fine dye together once per frame. The two volumes must share bounds, with two to four fine cells per coarse cell on each axis. Source grids are rates per second. The output shows fine dye and density by default.")
       (category "Volume" "Solver")
       (slots (slot "flow" required volume) (slot "dye" required volume) (slot "flow_source" required volume) (slot "dye_source" required volume))
       (fields

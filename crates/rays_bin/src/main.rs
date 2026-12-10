@@ -86,7 +86,7 @@ const USAGE: &str = "Usage: rays [FILE.rays]
        rays fmt FILE
        rays doc [NAME|NAMESPACE/|SEARCH] [--json] [--all] [--markdown]
        rays render FILE -o PNG [--frame N] [--size WIDTHxHEIGHT] [--graph NAME]
-       rays render FILE --camera NAME [-o PNG] [--width PX | --size WIDTHxHEIGHT] [--samples N]
+       rays render FILE --camera NAME [-o PNG] [--width PX | --size WIDTHxHEIGHT] [--samples N] [--frame N] [--frames COUNT] [--raster]
        rays mem FILE [--frames N]
        rays web FILE -o DIR
 
@@ -103,8 +103,14 @@ fn render_command(args: &[&str]) {
     let (mut camera, mut samples) = (None, None);
     let mut source_stdin = false;
     let mut width = None;
+    let (mut frames, mut raster) = (None, false);
     let mut rest = options;
     while !rest.is_empty() {
+        if rest[0] == "--raster" && !raster {
+            raster = true;
+            rest = &rest[1..];
+            continue;
+        }
         let [flag, value, tail @ ..] = rest else { usage(rest[0]); };
         match *flag {
             "-o" if output.is_none() => output = Some(*value),
@@ -112,6 +118,7 @@ fn render_command(args: &[&str]) {
             "--graph" if graph.is_none() => graph = Some(*value),
             "--camera" if camera.is_none() => camera = Some(*value),
             "--samples" if samples.is_none() => samples = Some(value.parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| usage(value))),
+            "--frames" if frames.is_none() => frames = Some(value.parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| usage(value))),
             "--frame" => frame = value.parse::<i64>().ok().filter(|n| *n >= 0).unwrap_or_else(|| usage(value)),
             "--width" if width.is_none() => width = Some(value.parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| usage(value))),
             "--size" => size = Some(value.split_once('x').and_then(|(w,h)| Some((w.parse::<i64>().ok()?, h.parse::<i64>().ok()?))).filter(|(w,h)| *w > 0 && *h > 0).unwrap_or_else(|| usage(value))),
@@ -143,9 +150,9 @@ fn render_command(args: &[&str]) {
     });
     let draw = doc.checked.graphs.iter().any(|g| g.context == flow_syntax::context::draw());
     let scene = doc.checked.graphs.iter().any(|g| g.context == flow_syntax::context::scene());
-    let rendered = if graph.is_none() && (camera.is_some() || samples.is_some() || width.is_some() || (scene && !draw)) {
+    let rendered = if graph.is_none() && (camera.is_some() || samples.is_some() || width.is_some() || raster || frames.is_some() || (scene && !draw)) {
         if !scene { usage("render: no scene graph"); }
-        workspace::render_scene_png_at_width(camera, size, width, samples, frame, output, &doc)
+        workspace::render_scene_frames(camera, size, width, samples, frame, frames.unwrap_or(1), raster, output, &doc)
     } else {
         if camera.is_some() || samples.is_some() { usage("render: --graph selects a draw graph"); }
         eprintln!("render uses the CPU reference evaluator; use rays mem FILE --frames N to measure device frames.");

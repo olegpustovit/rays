@@ -12,8 +12,8 @@
                     (+ adv (* dt (+ (array/nth source.velocity c)
                       [0.0 (* buoyancy (array/nth v.temperature c)) 0.0])))))
          confined (if (= confinement 0.0) forced (fluid_confine v forced (* dt confinement)))
-         flux (fluid_project_step v masked faces (fluid_at_faces v confined faces) sweeps tier_b)
-         velocity (fluid_at_centres v flux)
+         pressure (fluid_step_pressure v masked faces (fluid_velocity_divergence v confined faces) sweeps tier_b)
+         velocity (fluid_project_centres v faces confined pressure)
          scalars (map (fn [(d : float) (temp : float)] [d temp]) v.density v.temperature)
          advanced (fluid_transport_finish vec2 fluid_sample_vec2 [0.0 0.0]
                     v scalars velocity solid masked dt tier_b tier_b
