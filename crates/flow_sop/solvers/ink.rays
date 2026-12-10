@@ -65,8 +65,8 @@
 ; ponytail: global repair is for an unobstructed closed box. Use a flux limiter before supporting
 ; internal walls or open boundaries, where a global correction can move dye between regions.
 (defn ink_rebalance :context value [(old : (array vec3)) (advected : (array vec3))]
-  (let* [zero [0.0 0.0 0.0] delta (exact (map - old advected))
-         net (reduce + zero delta)
+  (let* [zero [0.0 0.0 0.0] delta (exact (map (fn [(a : vec3) (b : vec3)] (- a b)) old advected))
+         net (reduce (fn [(a : vec3) (x : vec3)] (+ a x)) zero delta)
          up (reduce (fn [(a : vec3) (x : vec3)] (+ a (max x zero))) zero delta)
          down (reduce (fn [(a : vec3) (x : vec3)] (+ a (min x zero))) zero delta)
          add (min [1.0 1.0 1.0] (/ (max net zero) up))

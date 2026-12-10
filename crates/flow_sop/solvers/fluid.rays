@@ -243,7 +243,7 @@
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float)) (p : (array float))
    (coarse : {:nx int :ny int :nz int :origin vec3 :size vec3}) (correction : (array float))]
   (let* [lifted (fluid_transfer coarse s correction)
-         corrected (map + p lifted)]
+         corrected (map (fn [(a : float) (b : float)] (+ a b)) p lifted)]
     (fluid_jacobi s faces rhs corrected 3)))
 
 ; One three-level cycle with rigid exterior walls. Each dimension must be 1 or a multiple of 4.
