@@ -1053,22 +1053,32 @@ impl Scope {
             }
             cache.iter().find(|(w, _)| w.upgrade().is_some_and(|a| Arc::ptr_eq(&a, f))).map(|(_, x)| x.clone())
         };
+        let kind = kind_of(v);
+        let width = kind as usize;
         let (b_, owned) = match cached {
             Some(x) => (x, false),
             None => {
                 let b_ = self.alloc(&slot, 4 * f.len() as i64).ok()?;
-                // a constant array (a fill's zero planes) is filled on the device, not uploaded
-                let first = (f[0] as f32).to_bits();
-                if f32::from_bits(first).is_finite() && f.iter().all(|x| (*x as f32).to_bits() == first) {
-                    if !self.commands().and_then(|(_, encoder)| run::encode_float_fill(&encoder, &self.t.0.pipelines, &b_.0, f.len() as i64, &[f[0]])).is_ok() {
+                let row = &f[..width];
+                let bits: Vec<u32> = row.iter().map(|x| (*x as f32).to_bits()).collect();
+                let repeated = row.iter().all(|x| (*x as f32).is_finite())
+                    && f.len() % width == 0
+                    && f.chunks_exact(width).all(|cell| {
+                        cell.iter().zip(&bits).all(|(x, bits)| (*x as f32).to_bits() == *bits)
+                    });
+                if repeated {
+                    let result = self.commands().and_then(|(_, encoder)| {
+                        run::encode_float_fill(&encoder, &t.0.pipelines, &b_.0, f.len() as i64 / kind, row)
+                    });
+                    if result.is_err() {
                         self.give_back(&slot, b_);
                         return None;
                     }
                     (b_, true)
                 } else {
                     let mut bytes = vec![0u8; 4 * f.len()];
-                    for (k, x) in f.iter().enumerate() {
-                        bytes[4 * k..4 * k + 4].copy_from_slice(&(*x as f32).to_le_bytes());
+                    for (dst, x) in bytes.chunks_exact_mut(4).zip(f.iter()) {
+                        dst.copy_from_slice(&(*x as f32).to_le_bytes());
                     }
                     if b::write_buffer(&b_.0, 0, &bytes).is_err() {
                         self.give_back(&slot, b_);
@@ -1076,18 +1086,16 @@ impl Scope {
                     }
                     t.0.adopted_uploads.set(t.0.adopted_uploads.get() + 1);
                     t.0.adopted_uploaded_bytes.set(t.0.adopted_uploaded_bytes.get() + bytes.len() as i64);
-                    // ponytail: the 8 latest uploads are kept, whatever their bytes; a byte cap if tables over 100 MB are adopted
                     let mut cache = t.0.adopted_cache.borrow_mut();
-                    if cache.len() >= 8 {
-                        let (_, x) = cache.remove(0);
-                        self.give_back(&slot, x);
+                    // A live entry can still be read by a previously encoded dispatch.
+                    let owned = cache.len() >= 8;
+                    if !owned {
+                        cache.push((Arc::downgrade(f), b_.clone()));
                     }
-                    cache.push((Arc::downgrade(f), b_.clone()));
-                    (b_, false)
+                    (b_, owned)
                 }
             }
         };
-        let kind = kind_of(v);
         let p = Rc::new(Placeholder {
             key: Arc::as_ptr(f) as usize,
             hold: v.clone(),
