@@ -170,9 +170,41 @@
          tmax (if hit.hit hit.t 1000000000000.)
 ;@volume
          surface (if hit.hit hit.t 1000000000000.)
-         flight (medium-collision m.shape m.density m.majorants m.scattering o d surface prev.rng)
-         tmax flight.t
-;@both
+         ; The medium in legs between the rect lights the ray crosses, one decomposition walk per leg (the
+         ; scattering collision, absorption transmittance and emission), so one walk serves them all. At a
+         ; crossing the camera ray (World) stops; later rays add the light MIS-weighted through the
+         ; transmittance so far.
+         stop-at-light (and use-map at-eye)
+         legs (iterate 2147483647
+                {:t0 0. :t surface :tr [1. 1. 1.] :light zero :rng prev.rng :hit false :near surface :seen zero :e zero :done false}
+                (fn [a]
+                  (let* [next (fold [n surface] [k (range u.lights)]
+                                (let* [l (light-at lights k) rh (rect-hit l.lo l.lu l.lv l.one-sided o d surface)]
+                                  (if (and (> rh.t a.t0) (< rh.t n)) rh.t n)))
+                         w (medium-track m.shape m.density m.majorants m.absorption m.scattering m.emits m.temperature
+                             m.emission m.threshold m.emit-direct (+ o (* d a.t0)) d (- next a.t0) a.rng)
+                         tr (* a.tr w.tr)
+                         light (+ a.light (* a.tr w.light))
+                         lit (and (not w.hit) (< next surface))
+                         cross (if lit
+                                 (fold [c {:seen zero :e zero :first true}] [k (range u.lights)]
+                                   (let* [l (light-at lights k) rh (rect-hit l.lo l.lu l.lv l.one-sided o d surface)]
+                                     (if (and (>= rh.t next) (<= rh.t next))
+                                       {:seen (if c.first l.rad c.seen) :first false
+                                        :e (if at-eye c.e
+                                             (+ c.e (* (* (* prev.thr tr) l.rad)
+                                                       (if u.bsdf-only 1. (power-weight prev.last-pdf (/ (* rh.t rh.t) (* (* rh.cos l.area) (float u.lights))))))))}
+                                       c)))
+                                 {:seen zero :e zero :first true})
+                         stopped (and lit stop-at-light)]
+                    {:t0 next :t (if w.hit (+ a.t0 w.t) surface) :tr tr :light light :rng w.rng :hit w.hit
+                     :near (if stopped next surface) :seen (if stopped cross.seen zero) :e (+ a.e cross.e)
+                     :done (or (not lit) stopped)}))
+                :until (fn [before after] after.done))
+         flight {:hit legs.hit :t legs.t :rng legs.rng :tr legs.tr :light legs.light}
+         tmax (if flight.hit flight.t surface)
+         crossed {:near (if flight.hit tmax legs.near) :seen legs.seen :e legs.e}
+;@base
          ; every rect a ray crosses: the camera ray (World) stops at the nearest, later rays add it MIS-weighted
          crossed (fold [acc {:near tmax :seen zero :e zero}] [k (range u.lights)]
                    (let* [l (light-at lights k) rh (rect-hit l.lo l.lu l.lv l.one-sided o d tmax)]
@@ -181,21 +213,32 @@
                        (if at-eye
                          (if (and use-map (< rh.t acc.near)) {:near rh.t :seen l.rad :e acc.e} acc)
                          {:near acc.near :seen acc.seen
-;@base
                           :e (+ acc.e (* (* st.thr l.rad)
                                          (if u.bsdf-only 1. (power-weight st.last-pdf (/ (* rh.t rh.t) (* (* rh.cos l.area) (float u.lights)))))))}))))
 ;@volume
-                          :e (+ acc.e (* (* (let* [mt (medium-transmittance m.shape m.density m.majorants m.absorption o d rh.t (pixel-seed k flight.rng))]
-                                           (* prev.thr mt.tr)) l.rad)
-                                         (if u.bsdf-only 1. (power-weight prev.last-pdf (/ (* rh.t rh.t) (* (* rh.cos l.area) (float u.lights)))))))}))))
-         trans (medium-track m.shape m.density m.majorants m.absorption true m.emits m.temperature m.emission m.threshold m.emit-direct
-                   o d crossed.near flight.rng)
+         trans flight
          medium-glow (* prev.thr trans.light)
          early-emission (or (not use-map) (int/le prev.b 1))
          st {:o o :d d :rng trans.rng :thr (* prev.thr trans.tr)
              :rad (if early-emission (+ prev.rad medium-glow) prev.rad)
              :ind (if early-emission prev.ind (+ prev.ind medium-glow))
              :cov prev.cov :last-pdf prev.last-pdf :b prev.b :alive prev.alive :phase prev.phase}
+         ; One rect-light sample, visibility ray and shadow walk serve whichever event this bounce takes, the
+         ; medium collision or the surface hit: the kernel keeps one copy of each. The surface's shading-normal
+         ; test applies below; its geometric side test applies here.
+         surf (and hit.hit (not flight.hit))
+         at (if flight.hit (+ o (* d flight.t)) (+ o (* d hit.t)))
+         gn (if (< (dot hit.normal (- zero d)) 0.) (- zero hit.normal) hit.normal)
+         from (if surf (+ at (* gn 0.001)) at)
+         want (and (and (> u.lights 0) (not u.bsdf-only)) (or flight.hit surf))
+         l1 (draw st.rng) l2 (draw l1.next) l3 (draw l2.next)
+         lsel (light-at lights (max 0 (min (int (* l1.v (float u.lights))) (int/sub u.lights 1))))
+         lsm (light-sample lsel.lo lsel.lu lsel.lv lsel.one-sided at l2.v l3.v)
+         lfar (- lsm.dist 0.002)
+         lready (and want (and (and (> lsm.cosl 0.0001) (> lfar 0.)) (or flight.hit (> (dot gn lsm.wi) 0.))))
+         lray (if lready (scene/trace 1 from lsm.wi (if surf 0. 0.0001) lfar time) (no-hit))
+         lmt (medium-shadow m (and lready (not lray.hit)) from lsm.wi lfar l3.next)
+         shade {:rng (if want lmt.rng st.rng) :seen (and lready (not lray.hit)) :tr lmt.tr}
 ;@both
          direct (or (not use-map) (int/eq st.b 1))
          rad0 (if direct (+ st.rad crossed.e) st.rad) ind0 (if direct st.ind (+ st.ind crossed.e))
@@ -209,18 +252,11 @@
       (let* [p (+ o (* d flight.t))
              ; Sample rect lights. Environment and sun radiance are sampled by the phase continuation.
              nee (if (and (> u.lights 0) (not u.bsdf-only))
-                   (let* [r1 (draw st.rng) r2 (draw r1.next) r3 (draw r2.next)
-                          light (light-at lights (min (int (* r1.v (float u.lights))) (int/sub u.lights 1)))
-                          ls (light-sample light.lo light.lu light.lv light.one-sided p r2.v r3.v)
-                          far (- ls.dist 0.002)
-                          visible (and (> ls.cosl 0.0001) (> far 0.))
-                          ray (if visible (scene/trace 1 p ls.wi 0.0001 far time) (no-hit))
-                          mt (medium-shadow m (and visible (not ray.hit)) p ls.wi far r3.next)
-                          pdf-l (/ ls.dist2 (* (* ls.cosl light.area) (float u.lights)))
-                          pdf-p (medium-phase-pdf m.g (dot d ls.wi))]
-                     {:rng mt.rng
-                      :e (if (and visible (not ray.hit))
-                           (* (* (* st.thr mt.tr) light.rad) (* pdf-p (/ (power-weight pdf-l pdf-p) pdf-l)))
+                   (let* [pdf-l (/ lsm.dist2 (* (* lsm.cosl lsel.area) (float u.lights)))
+                          pdf-p (medium-phase-pdf m.g (dot d lsm.wi))]
+                     {:rng shade.rng
+                      :e (if shade.seen
+                           (* (* (* st.thr shade.tr) lsel.rad) (* pdf-p (/ (power-weight pdf-l pdf-p) pdf-l)))
                            zero)})
                    {:rng st.rng :e zero})
              r1 (draw nee.rng) r2 (draw r1.next) wi (medium-phase-sample d m.g r1.v r2.v)
@@ -288,10 +324,17 @@
              flip (< (dot ng0 v) 0.)
              ng (if flip (- zero ng0) ng0)
              ns1 (if flip (- zero ns0) ns0)
+;@base
              bevel (if (and (and (and u.round (not analytic)) (> corner.x 0.)) (int/lt st.b 2))
                      (round-corners st.rng hitp ns1 corner.x
                        (if at-eye u.round-samples (max (int/div u.round-samples 4) 1)) time)
                      {:rng st.rng :n ns1})
+;@volume
+             bevel (if (and (and (and u.round (not analytic)) (> corner.x 0.)) (int/lt st.b 2))
+                     (round-corners shade.rng hitp ns1 corner.x
+                       (if at-eye u.round-samples (max (int/div u.round-samples 4) 1)) time)
+                     {:rng shade.rng :n ns1})
+;@both
              ns (if (<= (dot bevel.n v) 0.) ng bevel.n)
              mat (material-at mats mid)
              ; Barycentric vertex colour tints triangle albedo.
@@ -315,6 +358,7 @@
              ps (min 0.95 (max 0.05 (+ metal (* (- 1. metal) (+ 0.04 (* 0.96 (pow (- 1. nov) 5.)))))))
              lift (+ hitp (* ng 0.001))
              ; next-event estimation on one rect light picked uniformly: three draws when there are lights
+;@base
              nee (if (and (> u.lights 0) (not u.bsdf-only))
                    (let* [n1d (draw bevel.rng) n2d (draw n1d.next) n3d (draw n2d.next)
                           l (light-at lights (min (int (* n1d.v (float u.lights))) (int/sub u.lights 1)))
@@ -322,24 +366,24 @@
                           cos-s (dot ns ls.wi)
                           ready (and (and (> cos-s 0.) (> (dot ng ls.wi) 0.)) (> ls.cosl 0.0001))
                           sr (if ready (scene/trace 1 lift ls.wi 0. (- ls.dist 0.002) time) (no-hit))
-;@volume
-                           mt (medium-shadow m (and ready (not sr.hit)) lift ls.wi (- ls.dist 0.002) n3d.next)
-;@both
                           pdf-l (/ ls.dist2 (* (* ls.cosl l.area) (float u.lights)))]
-;@base
                      {:rng n3d.next
-;@volume
-                     {:rng mt.rng
-;@both
                       :e (if (and ready (not sr.hit))
-;@base
                            (* (* (* (* st.thr l.rad) (eval-brdf ns v ls.wi diffuse f0 a2)) cos-s)
-;@volume
-                           (* (* (* (* mt.tr (* st.thr l.rad)) (eval-brdf ns v ls.wi diffuse f0 a2)) cos-s)
-;@both
                               (/ (power-weight pdf-l (bsdf-pdf ns v ls.wi a2 ps)) pdf-l))
                            zero)})
                    {:rng bevel.rng :e zero})
+;@volume
+             nee (if (and (> u.lights 0) (not u.bsdf-only))
+                   (let* [cos-s (dot ns lsm.wi)
+                          pdf-l (/ lsm.dist2 (* (* lsm.cosl lsel.area) (float u.lights)))]
+                     {:rng bevel.rng
+                      :e (if (and shade.seen (> cos-s 0.))
+                           (* (* (* (* shade.tr (* st.thr lsel.rad)) (eval-brdf ns v lsm.wi diffuse f0 a2)) cos-s)
+                              (/ (power-weight pdf-l (bsdf-pdf ns v lsm.wi a2 ps)) pdf-l))
+                           zero)})
+                   {:rng bevel.rng :e zero})
+;@both
              ; World: the lighting map through its CDF (two draws), then the sun cone (two draws when it shines)
              wnee (if (and use-map (not u.bsdf-only))
                     (let* [x1 (draw nee.rng) x2 (draw x1.next)

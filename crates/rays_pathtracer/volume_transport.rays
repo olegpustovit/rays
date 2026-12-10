@@ -28,11 +28,14 @@
 
 ; Walk the clipped brick intervals. A free flight that crosses a brick wall is discarded. The
 ; exponential's memorylessness allows a fresh draw in the next brick, where the rate can differ.
-; :hit and :t give a delta-tracked scalar collision (t = limit on a miss), or :tr gives RGB
-; ratio-tracked transmittance. :rng is the PCG state for the next draw.
+; Decomposition tracking: tentative events come at the bound of scatter + max sigma (a unit floor for
+; emission); a real scattering event (probability scatter * fraction / proposal) stops the walk with
+; :hit and :t (t = limit on a miss); any other event weights :tr per channel by its null-or-absorb ratio,
+; which is ratio tracking when scatter is 0 and plain delta tracking when sigma is 0. :light is the
+; Poisson estimate of emission and :rng the PCG state for the next draw.
 (defn medium-track :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float))
-   (majorants : (array float)) (sigma : vec3) (ratio : bool)
+   (majorants : (array float)) (sigma : vec3) (scatter : float)
    (emits : bool) (temperature : (array float)) (emission : vec3) (threshold : float) (emit-direct : bool)
    (o : vec3) (d : vec3) (limit : float) (rng : int)]
   (let* [n [(float s.nx) (float s.ny) (float s.nz)]
@@ -42,10 +45,11 @@
          nx (int/add 1 (int/div (int/sub s.nx 1) 8))
          ny (int/add 1 (int/div (int/sub s.ny 1) 8))
          nz (int/add 1 (int/div (int/sub s.nz 1) 8))
-         extinction (max sigma.x (max sigma.y sigma.z))
+         extinction (+ scatter (max sigma.x (max sigma.y sigma.z)))
          ; Emission also needs events in transparent gas. A unit coefficient keeps their rate
          ; proportional to the density bound even when the absorption coefficient is zero.
          proposal (if emits (max extinction 1.) extinction)
+         scatters (> scatter 0.)
          white [1. 1. 1.] zero [0. 0. 0.]]
     (if (and (< entry exit) (> proposal 0.))
       (let* [p (+ q (* v entry)) length (- exit entry)
@@ -72,16 +76,18 @@
                    (if event
                      (let* [pos (+ p (* v candidate)) rho (max 0. (medium-grid sample-shape density pos))
                             fraction (min 1. (/ rho bound)) accept (draw r.next)
-                            hit (and (not ratio) (< accept.v fraction))
+                            real (/ (* scatter fraction) proposal)
+                            hit (and scatters (< accept.v real))
                             ; Poisson event estimator of Tr * j / rate, before this event updates Tr.
                             light (if emits
                                     (let* [heat (max 0. (- (medium-grid sample-shape temperature pos) threshold))
                                            weight (if emit-direct (/ 1. rate) (/ fraction proposal))]
                                       (+ a.light (* (* a.tr weight) (* emission heat))))
-                                    a.light)]
-                       {:i a.i :j a.j :k a.k :t candidate :rng (if ratio r.next accept.next)
-                        :tr (if ratio (* a.tr (- white (* (/ sigma proposal) fraction))) a.tr) :light light
-                        :hit hit :done hit})
+                                    a.light)
+                            kept (- white (* sigma (/ fraction proposal)))
+                            tr (* a.tr (if scatters (/ (- kept real) (max 0.0000001 (- 1. real))) kept))]
+                       {:i a.i :j a.j :k a.k :t candidate :rng (if scatters accept.next r.next)
+                        :tr (if hit a.tr tr) :light light :hit hit :done hit})
                      (let* [i (if (<= tx wall) (int/add a.i (if (> v.x 0.) 1 -1)) a.i)
                             j (if (<= ty wall) (int/add a.j (if (> v.y 0.) 1 -1)) a.j)
                             k (if (<= tz wall) (int/add a.k (if (> v.z 0.) 1 -1)) a.k)
@@ -97,12 +103,12 @@
 (defn medium-transmittance :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float))
    (majorants : (array float)) (sigma : vec3) (o : vec3) (d : vec3) (limit : float) (rng : int)]
-  (medium-track s density majorants sigma true false density [0. 0. 0.] 0. false o d limit rng))
+  (medium-track s density majorants sigma 0. false density [0. 0. 0.] 0. false o d limit rng))
 
 (defn medium-collision :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float))
    (majorants : (array float)) (sigma : float) (o : vec3) (d : vec3) (limit : float) (rng : int)]
-  (medium-track s density majorants [sigma sigma sigma] false false density [0. 0. 0.] 0. false o d limit rng))
+  (medium-track s density majorants [0. 0. 0.] sigma false density [0. 0. 0.] 0. false o d limit rng))
 
 ; The incident vector points along the ray: g > 0 scatters forward. Use the factored inverse CDF,
 ; which includes the isotropic limit at g = 0 without dividing by g. Requires -1 < g < 1.

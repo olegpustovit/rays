@@ -36,6 +36,9 @@ ogpu_vulkan = { path = "../../pxui/crates/open/ogpu_vulkan" }
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 ogpu_metal = { path = "../../pxui/crates/open/ogpu_metal" }
 
+[[example]]
+name = "volume_bench"
+
 [[test]]
 name = "gpu_all"
 harness = false
