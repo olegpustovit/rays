@@ -455,3 +455,36 @@ fn tier_b_solver_steps_lower_to_kernels() {
         assert!(interpreted.is_empty(), "{solver}: {interpreted:?}");
     }
 }
+
+
+#[test]
+fn refined_ink_node_projects_and_cooks_both_output_grids() {
+    let source = r#"(workspace refined_ink
+      (defn seed_flow :context value []
+        (let* [s (volume_shape [1 1 1] [0 0 0] [1 1 1])]
+          (assoc s :velocity (array/vec3 1 [0 0 0]))))
+      (defn seed_dye :context value [(amount : float)]
+        (let* [s (volume_shape [2 2 2] [0 0 0] [1 1 1])]
+          (assoc s :dye (array/vec3 8 [amount 0.0 0.0]))))
+      (graph dye :context sop
+        (sop/ink_solve_refined (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 2.0))
+          (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 4.0))
+          :dt 0.25 :sweeps 2))
+      (graph flow :context sop
+        (sop/ink_solve_refined (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 2.0))
+          (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 4.0))
+          :dt 0.25 :sweeps 2 :show_velocity true)))"#;
+    let lowered = crate::lower::workspace(None, Vec::new(), crate::lower::Options::default(), &parse(source))
+        .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+    for graph in &lowered.graphs {
+        let node = sop::edit_graph::compile_node(&graph.network.geometry, graph.root.unwrap()).unwrap();
+        for domains in [1, 8] {
+            let output = cook_volume(domains, &node);
+            if graph.name == "flow" {
+                assert_eq!(volume::find(&output, "velocity").unwrap().values.as_slice(), &[0.0; 3]);
+            } else {
+                assert_eq!(volume::find(&output, "density").unwrap().values.as_slice(), &[3.0; 8]);
+            }
+        }
+    }
+}
