@@ -145,3 +145,42 @@ it reruns every frame.
   a state after binding". The netwerk fixture test excludes them.
 - `tools/source_atlas_index` still writes `lines.tsv` and `chars.tsv` (about 450k rows), which no
   sketch reads any more.
+
+## Volumes fleet (2026-12-10)
+
+All lanes (V0-V9, SV) are merged into `dev`; `docs/fleet-volume.md` has each lane's record. The
+integration box was WSL2 without a GPU. Open or unverified:
+
+- **No GPU, Mac or Windows runs.** Not run: the raster fixture-sphere golden
+  (`gpu_rays_volume_sphere_and_beer_lambert`), mixed surface/volume rendering, no-volume frame byte and
+  timing parity, native editor gesture and zero-allocation gates for volume cards and `scene/volume`,
+  curve/capsule strand execution on the device (CPU tracer cases pass), viewport paint, PNG export
+  with `rays render` for `figure_strands`/`smoke_strands`, the M1 tier A 4 ms timing, and the
+  `resident_state_stencil` native run.
+- **`smoke_strands` does not cook without a device.** `sop/smoke_solve` steps through
+  `volume_kernel`'s cooked state. `flow_ir` `force_mode` lowers a state-dependent record only
+  with a resident executor. On the CPU the step is walked by the interpreter under the 600,000-step
+  budget, which a 12x16x12 plume exceeds (8^3 already fails, and 4^3 takes about 3 s per frame). Fails:
+  `flow_sop` `smoke_strands_bend_through_the_plume` (E_EVAL_BUDGET at frame 0). SV's own tests use
+  a 2^3 box. Fix: a CPU core_exec path for state-writing records, or seed the walk from compiled
+  regions. Integration fixed the other cause (bare `+`/`-` passed as functions had no packed helper;
+  regression `tier_b_solver_steps_lower_to_kernels`).
+- **R16Float is missing in OGPU**, and so is explicit one-slice Texture3d creation. Volumes upload as
+  Rgba16Float, and a one-slice volume is duplicated.
+- **512^3 needs integer index sources.** Cell indices travel between kernels as floats, which are exact
+  only to 2^24 cells (256^3). Refined grids above that return `E_GPU_FLOAT_RANGE`.
+- **The smoke/ink solver nodes copy the volume back to the host every frame** (`host_value` before
+  `cook_op`). Device-resident output to `scene/volume` is open.
+- **Not implemented:** spectral volume scattering (RGB ratio tracking only), a moving-camera volume
+  preview (accumulation resets), flow maps, sparse stepping (needs an active-neighbour expansion),
+  device particle binning, and the V8 `ink_refined_solve` node.
+- **Sketches `ink_drop` and `plume` were not written** (V9 follow-ups).
+- **Cases near the 5 s cap:** `rays_editor` `sopcat_manifest` (4.0 s), `sopcat_membership` (3.7 s),
+  `flow_sop` `tier_b_solver_steps_lower_to_kernels` (3.75 s) and
+  `smoke_solve_node_matches_direct_steps` (3.2 s). `source_vocabulary_refresh` already times out
+  at 5 s, as it did before the fleet.
+- **Lane worktrees that shared `target/` left stale absolute paths** in build-script and `env!`
+  outputs: the pxui link search path pointed at `rays-v4/target`, and `gate` at the `rays-v4`
+  workspace. Touching `pxui/crates/public/pxui/build.rs` and `tools/gate/src/main.rs` rebuilt them.
+  On WSL with nix SDL, SDL-linked test binaries need `patchelf` (nix loader, forced RPATH) before
+  `cargo t` can run them.
