@@ -1,13 +1,13 @@
 ; One step for a V0 volume with centre velocity, density and temperature.
 ; The source grids are rates per second. +Y is up. All grids share the state's shape.
-(defn smoke_solve :context value
+(defn smoke_solve_with_advection :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)
          :density (array float) :temperature (array float)})
    (source : {:velocity (array vec3) :density (array float) :temperature (array float)})
-   (solid : (array float)) (dt : float) (buoyancy : float) (confinement : float) (sweeps : int) (tier_b : bool)]
+   (solid : (array float)) (dt : float) (buoyancy : float) (confinement : float) (sweeps : int) (tier_b : bool) (cubic : bool)]
   (let* [faces (fluid_faces v solid) masked (fluid_has_solids solid)
          forced (fluid_transport_finish vec3 fluid_sample_vec3 [0.0 0.0 0.0]
-                  v v.velocity v.velocity solid masked dt tier_b tier_b
+                  v v.velocity v.velocity solid masked dt tier_b cubic
                   (fn [(c : int) (adv : vec3)]
                     (+ adv (* dt (+ (array/nth source.velocity c)
                       [0.0 (* buoyancy (array/nth v.temperature c)) 0.0])))))
@@ -16,7 +16,7 @@
          velocity (fluid_project_centres v faces confined pressure)
          scalars (map (fn [(d : float) (temp : float)] [d temp]) v.density v.temperature)
          advanced (fluid_transport_finish vec2 fluid_sample_vec2 [0.0 0.0]
-                    v scalars velocity solid masked dt tier_b tier_b
+                    v scalars velocity solid masked dt tier_b cubic
                     (fn [(c : int) (q : vec2)]
                       (if (< (array/nth solid c) 0.5)
                         (+ q (* dt [(array/nth source.density c) (array/nth source.temperature c)]))
@@ -25,3 +25,10 @@
          temperature (map (fn [(q : vec2)] q.y) advanced)]
     {:nx v.nx :ny v.ny :nz v.nz :origin v.origin :size v.size
      :velocity velocity :density density :temperature temperature}))
+
+(defn smoke_solve :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)
+         :density (array float) :temperature (array float)})
+   (source : {:velocity (array vec3) :density (array float) :temperature (array float)})
+   (solid : (array float)) (dt : float) (buoyancy : float) (confinement : float) (sweeps : int) (tier_b : bool)]
+  (smoke_solve_with_advection v source solid dt buoyancy confinement sweeps tier_b tier_b))

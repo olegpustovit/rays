@@ -279,6 +279,22 @@ fn long_backtraces_stop_at_a_thin_wall_even_with_a_fluid_endpoint() {
 }
 
 #[test]
+fn fused_linear_transport_matches_the_staged_linear_correction() {
+    let rows = probe(
+        "(let* [s (volume_shape [8 4 2] [0 0 0] [8 4 2]) n (grid_count s)
+                solid (array/float n 0.0)
+                v (grid_map s (fn [(p : vec3)] [(* scale 0.35) (* 0.1 p.x) 0.0]))
+                q (grid_map s (fn [(p : vec3)] (if (> p.x 4.0) [1.0 p.y 0.0] [0.0 0.0 -2.0])))
+                staged (fluid_transport_staged vec3 fluid_sample_vec3 [0.0 0.0 0.0]
+                          s q v solid false 0.4 true false (fn [(i : int) (a : vec3)] a))
+                fused (fluid_transport vec3 fluid_sample_vec3 [0.0 0.0 0.0]
+                         s q v solid false 0.4 true false)]
+           (map (fn [(a : vec3) (b : vec3)] (- a b)) fused staged))",
+    );
+    assert!(rows.iter().all(|&(x, y, z)| x == 0.0 && y == 0.0 && z == 0.0));
+}
+
+#[test]
 fn velocity_maccormack_corrects_and_limits_each_component() {
     let rows = probe(
         "(let* [s (volume_shape [8 1 1] [0 0 0] [8 1 1]) n (grid_count s)
@@ -471,5 +487,5 @@ fn smoke_cpu_step_timing() {
     session::close(&mut session);
     samples.sort_by(f64::total_cmp);
     let median = (samples[9] + samples[10]) / 2.0;
-    println!("CPU smoke {size}³, 8 domains, 20 cooks: median {median:.3} ms, p90 {:.3} ms", samples[17]);
+    println!("CPU smoke {size}Â³, 8 domains, 20 cooks: median {median:.3} ms, p90 {:.3} ms", samples[17]);
 }

@@ -235,9 +235,23 @@
           hi# (max (max (max a# b#) (max c# fourth#)) (max (max e# f#) (max g# h#)))]
      (min hi# (max lo# ~corrected))))
 
+; The unmasked linear reverse sample can share the correction map. Unlike the
+; cubic path, the eight-tap sample fits alongside the limiter without a reverse grid.
+(defmacro fluid_linear_correct [kind linear s g velocity dt finish]
+  `(let* [shape# ~s grid# ~g flow# ~velocity step# ~dt finish# ~finish
+          forward# (fluid_map_cells shape# (fn [(i# : int)]
+                     (let* [pos# (grid_position shape# i#) vel# (array/nth flow# i#)]
+                       (~linear shape# grid# (+ pos# (* (- 0.0 step#) vel#))))))]
+     (fluid_map_cells shape# (fn [(i# : int)]
+       (let* [pos# (grid_position shape# i#) vel# (array/nth flow# i#)
+              donors# (fluid_donors shape# (+ pos# (* (- 0.0 step#) vel#)))
+              back# (~linear shape# forward# (+ pos# (* (- 0.0 (- 0.0 step#)) vel#)))
+              corrected# (+ (array/nth forward# i#) (* 0.5 (- (array/nth grid# i#) back#)))]
+         (finish# i# (fluid_limit grid# donors# corrected#)))))))
+
 ; ponytail: in masked boxes use the local trilinear stencil and fall back to the last fluid
 ; centre when a donor lies in a solid cell. Add wall-aware cubic weights if this diffuses thin layers.
-(defmacro fluid_transport_finish [kind linear zero s g velocity solid masked dt tier_b cubic finish]
+(defmacro fluid_transport_staged [kind linear zero s g velocity solid masked dt tier_b cubic finish]
   `(let* [shape# ~s grid# ~g velocity# ~velocity solid# ~solid masked# ~masked
           step# ~dt sharp# ~tier_b cubic# ~cubic finish# ~finish
           depart# (fn [(i# : int) (dt# : float)]
@@ -266,6 +280,11 @@
                  (fluid_limit grid# (get dep# :donors)
                    (+ advected# (* 0.5 (- (array/nth grid# i#) (array/nth reverse# i#))))))))))))
        forward#)))
+
+(defmacro fluid_transport_finish [kind linear zero s g velocity solid masked dt tier_b cubic finish]
+  `(if (and ~tier_b (and (not ~cubic) (not ~masked)))
+     (fluid_linear_correct ~kind ~linear ~s ~g ~velocity ~dt ~finish)
+     (fluid_transport_staged ~kind ~linear ~zero ~s ~g ~velocity ~solid ~masked ~dt ~tier_b ~cubic ~finish)))
 
 (defmacro fluid_transport [kind linear zero s g velocity solid masked dt tier_b cubic]
   `(fluid_transport_finish ~kind ~linear ~zero ~s ~g ~velocity ~solid ~masked ~dt ~tier_b ~cubic
@@ -327,7 +346,7 @@
 
 ; Keep up to six fine levels alive while solving the coarsest grid. The stack
 ; contains grid references, so pushing and popping a level do not copy grids.
-; ponytail: extend the stack if supported velocity grids grow beyond 256³.
+; ponytail: extend the stack if supported velocity grids grow beyond 256Â³.
 (defn fluid_vcycle :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float))]
   (let* [zero (array/float (grid_count s) 0.0)
