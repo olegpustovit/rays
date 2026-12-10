@@ -688,6 +688,7 @@ pub mod workspace {
                 return Err(fail("Path-traced film supports up to 16,777,216 pixels.".into()));
             }
             editor.extra.renderer = crate::editor_renderer::empty();
+            editor.offline = true;
             // A seek does not step carried state, so cook every frame from 0 (a stateful solver steps once
             // per cooked frame from its seed) and write only frame..frame + frames.
             // ponytail: frames before the first output are cooked even for stateless scenes; skip them when the

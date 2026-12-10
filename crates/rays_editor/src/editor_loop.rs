@@ -877,7 +877,7 @@ pub fn update_with(value: &mut LoopModel, frame_: &frame::Frame, inspector: &dyn
     let focus = focus_key_of(&focused.viewing);
     let raster_warm = !extra.renderer.custom
         && extra.renderer_request.unwrap_or(extra.renderer.mode) == crate::editor_renderer::Mode::Raster;
-    let render_views = if raster_warm {
+    let render_views = if raster_warm || value.offline {
         Vec::new()
     } else {
         let bodies = if V::ui_visible(&control) {
