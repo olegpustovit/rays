@@ -245,6 +245,7 @@ fn facts() -> lisp_kernel::Facts {
         curves: None,
         spheres: false,
         volume: false,
+        volume_emission: false,
     }
 }
 
@@ -292,6 +293,7 @@ fn volume_binding_inputs() {
         absorption: [0.2; 3],
         scattering: 0.1,
         anisotropy: 0.5,
+        temperature: None,
     };
     assert_eq!(volume.majorants().unwrap().len(), 2);
     volume.anisotropy = 1.;
@@ -334,6 +336,9 @@ fn trace_box(
         ("volscattering".into(), vec![v.scattering]),
         ("volg".into(), vec![v.anisotropy]),
     ]);
+    if let Some(t) = &v.temperature {
+        words.push(("volemission".into(), t.emission.to_vec()));
+    }
     let bounds = Arc::new(v.majorants().unwrap());
     let values = lisp_kernel::table_types(scene)
         .map(|(name, ty)| {
@@ -352,6 +357,7 @@ fn trace_box(
                 "nrm" => Value::Floats(3, Arc::new(vec![1., 0., 0., 1., 0., 0., 1., 0., 0.])),
                 "voldensity" => Value::Floats(1, v.density.clone()),
                 "volmajorants" => Value::Floats(1, bounds.clone()),
+                "voltemperature" => Value::Floats(1, v.temperature.as_ref().unwrap().grid.clone()),
                 "accum" => Value::Floats(4, Arc::new(vec![0.; 4 * n as usize])),
                 _ => lisp_kernel::placeholder(&ty),
             };
@@ -390,6 +396,7 @@ fn traced_medium() {
         absorption: [0.25, 0.6, 1.2],
         scattering: 0.,
         anisotropy: 0.35,
+        temperature: None,
     };
     let n = 8192;
     let eye = [-1., 0.5, 0.5];
@@ -452,6 +459,7 @@ fn traced_medium_shadow() {
         absorption: [0.; 3],
         scattering: 0.,
         anisotropy: 0.,
+        temperature: None,
     };
     let eye = [-0.5, 0.5, 0.5];
     let n = 8192;
@@ -471,12 +479,55 @@ fn traced_medium_shadow() {
     }
 }
 
+fn traced_temperature_emission() {
+    use flow_check::ray_host;
+    ray_host::register(1, Arc::new(|_| ray_host::MISS));
+    let mut scene = facts();
+    scene.volume = true;
+    scene.volume_emission = true;
+    scene.lights = 0;
+    scene.bounces = 1;
+    let tint = [1., 0.5, 0.25];
+    let mut volume = rays_pathtracer::volume::Volume {
+        resolution: [9, 1, 1],
+        origin: [0.; 3],
+        size: [2., 1., 1.],
+        density: Arc::new(vec![1.; 9]),
+        absorption: [0.; 3],
+        scattering: 0.,
+        anisotropy: 0.,
+        temperature: Some(rays_pathtracer::volume::Temperature {
+            grid: Arc::new(vec![2.; 9]),
+            emission: tint,
+        }),
+    };
+    let n = 16384;
+    for absorption in [[0.; 3], [0.25, 0.6, 1.2]] {
+        volume.absorption = absorption;
+        let film = trace_box(&scene, &volume, [-1., 0.5, 0.5], n, [0.; 3]);
+        for (channel, sigma) in absorption.into_iter().enumerate() {
+            let avg = film.chunks_exact(4).map(|p| p[channel]).sum::<f64>() / n as f64;
+            let length = if sigma == 0. {
+                2.
+            } else {
+                -(-2. * sigma).exp_m1() / sigma
+            };
+            let expected = 2. * tint[channel] * length;
+            assert!(
+                (avg - expected).abs() < 0.06,
+                "channel {channel}: {avg} vs {expected}"
+            );
+        }
+    }
+}
+
 fn volume_trace_shader() {
     let mut scene = facts();
     scene.volume = true;
+    scene.volume_emission = true;
     let t = lisp_kernel::compile(&scene).unwrap();
     let (kernel, _, slots) = lisp_kernel::print_kernel(&t, "trace").unwrap();
-    for expected in ["voldensity", "volmajorants"] {
+    for expected in ["voldensity", "volmajorants", "voltemperature"] {
         assert!(slots.iter().flatten().any(|(name, _)| name == expected));
     }
     validate_spirv(&kernel, "trace");
@@ -495,6 +546,7 @@ fn main() {
             ("volume_binding_inputs", volume_binding_inputs),
             ("traced_medium", traced_medium),
             ("traced_medium_shadow", traced_medium_shadow),
+            ("traced_temperature_emission", traced_temperature_emission),
             ("volume_trace_shader", volume_trace_shader),
         ],
     )]);

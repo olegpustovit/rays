@@ -122,7 +122,7 @@ pub fn table_types(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
     tables().into_iter().chain(f.volume.then(|| [
         ("voldensity", array_of(Ty::Float)),
         ("volmajorants", array_of(Ty::Float)),
-    ]).into_iter().flatten())
+    ]).into_iter().flatten()).chain((f.volume && f.volume_emission).then(|| ("voltemperature", array_of(Ty::Float))))
 }
 
 fn inputs(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
@@ -133,7 +133,7 @@ fn inputs(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
         ("volabsorption", Ty::Vec3),
         ("volscattering", Ty::Float),
         ("volg", Ty::Float),
-    ]).into_iter().flatten())
+    ]).into_iter().flatten()).chain((f.volume && f.volume_emission).then_some(("volemission", Ty::Vec3)))
 }
 
 fn scene_ops(f: &Facts) -> Vec<Op> {
@@ -203,6 +203,7 @@ pub struct Facts {
     pub curves: Option<Curves>,
     pub spheres: bool,
     pub volume: bool,
+    pub volume_emission: bool,
 }
 
 /// The kernels, in two sets checked apart: an accumulation frame's, and a preview's (when the camera moves).
@@ -211,12 +212,13 @@ pub const PREVIEWS: [&str; 3] = ["preview", "preview-geometry", "preview-resolve
 pub fn text(f: &Facts, preview_set: bool) -> String {
     let (metallic, emissive, round) = f.classes;
     let with_volume = f.volume && !preview_set;
+    let medium = if with_volume {
+        let (temperature, emission) = if f.volume_emission { ("voltemperature", "volemission") } else { ("voldensity", "[0. 0. 0.]") };
+        format!(" :medium {{:shape (volume_shape volres volorigin volsize) :density voldensity :majorants volmajorants :absorption volabsorption :scattering volscattering :g volg :emits {} :temperature {temperature} :emission {emission}}}", f.volume_emission)
+    } else {
+        String::new()
+    };
     let u = |preview: bool| {
-        let medium = if with_volume {
-            " :medium {:shape (volume_shape volres volorigin volsize) :density voldensity :majorants volmajorants :absorption volabsorption :scattering volscattering :g volg}"
-        } else {
-            ""
-        };
         format!(
             "{{:eye eye :lens {} :fwd fwd :rgt rgt :up up :tan-half tanhalf :aspect aspect :focus focus :width width :height height :spp {} :bounces {} :frame frame :sky sky :ground ground :panels {} :lights {} :world {} :background {} :map-w {} :map-h {} :bg bg :sun-dir sundir :sun-cos suncos :sun-rad sunrad :sun-pdf {} :round-samples {} :preview {} :bsdf-only {} :instanced {} :colored {} :textured {} :lone {} :sphere-base spherebase :metallic {} :emissive {} :round {} :motion {} :inst-rows {} :strand-base strandbase{medium}}}",
             if preview { "0." } else { "lens" },
@@ -429,6 +431,7 @@ fn check_sketch_here() -> Result<(), String> {
         curves: None,
         spheres: false,
         volume: false,
+        volume_emission: false,
     };
     let forms = syntax::parse(&text(&f, false)).map_err(|d| rays_diagnostic::to_string(&d))?;
     match w::check(&ops(), false, true, None, &catalog(), &forms) {

@@ -51,6 +51,14 @@ pub fn majorant_grid(resolution: [usize; 3], density: &[f64]) -> Result<Vec<f64>
     Ok(bounds)
 }
 
+/// A cell-centred temperature grid in simulation units. At a sample, the emitted linear RGB
+/// radiance per world unit is density times temperature times emission.
+#[derive(Clone, Debug)]
+pub struct Temperature {
+    pub grid: std::sync::Arc<Vec<f64>>,
+    pub emission: [f64; 3],
+}
+
 /// One V0-shaped density grid. Coefficients multiply density to give extinction per world unit.
 #[derive(Clone, Debug)]
 pub struct Volume {
@@ -61,6 +69,7 @@ pub struct Volume {
     pub absorption: [f64; 3],
     pub scattering: f64,
     pub anisotropy: f64,
+    pub temperature: Option<Temperature>,
 }
 
 impl Volume {
@@ -96,6 +105,21 @@ impl Volume {
         let sigma = self.absorption.iter().copied().fold(0., f64::max) + self.scattering;
         if bounds.iter().any(|b| !((*b * sigma) as f32).is_finite()) {
             return Err("path tracer volume extinction exceeds float32".into());
+        }
+        if let Some(t) = &self.temperature {
+            if t.grid.len() != self.density.len()
+                || t.grid.iter().any(|&v| v < 0. || !(v as f32).is_finite())
+                || t.emission
+                    .iter()
+                    .any(|&v| v < 0. || !(v as f32).is_finite())
+            {
+                return Err("path tracer temperature must match the volume and have finite nonnegative values and emission".into());
+            }
+            let hot = t.grid.iter().copied().fold(0., f64::max);
+            let emission = t.emission.iter().copied().fold(0., f64::max);
+            if !((hot * emission) as f32).is_finite() {
+                return Err("path tracer volume emission exceeds float32".into());
+            }
         }
         Ok(bounds)
     }

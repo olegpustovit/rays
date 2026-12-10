@@ -148,18 +148,20 @@ pub enum Queued {
     Move(Mesh),
 }
 
-pub use crate::volume::Volume;
+pub use crate::volume::{Temperature, Volume};
 
 struct VolumeTables {
     description: Volume,
     density: Buffer,
     majorants: Buffer,
+    temperature: Option<Buffer>,
 }
 
 impl VolumeTables {
     fn destroy(&self) {
         let _ = b::destroy_buffer(&self.density);
         let _ = b::destroy_buffer(&self.majorants);
+        if let Some(t) = &self.temperature { let _ = b::destroy_buffer(t); }
     }
 }
 
@@ -1276,6 +1278,7 @@ fn lisp_facts(t: &PathTracer) -> lisp_kernel::Facts {
         },
         spheres: t.gpu.tables.sphere_count > 0,
         volume: t.volume.is_some(),
+        volume_emission: t.volume.as_ref().is_some_and(|v| v.temperature.is_some()),
     }
 }
 
@@ -1391,6 +1394,9 @@ fn lisp_words(t: &PathTracer, camera: &Camera, fov: f64, lo: i64, hi: i64) -> Ve
             ("volscattering", vec![v.scattering]),
             ("volg", vec![v.anisotropy]),
         ]);
+        if let Some(t) = &v.temperature {
+            result.push(("volemission", t.emission.to_vec()));
+        }
     }
     result
 }
@@ -1422,9 +1428,13 @@ fn lisp_table(t: &PathTracer, tables: &crate::mesh_build::Tables, geo: &Buffer, 
         "cols" => (t.gpu.colors.clone(), count(&t.gpu.colors, 12)),
         "uvs" => (tables.uv.clone(), count(&tables.uv, 8)),
         "texels" => (tables.textures.clone(), count(&tables.textures, 4)),
-        "voldensity" | "volmajorants" => {
+        "voldensity" | "volmajorants" | "voltemperature" => {
             let v = t.volume.as_ref().expect("volume table");
-            let table = if name == "voldensity" { &v.density } else { &v.majorants };
+            let table = match name {
+                "voldensity" => &v.density,
+                "volmajorants" => &v.majorants,
+                _ => v.temperature.as_ref().expect("temperature table"),
+            };
             (table.clone(), count(table, 4))
         }
         "accum" => (live_film(t).accum.clone(), n),
@@ -1691,7 +1701,15 @@ pub fn set_volume(t: &mut PathTracer, volume: Option<&Volume>) -> Result<(), Str
                 return Err(error);
             }
         };
-        Some(VolumeTables { description: v.clone(), density, majorants })
+        let temperature = match v.temperature.as_ref().map(|t| upload("pathtracer-temperature", &t.grid)).transpose() {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                let _ = b::destroy_buffer(&density);
+                let _ = b::destroy_buffer(&majorants);
+                return Err(error);
+            }
+        };
+        Some(VolumeTables { description: v.clone(), density, majorants, temperature })
     } else if t.volume.is_some() {
         None
     } else {
