@@ -83,11 +83,8 @@ fn sample_line(line: &str) {
     }
 }
 
-fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
-    if !enabled() { return; }
-    let [nx, ny, nz] = resolution;
-    let (host, queue, config) = native();
-    let source = format!(r#"(workspace solver_bench
+fn solver_source(solver: &str, [nx, ny, nz]: [i64; 3], sweeps: i64, tier_b: bool) -> String {
+    format!(r#"(workspace solver_bench
       (defn box :context value [(k : float)]
         (let* [s (volume_shape [{nx} {ny} {nz}] [0 0 0] [1 1 1])
                n (grid_count s)]
@@ -97,7 +94,41 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
             :dye (array/vec3 n [k (* k 0.5) 0.0]) :solid (array/float n 0.0)}}))
       (graph simulation :context sop
         (sop/{solver}_solve (sop/volume_pack (box 1.0)) (sop/volume_pack (box 0.5))
-          :dt 0.04 :sweeps 40 :tier_b {tier_b})))"#);
+          :dt 0.04 :sweeps {sweeps} :tier_b {tier_b})))"#)
+}
+
+fn solver_parity(solver: &str, tier_b: bool) {
+    let (host, _, config) = native();
+    let source = solver_source(solver, [8; 3], 3, tier_b);
+    let cpu = root(&source, "simulation", gpu::default());
+    let device = root(&source, "simulation", config);
+    let mut cpu_session = session::create(8, 8 << 20).unwrap();
+    let mut device_session = session::create(8, 8 << 20).unwrap();
+    for frame in 0..2 {
+        let before = host::stats(&host);
+        let want = payload::volume(&cook(&mut cpu_session, &cpu, frame).payload).unwrap();
+        let got = payload::volume(&cook(&mut device_session, &device, frame).payload).unwrap();
+        assert!(host::stats(&host).resident_dispatches > before.resident_dispatches);
+        assert_eq!(volume::resolution(&got), volume::resolution(&want));
+        for (name, expected) in volume::grids(&want) {
+            let actual = volume::find(&got, name).unwrap();
+            assert_eq!(actual.values.len(), expected.values.len());
+            let scale = expected.values.iter().fold(1.0f64, |scale, x| scale.max(x.abs()));
+            for (i, (&a, &b)) in actual.values.iter().zip(expected.values.iter()).enumerate() {
+                assert!((a - b).abs() <= 1e-5 * scale, "{solver} tier_b={tier_b} frame {frame} {name}[{i}]: device {a}, CPU {b}");
+            }
+        }
+    }
+    session::close(&mut cpu_session);
+    session::close(&mut device_session);
+    host::close(&host);
+}
+
+fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
+    if !enabled() { return; }
+    let [nx, ny, nz] = resolution;
+    let (host, queue, config) = native();
+    let source = solver_source(solver, resolution, 40, tier_b);
     sample_line(&format!("{solver} {nx}x{ny}x{nz} tier {}, building workload", if tier_b { "B" } else { "A" }));
     let root = root(&source, "simulation", config);
     sample_line("workload ready");
@@ -162,15 +193,19 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
 
 fn main() {
     common::window::run(&[
-        ("smoke_strands_native", smoke_strands_native),
-        ("smoke_64_96_64_a", || workload("smoke", [64, 96, 64], false)),
-        ("smoke_128_a", || workload("smoke", [128; 3], false)),
-        ("smoke_128_b", || workload("smoke", [128; 3], true)),
-        ("smoke_256_a", || workload("smoke", [256; 3], false)),
-        ("smoke_256_b", || workload("smoke", [256; 3], true)),
-        ("ink_128_a", || workload("ink", [128; 3], false)),
-        ("ink_128_b", || workload("ink", [128; 3], true)),
-        ("ink_256_a", || workload("ink", [256; 3], false)),
-        ("ink_256_b", || workload("ink", [256; 3], true)),
+        ("gpu_smoke_strands_native", smoke_strands_native),
+        ("gpu_smoke_a_step_native_parity", || solver_parity("smoke", false)),
+        ("gpu_smoke_b_step_native_parity", || solver_parity("smoke", true)),
+        ("gpu_ink_a_step_native_parity", || solver_parity("ink", false)),
+        ("gpu_ink_b_step_native_parity", || solver_parity("ink", true)),
+        ("gpu_smoke_64_96_64_a", || workload("smoke", [64, 96, 64], false)),
+        ("gpu_smoke_128_a", || workload("smoke", [128; 3], false)),
+        ("gpu_smoke_128_b", || workload("smoke", [128; 3], true)),
+        ("gpu_smoke_256_a", || workload("smoke", [256; 3], false)),
+        ("gpu_smoke_256_b", || workload("smoke", [256; 3], true)),
+        ("gpu_ink_128_a", || workload("ink", [128; 3], false)),
+        ("gpu_ink_128_b", || workload("ink", [128; 3], true)),
+        ("gpu_ink_256_a", || workload("ink", [256; 3], false)),
+        ("gpu_ink_256_b", || workload("ink", [256; 3], true)),
     ]);
 }
