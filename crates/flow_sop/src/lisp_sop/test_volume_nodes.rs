@@ -394,6 +394,34 @@ fn solve_nodes_match_direct_steps(solver: &str, grids: &[&str], seed: &str, knob
 }
 
 #[test]
+fn volume_pack_steps_the_full_state_when_publishing_a_field() {
+    let source = r#"(workspace projected_state
+      (defnode sop/project_state :output volume [(source : volume)]
+        (let* [shape (sop/volume_shape source)
+               initial (assoc shape :density (sop/volume_grid source "density" :type "float"))
+               current (state [previous {:volume initial :rate 1.0}]
+                         {:volume (assoc previous.volume :density
+                                    (map (fn [(x : float)] (+ x previous.rate)) previous.volume.density))
+                          :rate (+ previous.rate 1.0)})]
+          (sop/volume_pack (exact current.volume))))
+      (graph simulation :context sop
+        (sop/project_state (sop/volume_pack
+            (assoc (volume_shape [2 2 2] [0 0 0] [1 1 1]) :density (array/float 8 0.0))))))"#;
+    for domains in [1, 8] {
+        let node = lisp_sop::workspace_node(&[], source);
+        let mut session = new_session(8, 1 << 20);
+        for (frame, epoch, expected) in [(0, 0, 1.0f64), (1, 0, 3.0), (1, 0, 3.0), (0, 1, 1.0)] {
+            let context = sop::context::create(sop::context::Options { domains: Some(domains),
+                frame: Some(frame), state_epoch: Some(epoch), ..Default::default() }).unwrap();
+            let result = sop::session::cook(&mut session, None, &context, &node)
+                .unwrap_or_else(|d| panic!("{}", rays_diagnostic::error_to_string(&d)));
+            assert_eq!(grid_bits(&payload::volume(&result.payload).unwrap(), &["density"]), vec![expected.to_bits(); 8]);
+        }
+        sop::session::close(&mut session);
+    }
+}
+
+#[test]
 fn smoke_solve_node_matches_direct_steps() {
     solve_nodes_match_direct_steps("smoke", &["velocity", "density", "temperature"],
         ":density b.density :temperature b.temperature", ":buoyancy 2.0 :confinement 0.5", "0.05 2.0 0.5 3 false");
