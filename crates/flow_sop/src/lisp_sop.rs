@@ -216,6 +216,8 @@ mod fixture_codec;
 mod test_fixture_codec;
 #[cfg(test)]
 mod test_keyword_ports;
+#[cfg(test)]
+mod test_volume;
 
 #[cfg(test)]
 mod tests {

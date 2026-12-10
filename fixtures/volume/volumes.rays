@@ -1,0 +1,16 @@
+; Fixture volumes for every volume lane (specification/volume.md). Splice these defns into a workspace (or
+; (import) this file) and build a fixture at any resolution. The fields are analytic, so a test can compare
+; any sample with the exact value: the ramp is linear, so trilinear sampling reproduces it between cell centres.
+(defn volume_fixture_ramp_field :context value [(p : vec3)] (+ (+ (* 2.0 p.x) (* -1.0 p.y)) (* 0.5 p.z)))
+; Box [-1 -0.5 0.25] + [2 1.5 3]; :density is the ramp, :velocity the constant [1 0.5 -0.25].
+(defn volume_fixture_ramp :context value [(resolution : vec3)]
+  (let* [s (volume_shape resolution [-1.0 -0.5 0.25] [2.0 1.5 3.0])]
+    (assoc s :density (exact (grid_map s (fn [(p : vec3)] (volume_fixture_ramp_field p))))
+             :velocity (exact (grid_map s (fn [(p : vec3)] [1.0 0.5 -0.25]))))))
+; Signed distance to the sphere of radius 0.6 about the origin; negative inside.
+(defn volume_fixture_sphere_sdf :context value [(p : vec3)] (- (sqrt (+ (+ (* p.x p.x) (* p.y p.y)) (* p.z p.z))) 0.6))
+; Box [-1 -1 -1] + [2 2 2]; :sdf is the distance, :density 1 inside and 0 outside with a 0.1 wide linear edge.
+(defn volume_fixture_sphere :context value [(resolution : vec3)]
+  (let* [s (volume_shape resolution [-1.0 -1.0 -1.0] [2.0 2.0 2.0])]
+    (assoc s :sdf (exact (grid_map s (fn [(p : vec3)] (volume_fixture_sphere_sdf p))))
+             :density (exact (grid_map s (fn [(p : vec3)] (min (max (- 0.5 (/ (volume_fixture_sphere_sdf p) 0.1)) 0.0) 1.0)))))))
