@@ -66,7 +66,7 @@ where this file is silent.
 | V5 | not started |
 | V6 | not started |
 | V7 | not started |
-| V8 | not started |
+| V8 | CPU reference on `vol-v8`. Refined 2–4× dye with cubic velocity sampling, clamped MacCormack, per-channel mass repair and block-averaged buoyancy. RK2 dye particles and stable CPU cell gathers. Sparse 8³ packing and lookup agree with dense on a partial edge brick. 512³ dye over 256³ velocity estimates 872,415,232 bytes for one channel or 1,946,157,056 for three under the proposal's half-float model. Refined grids over 2²⁴ cells return `E_GPU_FLOAT_RANGE` before allocation. Left: qualified half-float/device execution, integer index transport, device particle gather, sparse transport, and flow maps. Tests: 10/10 focused (4.31 s wall), `flow_sop` 517/517 (57.10 s wall including the cold lib-test build), workspace all targets checked. No GPU or window tests on WSL2. |
 | V9 | not started |
 
 ## Findings
@@ -121,6 +121,7 @@ index sources (`specification/volume.md`, "Tiers").
   - `(smoke_solve v source solid dt buoyancy confinement sweeps tier_b)` returns a V0 volume record with centre `:velocity` (vec3), `:density` and `:temperature` (float). `source` supplies those same three grids as rates per second. Positive buoyancy accelerates warm smoke along +Y.
   - `(ink_solve v source solid dt weight sweeps tier_b)` uses `:velocity` and `:dye` (both vec3) in state and source, returns both grids plus `:density` (the channel sum). Seed `:density` in the state for a stable record shape. Positive dye weight accelerates along -Y. There is no confinement force in the ink step.
   - Each array has one element per cell of the input shape. `solid` is a scalar occupancy grid (0 fluid, 1 solid). Supply zero-valued rate grids for absent emissions. Use finite inputs, a nonnegative timestep in seconds and a positive Jacobi sweep budget. `tier_b` selects one V-cycle for boxes without internal solids whose dimensions are each 1 or a multiple of 4, with Jacobi elsewhere. It also selects clamped MacCormack for velocity in both solvers and density and temperature in smoke. In unmasked boxes those passes sample cubically. With internal solids they sample trilinearly, stop on a blocked face and fall back to the last fluid centre if a donor is solid.
+- (V8) The same solver library adds `(ink_refined_solve flow volume source dt weight sweeps tier_b)` for a closed box without interior obstacles. The V0 records share bounds and the dye grid refines each axis independently by 2, 3 or 4. Source grids `:velocity` and `:dye` match their respective resolutions and hold rates per second. Feed the returned `:flow` and `:volume` records back into the next step. Mass repair stays between the old and limited advected value at each cell. It treats the box as a single fluid region. Export `:volume`, whose `:density` is the sum of the three `:dye` components. `(ink_half_budget flow volume channels)` computes the proposal's half-float model and excludes the CPU reference's f64 arrays and scratch.
 ### V2
 ### V3
 ### V4
@@ -128,8 +129,10 @@ index sources (`specification/volume.md`, "Tiers").
   `STEP` from `crates/flow_sop/src/lisp_sop/test_volume.rs`. Assert `held_by_device` and `payload_readback_bytes == 0` each
   frame, and assert equality with the CPU reference. Keep the printed stencil kernel as a `spirv-val` test, as `gpu_raster.rs` does.
 - (V0) Measure the per-frame `settle_inner` wait in `keep` against the 4 ms tier A gate.
+- (V8) Device particle binning should match `(ink_bin_particles shape points mass)`. Sort validated x-fastest cell IDs with `flow_gpu::run::encode_cell_order`, gather each cell in stable input order, and divide the channel sums by cell volume. `(ink_particles_step flow shape points mass dt)` returns advected `:points` plus a V0 `:volume`. Particles on the high boundary bin into the last cell.
 ### V5
 ### V6
 ### V7
 ### V8
+- Sparse CPU reference in `crates/flow_sop/solvers/ink.rays`. `(ink_pack_sparse_dye shape dye)` emits sorted x-fastest brick IDs in `:active` and contiguous padded 512-cell bricks in `:tiles`. `(ink_sparse_dye_at shape sparse cell_ids)` queries linear indices and gives zero for inactive bricks. Sparse stepping still needs an active neighbour expansion pass.
 ### V9

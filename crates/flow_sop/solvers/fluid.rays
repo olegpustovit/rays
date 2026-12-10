@@ -111,9 +111,9 @@
      :g (grid_index s c.i c.j1 c.k1) :h (grid_index s c.i1 c.j1 c.k1)}))
 
 (defn fluid_departure :context value
-  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (velocity : (array vec3)) (solid : (array float))
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (velocity : vec3) (solid : (array float))
    (masked : bool) (cell : int) (dt : float)]
-  (let* [p (grid_position s cell) delta (* (- 0.0 dt) (array/nth velocity cell)) target (+ p delta)
+  (let* [p (grid_position s cell) delta (* (- 0.0 dt) velocity) target (+ p delta)
          traced (if masked (fluid_trace s solid cell delta) {:cell cell :hit false})
          d (fluid_donors s target)
          is_solid (fn [(i : int)] (>= (array/nth solid i) 0.5))
@@ -180,30 +180,30 @@
 
 ; ponytail: in masked boxes use the local trilinear stencil and fall back to the last fluid
 ; centre when a donor lies in a solid cell. Add wall-aware cubic weights if this diffuses thin layers.
-(defmacro fluid_transport [kind linear zero s g velocity solid masked dt tier_b]
+(defmacro fluid_transport [kind linear zero s g velocity solid masked dt tier_b cubic]
   `(let* [shape# ~s grid# ~g velocity# ~velocity solid# ~solid masked# ~masked
-          step# ~dt sharp# ~tier_b
+          step# ~dt sharp# ~tier_b cubic# ~cubic
           depart# (fn [(i# : int) (dt# : float)]
-                    (fluid_departure shape# velocity# solid# masked# i# dt#))
+                    (fluid_departure shape# (array/nth velocity# i#) solid# masked# i# dt#))
           pass# (fn [(q# : (array ~kind)) (dt# : float)]
                   (fluid_map_cells shape# (fn [(i# : int)]
-                    (if (and masked# (>= (array/nth solid# i#) 0.5))
+                    (if (if masked# (>= (array/nth solid# i#) 0.5) false)
                       ~zero
                       (let* [dep# (depart# i# dt#) p# (get dep# :p)]
                         (if (get dep# :blocked)
                           (array/nth q# (get dep# :fallback))
-                          (if (and sharp# (not masked#))
+                          (if (and cubic# (not masked#))
                             (fluid_cubic_sampler ~kind shape# q# p#)
                             (~linear shape# q# p#))))))))
           forward# (pass# grid# step#)]
      (if sharp#
        (let* [reverse# (pass# forward# (- 0.0 step#))]
          (fluid_map_cells shape# (fn [(i# : int)]
-           (if (and masked# (>= (array/nth solid# i#) 0.5))
+           (if (if masked# (>= (array/nth solid# i#) 0.5) false)
              ~zero
              (let* [dep# (depart# i# step#) advected# (array/nth forward# i#)]
                (if (or (get dep# :blocked)
-                       (and masked# (get (depart# i# (- 0.0 step#)) :blocked)))
+                       (if masked# (get (depart# i# (- 0.0 step#)) :blocked) false))
                  advected#
                  (fluid_limit grid# (get dep# :donors)
                    (+ advected# (* 0.5 (- (array/nth grid# i#) (array/nth reverse# i#)))))))))))
@@ -212,12 +212,12 @@
 (defn fluid_advect :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array float)) (velocity : (array vec3))
    (solid : (array float)) (masked : bool) (dt : float) (tier_b : bool)]
-  (fluid_transport float volume_sample 0.0 s g velocity solid masked dt tier_b))
+  (fluid_transport float volume_sample 0.0 s g velocity solid masked dt tier_b tier_b))
 
 (defn fluid_advect_vec3 :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array vec3)) (velocity : (array vec3))
    (solid : (array float)) (masked : bool) (dt : float) (tier_b : bool)]
-  (fluid_transport vec3 volume_sample_vec3 [0.0 0.0 0.0] s g velocity solid masked dt tier_b))
+  (fluid_transport vec3 volume_sample_vec3 [0.0 0.0 0.0] s g velocity solid masked dt tier_b tier_b))
 
 (defn fluid_residual :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float)) (p : (array float))]
