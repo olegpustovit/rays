@@ -220,11 +220,17 @@ fn fused_centred_projection_matches_projected_faces() {
                 fused (fluid_project_centres s faces velocity p)
                 divergence (fluid_velocity_divergence s velocity faces)
                 reference (fluid_divergence s flux)]
-           (fluid_map_cells s (fn [(i : int)]
-             [(length (- (array/nth fused i) (array/nth expected i)))
-              (- (array/nth divergence i) (array/nth reference i)) 0.0])))",
+           (map (fn [(i : int)]
+                  (let* [cell (int/div i 4) axis (int/mod i 4)
+                         a (array/nth fused cell) b (array/nth expected cell)]
+                    (case axis
+                      0 [a.x b.x 0.0]
+                      1 [a.y b.y 0.0]
+                      2 [a.z b.z 0.0]
+                      :else [(array/nth divergence cell) (array/nth reference cell) 0.0])))
+                (array/range (int/mul 4 (grid_count s)) :type int)))",
     );
-    assert!(rows.iter().all(|&(x, y, z)| x == 0.0 && y == 0.0 && z == 0.0));
+    assert!(rows.iter().all(|&(actual, expected, _)| actual.to_bits() == expected.to_bits()));
 }
 
 #[test]
