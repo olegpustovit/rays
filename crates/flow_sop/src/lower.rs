@@ -3036,8 +3036,8 @@ impl HostRun {
     fn snapshot(&self, ty: &Ty, id: i64) -> R<sop::session::Output> {
         self.handle_exists(ty, id)?;
         let validate = |value: sop::session::Output| -> R<sop::session::Output> {
-            match (&value.payload, is_geometry_ty(ty), *ty == ty::image()) {
-                (payload::T::Geometry(_), true, _) | (payload::T::Image(_), _, true) => Ok(value),
+            match (&value.payload, is_geometry_ty(ty), *ty == ty::image(), *ty == ty::volume()) {
+                (payload::T::Geometry(_), true, _, _) | (payload::T::Image(_), _, true, _) | (payload::T::Volume(_), _, _, true) => Ok(value),
                 _ => Err(data_source("A cooked handle returned a payload of the wrong type.")),
             }
         };

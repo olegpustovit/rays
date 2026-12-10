@@ -780,7 +780,7 @@ fn keyword_error(entry: &Descriptor) -> Option<Diagnostic> {
                 entry.slots[index].1 != InputRequirement::Required
                     || match entry.slot_types.get(index).and_then(|t| ty::of_string(t)) {
                         Some(Ty::Fn(Some(_))) => false,
-                        Some(t) if t == ty::image() => false,
+                        Some(t) if t == ty::image() || t == ty::volume() => false,
                         _ => true,
                     }
             }
@@ -812,7 +812,8 @@ fn kind_of_descriptor(entry: &Descriptor, facts: Option<flow_catalog::KernelFact
         let ty = match &s.ty {
             Some(Ty::Fn(Some(signature))) => PortType::Fn((**signature).clone()),
             Some(t) if *t == ty::image() => PortType::Image,
-            _ => return Err(catalog_error(format!("Typed keyword input must be fn or image: {}", s.name))),
+            Some(t) if *t == ty::volume() => PortType::Volume,
+            _ => return Err(catalog_error(format!("Typed keyword input must be fn, image or volume: {}", s.name))),
         };
         keywords.push(Parameter {
             name: s.name.clone(),
