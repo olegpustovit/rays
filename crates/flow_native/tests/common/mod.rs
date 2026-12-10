@@ -1,4 +1,4 @@
-//! Native test helpers select Metal or fatal-validation Vulkan. Tests report device absence explicitly.
+//! Native test helpers select Metal or fatal-validation Vulkan (RAYS_BENCH_NO_VALIDATION=1 turns validation off for timing). Tests report device absence explicitly.
 #![allow(dead_code)]
 #[path = "../../../../pxui/tools/t/window_harness.rs"]
 pub mod window;
@@ -28,7 +28,11 @@ fn select() {
     #[cfg(any(windows, target_os = "linux"))]
     ogpu_core::impl_::select(Impl {
         backend: ogpu_vulkan::impl_::BACKEND,
-        create_driver: || ogpu_vulkan::backend::create_with_validation((true, true)),
+        // RAYS_BENCH_NO_VALIDATION=1 measures host overhead without the validation layer (benchmarks only).
+        create_driver: || {
+            let validate = std::env::var("RAYS_BENCH_NO_VALIDATION").as_deref() != Ok("1");
+            ogpu_vulkan::backend::create_with_validation((validate, validate))
+        },
         live_handles: ogpu_vulkan::impl_::live_handles,
     });
     #[cfg(target_os = "macos")]

@@ -72,6 +72,22 @@ fn compiled_state_keeps_device_arrays_until_an_interpreter_reads_them() {
 }
 
 #[test]
+fn rebinding_a_residual_walks_its_term_once() {
+    // a body past the remembered-term size, as a solver step's is
+    let body = (0..24).fold("x".to_owned(), |acc, i| format!("(+ (* {acc} {}.5) t)", i % 3));
+    let evaluation = static_eval(&checked(&format!("(array/sum (state [p (exact (array/range 3))] (map (fn [(x : float)] {body}) p)))"))).unwrap();
+    let Value::Residual(root) = evaluation.states[0] else { panic!("state residual") };
+    let state = create_state();
+    residual::bind_live(root, &at(0., 0, 0), Some(&state)).unwrap();
+    let walks = crate::eval::term_walks();
+    for frame in 1..4 {
+        residual::bind_live(root, &at(frame as f64, frame, frame), Some(&state)).unwrap();
+    }
+    assert_eq!(crate::eval::term_walks(), walks, "a warm bind rehashes only its frame");
+    assert!(crate::eval::term_key_matches_walk(root));
+}
+
+#[test]
 fn graph_state_clocks_and_snapshots_agree() {
     let workspace = checked_src("(workspace references\n    (graph level :context value [(step : float 2)] (state [n 0.0] (+ n step)))\n    (graph host :context host (state [n 0] (+ n 3)))\n    (graph inline :context value (if (< (ref level) 4) 2 4))\n    (graph bound :context value (let* [n (ref level)] (if (< n 4) 2 4)))\n    (graph override_inline :context value (if (< (ref level :step 4) 8) 4 8))\n    (graph override_bound :context value\n      (let* [n (ref level :step 4.0)] (if (< n 8) 4 8)))\n    (graph other :context value (if (< (ref level :step 6) 12) 6 12))\n    (graph shared :context value (+ (ref level :step 4) (ref level :step 4.0)))\n    (graph host_inline :context value (if (< (ref host) 6) 3 6))\n    (graph host_bound :context value (let* [n (ref host)] (if (< n 6) 3 6))))");
     let evaluation = r#static(&workspace, false, None).unwrap();

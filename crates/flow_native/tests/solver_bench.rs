@@ -10,6 +10,7 @@ use renderer::renderer;
 use sop::{context, node, payload, session, volume};
 
 mod common;
+mod sampler;
 
 fn ok<T>(result: Result<T, rays_diagnostic::Diagnostic>) -> T {
     result.unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)))
@@ -140,6 +141,52 @@ fn solver_parity(solver: &str, tier_b: bool) {
     host::close(&host);
 }
 
+// Warm steps read no payload and upload nothing. A smoke step is one submission; an ink step
+// adds one for its data-dependent transport step count, a 12-byte device extent.
+// Lowering the ink step alone outlasts an ordinary debug case, so it qualifies with RAYS_SLOW.
+fn step_keeps_state_resident(solver: &str, n: i64, submissions: i64) {
+    if solver == "ink" && !enabled() { return; }
+    let (host, queue, config) = native();
+    let source = solver_source(solver, [n; 3], 3, false)
+        .replace(" :solid (array/float n 0.0)", "");
+    let started = Instant::now();
+    let root = root(&source, "simulation", config);
+    sample_line(&format!("{solver} lowered in {:?}", started.elapsed()));
+    let mut session = session::create(8, 64 << 20).unwrap();
+    let mut frames = Vec::new();
+    for frame in 0..3 {
+        let before = host::stats(&host);
+        let timing = ogpu::gpu_timing(&queue);
+        let started = Instant::now();
+        let cooked = cook(&mut session, &root, frame);
+        sample_line(&format!("{solver} frame {frame} cooked in {:?}", started.elapsed()));
+        let volume = payload::volume(&cooked.payload).unwrap();
+        let after = host::stats(&host);
+        let done = ogpu::gpu_timing(&queue);
+        let counters = (
+            volume::device(&volume).len(),
+            after.resident_dispatches - before.resident_dispatches,
+            after.payload_readback_bytes - before.payload_readback_bytes,
+            after.input_uploaded_bytes - before.input_uploaded_bytes,
+            done.submitted_epoch - timing.submitted_epoch,
+            done.host_waits - timing.host_waits,
+        );
+        sample_line(&format!("frame {frame}: device grids, dispatches, readback bytes, upload bytes, submissions, waits {counters:?}"));
+        frames.push(counters);
+    }
+    session::close(&mut session);
+    host::close(&host);
+    let expected = submissions;
+    for (frame, (grids, dispatches, readback, uploaded, submissions, waits)) in frames.into_iter().enumerate() {
+        assert_eq!(grids, 3, "frame {frame}");
+        assert!(dispatches > 0, "frame {frame}");
+        if frame > 0 {
+            assert_eq!((readback, uploaded, submissions), (0, 0, expected), "{solver} frame {frame}");
+            assert!(waits as i64 <= expected, "{solver} frame {frame}");
+        }
+    }
+}
+
 fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     if !enabled() { return; }
     let [nx, ny, nz] = resolution;
@@ -148,22 +195,37 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     sample_line(&format!("{solver} {nx}x{ny}x{nz} tier {}, building workload", if tier_b { "B" } else { "A" }));
     let root = root(&source, "simulation", config);
     sample_line("workload ready");
-    let mut session = session::create(8, 2 << 30).unwrap();
+    // Both constant source volumes stay cached: at 256^3 each is 9 f64 grids (1.2 GB), and a smaller
+    // budget evicts them, so every step would rebuild them on the CPU.
+    // RAYS_BENCH_SESSION_BYTES replays another session budget (the editor's is 256 MiB).
+    let budget = std::env::var("RAYS_BENCH_SESSION_BYTES").ok().and_then(|b| b.parse().ok()).unwrap_or(4i64 << 30);
+    let mut session = session::create(8, budget).unwrap();
     let probe = std::env::var("RAYS_BENCH_PROBE").as_deref() == Ok("1");
     let profile = std::env::var("RAYS_BENCH_KERNELS").as_deref() == Ok("1");
+    let profile_all = std::env::var("RAYS_BENCH_KERNELS").as_deref() == Ok("all");
     let dump_dir = std::env::var_os("RAYS_BENCH_SPIRV").map(std::path::PathBuf::from);
     let mut wall_ms = Vec::new();
     let mut gpu_ms = Vec::new();
     flow_ir::fallback::reset();
+    let sample_path = std::env::var_os("RAYS_BENCH_SAMPLE").map(std::path::PathBuf::from);
+    let mut sampler = None;
     for frame in 0..if probe { 1 } else if profile { 4 } else { 23 } {
+        if frame == 3 {
+            sampler = sample_path.clone().map(sampler::start);
+        }
         let before = host::stats(&host);
         let timing_before = ogpu::gpu_timing(&queue);
-        let profile_frame = profile && (frame == 3 || probe);
+        let profile_frame = profile && (frame == 3 || probe) || profile_all;
         if profile_frame {
             host::start_dispatch_profile(&host);
         }
+        if profile_all {
+            sample_line(&format!("frame {frame}: start Unix ms {}", std::time::UNIX_EPOCH.elapsed().unwrap().as_millis()));
+        }
+        let cache_before = session::stats(&session);
         let started = Instant::now();
         let cooked = cook(&mut session, &root, frame);
+        let cache_after = session::stats(&session);
         let submitted = ogpu::gpu_timing(&queue).submitted_epoch;
         if submitted > ogpu::completed_epoch(&queue) {
             ogpu::complete_through(&queue, submitted).unwrap();
@@ -180,6 +242,14 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
             after.status_reads - before.status_reads,
             timing_after.submitted_epoch - timing_before.submitted_epoch,
             timing_after.host_waits - timing_before.host_waits));
+        sample_line(&format!("frame {frame}: session cooks {}, hits {}, misses {}, evictions {}, volatile misses {}, retained payload bytes {}",
+            cache_after.cooks - cache_before.cooks, cache_after.hits - cache_before.hits, cache_after.misses - cache_before.misses,
+            cache_after.evictions - cache_before.evictions, cache_after.volatile_misses - cache_before.volatile_misses, cache_after.retained_payload_bytes));
+        if profile_all {
+            sample_line(&format!("frame {frame}: end Unix ms {}, {} new buffers, {} live retained buffers",
+                std::time::UNIX_EPOCH.elapsed().unwrap().as_millis(),
+                after.buffer_creations - before.buffer_creations, after.held_buffers));
+        }
         if profile_frame {
             let names = host::finish_dispatch_profile(&host);
             let samples = ogpu::take_dispatch_timings(&queue);
@@ -225,10 +295,16 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
             sample_line(&format!("frame {frame}: recent submission milliseconds {submission_ms:?}, {} uploaded bytes, {} total readback bytes",
                 after.input_uploaded_bytes - before.input_uploaded_bytes, readback(&after) - readback(&before)));
         }
+        if frame >= 1 {
+            assert_eq!(after.payload_readback_bytes, before.payload_readback_bytes, "warm frame {frame} reads no payload");
+        }
         if frame >= 3 {
             wall_ms.push(wall);
             gpu_ms.push(time);
         }
+    }
+    if let Some(sampler) = sampler {
+        sample_line(&format!("{} stack samples", sampler.finish()));
     }
     let quantiles = |mut samples: Vec<f64>| {
         samples.sort_by(f64::total_cmp);
@@ -282,6 +358,8 @@ fn main() {
         ("gpu_pressure_128_divergence", || pressure_projection_native(128)),
         ("gpu_pressure_256_divergence", || pressure_projection_native(256)),
         ("gpu_smoke_strands_native", smoke_strands_native),
+        ("gpu_smoke_step_keeps_state_resident", || step_keeps_state_resident("smoke", 32, 1)),
+        ("gpu_ink_step_keeps_state_resident", || step_keeps_state_resident("ink", 16, 2)),
         ("gpu_smoke_a_step_native_parity", || solver_parity("smoke", false)),
         ("gpu_smoke_b_step_native_parity", || solver_parity("smoke", true)),
         ("gpu_confined_smoke_a_step_native_parity", || solver_parity("confined", false)),

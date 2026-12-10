@@ -60,12 +60,48 @@ pub trait Resident: Send + Sync {
     fn capacity(&self, _value: &Value) -> Option<i64> { None }
     fn close(&self) {}
     fn settle(&self) -> Result<(), Diagnostic> { Ok(()) }
+    /// Cooked scopes may report whether this evaluation encoded any work.
+    /// CPU-only nested evaluation can leave its caller's work queued.
+    fn work_stamp(&self) -> Option<u64> { None }
     fn range(&self, _ty: &Ty, _value: &Value, _div: i64, _length: i64) -> Result<Option<Value>, Diagnostic> { Ok(None) }
     /// a scope whose integer arrays are exact 32-bit words on the device (signed, [-2^31, 2^31 - 1];
     /// a value outside it is a typed error, never rounded), for a drawing with no resident loop
     fn exact(&self) -> Option<Arc<dyn Resident>> { None }
     /// element `index` of an array the device holds, read alone; None: not held, or out of its count
     fn nth(&self, _value: &Value, _index: i64) -> Result<Option<Value>, Diagnostic> { Ok(None) }
+    /// the min and max of a float array the device made, every element finite, read alone (a few
+    /// words); None: a host array (also one uploaded), a non-finite element, or no device
+    fn extent(&self, _value: &Value) -> Result<Option<(f64, f64)>, Diagnostic> { Ok(None) }
+}
+
+/// A `max` or `min` fold from a literal float seed over one float array the device holds (a CFL
+/// step count, a solid mask's presence): the device's extent of the array finishes it on the host,
+/// the value the fold over its host copy gives (device floats widen exactly; the shared float
+/// policy makes the fold the extremum, +0 over -0 for max). A zero extremum whose sign the device
+/// leaves open, unless the seed settles it, and every other region, decline.
+fn device_fold(r: &dyn Resident, region: &Packed, args: &[Value], live: &Frame) -> Result<Option<Value>, Diagnostic> {
+    use c::region::{Instruction as I, RegionResult};
+    use flow_syntax::packed_ops::Binary;
+    let (op, seed) = match (region.code.as_slice(), region.outputs.as_slice(), &region.result) {
+        ([I::Input(0, 1, 0), I::Accumulator(0), I::Binary(op @ (Binary::Max | Binary::Min), 1, 0)], [out], RegionResult::Accumulate(seed, false))
+            if out.as_slice() == [2] && region.sources.len() == 1 && region.uniforms.is_empty() && args.len() == 1 => (*op, seed),
+        _ => return Ok(None),
+    };
+    let flow_check::workspace::Node::Lit(id) = seed.node else { return Ok(None) };
+    let flow_check::term_arena::Literal::Float(seed) = seed.arena().literal(id) else { return Ok(None) };
+    if !matches!(&args[0], Value::Floats(1, _)) {
+        return Ok(None);
+    }
+    let bound = packed::host::bind_arguments(region, args, None)?;
+    let values = packed::host::prepare_values(&bound, &Default::default(), live)?;
+    let [array @ Value::Floats(1, _)] = values.arrays.as_slice() else { return Ok(None) };
+    let Some((lo, hi)) = r.extent(array)? else { return Ok(None) };
+    let value = match op {
+        Binary::Max if hi != 0.0 || seed > 0.0 || (seed == 0.0 && seed.is_sign_positive()) || seed.is_nan() => rays_math::float::max(seed, hi),
+        Binary::Min if lo != 0.0 || seed < 0.0 || (seed == 0.0 && seed.is_sign_negative()) || seed.is_nan() => rays_math::float::min(seed, lo),
+        _ => return Ok(None),
+    };
+    Ok(Some(Value::Float(value)))
 }
 
 /// Materialise placeholders recursively through records, lists, structs and source arguments.
@@ -84,6 +120,26 @@ pub fn host_value(resident: &dyn Resident, value: &Value) -> Result<Value, Diagn
         Value::Struct(g) => struct_value(g.name.clone(), g.ty.clone(), fields(resident, &g.fields)?),
         other => resident.finish(other)?,
     })
+}
+
+/// Record coercions preserve fields omitted from the requested type. A shape
+/// view can therefore carry its extra solver arrays through unchanged.
+fn coerce_record_fields(resident: &dyn Resident, want: &Ty, value: &Value) -> Result<Value, Diagnostic> {
+    match (want, value) {
+        (Ty::Record(wanted), Value::Record(fields)) => {
+            let fields = fields.iter().map(|(name, value)| {
+                let value = match wanted.iter().find(|(field, _)| field == name) {
+                    Some((_, ty)) => coerce_record_fields(resident, ty, value)?,
+                    None => value.clone(),
+                };
+                Ok((*name, value))
+            }).collect::<Result<Vec<_>, Diagnostic>>()?;
+            Ok(Value::Record(fields.into()))
+        }
+        (Ty::Array(_), _) if v::ty_is(value, want) => Ok(value.clone()),
+        (Ty::Any, _) => Ok(value.clone()),
+        _ => v::coerce_to(want, &host_value(resident, value)?),
+    }
 }
 
 /// A validated constant-array descriptor can be filled by the resident backend directly.
@@ -1296,6 +1352,11 @@ fn prepare_invoke(packed_region: Packed, args: Vec<i64>, result: i64, on_device:
     // with no arguments the region binds once
     let bound = if args.is_empty() { packed::host::bind_arguments(&packed_region, &[], None) } else { Ok(packed_region.clone()) };
     let kept: Mutex<Option<Value>> = Mutex::new(None);
+    // A region that reads nothing but its arguments gives the same value for the same host arrays.
+    let pure = packed_region.code.iter().all(|i| frame_free(false, i))
+        && !packed_region.uniforms.iter().any(|u| hidden(false, u))
+        && !packed_region.sources.iter().any(|(r, _)| hidden(false, &Value::Residual(*r)));
+    let last: Mutex<Option<(Vec<Value>, Value)>> = Mutex::new(None);
     Arc::new(move |st: &mut State| {
         if !st.builders.is_empty() { st.builders[ix(result)] = None; }
         if st.marks.is_some() {
@@ -1323,13 +1384,19 @@ fn prepare_invoke(packed_region: Packed, args: Vec<i64>, result: i64, on_device:
                     st.values[ix(result)] = value;
                     true
                 }
-                None => {
-                    for n in &args {
-                        let value = host_value(&*r, &st.values[ix(*n)])?;
-                        st.values[ix(*n)] = value;
+                None => match device_fold(&*r, &region, &argv(st), &st.live)? {
+                    Some(value) => {
+                        st.values[ix(result)] = value;
+                        true
                     }
-                    false
-                }
+                    None => {
+                        for n in &args {
+                            let value = host_value(&*r, &st.values[ix(*n)])?;
+                            st.values[ix(*n)] = value;
+                        }
+                        false
+                    }
+                },
             },
             Some(r) if held && !on_device => match r.invoke(&region, &argv(st), &st.values, &st.live)? {
                 Some(value) => {
@@ -1344,6 +1411,21 @@ fn prepare_invoke(packed_region: Packed, args: Vec<i64>, result: i64, on_device:
             _ => false,
         };
         if resident { return Ok(()); }
+        // A resident step reruns its host regions every cook. One over unchanged host arrays (a
+        // constant source grid, such as a solid mask) reuses its last value instead of rescanning
+        // them: the key holds the arrays, so their identity cannot be recycled.
+        let key = (pure && st.resident.is_some() && st.marks.is_none())
+            .then(|| argv(st))
+            .filter(|vals| vals.iter().any(|x| matches!(x, Value::Floats(..) | Value::IntArray(_))) && vals.iter().all(host_key));
+        if let Some(key) = &key {
+            let found = last.lock().unwrap().as_ref()
+                .filter(|(old, _)| old.len() == key.len() && old.iter().zip(key).all(|(a, b)| phys_eq(a, b)))
+                .map(|(_, value)| value.clone());
+            if let Some(value) = found {
+                st.values[ix(result)] = value;
+                return Ok(());
+            }
+        }
         let unbound = region.clone();
         let mut bound_region = bind(st, if held { Some(false) } else { None }, &region)?;
         let mut device_done = false;
@@ -1386,9 +1468,19 @@ fn prepare_invoke(packed_region: Packed, args: Vec<i64>, result: i64, on_device:
         let value = forced?;
         st.values[ix(result)] = value.clone();
         if let (Some(a), Some(d)) = (st.arena.as_mut(), &destination) { arena_ran(a, result, &args, d, &value); }
+        if let Some(key) = key { *last.lock().unwrap() = Some((key, value.clone())); }
         if keep && st.marks.is_some() { *kept.lock().unwrap() = Some(value); }
         Ok(())
     })
+}
+
+/// A host value `phys_eq` compares by identity or bits, never a device placeholder.
+fn host_key(value: &Value) -> bool {
+    match value {
+        Value::Floats(..) | Value::IntArray(_) | Value::TextArray(_) => !e::device::held_by_device(value),
+        Value::Int(_) | Value::Float(_) | Value::Vec2(..) | Value::Vec3(..) | Value::Vec4(..) | Value::Bool(_) | Value::Text(_) | Value::NoGeo => true,
+        _ => false,
+    }
 }
 
 fn grouped(st: &State) -> bool { (st.device.is_some() && st.marks.is_some() && !st.resident_on) || (st.resident_on && st.resident.is_some()) }
@@ -1702,10 +1794,17 @@ impl Ctx {
                 let run = primitive(self.track, &program.locals, operation, args);
                 let constant = matches!(operation, Primitive::ArrayInt | Primitive::ArrayFloat | Primitive::ArrayVec3 | Primitive::ArrayVec4).then(|| c::primitive_name(operation));
                 let named_args = if constant.is_some() { args.clone() } else { Vec::new() };
+                let record_type = match operation {
+                    Primitive::Coerce(ty @ Ty::Record(_)) => Some(ty.clone()),
+                    _ => None,
+                };
                 let args: Vec<i64> = args.iter().map(|(_, n)| *n).collect();
                 Arc::new(move |st| {
                     if let Some(r) = st.resident.clone() {
                         if st.resident_on {
+                            if let Some(ty) = &record_type {
+                                return coerce_record_fields(&*r, ty, &st.values[ix(args[0])]);
+                            }
                             if let Some(name) = constant {
                                 let given: Vec<(Symbol, Value)> = named_args.iter().map(|(name, n)| (name.clone(), st.values[ix(*n)].clone())).collect();
                                 let descriptor = op::constant_array_descriptor(name, &given)?;
@@ -2765,9 +2864,14 @@ fn general_values(prepared: &Prepared, live: &Frame, o: &Options) -> Result<Valu
     };
     let arena = arena_for(prepared, o.resident.is_some());
     let mut st = new_state(prepared, values, arena, live, o);
+    let before = o.resident.as_ref().and_then(|r| r.work_stamp());
     let result = (|| -> Result<Value, Diagnostic> {
         (prepared.body)(&mut st)?;
-        if let Some(r) = &o.resident { r.settle()?; }
+        if let Some(r) = &o.resident {
+            if before.is_none() || r.work_stamp() != before {
+                r.settle()?;
+            }
+        }
         if program.results.len() != 1 { return Err(v::fail("E_CORE", "Expected one core result.")); }
         Ok(st.values[ix(program.results[0])].clone())
     })();

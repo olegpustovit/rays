@@ -1789,8 +1789,23 @@ pub fn build_call(
         .map(|(index, (predicate, _, _))| WGraph { name: format!("lisp_validate_{index}"), context: fctx::value(), body: predicate.clone(), inputs: body.inputs.clone(), form: body.form.clone() })
         .collect();
     let normalizers: Vec<WGraph> = definition.normalizers.iter().map(|(_, term)| WGraph { name: body.name.clone(), context: body.context, body: term.clone(), inputs: body.inputs.clone(), form: body.form.clone() }).collect();
-    let reached = ck::reachable_defs(checked, std::iter::once(&body).chain(validations.iter()).chain(normalizers.iter()));
-    let reached_has = |def: &WGraph| reached.iter().any(|r| std::ptr::eq(*r, def));
+    // Both scans walk every helper the body reaches, once per cook of a stateful node. Term arena
+    // identities are never reused, so the helpers' and roots' identities key their results.
+    type Identity = (u64, u32);
+    let graph_identity = |g: &WGraph| -> (Identity, Vec<Option<Identity>>) { (g.body.identity(), g.inputs.iter().map(|(_, _, d)| d.as_ref().map(|t| t.identity())).collect()) };
+    let def_identities: Vec<(Identity, Vec<Option<Identity>>)> = checked.defs.iter().map(graph_identity).collect();
+    type ReachedKey = (Vec<(Identity, Vec<Option<Identity>>)>, Vec<(Identity, Vec<Option<Identity>>)>);
+    static REACHED: LazyLock<lru::Memo<ReachedKey, Vec<usize>>> = LazyLock::new(|| lru::Memo::new("flow_sop.reached_defs", 64));
+    let roots_key: ReachedKey = (def_identities.clone(), std::iter::once(&body).chain(validations.iter()).chain(normalizers.iter()).map(graph_identity).collect());
+    let reached: Vec<usize> = match REACHED.get(&roots_key) {
+        Some(hit) => (*hit).clone(),
+        None => {
+            let found = ck::reachable_defs(checked, std::iter::once(&body).chain(validations.iter()).chain(normalizers.iter()));
+            let indices: Vec<usize> = checked.defs.iter().enumerate().filter(|(_, d)| found.iter().any(|r| std::ptr::eq(*r, *d))).map(|(i, _)| i).collect();
+            (*REACHED.insert(roots_key, indices)).clone()
+        }
+    };
+    let reached_has = |def: &WGraph| reached.iter().any(|&i| std::ptr::eq(&checked.defs[i], def));
     let mut graphs = vec![body.clone()];
     graphs.extend(validations.iter().cloned());
     let defs: Vec<WGraph> = checked.defs.iter().zip(env.def_context_use().iter())
@@ -1848,7 +1863,13 @@ pub fn build_call(
     }
     // Header validation is a constructor contract and must run even when the body is retained.
     let parameters = ln::parameter_values(parameters);
-    let reached_ops = ck::context_ops_reached(&parameters, &checked.defs, &definition.body);
+    type OpsKey = (Vec<(Identity, Vec<Option<Identity>>)>, (Identity, Vec<Option<Identity>>), Vec<u8>);
+    static OPS: LazyLock<lru::Memo<OpsKey, Vec<String>>> = LazyLock::new(|| lru::Memo::new("flow_sop.context_ops_reached", 64));
+    let ops_key: OpsKey = (def_identities, graph_identity(&definition.body), flow_syntax::value::key_of(&|r| r.0, &Value::Record(parameters.clone().into())));
+    let reached_ops = match OPS.get(&ops_key) {
+        Some(hit) => (*hit).clone(),
+        None => (*OPS.insert(ops_key, ck::context_ops_reached(&parameters, &checked.defs, &definition.body))).clone(),
+    };
     // Body lowering sees generic capture slots; only their arity shapes those bindings.
     let inputs_key = Value::Int(inputs.len() as i64);
     let key = flow_syntax::value::key_of(&|r| r.0, &Value::Record(vec![

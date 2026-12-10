@@ -725,8 +725,9 @@ fn residual_same(a: &ResidualData,b: &ResidualData) -> bool {
         && x.host == y.host && x.context == y.context && x.card == y.card
         && match (&a.live,&b.live) { (None,None)=>true,(Some(a),Some(b))=>residual_frame_same(a,b),_=>false }
 }
-fn residual_term_hash(term: &Term, hash: &mut AddrHasher) {
+fn residual_term_hash(term: &Term, hash: &mut AddrHasher, walked: &mut usize) {
     use std::hash::Hash;
+    *walked += 1;
     std::mem::discriminant(&term.node).hash(hash);
     term.form().span.start.hash(hash);
     term.form().span.finish.hash(hash);
@@ -748,13 +749,66 @@ fn residual_term_hash(term: &Term, hash: &mut AddrHasher) {
     }
     // Hash semantic children rather than arena-local row IDs: imported expressions retain a key,
     // and indexed loop items spread across buckets instead of forming one quadratic bucket.
-    for &child in term.children() { residual_term_hash(&term.child(child), hash); }
+    for &child in term.children() { residual_term_hash(&term.child(child), hash, walked); }
+}
+thread_local! {
+    /// Structural term hashes by the term's `Arc`. The `Weak` keeps the allocation, so an address
+    /// cannot name another term while its entry lives; a dead term's entry is recomputed.
+    static TERM_KEYS: RefCell<HashMap<usize, (std::sync::Weak<Term>, u64)>> = RefCell::new(HashMap::new());
+}
+#[cfg(test)]
+thread_local! { static TERM_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// The structural hash and the number of terms walked.
+fn residual_term_walk(term: &Term) -> (u64, usize) {
+    use std::hash::Hasher;
+    #[cfg(test)]
+    TERM_WALKS.with(|walks| walks.set(walks.get() + 1));
+    let (mut hash, mut walked) = (AddrHasher::default(), 0);
+    residual_term_hash(term, &mut hash, &mut walked);
+    (hash.finish(), walked)
+}
+/// Terms this small are walked again rather than remembered.
+const REMEMBERED_TERM: usize = 64;
+/// A term is immutable behind its `Arc`: a large one's structural hash is walked once, not at every
+/// key (a cooked solver's root residual is rebound to each frame and rekeyed twice per bind).
+fn residual_term_key(term: &Arc<Term>) -> u64 {
+    if term.children().is_empty() { return residual_term_walk(term).0; }
+    let at = Arc::as_ptr(term) as usize;
+    if let Some(key) = TERM_KEYS.with(|keys| keys.borrow().get(&at).and_then(|(held, key)| (held.strong_count() > 0).then_some(*key))) {
+        return key;
+    }
+    let (key, size) = residual_term_walk(term);
+    if size >= REMEMBERED_TERM {
+        TERM_KEYS.with(|keys| {
+            let mut keys = keys.borrow_mut();
+            // At 1024 entries the dead ones go, and all of them unless that halves the table, so
+            // pruning stays amortized. ponytail: size it by live terms if a workspace holds more
+            // than 512 large residual terms at once.
+            if keys.len() >= 1024 {
+                keys.retain(|_, (held, _)| held.strong_count() > 0);
+                if keys.len() >= 512 { keys.clear(); }
+            }
+            keys.insert(at, (Arc::downgrade(term), key));
+        });
+    }
+    key
+}
+#[cfg(test)]
+pub(crate) fn term_walks() -> usize { TERM_WALKS.with(|walks| walks.get()) }
+/// The remembered key of a residual's term against a fresh walk of it.
+#[cfg(test)]
+pub(crate) fn term_key_matches_walk(id: ResidualId) -> bool {
+    let arena = arena_for_residual(&id).expect("live residual");
+    let mut cell = held(&arena);
+    let term = cell.as_mut().expect("filled").residuals.get(&id).expect("stored residual").term.clone();
+    drop(cell);
+    residual_term_key(&term) == residual_term_walk(&term).0
 }
 fn residual_key(residual: &ResidualData) -> u64 {
     use std::hash::{Hash,Hasher};
     let mut hash=AddrHasher::default(); let x=&residual.ctx;
     // Types/metadata and owner identities remain guarded by exact collision equality.
-    residual_term_hash(&residual.term, &mut hash);
+    residual_term_key(&residual.term).hash(&mut hash);
     residual.previous.hash(&mut hash);
     x.arena.hash(&mut hash);x.inst.hash(&mut hash);x.prefix.hash(&mut hash);x.base.hash(&mut hash);x.site.hash(&mut hash);
     let mut at=&x.iter.0; while let Some(node)=at { node.index.hash(&mut hash);at=&node.up.0; }
