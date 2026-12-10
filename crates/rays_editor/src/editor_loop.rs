@@ -945,7 +945,8 @@ pub fn update_with(value: &mut LoopModel, frame_: &frame::Frame, inspector: &dyn
     for (id, entry) in value.drawn.iter() {
         match drawn_before.get(id) {
             Some(known) if Rc::ptr_eq(&known.prepared, &entry.prepared) => {}
-            _ => first_draws.insert(0, entry.prepared.geometry.clone()),
+            _ if entry.prepared.volume.is_none() => first_draws.insert(0, entry.prepared.geometry.clone()),
+            _ => {}
         }
     }
     value.presenting = match (first_draws.is_empty(), value.presenting.take()) {

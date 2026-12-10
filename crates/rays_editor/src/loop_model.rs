@@ -70,6 +70,7 @@ pub struct DrawnEntry {
     pub rendered: d3::Scene3,
     pub texture: Option<texture::Texture>,
     pub material: Option<rays::material::Material>,
+    pub medium: Option<rays::volume::Medium>,
     pub error: Option<String>,
 }
 
@@ -749,36 +750,46 @@ pub fn compose(value: &LoopModel, core: &m::EditorModel, live: &Input, changed: 
             let shine = (2. / (rough * rough).max(0.0001) - 2.).max(0.);
             rays::material::create(Some(diffuse), Some(diffuse), Some(color::black()), Some(emission), Some(shine), None).ok()
         });
+        let medium = piece.prepared.volume.as_ref().and_then(|_| kg::find(scene, piece.id))
+            .filter(|node| node.kind == "volume").map(objects::volume::to_medium).transpose();
         match value.drawn.get(&piece.id) {
-            Some(prev) if node::ptr_eq(&prev.graph, &piece.graph) && Rc::ptr_eq(&prev.prepared, &piece.prepared) && same_texture(prev.texture.as_ref(), texture.as_ref()) && prev.material == material => {
+            Some(prev) if node::ptr_eq(&prev.graph, &piece.graph) && Rc::ptr_eq(&prev.prepared, &piece.prepared) && same_texture(prev.texture.as_ref(), texture.as_ref()) && prev.material == material && medium.as_ref().is_ok_and(|m| prev.medium == *m) => {
                 drawn.insert(piece.id, prev.clone());
             }
             _ => {
-                let display = {
-                    let gpu = host_gpu.clone();
-                    let d: cook::Display = Rc::new(move |g| workspace_gpu::display(&gpu, g).map(|(k, n, i, w, keep)| (k, n, i, w, Rc::from(keep))));
-                    d
-                };
-                let mut produced: Option<Result<d3::Scene3, ConversionError>> = None;
-                cook::with_display(display, &mut || produced = Some((value.draw)(&piece.graph, &piece.prepared)));
-                let (scene3, error) = match produced.expect("draw ran") {
-                    Ok(s) => (s, None),
-                    Err(ConversionError(message)) => (d3::empty(), Some(message)),
-                };
-                let scene3 = if material.is_some() || texture.is_some() {
-                    let tex = texture.as_ref().map(|tex| d3::textured(None, tex.clone()));
-                    walk::with_surface(material.as_ref(), tex.as_ref(), &scene3)
+                let (scene3, error) = if let Some(vol) = &piece.prepared.volume {
+                    match medium.as_ref().map_err(|message| ConversionError(message.clone())).and_then(|m| cook::draw_volume(vol, *m)) {
+                        Ok(s) => (s, None),
+                        Err(ConversionError(message)) => (d3::empty(), Some(message)),
+                    }
                 } else {
-                    scene3
+                    let display = {
+                        let gpu = host_gpu.clone();
+                        let d: cook::Display = Rc::new(move |g| workspace_gpu::display(&gpu, g).map(|(k, n, i, w, keep)| (k, n, i, w, Rc::from(keep))));
+                        d
+                    };
+                    let mut produced: Option<Result<d3::Scene3, ConversionError>> = None;
+                    cook::with_display(display, &mut || produced = Some((value.draw)(&piece.graph, &piece.prepared)));
+                    let (scene3, error) = match produced.expect("draw ran") {
+                        Ok(s) => (s, None),
+                        Err(ConversionError(message)) => (d3::empty(), Some(message)),
+                    };
+                    let scene3 = if material.is_some() || texture.is_some() {
+                        let tex = texture.as_ref().map(|tex| d3::textured(None, tex.clone()));
+                        walk::with_surface(material.as_ref(), tex.as_ref(), &scene3)
+                    } else {
+                        scene3
+                    };
+                    (scene3, error)
                 };
-                drawn.insert(piece.id, DrawnEntry { graph: piece.graph.clone(), prepared: piece.prepared.clone(), rendered: scene3, texture, material, error });
+                drawn.insert(piece.id, DrawnEntry { graph: piece.graph.clone(), prepared: piece.prepared.clone(), rendered: scene3, texture, material, medium: medium.ok().flatten(), error });
             }
         }
     }
     let waiting = placed.is_empty() && editor_list::has_geometry_objects(core) && editor_list::pieces(core).is_empty();
     let ghost = |id: i64| -> bool {
         match m::pane_level(&core.into()) {
-            Level::Inside(open_id) => editor_inspect::kind(core, open_id).as_deref() == Some("geometry") && id != open_id,
+            Level::Inside(open_id) => matches!(editor_inspect::kind(core, open_id).as_deref(), Some("geometry" | "volume")) && id != open_id,
             Level::Scene => false,
         }
     };
@@ -791,8 +802,8 @@ pub fn compose(value: &LoopModel, core: &m::EditorModel, live: &Input, changed: 
                 .map(|(matrix, piece)| {
                     let rendered = &drawn.get(&piece.id).expect("drawn piece").rendered;
                     let culled = match kg::find(scene, piece.id) {
-                        Some(node) => walk::with_cull(objects::cull(node), rendered),
-                        None => rendered.clone(),
+                        Some(node) if node.kind == "geometry" => walk::with_cull(objects::cull(node), rendered),
+                        _ => rendered.clone(),
                     };
                     (matrix, ghost(piece.id), culled)
                 })

@@ -1409,7 +1409,7 @@ pub fn update_frame(
             let selected_id = if selected_ids.len() == 1 { selection::selected(&selection) } else { None };
             let selected_obj: Option<Picked> = selected_id.and_then(|id| kg::find(&level_objects(&(&*value).into()), id).map(|n| of_object(&n)));
             let lowered_level = match pane_level(&(&*value).into()) {
-                Level::Inside(id) => kind(&*value, id).as_deref() == Some("geometry"),
+                Level::Inside(id) => matches!(kind(&*value, id).as_deref(), Some("geometry" | "volume")),
                 Level::Scene => false,
             };
             let (panel, inspector_changes, settings_changes, workspace_moves, inspector_drops, live_cook) = draw_inspectors(

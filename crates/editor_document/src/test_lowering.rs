@@ -347,3 +347,65 @@ fn live_sop_arguments_lower_for_transform_grid_sin() {
         if let Err(d) = lowering::of_workspace(&Options { factories: Some(factories()), ..Default::default() }, &ws) { panic!("{body}: {}", rays_diagnostic::to_string(&d)); }
     }
 }
+
+#[test]
+fn scene_volume_lowers_with_medium_and_matches_manifest() {
+    let text = r#"(workspace volume_scene
+  (graph smoke :context sop (sop/volume :resolution [4 4 4] :field (fn [p] 0.5)))
+  (graph scene :context scene
+    (scene/merge
+      (scene/volume (ref smoke) :name "plume" :translate [1 2 3]
+        :absorption [0.1 0.2 0.3] :scattering [0.8 0.7 0.6]
+        :phase 0.35 :emission [1.0 0.5 0.1] :density_scale 2.5 :steps 48)
+      (scene/camera :name "cam"))))"#;
+    let ws = ws_of_text(text);
+    let scope = flow_graph::projection::of_graph(&catalog(), &ws.checked, "scene").unwrap();
+    let card = scope.nodes.iter().find(|node| node.head == "scene/volume").expect("volume card");
+    assert!(card.rows.iter().any(|row| row.ty == Some(flow_syntax::ty::volume())), "volume input port");
+    let doc = lower(None, &ws);
+    assert!(document::validate(&doc).is_ok(), "lowered volume workspace must validate");
+    let scene = document::scene_graph(&doc);
+    let vols: Vec<_> = crate::objects::ids("volume", &scene).collect();
+    assert_eq!(vols.len(), 1);
+    let node = kg::find(&scene, vols[0]).expect("volume node");
+    assert_eq!(node.label, "plume");
+    assert!(document::object_network(&doc, vols[0]).is_some(), "volume owns its sop network");
+    assert_eq!(document::object_graph(&doc, vols[0]).as_deref(), Some("smoke"));
+    let m = crate::objects::volume::to_medium(node).expect("medium");
+    assert_eq!(m.absorption, rays_math::vec3::create(0.1, 0.2, 0.3));
+    assert_eq!(m.scattering, rays_math::vec3::create(0.8, 0.7, 0.6));
+    assert!((m.phase_g - 0.35).abs() < 1e-12);
+    assert_eq!(m.emission.color, rays_math::vec3::create(1.0, 0.5, 0.1));
+    assert!((m.emission.scale - 1.0).abs() < 1e-12);
+    assert!((m.density_scale - 2.5).abs() < 1e-12);
+    assert_eq!(m.steps, 48);
+    assert_eq!(m.light_steps, scene_core::volume::DEFAULT_LIGHT_STEPS);
+    let world = crate::objects::world(&scene, vols[0]);
+    let moved = rays_math::mat4::transform_point(&world, rays_math::vec3::zero());
+    assert_eq!(moved, rays_math::vec3::create(1., 2., 3.));
+
+    // Both scene add gestures produce typed scene cards, sharing the graph when it already exists.
+    let mut added = crate::document_edit::syntax_batch(None, &doc, &crate::scene_sync::add_volume(&doc, None)).unwrap();
+    let ops = crate::scene_sync::add_volume(&added, Some("smoke"));
+    added = crate::document_edit::syntax_batch(None, &added, &ops).unwrap();
+    let added_scene = document::scene_graph(&added);
+    let graphs: Vec<_> = crate::objects::ids("volume", &added_scene).map(|id| document::object_graph(&added, id).unwrap()).collect();
+    assert_eq!(graphs.iter().filter(|name| *name == "smoke").count(), 2);
+    assert_eq!(graphs.len(), 3);
+    let new_graph = graphs.iter().find(|name| *name != "smoke").unwrap();
+    assert!(added.workspace.ws.checked.graphs.iter().any(|graph| graph.name == *new_graph && flow_syntax::ty::is_volume(graph.body.ty())));
+
+    // Non-volume input to scene/volume is rejected during checking.
+    let bad = r#"(workspace bad_vol
+  (graph box1 :context sop (sop/box))
+  (graph scene :context scene (scene/volume (ref box1))))"#;
+    let err = workspace_doc::of_text(&TextOptions::default(), &catalog(), bad).err().expect("geometry must be rejected");
+    assert!(err.iter().any(|d| d.code == "E_TYPE"), "expected E_TYPE, got: {err:?}");
+
+    // Manifest entry matches descriptor_entry byte for byte.
+    let desc = kinds::descriptors().into_iter().find(|d| d.qualified == "scene/volume").expect("scene/volume descriptor");
+    let expected = flow_sop_catalog::manifest::descriptor_entry(None, &desc);
+    let manifest = include_str!("../../flow_sop/flow_manifest.sexp");
+    assert!(manifest.contains(&expected), "flow_manifest.sexp does not match scene/volume descriptor_entry:
+{expected}");
+}

@@ -3,12 +3,31 @@
 //! `kind_graph::T` of them. The input of an object is its parent.
 use crate::kind_graph::{self as g, angle, chc, fl, int, kind_make, schema_of, tog, Rec};
 use param::{Schema, Value};
-use scene_core::{camera as rcamera, light as rlight};
+use scene_core::{camera as rcamera, light as rlight, volume as rvolume};
 use rays_math::{color, mat4, vec3};
 use std::sync::{Arc, OnceLock};
 
 fn float(name: &str, value: f64) -> (String, Value) {
     (name.to_owned(), Value::Float(value))
+}
+
+fn placement_fields() -> Vec<sop::decl::Spec> {
+    let t = |n: &'static str, l: &'static str| sop::decl::Spec { unit: Some("m"), ..fl(n, l, "Transform", 0., -20., 20., None, None) };
+    let r = |n: &'static str, l: &'static str| angle(n, l, "Transform", 0., -180., 180., None, None);
+    let s = |n: &'static str, l: &'static str| fl(n, l, "Transform", 1., 0., 5., None, None);
+    vec![
+        t("translate_x", "Translate X"),
+        t("translate_y", "Translate Y"),
+        t("translate_z", "Translate Z"),
+        r("rotate_x", "Rotate X (radians)"),
+        r("rotate_y", "Rotate Y (radians)"),
+        r("rotate_z", "Rotate Z (radians)"),
+        s("scale_x", "Scale X"),
+        s("scale_y", "Scale Y"),
+        s("scale_z", "Scale Z"),
+        tog("visible", "Visible", "", true),
+        tog("render", "Renderable", "", true),
+    ]
 }
 
 pub mod geometry {
@@ -32,23 +51,9 @@ pub mod geometry {
     pub fn parameters_schema() -> Arc<Schema> {
         static S: OnceLock<Arc<Schema>> = OnceLock::new();
         S.get_or_init(|| {
-            let t = |n: &'static str, l: &'static str| sop::decl::Spec { unit: Some("m"), ..fl(n, l, "Transform", 0., -20., 20., None, None) };
-            let r = |n: &'static str, l: &'static str| angle(n, l, "Transform", 0., -180., 180., None, None);
-            let s = |n: &'static str, l: &'static str| fl(n, l, "Transform", 1., 0., 5., None, None);
-            schema_of(vec![
-                t("translate_x", "Translate X"),
-                t("translate_y", "Translate Y"),
-                t("translate_z", "Translate Z"),
-                r("rotate_x", "Rotate X (radians)"),
-                r("rotate_y", "Rotate Y (radians)"),
-                r("rotate_z", "Rotate Z (radians)"),
-                s("scale_x", "Scale X"),
-                s("scale_y", "Scale Y"),
-                s("scale_z", "Scale Z"),
-                tog("visible", "Visible", "", true),
-                tog("render", "Renderable", "", true),
-                chc("cull", "Cull faces", &CULL_LABELS, "Back"),
-            ])
+            let mut fields = placement_fields();
+            fields.push(chc("cull", "Cull faces", &CULL_LABELS, "Back"));
+            schema_of(fields)
         })
         .clone()
     }
@@ -59,7 +64,10 @@ pub mod geometry {
 
     pub fn from_values(values: &[Value]) -> Parameters {
         let schema = parameters_schema();
-        let r = Rec::of(&schema, values);
+        from_rec(&Rec::of(&schema, values))
+    }
+
+    pub(super) fn from_rec(r: &Rec<'_>) -> Parameters {
         Parameters {
             translate_x: r.f("translate_x"),
             translate_y: r.f("translate_y"),
@@ -81,6 +89,62 @@ pub mod geometry {
 
     pub fn kind() -> g::Kind {
         kind_make("geometry", "Geometry", "Place geometry in a scene with a local transform and visibility controls.", &["Object"], &parameters_schema())
+    }
+}
+
+pub mod volume {
+    use super::*;
+
+    pub fn parameters_schema() -> Arc<Schema> {
+        static S: OnceLock<Arc<Schema>> = OnceLock::new();
+        S.get_or_init(|| {
+            let ch = |n: &'static str, l: &'static str, folder: &'static str, d: f64| fl(n, l, folder, d, 0., 10., Some(0.), None);
+            let mut fields = placement_fields();
+            fields.extend([
+                ch("absorption_r", "Absorption R", "Medium", 0.),
+                ch("absorption_g", "Absorption G", "Medium", 0.),
+                ch("absorption_b", "Absorption B", "Medium", 0.),
+                ch("scattering_r", "Scattering R", "Medium", 1.),
+                ch("scattering_g", "Scattering G", "Medium", 1.),
+                ch("scattering_b", "Scattering B", "Medium", 1.),
+                fl("phase", "Phase anisotropy g", "Medium", 0., -0.95, 0.95, Some(-0.999), Some(0.999)),
+                ch("emission_r", "Emission R", "Emission", 0.),
+                ch("emission_g", "Emission G", "Emission", 0.),
+                ch("emission_b", "Emission B", "Emission", 0.),
+                fl("emission_scale", "Emission scale", "Emission", 1., 0., 20., Some(0.), None),
+                fl("emission_threshold", "Emission threshold", "Emission", 0., 0., 2., None, None),
+                fl("density_scale", "Density scale", "Medium", 1., 0., 20., Some(0.), None),
+                int("steps", "Ray march steps", "Quality", rvolume::DEFAULT_STEPS, 16, 256, Some(1), Some(rvolume::MAX_STEPS)),
+                int("light_steps", "Light march steps", "Quality", rvolume::DEFAULT_LIGHT_STEPS, 8, 128, Some(1), Some(rvolume::MAX_LIGHT_STEPS)),
+            ]);
+            schema_of(fields)
+        })
+        .clone()
+    }
+
+    pub fn kind() -> g::Kind {
+        kind_make(
+            "volume",
+            "Volume",
+            "Place a cooked volume in the scene. Requires a scalar density grid; emission uses an optional scalar temperature grid.",
+            &["Object"],
+            &parameters_schema(),
+        )
+    }
+
+    pub fn to_medium(node: &g::Node) -> Result<rvolume::Medium, String> {
+        if node.kind != "volume" { return Err("scene node is not a volume".to_owned()); }
+        let schema = parameters_schema();
+        let values = read(&schema, node).ok_or_else(|| "invalid scene/volume fields".to_owned())?;
+        let r = Rec::of(&schema, &values);
+        let color = vec3::create(r.f("emission_r"), r.f("emission_g"), r.f("emission_b"));
+        let scale = if color == vec3::zero() { 0. } else { r.f("emission_scale") };
+        let emission = rvolume::emission(color, scale, r.f("emission_threshold"))?;
+        rvolume::medium(
+            Some(vec3::create(r.f("absorption_r"), r.f("absorption_g"), r.f("absorption_b"))),
+            Some(vec3::create(r.f("scattering_r"), r.f("scattering_g"), r.f("scattering_b"))),
+            Some(r.f("phase")), Some(emission), Some(r.f("density_scale")), Some(r.i("steps")), Some(r.i("light_steps")),
+        )
     }
 }
 
@@ -451,6 +515,13 @@ pub fn geometry(node: &g::Node) -> Option<geometry::Parameters> {
     }
 }
 
+fn placement(node: &g::Node) -> Option<geometry::Parameters> {
+    if node.kind != "volume" { return geometry(node); }
+    let schema = volume::parameters_schema();
+    let values = read(&schema, node)?;
+    Some(geometry::from_rec(&Rec::of(&schema, &values)))
+}
+
 pub fn light(node: &g::Node) -> Option<light::Parameters> {
     if node.kind == "light" {
         read(&light::parameters_schema(), node).map(|v| light::from_values(&v))
@@ -462,7 +533,7 @@ pub fn light(node: &g::Node) -> Option<light::Parameters> {
 /// Translate, then rotate Z.Y.X (radians), then scale; lights and cameras carry positions instead
 /// of a rotation, so only a translation.
 fn local(node: &g::Node) -> mat4::T {
-    match geometry(node) {
+    match placement(node) {
         Some(p) => mat4::mul(
             &mat4::translation(vec3::create(p.translate_x, p.translate_y, p.translate_z)),
             &mat4::mul(
@@ -514,7 +585,7 @@ pub fn world(scene: &[g::Node], id: i64) -> mat4::T {
 }
 
 pub fn visible(node: &g::Node) -> bool {
-    match (geometry(node), light(node)) {
+    match (placement(node), light(node)) {
         (Some(p), _) => p.visible,
         (None, Some(p)) => p.visible,
         (None, None) => true,
@@ -608,9 +679,9 @@ pub fn light_values(l: &rlight::Light) -> Vec<(String, Value)> {
     out
 }
 
-/// The object kinds a scene adds: geometry, light, camera.
+/// The object kinds a scene adds.
 pub fn kinds() -> Vec<g::Kind> {
-    vec![geometry::kind(), light::kind(), camera::kind()]
+    vec![geometry::kind(), volume::kind(), light::kind(), camera::kind()]
 }
 
 /// Object parameters for a local matrix T.Rz.Ry.Rx.S (shear is dropped).
@@ -643,7 +714,7 @@ fn keep_world(scene: &[g::Node], id: i64, before: &mat4::T) -> Vec<(String, Valu
         return Vec::new();
     };
     let change = mat4::mul(&inverse, before);
-    if geometry(&node).is_some() {
+    if placement(&node).is_some() {
         return decompose(&mat4::mul(&change, &local(&node)));
     }
     match light(&node) {

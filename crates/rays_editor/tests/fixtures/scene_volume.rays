@@ -1,0 +1,13 @@
+(workspace vol_e2e
+  (graph smoke :context sop
+    (sop/volume_map
+      (sop/volume :resolution [4 4 4] :min [-1 -1 -1] :max [1 1 1]
+        :field (fn [p] (max 0.0 (- 1.0 (length p)))))
+      :output_grid "temperature" :function (fn [p d] (* 2.0 d))))
+  (graph scene :context scene
+    (scene/root
+      (scene/merge
+        (scene/volume (ref smoke) :name "plume" :translate [1 2 3]
+          :absorption [0.1 0.2 0.3] :scattering [0.8 0.7 0.6]
+          :phase 0.4 :emission [1.0 0.5 0.1] :density_scale 2.0 :steps 48)
+        (scene/camera :eye [0 0 5])))))

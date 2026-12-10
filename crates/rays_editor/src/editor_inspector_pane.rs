@@ -139,7 +139,7 @@ pub fn inspect_panel<'a>(
     let mut build = |ui: &mut Ui| {
             let ws = &value.doc.workspace.ws;
             let document = objects(value);
-            let lowered_level = matches!(level, Level::Inside(id) if kind(value, id).as_deref() == Some("geometry"));
+            let lowered_level = matches!(level, Level::Inside(id) if matches!(kind(value, id).as_deref(), Some("geometry" | "volume")));
             // A row of a geometry object's list selects its node in the pane.
             let scope_selected = if pane_laid(value).is_some_and(|k| lowered_level || graph_name(value) == Some(k.graph.as_str())) {
                 inspector_paths(scope::selected(scope_view).to_vec())

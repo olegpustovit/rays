@@ -296,11 +296,15 @@ pub fn plan(factories: Factories, catalog: &Catalog, doc: &Document, payload: &P
     let (expr, name) = parse(payload)?;
     let material = payload.kind == "material";
     let ok = |on: &Document, ops: Vec<Op>, what: String| -> R<Edit> { Ok(Edit::Edits(on.clone(), ops, what)) };
-    let geometry_in_scene = |existing: &str| -> R<Edit> {
-        ok(doc, scene_sync::add_geometry(doc, Some(existing)), format!("a scene/geometry (ref {existing}) binding and a merge input"))
+    let sop_in_scene = |existing: &str| -> R<Edit> {
+        let volume = find_graph(doc, existing).is_some_and(|g| flow_syntax::ty::is_volume(g.body.ty()));
+        let (kind, ops) = if volume { ("volume", scene_sync::add_volume(doc, Some(existing))) }
+            else { ("geometry", scene_sync::add_geometry(doc, Some(existing))) };
+        ok(doc, ops, format!("a scene/{kind} (ref {existing}) binding and a merge input"))
     };
     let object_graph = |id: i64| -> R<String> { graph_of_object(doc, id).ok_or_else(|| "That object has no SOP graph".to_string()) };
-    let label = |id: i64| -> String { geometry_objects(doc).into_iter().find(|(i, _)| *i == id).map(|(_, l)| l).unwrap_or_else(|| "object".to_string()) };
+    let object = |id| doc.scene.iter().find(|n| n.id == id);
+    let label = |id| object(id).map_or("object", |n| n.label.as_str());
     let with_doc = |(ops, what): (Vec<Op>, String)| -> R<Edit> { ok(doc, ops, what) };
     let repoint = |id: i64| -> R<Edit> {
         let current = object_graph(id)?;
@@ -314,7 +318,7 @@ pub fn plan(factories: Factories, catalog: &Catalog, doc: &Document, payload: &P
                 ok(
                     &bound,
                     vec![Op::SetArg { node: path, key: ArgKey::Pos(0), sub: vec![], value: expr.clone() }],
-                    format!("{} (scene/geometry (ref {name}))", label(id)),
+                    format!("{} (scene/{} (ref {name}))", label(id), object(id).map_or("geometry", |node| node.kind.as_str())),
                 )
             }
         }
@@ -356,7 +360,7 @@ pub fn plan(factories: Factories, catalog: &Catalog, doc: &Document, payload: &P
             }
         }
         Place::Graph(graph) => match find_graph(doc, graph) {
-            Some(g) if g.context == context::scene() && !material => geometry_in_scene(&name),
+            Some(g) if g.context == context::scene() && !material => sop_in_scene(&name),
             Some(g) if g.context == context::sop() && material => material_on_graph(catalog, doc, graph, &expr, &name).and_then(with_doc),
             Some(g) => Err(format!("A {} graph takes no {}", w::context_name(&g.context), payload.kind)),
             None => Err(format!("There is no graph {graph}")),
@@ -405,9 +409,9 @@ pub fn plan(factories: Factories, catalog: &Catalog, doc: &Document, payload: &P
                 }
             } else {
                 match (head.as_str(), &shown) {
-                    ("scene/merge", _) => geometry_in_scene(&name),
-                    ("scene/geometry", Some(current)) if *current == name => Err(format!("{here} already shows {name}")),
-                    ("scene/geometry", _) => assign(ArgKey::Pos(0), format!("{here} (scene/geometry (ref {name}))")),
+                    ("scene/merge", _) => sop_in_scene(&name),
+                    ("scene/geometry" | "scene/volume", Some(current)) if *current == name => Err(format!("{here} already shows {name}")),
+                    ("scene/geometry" | "scene/volume", _) => assign(ArgKey::Pos(0), format!("{here} ({head} (ref {name}))")),
                     _ => assign(ArgKey::Pos(0), format!("(ref {name}) as the first input of {here}")),
                 }
             }
@@ -452,6 +456,9 @@ pub fn targets(factories: Factories, catalog: &Catalog, limit: Option<usize>, do
             }
         }
         out.extend(geometry_objects(doc).into_iter().map(|(id, label)| (Place::Object(id), label)));
+        if payload.kind == "sop" {
+            out.extend(doc.scene.iter().filter(|n| n.kind == "volume").map(|n| (Place::Object(n.id), n.label.clone())));
+        }
         out
     };
     let mut found = Vec::new();

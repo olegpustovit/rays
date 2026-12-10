@@ -89,6 +89,87 @@ fn make_sun_depth_pipeline(backend_name: &str, backend_device: &Device) -> Resul
     )
 }
 
+fn volume_depth_artifact(backend_name: &str, stage: Stage, bindings: Vec<shader::Binding>) -> Result<shader::Shader, Error> {
+    let bytes: &[u8] = if backend_name != "vulkan" {
+        shaders::SCENE3_VOLUME_DEPTH.as_bytes()
+    } else if stage == Stage::Vertex {
+        shaders::spirv::SCENE3_VOLUME_DEPTH_VERT
+    } else {
+        shaders::spirv::SCENE3_VOLUME_DEPTH_FRAG
+    };
+    shader::create(shader::Descriptor {
+        backend: backend_name.to_owned(),
+        label: Some("scene-volume-depth".to_owned()),
+        bytes: bytes.to_vec(),
+        entry_points: vec![
+            EntryPoint { name: "volume_depth_vertex".to_owned(), stage: Stage::Vertex },
+            EntryPoint { name: "volume_depth_fragment".to_owned(), stage: Stage::Fragment },
+        ],
+        bindings,
+    })
+}
+
+fn make_volume_depth_pipeline(backend_name: &str, backend_device: &Device) -> Result<Pipeline, Error> {
+    let buffer = |binding: i64| shader::Binding { group: 0, binding, kind: BindingKind::StorageBuffer, visibility: vec![Stage::Vertex] };
+    let slots = [0i64, 1, 2];
+    let vertex = volume_depth_artifact(backend_name, Stage::Vertex, slots.iter().map(|b| buffer(*b)).collect())?;
+    let fragment = volume_depth_artifact(backend_name, Stage::Fragment, vec![])?;
+    let bindings = binding::create_layout(
+        &slots.iter().map(|b| LayoutEntry { binding: *b, kind: LayoutKind::Buffer, visibility: vec![LayoutStage::Vertex] }).collect::<Vec<_>>(),
+    )?;
+    let layout = binding::create_pipeline_layout(backend::device_handle(backend_device), &backend::capabilities(backend_device), &[(0, bindings)])?;
+    backend::create_render_pipeline(
+        backend_device,
+        &RenderDescriptor {
+            backend: backend_name.to_owned(),
+            label: Some("scene-volume-depth".to_owned()),
+            layout,
+            vertex,
+            vertex_entry: "volume_depth_vertex".to_owned(),
+            fragment: Some(fragment),
+            fragment_entry: Some("volume_depth_fragment".to_owned()),
+            color_format: ColorFormat::Rgba8Unorm,
+            depth_format: DepthFormat::Depth32Float,
+            sample_count: 1,
+        },
+        Some(Blend::Replace),
+        Some(Primitive::TriangleList),
+        Some(false),
+    )
+}
+
+fn make_volume_light_pipeline(backend_name: &str, backend_device: &Device) -> Result<(backend::Library, Pipeline), Error> {
+    let bytes: &[u8] = if backend_name != "vulkan" {
+        shaders::VOLUME_LIGHT.as_bytes()
+    } else {
+        shaders::spirv::VOLUME_LIGHT_COMP
+    };
+    let bindings: Vec<shader::Binding> = [0i64, 1, 2]
+        .into_iter()
+        .map(|binding| shader::Binding {
+            group: 0,
+            binding,
+            kind: BindingKind::StorageBuffer,
+            visibility: vec![Stage::Compute],
+        })
+        .collect();
+    let compute_shader = shader::create(shader::Descriptor {
+        backend: backend_name.to_owned(),
+        label: Some("scene-volume-light".to_owned()),
+        bytes: bytes.to_vec(),
+        entry_points: vec![EntryPoint { name: "volume_light".to_owned(), stage: Stage::Compute }],
+        bindings: bindings.clone(),
+    })?;
+    let library = backend::create_library(backend_device, &compute_shader)?;
+    match backend::create_compute_pipeline_from(&library, "volume_light", None, &bindings) {
+        Ok(pipeline) => Ok((library, pipeline)),
+        Err(e) => {
+            let _ = backend::destroy_library(&library);
+            Err(e)
+        }
+    }
+}
+
 struct FamilyShape {
     source: &'static str,
     entries: (&'static str, &'static str),
@@ -158,6 +239,19 @@ fn shape_of(family: PipelineFamily) -> FamilyShape {
                 fragment_resources: resources,
             }
         }
+        // vertices 0, params 1 (shared), light volume 2, 3D volume texture 3 (sampler 4), scene depth 5
+        Scene3Volume => {
+            let mut resources = vec![(2, Kind::Buffer)];
+            resources.extend(texture(3));
+            resources.push((5, Kind::Texture));
+            FamilyShape {
+                source: shaders::SCENE3_VOLUME,
+                entries: ("volume_vertex", "volume_fragment"),
+                vertex_buffers: vec![],
+                shared: vec![1],
+                fragment_resources: resources,
+            }
+        }
         Ui => FamilyShape {
             source: shaders::UI,
             entries: ("ui_vertex", "ui_fragment"),
@@ -191,6 +285,7 @@ fn spirv_of(family: PipelineFamily) -> (&'static [u8], &'static [u8]) {
         Scene3Points => (SCENE3_POINTS_VERT, SCENE3_POINTS_FRAG),
         Scene3Textured => (SCENE3_TEXTURED_VERT, SCENE3_TEXTURED_FRAG),
         Scene3World => (SCENE3_WORLD_VERT, SCENE3_WORLD_FRAG),
+        Scene3Volume => (SCENE3_VOLUME_VERT, SCENE3_VOLUME_FRAG),
         Ui => (UI_VERT, UI_FRAG),
         Marks => (MARKS_VERT, MARKS_FRAG),
         MarksFill => (MARKS_FILL_VERT, MARKS_FILL_FRAG),
@@ -271,7 +366,7 @@ fn make_pipeline(backend_name: &str, backend_device: &Device, family: PipelineFa
             fragment_entry: Some(shape.entries.1.to_owned()),
             color_format: ColorFormat::Rgba8Unorm,
             depth_format: match family {
-                Scene2 | Scene2Textured | Ui | Marks | MarksFill => DepthFormat::NoDepth,
+                Scene2 | Scene2Textured | Scene3Volume | Ui | Marks | MarksFill => DepthFormat::NoDepth,
                 Scene3 | Scene3Points | Scene3Textured | Scene3World => DepthFormat::Depth32Float,
             },
             sample_count: samples,
@@ -295,11 +390,16 @@ pub fn create_renderer(
     }
     let name = backend_name.to_owned();
     let sun_name = name.clone();
+    let vol_depth_name = name.clone();
+    let vol_light_name = name.clone();
     let sun: scene_execution::SunFactory = Rc::new(move |device: &Device| make_sun_depth_pipeline(&sun_name, device));
+    let volume_depth: scene_execution::SunFactory = Rc::new(move |device: &Device| make_volume_depth_pipeline(&vol_depth_name, device));
+    let volume_light: scene_execution::VolumeLightFactory = Rc::new(move |device: &Device| make_volume_light_pipeline(&vol_light_name, device));
     scene_execution::create(
         device,
         gpu_vertices,
         Some(sun),
+        Some((volume_depth, volume_light)),
         offscreen,
         driver,
         configuration,

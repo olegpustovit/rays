@@ -28,7 +28,8 @@ pub fn scene_entries<'a>(value: &ModelView<'a>) -> Vec<Entry> {
     }
     for g in value.doc.workspace.ws.checked.graphs.iter() {
         if g.context == context::sop() {
-            out.push(entry(&format!("of:{}", g.name), &g.name, &["Object", "Geometry of..."]));
+            let category = if ty::is_volume(g.body.ty()) { "Volume of..." } else { "Geometry of..." };
+            out.push(entry(&format!("of:{}", g.name), &g.name, &["Object", category]));
         }
     }
     out

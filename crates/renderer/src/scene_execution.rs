@@ -10,7 +10,7 @@ use ogpu_core::pipeline::Blend;
 use ogpu_core::render_pass::{Comparison, Cull, IndexType, Load, Primitive, Rect, Store};
 use ogpu_core::surface::Configuration;
 use ogpu_core::types::{
-    BufferDescriptor, BufferUsage, Extent, Memory, SamplerDescriptor, TextureDescriptor, TextureFormat,
+    BufferDescriptor, BufferUsage, Extent, Origin, Memory, SamplerDescriptor, TextureDescriptor, TextureFormat,
     TextureUsage,
 };
 use std::cell::{Cell, RefCell};
@@ -243,6 +243,7 @@ pub enum PipelineFamily {
     Scene3Points,
     Scene3Textured,
     Scene3World,
+    Scene3Volume,
     Ui,
     Marks,
     /// `Marks` for a rect or circle set without an outline: its fragment never reads the outline.
@@ -269,6 +270,21 @@ pub struct SampledTexture {
     pub gpu: Option<Texture>,
 }
 
+/// Uniform block size for `Scene3Volume` (448 floats: 128 header + 16 x 20 light words).
+pub const VOLUME_UNIFORM_BYTES: usize = 448 * 4;
+
+/// Light-volume compute specification attached to a `Scene3Volume` draw's `AuxiliaryResource`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeLightSpec {
+    /// Cache key identifying `(volume_data, medium, transform, lights)`.
+    pub key: String,
+    /// Logical 3D grid resolution `[nx, ny, nz]` (each >= 1); drives 3D texture upload and
+    /// `volume_light` thread count.
+    pub resolution: [i64; 3],
+    pub voxel_count: i64,
+    pub light_count: i64,
+}
+
 #[derive(Clone)]
 pub struct AuxiliaryResource {
     pub key: String,
@@ -280,6 +296,10 @@ pub struct AuxiliaryResource {
     /// sun map at texture 8, rendered from the frame's depth-writing `Replace`/`Alpha` World
     /// triangle draws with the same key whenever the key differs from the last rendered one.
     pub sun_shadow: Option<String>,
+    /// `Some spec`: this `Scene3Volume` draw dispatches `volume_light` compute when `spec.key`
+    /// is not cached, reading `buffer` as raw f32 density and binding the transmittance output
+    /// buffer at fragment slot 2.
+    pub volume_light: Option<VolumeLightSpec>,
 }
 
 /// `texture` and `auxiliary` are `Rc`s: draws are merged only when they share the same ones.
@@ -807,6 +827,27 @@ struct SunMap {
 }
 
 pub type SunFactory = Rc<dyn Fn(&Device) -> Result<Pipeline, Error>>;
+pub type VolumeLightFactory = Rc<dyn Fn(&Device) -> Result<(backend::Library, Pipeline), Error>>;
+
+/// 24-bit RGBA8 camera depth map for `Scene3Volume` opaque occlusion, allocated lazily on first
+/// frame with both a volume and opaque geometry.
+/// ponytail: replace with direct Depth32Float sampling once OGPU lifts attachment-only depth.
+struct VolumeDepthTarget {
+    pipeline: Pipeline,
+    color: Option<Texture>,
+    depth: Option<Texture>,
+    width: i64,
+    height: i64,
+}
+
+const VOLUME_LIGHT_CACHE_CAPACITY: usize = 16;
+
+/// Lazy compute pipeline and bounded cache of per-volume light transmittance buffers.
+struct VolumeLightCompute {
+    library: backend::Library,
+    pipeline: Pipeline,
+    outputs: Vec<(String, Buffer)>,
+}
 
 pub struct SceneExecution {
     device: Device,
@@ -856,6 +897,13 @@ pub struct SceneExecution {
     sun_factory: Option<SunFactory>,
     sun: Option<SunMap>,
     sun_passes: i64,
+    volume_depth_factory: Option<SunFactory>,
+    volume_depth: Option<VolumeDepthTarget>,
+    volume_depth_valid: bool,
+    volume_depth_passes: i64,
+    volume_light_factory: Option<VolumeLightFactory>,
+    volume_light: Option<VolumeLightCompute>,
+    volume_light_passes: i64,
     in_flight: Option<i64>,
     /// the serial (`encoded_frame`) of the frame in flight, in `IN_FLIGHT` too
     in_flight_serial: Option<u64>,
@@ -1007,7 +1055,15 @@ fn resolve_gpu_vertices(value: &SceneExecution, entry: &SampledDraw) -> Result<O
 fn valid_vertex_attributes(entry: &SampledDraw) -> bool {
     match (entry.family, &entry.vertex_attributes) {
         (Scene2 | Scene2Textured | Ui | Marks | MarksFill, None) => true,
-        (Scene2 | Scene2Textured | Ui | Marks | MarksFill, Some(_)) | (Scene3 | Scene3Points | Scene3Textured | Scene3World, None) => false,
+        (Scene3Volume, None) => {
+            let mesh = &entry.draw.mesh;
+            matches!(mesh.key, MeshKey::Host(_))
+                && mesh.vertex_count > 0
+                && mesh.vertex_count.checked_mul(12).is_some()
+                && mesh.vertex_bytes_len() as i64 == mesh.vertex_count * 12
+        }
+        (Scene2 | Scene2Textured | Scene3Volume | Ui | Marks | MarksFill, Some(_))
+        | (Scene3 | Scene3Points | Scene3Textured | Scene3World, None) => false,
         (_, Some((key, attributes))) => {
             let mesh = &entry.draw.mesh;
             !key.is_empty()
@@ -1045,6 +1101,20 @@ pub fn prepare_scene3(clear: (f64, f64, f64, f64), clear_depth: f64, entries: &[
         (Scene3, None, None) | (Scene3Points, None, None) => true,
         (Scene3Textured, Some(_), None) => true,
         (Scene3World, Some(_), Some(auxiliary)) => auxiliary.environment.is_some(),
+        (Scene3Volume, Some(texture), Some(auxiliary)) => {
+            auxiliary.volume_light.as_ref().is_some_and(|spec| {
+                let [nx, ny, nz] = spec.resolution;
+                !spec.key.is_empty()
+                    && nx > 0
+                    && ny > 0
+                    && nz > 0
+                    && nx.checked_mul(ny).and_then(|n| n.checked_mul(nz)) == Some(spec.voxel_count)
+                    && (0..=16).contains(&spec.light_count)
+                    && valid_texture_3d(texture, Some(nz))
+                    && texture.levels[0].width == nx
+                    && texture.levels[0].height == ny
+            }) && entry.draw.state.transform_uniforms.as_ref().is_some_and(|b| blen(b) == VOLUME_UNIFORM_BYTES)
+        }
         _ => false,
     };
     let valid_entry = |entry: &SampledDraw| {
@@ -1098,10 +1168,10 @@ fn texture_descriptor(configuration: &Configuration) -> TextureDescriptor {
 
 const BLENDS: [Blend; 6] = [Blend::Replace, Blend::Alpha, Blend::Add, Blend::Multiply, Blend::Screen, Blend::Subtract];
 
-const FAMILIES: [PipelineFamily; 9] = [Scene2, Scene2Textured, Scene3, Scene3Points, Scene3Textured, Scene3World, Ui, Marks, MarksFill];
+const FAMILIES: [PipelineFamily; 10] = [Scene2, Scene2Textured, Scene3, Scene3Points, Scene3Textured, Scene3World, Scene3Volume, Ui, Marks, MarksFill];
 
 const BLEND_COUNT: i64 = 6;
-const PIPELINE_VARIANTS_PER_SAMPLE: i64 = 9 * BLEND_COUNT;
+const PIPELINE_VARIANTS_PER_SAMPLE: i64 = 10 * BLEND_COUNT;
 
 fn pipeline_slot(family: PipelineFamily, blend: Blend, samples: i64) -> i64 {
     let family = match family {
@@ -1114,6 +1184,7 @@ fn pipeline_slot(family: PipelineFamily, blend: Blend, samples: i64) -> i64 {
         Scene3World => 6,
         Marks => 7,
         MarksFill => 8,
+        Scene3Volume => 9,
     };
     let blend = match blend {
         Blend::Replace => 0,
@@ -1160,6 +1231,7 @@ pub fn create(
     device: Option<Device>,
     gpu_vertices: Option<GpuVerticesOwner>,
     sun_depth: Option<SunFactory>,
+    volume_factories: Option<(SunFactory, VolumeLightFactory)>,
     offscreen: bool,
     driver: Box<dyn backend::Driver>,
     configuration: &Configuration,
@@ -1281,6 +1353,13 @@ pub fn create(
                 sun_factory: sun_depth,
                 sun: None,
                 sun_passes: 0,
+                volume_depth_factory: volume_factories.as_ref().map(|(d, _)| d.clone()),
+                volume_depth: None,
+                volume_depth_valid: false,
+                volume_depth_passes: 0,
+                volume_light_factory: volume_factories.map(|(_, l)| l),
+                volume_light: None,
+                volume_light_passes: 0,
                 in_flight: None,
                 in_flight_serial: None,
                 encoded_frame: 0,
@@ -1366,7 +1445,7 @@ fn valid_uniform_bytes(bytes_: &[u8]) -> bool {
     if bytes_.len() == 48 {
         (0..6).all(|index| f64_at(bytes_, index).is_finite())
     } else {
-        (bytes_.len() == 24 || bytes_.len() == 208 || bytes_.len() == 5456)
+        (bytes_.len() == 24 || bytes_.len() == 208 || bytes_.len() == VOLUME_UNIFORM_BYTES || bytes_.len() == 5456)
             && (0..bytes_.len() / 4).all(|index| f32_at(bytes_, index).is_finite())
             && {
                 let lights = if bytes_.len() == 5456 { f32_at(bytes_, 73) as f64 } else { 0.0 };
@@ -1720,6 +1799,12 @@ fn prepare_uniforms(value: &mut SceneExecution, defer: &mut Vec<Deferred>, sourc
                 let lights = f32_at(&b, 73) as f64;
                 !(finite && (0.0..=64.0).contains(&lights) && lights.fract() == 0.0)
             }
+            Some(bytes_) if blen(bytes_) == VOLUME_UNIFORM_BYTES => {
+                let b = bytes_;
+                let finite = (0..b.len() / 4).all(|index| f32_at(&b, index).is_finite());
+                let lights = f32_at(&b, 75) as f64;
+                !(finite && (0.0..=16.0).contains(&lights) && lights.fract() == 0.0)
+            }
             _ => false,
         })
     };
@@ -1857,9 +1942,17 @@ fn prepare_uniforms(value: &mut SceneExecution, defer: &mut Vec<Deferred>, sourc
 
 /// The texel format follows from level 0's byte count: 4, 8 or 16 bytes per texel are
 /// `Rgba8_unorm`, `Rgba16_float` and `Rgba32_float`.
-fn texel_bytes(source: &SampledTexture) -> i64 {
+fn texel_bytes(source: &SampledTexture, volume_depth: Option<i64>) -> i64 {
     let level = &source.levels[0];
-    if level.width <= 0 || level.height <= 0 { 0 } else { blen(&level.bytes) as i64 / (level.width * level.height) }
+    let depth = volume_depth.unwrap_or(1);
+    if level.width <= 0 || level.height <= 0 || depth <= 0 {
+        0
+    } else {
+        match level.width.checked_mul(level.height).and_then(|n| n.checked_mul(depth)) {
+            Some(texels) if texels > 0 => blen(&level.bytes) as i64 / texels,
+            _ => 0,
+        }
+    }
 }
 
 fn texel_format(texel: i64) -> TextureFormat {
@@ -1881,28 +1974,59 @@ fn sampler_ok(d: &SamplerDescriptor) -> bool {
         && (1..=16).contains(&d.max_anisotropy)
 }
 
+fn volume_depth_of(entry: &SampledDraw) -> Option<i64> {
+    if entry.family == Scene3Volume {
+        entry.auxiliary.as_ref().and_then(|a| a.volume_light.as_ref().map(|s| s.resolution[2]))
+    } else {
+        None
+    }
+}
+
 fn valid_texture(source: &SampledTexture) -> bool {
+    valid_texture_3d(source, None)
+}
+
+fn valid_texture_3d(source: &SampledTexture, volume_depth: Option<i64>) -> bool {
+    if volume_depth.is_some_and(|d| d <= 0) {
+        return false;
+    }
     !source.key.is_empty()
         && !source.levels.is_empty()
         && sampler_ok(&source.sampler)
         && match &source.gpu {
             Some(texture) => {
                 let descriptor = backend::texture_descriptor(texture);
+                let expected_depth = volume_depth.map_or(1, |d| d.max(2));
                 !backend::texture_destroyed(texture)
                     && source.levels.len() == 1
                     && source.levels[0].width == descriptor.width
                     && source.levels[0].height == descriptor.height
+                    && descriptor.depth == expected_depth
                     && descriptor.usage.contains(&TextureUsage::TextureBinding)
                     && blen(&source.levels[0].bytes) == 0
             }
             None => {
-                let texel = texel_bytes(source);
-                [4, 8, 16].contains(&texel)
-                    && source.levels.iter().enumerate().all(|(index, level)| {
-                        level.width == (source.levels[0].width >> index).max(1)
-                            && level.height == (source.levels[0].height >> index).max(1)
-                            && blen(&level.bytes) as i64 == level.width * level.height * texel
-                    })
+                let texel = texel_bytes(source, volume_depth);
+                match volume_depth {
+                    Some(depth) => {
+                        source.levels.len() == 1
+                            && [8, 16].contains(&texel)
+                            && source.levels[0]
+                                .width
+                                .checked_mul(source.levels[0].height)
+                                .and_then(|n| n.checked_mul(depth))
+                                .and_then(|n| n.checked_mul(texel))
+                                == Some(blen(&source.levels[0].bytes) as i64)
+                    }
+                    None => {
+                        [4, 8, 16].contains(&texel)
+                            && source.levels.iter().enumerate().all(|(index, level)| {
+                                level.width == (source.levels[0].width >> index).max(1)
+                                    && level.height == (source.levels[0].height >> index).max(1)
+                                    && blen(&level.bytes) as i64 == level.width * level.height * texel
+                            })
+                    }
+                }
             }
         }
 }
@@ -1949,8 +2073,11 @@ fn image_or_canvas_key(key: &str) -> bool {
     ["canvas:", "image:", "texture:", "text:", "world:"].iter().any(|prefix| key.starts_with(prefix))
 }
 
-fn levels_hash(source: &SampledTexture) -> u128 {
+fn levels_hash(source: &SampledTexture, volume_depth: Option<i64>) -> u128 {
     let mut hash = digest(HASH_SEED, &(source.levels.len() as u64).to_le_bytes());
+    if let Some(d) = volume_depth {
+        hash = digest(hash, &d.to_le_bytes());
+    }
     for level in source.levels.iter() {
         hash = digest(hash, &level.width.to_le_bytes());
         hash = digest(hash, &level.height.to_le_bytes());
@@ -1959,10 +2086,10 @@ fn levels_hash(source: &SampledTexture) -> u128 {
     hash
 }
 
-fn prepare_texture(value: &mut SceneExecution, defer: &mut Vec<Deferred>, source: &SampledTexture) -> Result<CachedTextureRef, Error> {
+fn prepare_texture(value: &mut SceneExecution, defer: &mut Vec<Deferred>, source: &SampledTexture, volume_depth: Option<i64>) -> Result<CachedTextureRef, Error> {
     if let Some(texture) = &source.gpu {
         let (device_id, _) = backend::texture_driver_token(texture);
-        if !valid_texture(source) {
+        if !valid_texture_3d(source, volume_depth) {
             return Err(failure_error("Scene_execution.prepare_texture", ErrorKind::InvalidArgument, "GPU image is malformed or destroyed"));
         }
         if device_id != ogpu_core::handle::device_id(backend::device_handle(&value.device)) {
@@ -1987,26 +2114,26 @@ fn prepare_texture(value: &mut SceneExecution, defer: &mut Vec<Deferred>, source
             item.borrow_mut().used = value.frame;
             Ok(item)
         }
-        Some(item) if key.starts_with("canvas:") => upload_texture(value, defer, source, None, Some(item)),
+        Some(item) if key.starts_with("canvas:") => upload_texture(value, defer, source, volume_depth, None, Some(item)),
         // The immutable levels this slot was uploaded from: no hashing.
         Some(item) if Rc::ptr_eq(&item.borrow().levels, &source.levels) => {
             item.borrow_mut().used = value.frame;
             Ok(item)
         }
         Some(item) => {
-            let hash = levels_hash(source);
+            let hash = levels_hash(source, volume_depth);
             if item.borrow().hash == Some(hash) {
                 rebind_texture_source(value, &item, source);
                 Ok(item)
             } else {
-                upload_texture(value, defer, source, Some(hash), None)
+                upload_texture(value, defer, source, volume_depth, Some(hash), None)
             }
         }
         // Image, canvas, texture and text keys carry identity and generation, so their bytes are
         // never hashed; other keys are content-addressed.
         None => {
-            let hash = if image_or_canvas_key(key) { None } else { Some(levels_hash(source)) };
-            upload_texture(value, defer, source, hash, None)
+            let hash = if image_or_canvas_key(key) { None } else { Some(levels_hash(source, volume_depth)) };
+            upload_texture(value, defer, source, volume_depth, hash, None)
         }
     }
 }
@@ -2035,13 +2162,16 @@ fn upload_texture(
     value: &mut SceneExecution,
     defer: &mut Vec<Deferred>,
     source: &SampledTexture,
+    volume_depth: Option<i64>,
     hash: Option<u128>,
     reusable: Option<CachedTextureRef>,
 ) -> Result<CachedTextureRef, Error> {
-    if !valid_texture(source) {
+    if !valid_texture_3d(source, volume_depth) {
         return Err(failure_error("Scene_execution.prepare_texture", ErrorKind::InvalidArgument, "texture or sampler is malformed"));
     }
-    let texel = texel_bytes(source);
+    let texel = texel_bytes(source, volume_depth);
+    let depth = volume_depth.unwrap_or(1);
+    let gpu_depth = volume_depth.map_or(1, |d| d.max(2));
     use std::fmt::Write as _;
     let mut shape = String::new();
     if texel != 4 {
@@ -2049,7 +2179,11 @@ fn upload_texture(
     }
     for (i, level) in source.levels.iter().enumerate() {
         if i > 0 { shape.push('/'); }
-        write!(shape, "{}x{}", level.width, level.height).expect("write to String");
+        if let Some(d) = volume_depth {
+            write!(shape, "{}x{}x{d}", level.width, level.height).expect("write to String");
+        } else {
+            write!(shape, "{}x{}", level.width, level.height).expect("write to String");
+        }
     }
     // Canvas and managed-image identities are unique and lower to one authoritative generation per
     // staged frame, so their same-shape storage can be updated safely between completed
@@ -2072,10 +2206,10 @@ fn upload_texture(
     let layout = || source.levels.iter().scan(0, |offset, level| {
         let pitch = align256(level.width * texel);
         let start = *offset;
-        *offset += pitch * level.height;
+        *offset += pitch * level.height * depth;
         Some((level, start, pitch))
     });
-    let total = layout().last().map_or(0, |(level, offset, pitch)| offset + pitch * level.height);
+    let total = layout().last().map_or(0, |(level, offset, pitch)| offset + pitch * level.height * depth);
     // Each retained CPU/GPU bank fits this charge; their combined storage may be twice it.
     let charge = total.max(crate::renderer_lowering::sampled_texture_bytes(source));
     let cacheable = charge <= TEXTURE_CACHE_BYTE_CAPACITY;
@@ -2085,7 +2219,7 @@ fn upload_texture(
             label: Some(format!("scene-texture-{}", source.key)),
             width: source.levels[0].width,
             height: source.levels[0].height,
-            depth: 1,
+            depth: gpu_depth,
             mip_levels: source.levels.len() as i64,
             sample_count: 1,
             format: texel_format(texel),
@@ -2109,9 +2243,14 @@ fn upload_texture(
         for (level, offset, pitch) in layout() {
             let pixels = &level.bytes;
             let row_bytes = (level.width * texel) as usize;
-            for row in 0..level.height as usize {
-                let to = offset as usize + row * pitch as usize;
-                packed[to..to + row_bytes].copy_from_slice(&pixels[row * row_bytes..(row + 1) * row_bytes]);
+            let slice_src_bytes = row_bytes * level.height as usize;
+            let slice_dst_bytes = (pitch * level.height) as usize;
+            for z in 0..depth as usize {
+                for row in 0..level.height as usize {
+                    let src = z * slice_src_bytes + row * row_bytes;
+                    let to = offset as usize + z * slice_dst_bytes + row * pitch as usize;
+                    packed[to..to + row_bytes].copy_from_slice(&pixels[src..src + row_bytes]);
+                }
             }
         }
     }
@@ -2128,17 +2267,33 @@ fn upload_texture(
         let encoded = (|| -> Result<backend::Receipt, Error> {
             let blit = backend::blit_encoder(&commands)?;
             for (index, (level, offset, pitch)) in layout().enumerate() {
+                let image_pitch = pitch * level.height;
+                let extent = Extent { width: level.width, height: level.height, depth };
                 backend::buffer_to_texture(
                     &blit,
                     &staging,
                     Some(offset),
                     pitch,
-                    pitch * level.height,
+                    image_pitch,
                     &texture,
                     Some(index as i64),
                     None,
-                    Extent { width: level.width, height: level.height, depth: 1 },
+                    extent.clone(),
                 )?;
+                // Mirror V4's VolumeTexture single-slice duplication when OGPU infers Texture3d from depth >= 2.
+                if volume_depth == Some(1) {
+                    backend::buffer_to_texture(
+                        &blit,
+                        &staging,
+                        Some(offset),
+                        pitch,
+                        image_pitch,
+                        &texture,
+                        Some(index as i64),
+                        Some(Origin { x: 0, y: 0, z: 1 }),
+                        extent,
+                    )?;
+                }
             }
             backend::end_blit(&blit)?;
             backend::commit(&commands)
@@ -2842,7 +2997,7 @@ fn clear_prepared_scratch(scratch: &mut PreparedScratch) {
 }
 
 fn has_depth(family: PipelineFamily) -> bool {
-    !matches!(family, Scene2 | Scene2Textured | Ui | Marks | MarksFill)
+    !matches!(family, Scene2 | Scene2Textured | Scene3Volume | Ui | Marks | MarksFill)
 }
 
 /// Attachments and encoder state for one render pass over `target`.
@@ -3463,6 +3618,277 @@ pub fn sun_shadow_passes(value: &SceneExecution) -> i64 {
     value.sun_passes
 }
 
+pub fn volume_light_passes(value: &SceneExecution) -> i64 {
+    value.volume_light_passes
+}
+
+pub fn volume_depth_passes(value: &SceneExecution) -> i64 {
+    value.volume_depth_passes
+}
+
+fn volume_depth_descriptor(label: &str, width: i64, height: i64, usage: Vec<TextureUsage>) -> TextureDescriptor {
+    TextureDescriptor {
+        label: Some(label.to_owned()),
+        width,
+        height,
+        depth: 1,
+        mip_levels: 1,
+        sample_count: 1,
+        format: TextureFormat::Rgba8Unorm,
+        usage,
+    }
+}
+
+/// Renders 24-bit camera depth of depth-writing opaque Scene3 triangle draws for `Scene3Volume`
+/// occlusion. Returns immediately without allocating when the frame has no volume or no opaque
+/// geometry.
+fn render_volume_depth(value: &mut SceneExecution) -> Result<(), Error> {
+    let mut has_volume = false;
+    let mut has_opaque = false;
+    for index in 0..value.prepared_scratch.length {
+        let slot = &value.prepared_scratch.slots[index];
+        if slot.family == Scene3Volume {
+            has_volume = true;
+        } else if matches!(slot.family, Scene3 | Scene3Textured | Scene3World)
+            && slot.state.as_ref().is_some_and(|s| s.depth_write)
+            && slot.mesh.as_ref().is_some_and(|m| m.borrow().primitive == Primitive::TriangleList)
+        {
+            has_opaque = true;
+        }
+    }
+    if !has_volume || !has_opaque {
+        if value.volume_depth_valid {
+            value.volume_depth_valid = false;
+            drop_plans(value);
+        }
+        return Ok(());
+    }
+    let width = value.configuration.physical_width.max(1);
+    let height = value.configuration.physical_height.max(1);
+    if value.volume_depth.is_none() {
+        let Some(factory) = value.volume_depth_factory.clone() else {
+            return Err(failure_error("Renderer.submit", ErrorKind::Unsupported, "renderer has no volume depth pipeline"));
+        };
+        let pipeline = factory(&value.device)?;
+        value.volume_depth = Some(VolumeDepthTarget { pipeline, color: None, depth: None, width: 0, height: 0 });
+    }
+    let needs_alloc = {
+        let target = value.volume_depth.as_ref().expect("volume depth");
+        target.color.is_none() || target.depth.is_none() || target.width != width || target.height != height
+    };
+    if needs_alloc {
+        let color = backend::create_texture(
+            &value.device,
+            volume_depth_descriptor("scene-volume-depth-color", width, height, vec![TextureUsage::TextureBinding, TextureUsage::RenderAttachment]),
+        )?;
+        let depth = match backend::create_depth_texture(
+            &value.device,
+            volume_depth_descriptor("scene-volume-depth-z", width, height, vec![TextureUsage::RenderAttachment]),
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = backend::destroy_texture(&color);
+                return Err(e);
+            }
+        };
+        drop_plans(value);
+        let target = value.volume_depth.as_mut().expect("volume depth");
+        if let Some(old) = target.color.replace(color) {
+            let _ = backend::destroy_texture(&old);
+        }
+        if let Some(old) = target.depth.replace(depth) {
+            let _ = backend::destroy_texture(&old);
+        }
+        target.width = width;
+        target.height = height;
+    }
+    let (pipeline, color, depth) = {
+        let target = value.volume_depth.as_ref().expect("volume depth");
+        (target.pipeline.clone(), target.color.as_ref().expect("color").clone(), target.depth.as_ref().expect("depth").clone())
+    };
+    let commands = backend::begin_commands(&value.queue)?;
+    let encoded = (|| -> Result<(), Error> {
+        let encoder = backend::render_encoder(
+            &commands,
+            &RenderTarget {
+                colors: vec![ColorAttachment {
+                    texture: color.clone(),
+                    resolve: None,
+                    load: Load::Clear,
+                    store: Store::Store,
+                    clear: (1.0, 1.0, 1.0, 1.0),
+                }],
+                depth: Some(DepthAttachment {
+                    depth_texture: depth.clone(),
+                    depth_load: Load::Clear,
+                    depth_store: Store::Discard,
+                    depth_clear: 1.0,
+                }),
+            },
+        )?;
+        backend::set_render_pipeline(&encoder, &pipeline)?;
+        backend::set_depth_state(&encoder, Some(DepthState { depth_compare: Comparison::Less, depth_write: true }))?;
+        for index in 0..value.prepared_scratch.length {
+            let slot = &value.prepared_scratch.slots[index];
+            let (Some(item), Some(state)) = (&slot.mesh, &slot.state) else { continue };
+            let item = item.borrow();
+            if !(matches!(slot.family, Scene3 | Scene3Textured | Scene3World)
+                && state.depth_write
+                && item.primitive == Primitive::TriangleList)
+            {
+                continue;
+            }
+            let bytes_ = state.transform_uniforms.as_ref().map_or(0, |b| blen(b) as i64);
+            let uniforms: Option<(Buffer, i64, i64)> = match (&slot.uniform, item.uniform_offset) {
+                (Some(uniform), _) => Some((
+                    uniform.buffer.clone(),
+                    uniform.offset,
+                    if bytes_ > 5456 { uniform.offset + 5456 } else { uniform.offset },
+                )),
+                (None, Some(offset)) => Some((item.buffer.clone(), offset, offset)),
+                (None, None) => None,
+            };
+            let Some((buffer, offset, instances_offset)) = uniforms else { continue };
+            let (vx, vy, vw, vh) = state.viewport;
+            let (sx, sy, sw, sh) = state.scissor;
+            backend::set_viewport(&encoder, Rect { x: vx, y: vy, width: vw, height: vh })?;
+            backend::set_scissor(&encoder, Rect { x: sx, y: sy, width: sw, height: sh })?;
+            backend::set_cull(&encoder, state.cull)?;
+            backend::set_stage_buffer(
+                &encoder,
+                ShaderStage::Vertex,
+                0,
+                None,
+                match &slot.gpu_vertices {
+                    Some(source) => &source.buffer,
+                    None => &item.buffer,
+                },
+            )?;
+            backend::set_stage_buffer(&encoder, ShaderStage::Vertex, 1, Some(offset), &buffer)?;
+            backend::set_stage_buffer(&encoder, ShaderStage::Vertex, 2, Some(instances_offset), &buffer)?;
+            let (indices, index_offset, index_count) = match slot.gpu_vertices.as_ref().and_then(|source| source.indices.clone()) {
+                Some((buffer, count)) => (buffer, 0, count),
+                None => (item.buffer.clone(), item.index_offset, item.index_count),
+            };
+            backend::draw_indexed(
+                &encoder,
+                Primitive::TriangleList,
+                IndexType::Uint32,
+                &indices,
+                index_offset,
+                index_count,
+                Some(if bytes_ > 5456 { (bytes_ - 5456) / 192 } else { 1 }),
+            )?;
+        }
+        backend::end_render(&encoder)
+    })();
+    match encoded {
+        Err(e) => {
+            let _ = backend::abandon(&commands);
+            Err(e)
+        }
+        Ok(()) => {
+            let receipt = backend::commit(&commands)?;
+            backend::complete_through(&value.queue, receipt.epoch)?;
+            if !value.volume_depth_valid {
+                value.volume_depth_valid = true;
+                drop_plans(value);
+            }
+            value.volume_depth_passes += 1;
+            Ok(())
+        }
+    }
+}
+
+/// Dispatches the `volume_light` compute kernel for any `Scene3Volume` slot whose light-volume
+/// cache key is not already cached. Static volumes + static lights hit the cache across camera
+/// orbits with zero compute dispatches.
+fn render_volume_lights(value: &mut SceneExecution) -> Result<(), Error> {
+    let mut requests: Vec<(VolumeLightSpec, Bytes, Buffer)> = Vec::new();
+    for index in 0..value.prepared_scratch.length {
+        let slot = &value.prepared_scratch.slots[index];
+        if slot.family != Scene3Volume {
+            continue;
+        }
+        let (Some((aux, density_buf, _)), Some(state)) = (&slot.auxiliary, &slot.state) else {
+            continue;
+        };
+        let (Some(spec), Some(params_bytes)) = (&aux.volume_light, &state.transform_uniforms) else {
+            continue;
+        };
+        let cached = value
+            .volume_light
+            .as_ref()
+            .is_some_and(|vl| vl.outputs.iter().any(|(k, _)| k == &spec.key));
+        if cached || requests.iter().any(|(s, ..)| s.key == spec.key) {
+            continue;
+        }
+        requests.push((spec.clone(), params_bytes.clone(), density_buf.borrow().buffer.clone()));
+    }
+    if requests.is_empty() {
+        return Ok(());
+    }
+    if value.volume_light.is_none() {
+        let Some(factory) = value.volume_light_factory.clone() else {
+            return Err(failure_error("Renderer.submit", ErrorKind::Unsupported, "renderer has no volume light compute pipeline"));
+        };
+        let (library, pipeline) = factory(&value.device)?;
+        value.volume_light = Some(VolumeLightCompute { library, pipeline, outputs: Vec::new() });
+    }
+    drop_plans(value);
+    let pipeline = value.volume_light.as_ref().expect("volume light").pipeline.clone();
+    let commands = backend::begin_commands(&value.queue)?;
+    let mut created: Vec<(String, Buffer)> = Vec::new();
+    let encoded = (|| -> Result<(), Error> {
+        let encoder = backend::compute_encoder(&commands)?;
+        backend::set_pipeline(&encoder, &pipeline)?;
+        for (spec, params_bytes, density_buf) in &requests {
+            let out_bytes = spec
+                .voxel_count
+                .checked_mul(spec.light_count.max(1))
+                .and_then(|n| n.checked_mul(12))
+                .ok_or_else(|| failure_error("Renderer.submit", ErrorKind::Capacity, "light volume size overflow"))?;
+            let out_buf = backend::create_buffer(
+                &value.device,
+                BufferDescriptor {
+                    label: Some(format!("scene-volume-light-{}", spec.key)),
+                    size: out_bytes,
+                    usage: vec![BufferUsage::Storage],
+                },
+                None,
+            )?;
+            backend::set_bytes(&encoder, 0, params_bytes)?;
+            backend::set_buffer(&encoder, 1, density_buf)?;
+            backend::set_buffer(&encoder, 2, &out_buf)?;
+            backend::dispatch_threads(&encoder, (spec.voxel_count, 1, 1), (256, 1, 1))?;
+            created.push((spec.key.clone(), out_buf));
+        }
+        backend::end_compute(&encoder)
+    })();
+    match encoded {
+        Err(e) => {
+            let _ = backend::abandon(&commands);
+            for (_, buf) in created {
+                let _ = backend::destroy_buffer(&buf);
+            }
+            Err(e)
+        }
+        Ok(()) => {
+            let receipt = backend::commit(&commands)?;
+            backend::complete_through(&value.queue, receipt.epoch)?;
+            let vl = value.volume_light.as_mut().expect("volume light");
+            let count = created.len() as i64;
+            vl.outputs.extend(created);
+            while vl.outputs.len() > VOLUME_LIGHT_CACHE_CAPACITY {
+                let (_, old) = vl.outputs.remove(0);
+                let _ = backend::destroy_buffer(&old);
+            }
+            value.volume_light_passes += count;
+            Ok(())
+        }
+    }
+}
+
 fn replay_plan(value: &mut SceneExecution, plan: &Rc<ReplayPlan>) -> Result<bool, Error> {
     if !plan.gpu_vertices.iter().all(gpu_vertices_valid) {
         return Err(failure_error("Scene_execution.replay", ErrorKind::StaleHandle, "GPU vertices are stale or closed"));
@@ -3478,6 +3904,7 @@ fn replay_plan(value: &mut SceneExecution, plan: &Rc<ReplayPlan>) -> Result<bool
 fn attachment_class(family: PipelineFamily) -> i64 {
     match family {
         Scene2 | Scene2Textured => 0,
+        Scene3Volume => 2,
         Ui | Marks | MarksFill => 3,
         Scene3 | Scene3Points | Scene3Textured | Scene3World => 1,
     }
@@ -3528,6 +3955,63 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
     let variant = find_pipeline(value, family, blend, samples).expect("pipeline variant");
     let vertex_stage = ShaderStage::Vertex;
     let fragment_stage = ShaderStage::Fragment;
+    if family == Scene3Volume {
+        let Some((atlas_source, atlas_cached)) = &slot_texture else {
+            return Err(failure_error("Renderer.submit", ErrorKind::InvalidArgument, "Scene3Volume requires a 3D volume texture"));
+        };
+        let Some((aux_source, _, fallback_depth_cached)) = &slot_auxiliary else {
+            return Err(failure_error("Renderer.submit", ErrorKind::InvalidArgument, "Scene3Volume requires auxiliary volume resources"));
+        };
+        let Some(uniform) = &slot_uniform else {
+            return Err(failure_error("Renderer.submit", ErrorKind::InvalidArgument, "Scene3Volume requires volume params uniform"));
+        };
+        let light_key = aux_source
+            .volume_light
+            .as_ref()
+            .map(|s| s.key.as_str())
+            .ok_or_else(|| failure_error("Renderer.submit", ErrorKind::InvalidArgument, "Scene3Volume requires VolumeLightSpec"))?;
+        let light_buf = value
+            .volume_light
+            .as_ref()
+            .and_then(|vl| vl.outputs.iter().find(|(k, _)| k == light_key).map(|(_, b)| b.clone()))
+            .ok_or_else(|| failure_error("Renderer.submit", ErrorKind::InvalidState, "volume light buffer missing"))?;
+        let atlas_tex = atlas_cached.borrow().texture.clone();
+        let (_, atlas_sampler) = sampler_for(value, &atlas_source.sampler)?;
+        let depth_tex = if value.volume_depth_valid {
+            value
+                .volume_depth
+                .as_ref()
+                .and_then(|d| d.color.clone())
+                .unwrap_or_else(|| fallback_depth_cached.borrow().texture.clone())
+        } else {
+            fallback_depth_cached.borrow().texture.clone()
+        };
+        let buffers = vec![
+            (vertex_stage, 0, item.buffer.clone(), 0),
+            (vertex_stage, 1, uniform.buffer.clone(), uniform.offset),
+            (fragment_stage, 1, uniform.buffer.clone(), uniform.offset),
+            (fragment_stage, 2, light_buf, 0),
+        ];
+        let textures = vec![(fragment_stage, 3, atlas_tex), (fragment_stage, 5, depth_tex)];
+        let samplers = vec![(fragment_stage, 4, atlas_sampler)];
+        let index = Some((IndexType::Uint32, item.buffer.clone(), item.index_offset, item.index_count));
+        let driver_pipeline = value.pipelines[variant].pipeline.clone();
+        return Ok(PlanDraw {
+            draw: BatchDraw {
+                pipeline: driver_pipeline,
+                buffers,
+                primitive: item.primitive,
+                index,
+                vertex_start: 0,
+                vertex_count: item.vertex_count,
+                instances: 1,
+            },
+            textures,
+            samplers,
+            resident: vec![],
+            indirect: None,
+        });
+    }
     let (mut buffers, mut textures, mut samplers, resident): (
         Vec<(ShaderStage, i64, Buffer, i64)>,
         Vec<(ShaderStage, i64, Texture)>,
@@ -3684,7 +4168,7 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
             table.extend(base);
             regenerated(buffers, textures, samplers, &table, &[(1, 7), (4, 9), (8, 13), (9, 11)], &[(2, 8), (5, 10), (10, 12)])
         }
-        Marks | MarksFill => (buffers, textures, samplers),
+        Marks | MarksFill | Scene3Volume => (buffers, textures, samplers),
     };
     let gpu_indices = slot_gpu_vertices.as_ref().and_then(|source| source.indices.clone());
     let index = {
@@ -4089,7 +4573,7 @@ pub fn submit(
     let valid = draws.iter().all(|entry| {
         [1, 4, 9, 16].contains(&entry.samples)
             && (entry.ui.is_some() || valid_mesh(&entry.draw.mesh))
-            && entry.texture.as_ref().is_none_or(|texture| valid_texture(texture))
+            && entry.texture.as_ref().is_none_or(|texture| valid_texture_3d(texture, volume_depth_of(entry)))
             // a Scene2 mesh is untextured, a Scene2 quad samples its texture
             && match entry.family {
                 Scene2 => entry.texture.is_none(),
@@ -4146,7 +4630,10 @@ fn submit_prepared(
             let affine = (family == Ui || family == Marks || family == MarksFill)
                 && draw.state.transform_uniforms.as_ref().is_some_and(|b| blen(b) == 24 || blen(b) == 48);
             let scene3_transform = !scene2
-                && draw.state.transform_uniforms.as_ref().is_some_and(|b| blen(b) >= 5456 && (blen(b) - 5456).is_multiple_of(192));
+                && draw.state.transform_uniforms.as_ref().is_some_and(|b| {
+                    (family == Scene3Volume && blen(b) == VOLUME_UNIFORM_BYTES)
+                        || (blen(b) >= 5456 && (blen(b) - 5456).is_multiple_of(192))
+                });
             // a Scene2 mesh binds constants; a quad's are its vertices
             let source = if family == Scene2 {
                 Some(geometry_constants(draw.state.transform_uniforms.as_ref()))
@@ -4186,6 +4673,16 @@ fn submit_prepared(
         return Err(e);
     }
     if let Err(e) = render_sun(value) {
+        after_prepare();
+        discard(&frame);
+        return Err(e);
+    }
+    if let Err(e) = render_volume_depth(value) {
+        after_prepare();
+        discard(&frame);
+        return Err(e);
+    }
+    if let Err(e) = render_volume_lights(value) {
         after_prepare();
         discard(&frame);
         return Err(e);
@@ -4240,9 +4737,10 @@ fn prepare_all(
             Some((key, b)) => Some(prepare_storage(value, key, b)?),
         };
         let uniform = uniform_slices[position].clone();
+        let vol_depth = volume_depth_of(entry);
         let texture = match &entry.texture {
             Some(source) => {
-                let cached = prepare_texture(value, defer, source)?;
+                let cached = prepare_texture(value, defer, source, vol_depth)?;
                 Some((source.clone(), cached))
             }
             None => None,
@@ -4251,10 +4749,10 @@ fn prepare_all(
             None => (None, None),
             Some(source) => {
                 let buffer = prepare_auxiliary(value, source)?;
-                let texture2 = prepare_texture(value, defer, &source.texture)?;
+                let texture2 = prepare_texture(value, defer, &source.texture, None)?;
                 let environment = match &source.environment {
                     None => None,
-                    Some(environment) => Some((environment.clone(), prepare_texture(value, defer, environment)?)),
+                    Some(environment) => Some((environment.clone(), prepare_texture(value, defer, environment, None)?)),
                 };
                 (Some((source.clone(), buffer, texture2)), environment)
             }
@@ -4324,6 +4822,17 @@ pub fn resize(value: &mut SceneExecution, configuration: &Configuration) -> Resu
     *value.ui_reopen_pass.get_mut() = None;
     let old = std::mem::replace(&mut value.target, target);
     let mut old_attachments = std::mem::replace(&mut value.attachments, attachments);
+    if let Some(target) = &mut value.volume_depth {
+        if let Some(color) = target.color.take() {
+            let _ = backend::destroy_texture(&color);
+        }
+        if let Some(depth) = target.depth.take() {
+            let _ = backend::destroy_texture(&depth);
+        }
+        target.width = 0;
+        target.height = 0;
+    }
+    value.volume_depth_valid = false;
     value.configuration = configuration.clone();
     scene_attachment_pool::destroy(&mut old_attachments);
     backend::destroy_texture(&old)
@@ -4520,6 +5029,22 @@ pub fn destroy(value: &mut SceneExecution) -> Result<(), Error> {
         record(backend::destroy_texture(&sun.color), &mut first);
         record(backend::destroy_texture(&sun.depth), &mut first);
         record(backend::destroy_pipeline(&sun.pipeline), &mut first);
+    }
+    if let Some(vd) = value.volume_depth.take() {
+        if let Some(color) = vd.color {
+            record(backend::destroy_texture(&color), &mut first);
+        }
+        if let Some(depth) = vd.depth {
+            record(backend::destroy_texture(&depth), &mut first);
+        }
+        record(backend::destroy_pipeline(&vd.pipeline), &mut first);
+    }
+    if let Some(vl) = value.volume_light.take() {
+        for (_, buf) in vl.outputs {
+            record(backend::destroy_buffer(&buf), &mut first);
+        }
+        record(backend::destroy_pipeline(&vl.pipeline), &mut first);
+        record(backend::destroy_library(&vl.library), &mut first);
     }
     scene_attachment_pool::destroy(&mut value.attachments);
     record(backend::destroy_texture(&value.target), &mut first);

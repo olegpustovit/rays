@@ -232,11 +232,13 @@ pub fn scope_add<'a>(value: &ModelView<'a>, key: &str) -> Vec<Change> {
         return vec![Change::SyntaxBatch("New graph".to_owned(), vec![new_graph(value, context).1])];
     }
     let Some((graph, context)) = target else { return vec![Change::Declined("Open a graph to add a node to it".to_owned())] };
-    if context == context::scene() && (key == "geometry" || key == "world" || key.starts_with("of:")) {
-        // composition: geometry brings its SOP graph, World its world graph, one gesture each
+    if context == context::scene() && (key == "geometry" || key == "volume" || key == "world" || key.starts_with("of:")) {
+        // composition: geometry/volume brings its SOP graph, World its world graph, one gesture each
         let geometry = |existing: Option<&str>, label: String| vec![Change::SyntaxBatch(label, scene_sync::add_geometry(&value.doc, existing))];
         return if key == "geometry" {
             geometry(None, "Add geometry".to_owned())
+        } else if key == "volume" {
+            vec![Change::SyntaxBatch("Add volume".to_owned(), scene_sync::add_volume(&value.doc, None))]
         } else if key == "world" {
             match scene_sync::add_world(&value.doc) {
                 Ok(ops) => vec![Change::SyntaxBatch("Add World".to_owned(), ops)],
@@ -244,7 +246,11 @@ pub fn scope_add<'a>(value: &ModelView<'a>, key: &str) -> Vec<Change> {
             }
         } else {
             let g = &key[3..];
-            geometry(Some(g), format!("Add geometry of {g}"))
+            if value.doc.workspace.ws.checked.graphs.iter().any(|graph| graph.name == g && ty::is_volume(graph.body.ty())) {
+                vec![Change::SyntaxBatch(format!("Add volume of {g}"), scene_sync::add_volume(&value.doc, Some(g)))]
+            } else {
+                geometry(Some(g), format!("Add geometry of {g}"))
+            }
         };
     }
     if context == context::scene() && key == "material" {
