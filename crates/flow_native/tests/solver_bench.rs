@@ -124,6 +124,43 @@ fn solver_parity(solver: &str, tier_b: bool) {
     host::close(&host);
 }
 
+fn smoke_step_keeps_state_resident() {
+    let (host, queue, config) = native();
+    let source = solver_source("smoke", [32; 3], 3, false)
+        .replace(" :solid (array/float n 0.0)", "");
+    let root = root(&source, "simulation", config);
+    let mut session = session::create(8, 64 << 20).unwrap();
+    let mut frames = Vec::new();
+    for frame in 0..3 {
+        let before = host::stats(&host);
+        let timing = ogpu::gpu_timing(&queue);
+        let cooked = cook(&mut session, &root, frame);
+        let volume = payload::volume(&cooked.payload).unwrap();
+        let after = host::stats(&host);
+        let done = ogpu::gpu_timing(&queue);
+        let counters = (
+            volume::device(&volume).len(),
+            after.resident_dispatches - before.resident_dispatches,
+            after.payload_readback_bytes - before.payload_readback_bytes,
+            after.input_uploaded_bytes - before.input_uploaded_bytes,
+            done.submitted_epoch - timing.submitted_epoch,
+            done.host_waits - timing.host_waits,
+        );
+        sample_line(&format!("frame {frame}: device grids, dispatches, readback bytes, upload bytes, submissions, waits {counters:?}"));
+        frames.push(counters);
+    }
+    session::close(&mut session);
+    host::close(&host);
+    for (frame, (grids, dispatches, readback, uploaded, submissions, waits)) in frames.into_iter().enumerate() {
+        assert_eq!(grids, 3, "frame {frame}");
+        assert!(dispatches > 0, "frame {frame}");
+        if frame > 0 {
+            assert_eq!((readback, uploaded, submissions), (0, 0, 1), "frame {frame}");
+            assert!(waits <= 1, "frame {frame}");
+        }
+    }
+}
+
 fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     if !enabled() { return; }
     let [nx, ny, nz] = resolution;
@@ -135,6 +172,7 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     let mut session = session::create(8, 2 << 30).unwrap();
     let probe = std::env::var("RAYS_BENCH_PROBE").as_deref() == Ok("1");
     let profile = std::env::var("RAYS_BENCH_KERNELS").as_deref() == Ok("1");
+    let profile_all = std::env::var("RAYS_BENCH_KERNELS").as_deref() == Ok("all");
     let dump_dir = std::env::var_os("RAYS_BENCH_SPIRV").map(std::path::PathBuf::from);
     let mut wall_ms = Vec::new();
     let mut gpu_ms = Vec::new();
@@ -142,9 +180,12 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     for frame in 0..if probe { 1 } else if profile { 4 } else { 23 } {
         let before = host::stats(&host);
         let timing_before = ogpu::gpu_timing(&queue);
-        let profile_frame = profile && (frame == 3 || probe);
+        let profile_frame = profile && (frame == 3 || probe) || profile_all;
         if profile_frame {
             host::start_dispatch_profile(&host);
+        }
+        if profile_all {
+            sample_line(&format!("frame {frame}: start Unix ms {}", std::time::UNIX_EPOCH.elapsed().unwrap().as_millis()));
         }
         let started = Instant::now();
         let cooked = cook(&mut session, &root, frame);
@@ -164,6 +205,11 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
             after.status_reads - before.status_reads,
             timing_after.submitted_epoch - timing_before.submitted_epoch,
             timing_after.host_waits - timing_before.host_waits));
+        if profile_all {
+            sample_line(&format!("frame {frame}: end Unix ms {}, {} new buffers, {} live retained buffers",
+                std::time::UNIX_EPOCH.elapsed().unwrap().as_millis(),
+                after.buffer_creations - before.buffer_creations, after.held_buffers));
+        }
         if profile_frame {
             let names = host::finish_dispatch_profile(&host);
             let samples = ogpu::take_dispatch_timings(&queue);
@@ -229,6 +275,7 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
 fn main() {
     common::window::run(&[
         ("gpu_smoke_strands_native", smoke_strands_native),
+        ("gpu_smoke_step_keeps_state_resident", smoke_step_keeps_state_resident),
         ("gpu_smoke_a_step_native_parity", || solver_parity("smoke", false)),
         ("gpu_smoke_b_step_native_parity", || solver_parity("smoke", true)),
         ("gpu_ink_a_step_native_parity", || solver_parity("ink", false)),
