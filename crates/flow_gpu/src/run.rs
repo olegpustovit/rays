@@ -2136,7 +2136,7 @@ pub mod private {
 
 // ---- the resident fold's device stages
 
-fn one_pass(queue: &Queue, f: &dyn Fn(&Commands) -> Result<(), Diagnostic>) -> Result<(), Diagnostic> {
+pub(crate) fn one_pass(queue: &Queue, f: &dyn Fn(&Commands) -> Result<(), Diagnostic>) -> Result<(), Diagnostic> {
     let commands = gpu(b::begin_commands(queue))?;
     let r = (|| -> Result<b::Receipt, Diagnostic> {
         f(&commands)?;
