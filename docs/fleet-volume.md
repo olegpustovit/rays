@@ -65,7 +65,7 @@ where this file is silent.
 | V4 | not started |
 | V5 | not started |
 | V6 | not started |
-| V7 | not started |
+| V7 | CPU increment: `rdk_ops::volume_raster::{from_mesh, from_points}` and native factories in `sop::volume_raster_nodes`. Mesh uses a three-axis parity vote and exact closest-point seeds with jump flooding for SDF. Points sort by cell then input index and gather counts or float/vec3 sums. Both CPU gates pass: sphere occupancy within 1% and bidirectional vertex-to-surface distances within one cell using `sop/iso_surface :field` with CPU-sampled input. Tests: `cargo t -p rdk_ops -p sop -p flow_sop` 804/804 (56.6 s wall; slowest `cooked_folds_traverse_inventory`, 2.525 s); `cargo t -p flow_sop --test volume_raster` 2/2 (0.97 s wall; sphere, 0.387 s); deps gate and workspace all-targets check passed. Left: global catalog, payload bridge, and volume graph port (V1/V2 requests); GPU mesh conversion and device point sort/gather (V4 contract). No GPU/window execution, device shader printing, or `spirv-val` run: this increment ships CPU code only. |
 | V8 | not started |
 | V9 | not started |
 
@@ -112,13 +112,16 @@ index sources (`specification/volume.md`, "Tiers").
 ### V0
 ### V1
 - (V0) The payload to Lisp record bridge, and a volume pool and memory budget (`specification/volume.md` section 7).
+- (V7) Register `sop::volume_raster_nodes::{volume_from_geometry, volume_from_points}()` in the native SOP registry and regenerate the manifest. Set their output to volume in the checker/catalog and use the V1 payload bridge for consumers; these are catalog-backed operators and need no separate duplicate op if the catalog supplies their signatures. A direct `:field (fn [(p : vec3)] (volume_sample shape grid p))` over a typed packed graph input checked, but returned `E_UNKNOWN: Unknown function volume_sample` at iso-surface cook on V0; verify function scope in the direct volume bridge. The V7 gate samples with `sop::volume::sample` and feeds that lattice through the shipped Lisp extractor.
 ### V2
+- (V7) Project `sop/volume_from_geometry` and `sop/volume_from_points` with a geometry input and a volume output once the catalog carries their output type. Both use native scalar/vec3 parameter fields and no function zones.
 ### V3
 ### V4
 - (V0, F1) Add `resident_state_stencil` to `crates/flow_gpu/tests/gpu_resident.rs`. It is `resident_state` with the body
   `STEP` from `crates/flow_sop/src/lisp_sop/test_volume.rs`. Assert `held_by_device` and `payload_readback_bytes == 0` each
   frame, and assert equality with the CPU reference. Keep the printed stencil kernel as a `spirv-val` test, as `gpu_raster.rs` does.
 - (V0) Measure the per-frame `settle_inner` wait in `keep` against the 4 ms tier A gate.
+- (V7) Device point binning should match `rdk_ops::volume_raster::from_points`: half-open box, x fastest, stable input order within each cell, float/vec3 sums or counts when no attribute is selected.
 ### V5
 ### V6
 ### V7
