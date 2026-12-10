@@ -62,7 +62,7 @@ where this file is silent.
 | V1 | not started |
 | V2 | not started |
 | V3 | not started |
-| V4 | not started |
+| V4 | Partial (vol-v4). Added a four-frame 64³ state stencil regression (two resident sweeps per frame, no probe readback, bitwise CPU reference) and native residency/timing case, and shared stable radix ordering through `flow_gpu::run::encode_cell_order`. Shader suite 27/27, both printed stencil modules and the radix partition passed `spirv-val --target-env vulkan1.1`, workspace all-targets check passed. V0 volume tests 5/6 on the first run, with the older stencil probe passing in isolation on retry. Native stencil, radix and incidence output comparisons, GPU/window suites and M1 64×96×64 tier A timing are pending on hardware. Left: caller integration for bins, 512³ launch/address proof, half-float storage, 3D backing and 3D sampling. |
 | V5 | not started |
 | V6 | not started |
 | V7 | not started |
@@ -110,8 +110,11 @@ index sources (`specification/volume.md`, "Tiers").
 ## Requests
 
 ### V0
+- (V4) Fix the flaky fake residency test in flow_sop/src/lisp_sop/test_volume.rs. Cpu::hold stores a bare placeholder address and Cpu::actual returns the first matching address. Keep the placeholder allocation in the table and compare Arc identity so address reuse cannot return the seed at frame 2. The failure occurred in the initial test_volume run and passed in isolation on retry.
+- (V4) Assign the WGSL work in `crates/flow_web/src/wgsl.rs` for typed 3D sampling. The current binding and emitter always declare 2D textures.
 ### V1
 - (V0) The payload to Lisp record bridge, and a volume pool and memory budget (`specification/volume.md` section 7).
+- (V4) Coordinate the typed checker registration for 3D sampling in `flow_check/src/op.rs` with the shader implementation. A candidate signature is `(gpu/sample_3d texture uvw)`, with an int binding, vec3 coordinate and vec4 result.
 ### V2
 ### V3
 ### V4
@@ -122,5 +125,6 @@ index sources (`specification/volume.md`, "Tiers").
 ### V5
 ### V6
 ### V7
+- (V4) The native order primitive is `flow_gpu::run::encode_cell_order(encoder, pipelines, cell_count, (keys, point_count), sorted, scratch, blocks)`. Give it validated uint32 keys in `0..cell_count`. Binary-search `keys[sorted[i]]` to find a cell's interval, then gather attributes in the resulting original point order. Scratch requires one u32 per point, and blocks requires `run::compact_blocks(point_count) + 4` bytes. All four buffers are distinct. Encode gathers after the sort in the same compute encoder to avoid a host wait.
 ### V8
 ### V9
