@@ -67,7 +67,7 @@ where this file is silent.
 | V6 | not started |
 | V7 | CPU increment: `rdk_ops::volume_raster::{from_mesh, from_points}` and native factories in `sop::volume_raster_nodes`. Mesh uses a three-axis parity vote and exact closest-point seeds with jump flooding for SDF. Points sort by cell then input index and gather counts or float/vec3 sums. Both CPU gates pass: sphere occupancy within 1% and bidirectional vertex-to-surface distances within one cell using `sop/iso_surface :field` with CPU-sampled input. Tests: `cargo t -p rdk_ops -p sop -p flow_sop` 804/804 (56.6 s wall; slowest `cooked_folds_traverse_inventory`, 2.525 s); `cargo t -p flow_sop --test volume_raster` 2/2 (0.97 s wall; sphere, 0.387 s); deps gate and workspace all-targets check passed. Left: global catalog, payload bridge, and volume graph port (V1/V2 requests); GPU mesh conversion and device point sort/gather (V4 contract). No GPU/window execution, device shader printing, or `spirv-val` run: this increment ships CPU code only. |
 | V8 | CPU reference on `vol-v8`. Refined 2–4× dye with cubic velocity sampling, clamped MacCormack, per-channel mass repair and block-averaged buoyancy. RK2 dye particles and stable CPU cell gathers. Sparse 8³ packing and lookup agree with dense on a partial edge brick. 512³ dye over 256³ velocity estimates 872,415,232 bytes for one channel or 1,946,157,056 for three under the proposal's half-float model. Refined grids over 2²⁴ cells return `E_GPU_FLOAT_RANGE` before allocation. Left: qualified half-float/device execution, integer index transport, device particle gather, sparse transport, and flow maps. Tests: 10/10 focused (4.31 s wall), `flow_sop` 517/517 (57.10 s wall including the cold lib-test build), workspace all targets checked. No GPU or window tests on WSL2. |
-| V9 | not started |
+| V9 | Increment on `vol-v9`. Landed: `sketches/figure_strands.rays` (blobby figure from smooth-min ellipsoids baked by `sop/volume` [48 72 36], `sop/volume_map` noise ripple; 220 strands x 160 segments displaced in one `map` over P by `volume_sample` (lift) and `volume_gradient` (relief); `sop/polywire` tubes; area key + rim light over a near-black studio world, path traced 720x1080). Graph parameters: `form` `soft` `ripple` `grain`; `strands` `count` `segments` `push` `relief` `radius`. `sketches/smoke_strands.rays` (96 x 120 strands displaced by density, gradient and velocity of `sop/smoke_solve :tier_b true` on a 12x16x12 box; `smoke` `steps` `buoyancy` `confinement` `sweeps`; `strands` `count` `segments` `push` `spread` `drift` `radius`). Both pass `rays check` and are `rays fmt` fixed points. Goldens refreshed with their generators for these two files only: `fixtures/e2e/{check,fmt}`, `fixtures/e2e/index.tsv`, `crates/flow_eval/golden/sketch_checks.txt`. Regression `crates/flow_sop/tests/showcase.rs`: cooks each `strands` graph on the CPU; figure bit-identical at 1 and 8 domains and lifted (zmax > 0.3); smoke (4 solver steps in the test) lifted. Tests: `cargo t -p flow_sop --test showcase` 2/2 (3.7 s wall; slowest smoke 3.28 s, figure 2.88 s); `cargo t -p web_export --test e2e` passes for both, also with `RAYS_SLOW=1` (smoke 1.67 s, figure 0.42 s). Not run (no GPU): any `rays render`, golden frames, clips, `rays mem`. Left open: `ink_drop.rays` and `plume.rays` (need `scene/volume`, see below); native strands in the traced scene (V6 request); a smoke clip needs per-frame stepping (V1 request). Not V9's, seen while refreshing: on dev `sketches/hero_ui.rays`, `procedural_city.rays`, `procedural_city_sop.rays` have no e2e/sketch-check goldens and `fixtures/cli/doc.json` lacks the Wave 1 volume entries; the generators add them, V9 left them out for Integration. |
 | Integration | V1, V2, V3, V8, V4, V7 merged into `dev` (no reverts); fixes: allocation-free `ty::is_volume` (port hover), editor catalog inventory 104→110→114, e2e goldens for the fleet sources, solvers embedded with `sop/smoke_solve`/`sop/ink_solve` (iterated, not stateful), V7 nodes global with a volume output. Pre-existing failures unchanged (flow_eval 3, flow_syntax 1, flow_ir 12, rays 1, web_export 6, rays_editor 180 incl. no-GPU and `sopcat_membership`); GPU suites not run (no device). |
 
 ## Findings
@@ -114,6 +114,7 @@ index sources (`specification/volume.md`, "Tiers").
 - (V4) Fix the flaky fake residency test in flow_sop/src/lisp_sop/test_volume.rs. Cpu::hold stores a bare placeholder address and Cpu::actual returns the first matching address. Keep the placeholder allocation in the table and compare Arc identity so address reuse cannot return the seed at frame 2. The failure occurred in the initial test_volume run and passed in isolation on retry.
   Satisfied by V3 (`9cee61e67`, the probe keeps the placeholder `Arc` and compares identity).
 ### V1
+- (V9) Driving `sop/smoke_solve` `:steps` from `(frame/index)` (checked: `:steps (+ 2 (frame/index))` in the `smoke_strands` graph) or `t` fails at cook time with `E_KERNEL_FORM` ("Numeric node bodies must compile to packed kernels"), contradicting `volume_solve_smoke.rays`'s comment to wire the frame number into `:steps`. `sketches/smoke_strands.rays` keeps `:steps` static until stateful per-frame stepping or dynamic `iterate` trip counts work.
 - (V0) The payload to Lisp record bridge, and a volume pool and memory budget (`specification/volume.md` section 7).
   Satisfied by V1 (bridge ops, `sop::volume_pool::Pool`, `volume_graph` budget).
 - (V2) Confirm the checked type for cooked volume ports, V1 call signatures, and a reusable Rust slice helper (with axis/index mapping) for the editor thumbnail.
@@ -152,9 +153,49 @@ index sources (`specification/volume.md`, "Tiers").
 - (V4) The fragment intrinsics are `(gpu/sample_3d texture uvw)` and `(gpu/read_3d texture texel)`. The first takes normalized vec3 coordinates and samples mip zero. The second takes a vec3 of in-bounds texel coordinates and loads mip zero. Both return vec4. A sampled texture t needs sampler t + 1 in the direct binding model, or resource IDs 0 (texture) and 1 (sampler) in the Metal argument buffer.
 - (V4) Use `flow_gpu::volume_grid::VolumeTexture::create(device, [nx, ny, nz], format)` with Rgba16Float or Rgba32Float. `upload(device, queue, channels, values)` uploads interleaved host samples, zero-padding missing channels. `encode_copy(blit, source)` accepts resident RGBA in the same format, using the row pitch, image pitch and bytes returned by `copy_layout()`. Bind `texture()` and hold the owner through command completion.
 ### V6
+- (V9) `editor_renderer::traced_scene` currently passes `strands: vec![]` to `rays_pathtracer::mesh` and triangulates scene geometry through `to_trace_mesh`. `sketches/figure_strands.rays` and `sketches/smoke_strands.rays` work around this with `sop/polywire` tubes until `scene/geometry` bridges `OpenPolyline`/`ClosedPolyline` primitives to native `rays_pathtracer::Strand` curves.
 ### V7
 - (V4) The native order primitive is `flow_gpu::run::encode_cell_order(encoder, pipelines, cell_count, (keys, point_count), sorted, scratch, blocks)`. Give it validated uint32 keys in `0..cell_count`. Binary-search `keys[sorted[i]]` to find a cell's interval, then gather attributes in the resulting original point order. Scratch requires one u32 per point, and blocks requires `run::compact_blocks(point_count) + 4` bytes. All four buffers are distinct. Encode gathers after the sort in the same compute encoder to avoid a host wait.
 ### V8
 - Sparse CPU reference in `crates/flow_sop/solvers/ink.rays`. `(ink_pack_sparse_dye shape dye)` emits sorted x-fastest brick IDs in `:active` and contiguous padded 512-cell bricks in `:tiles`. `(ink_sparse_dye_at shape sparse cell_ids)` queries linear indices and gives zero for inactive bricks. Sparse stepping still needs an active neighbour expansion pass.
 - (V4) `PackedHalfGrid::create(device, samples)` allocates raw storage for a device writer, and `PackedHalfGrid::upload(device, values)` creates initialized storage. Read the buffer as uint32 words. Sample 2i is in the low lane of word i, 2i+1 in the high lane. Include `flow_gpu::volume_grid::PACKED_HALF_RAYS` and call `(packed_half_get words index)` over an integer gather with 32-bit word storage. Values must be finite half floats, and index must be in bounds. Device-side repacking from f32 and solver integration remain open.
 ### V9
+
+## Showcase render commands (Mac GPU, not run on WSL2)
+
+Not run on WSL2: `rays render` stops at `Ogpu_vulkan.create_device: VkResult -9`. On the Mac, from the repo root after
+`make lib` and `cargo build --release -p rays_bin` (or `make install`), with `R=target/release/rays`:
+
+```sh
+# figure_strands: static, one golden still (camera "main", 720x1080, 128 spp) and a fast preview
+$R render sketches/figure_strands.rays --camera main --size 720x1080 --samples 128 -o /tmp/figure_strands.png
+$R render sketches/figure_strands.rays --camera main --size 480x720 --samples 32 -o /tmp/figure_strands_preview.png
+
+# smoke_strands: golden still. Every frame is the same today (:steps is static, V1 request);
+# the clip below becomes meaningful once sop/smoke_solve steps per frame.
+$R render sketches/smoke_strands.rays --camera main --size 720x1080 --samples 128 -o /tmp/smoke_strands.png
+mkdir -p /tmp/smoke_strands
+for f in $(seq 0 119); do
+  $R render sketches/smoke_strands.rays --camera main --frame "$f" --size 720x1080 --samples 64 -o "$(printf /tmp/smoke_strands/%04d.png "$f")"
+done
+ffmpeg -y -framerate 60 -i /tmp/smoke_strands/%04d.png -c:v libx264 -pix_fmt yuv420p /tmp/smoke_strands.mp4
+```
+
+Check each still for: strands separate and readable (no merging into a sheet), the figure's silhouette (head,
+shoulders, hips) legible from the lift alone, glossy highlights along the ridges from the key, a near-black background.
+Tune with the graph parameters (`push`, `relief`, `count`, `radius`, `soft`) and commit the chosen defaults.
+
+## Follow-ups: ink_drop and plume (need `scene/volume` on dev)
+
+Not written: `scene/volume` is on `vol-v5`/`vol-v6`, not on dev. Intended graphs, once it lands:
+
+- `sketches/ink_drop.rays`: `sop/ink_solve` seeded by `sop/volume` of a small sphere of dye near the top
+  (`(if (< (length (- p [0 0.6 0])) 0.05) 1.0 0.0)`), velocity 64x96x64 with 2x dye, dye buoyancy pointing down,
+  no confinement; `scene/volume` with `:absorption [2.1 6.0 0.4]`, `:scattering 0.05`, back-lit by an area light
+  over a white studio world, path traced. Render: `$R render sketches/ink_drop.rays --camera main --frame N --size 1080x1080 --samples 128`
+  for N in 0..239, then ffmpeg as above.
+- `sketches/plume.rays`: the `smoke` graph of `smoke_strands.rays` at 32x48x32 with a temperature emitter,
+  `scene/volume` with grey scattering `:scattering [0.8 0.8 0.8]`, `:phase 0.3`, a key light, both renderers
+  (raster preview, path traced export). Same render loop, 1080x1350.
+- Both need per-frame solver stepping (V1 request) for a clip; a still works with static `:steps`.
+- Each ships with `rays check`, e2e and sketch-check goldens and a `showcase.rs` cook case like the strand sketches.
