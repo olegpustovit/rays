@@ -118,8 +118,16 @@ pub fn host_value(resident: &dyn Resident, value: &Value) -> Result<Value, Diagn
             else { source_value(g.name.clone(), g.ty.clone(), mapped) }
         },
         Value::Struct(g) => struct_value(g.name.clone(), g.ty.clone(), fields(resident, &g.fields)?),
+        // A plain scalar cannot stand for device data: it never reaches the executor, whose
+        // `finish` may first settle the device (a worker's proxy waits for its scope to drain).
+        other if plain_scalar(other) => other.clone(),
         other => resident.finish(other)?,
     })
+}
+
+/// A value no executor holds: `finish` would return it unchanged.
+pub fn plain_scalar(value: &Value) -> bool {
+    matches!(value, Value::Int(_) | Value::Float(_) | Value::Vec2(..) | Value::Vec3(..) | Value::Vec4(..) | Value::Bool(_) | Value::Text(_) | Value::NoGeo)
 }
 
 /// Record coercions preserve fields omitted from the requested type. A shape
@@ -3089,4 +3097,23 @@ fn source_materialization_traverses_reserved_looking_names_and_preserves_unchang
     let Value::Source(original) = descriptor else { unreachable!() };
     assert!(Arc::ptr_eq(&mapped, &original));
     assert!(!phys_eq(&Value::Residual(v::ResidualId(3, 1)), &Value::Residual(v::ResidualId(3, 2))));
+}
+
+/// A worker's executor settles the device before it answers `finish`: a record's scalars (a solver
+/// state's shape fields, coerced every step) must never ask it.
+#[cfg(test)]
+#[test]
+fn host_value_keeps_scalars_from_the_executor() {
+    struct Strict;
+    impl Resident for Strict {
+        fn finish(&self, value: &Value) -> Result<Value, Diagnostic> {
+            assert!(!plain_scalar(value), "finish asked for a scalar {value:?}");
+            Ok(value.clone())
+        }
+    }
+    let record = Value::Record(vec![
+        ("nx".into(), Value::Int(3)), ("origin".into(), Value::Vec3(1., 2., 3.)), ("on".into(), Value::Bool(true)),
+        ("density".into(), Value::Floats(1, Arc::new(vec![1.0, 2.0]))), ("handle".into(), Value::Deferred(Ty::Int, 7)),
+    ].into());
+    assert_eq!(host_value(&Strict, &record).unwrap(), record);
 }

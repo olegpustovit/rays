@@ -560,6 +560,10 @@ impl c::Resident for ProxyResident {
         in_scope(&self.shared, &self.guard, move |r| r.executor().concat(&a, &b))
     }
     fn finish(&self, value: &Value) -> Result<Value, Diagnostic> {
+        // a plain scalar is no device data: it must not wait for the scope to drain
+        if c::plain_scalar(value) {
+            return Ok(value.clone());
+        }
         ready_first(&self.shared, self.guard.0);
         let value = value.clone();
         in_scope(&self.shared, &self.guard, move |r| r.executor().finish(&value))
@@ -594,6 +598,20 @@ impl c::Resident for ProxyResident {
     fn range(&self, ty: &Ty, value: &Value, div: i64, length: i64) -> Result<Option<Value>, Diagnostic> {
         let (ty, value) = (ty.clone(), value.clone());
         in_scope(&self.shared, &self.guard, move |r| r.executor().range(&ty, &value, div, length))
+    }
+    // Every method the owner's executor answers is forwarded: a default here would silently send
+    // the work back to the CPU (a fold's whole grid read back) or settle the step early.
+    fn work_stamp(&self) -> Option<u64> {
+        let id = self.guard.0;
+        route(&self.shared, false, move || scope_of(id).ok().and_then(|r| r.executor().work_stamp())).ok().flatten()
+    }
+    fn nth(&self, value: &Value, index: i64) -> Result<Option<Value>, Diagnostic> {
+        let value = value.clone();
+        in_scope(&self.shared, &self.guard, move |r| r.executor().nth(&value, index))
+    }
+    fn extent(&self, value: &Value) -> Result<Option<(f64, f64)>, Diagnostic> {
+        let value = value.clone();
+        in_scope(&self.shared, &self.guard, move |r| r.executor().extent(&value))
     }
 }
 
