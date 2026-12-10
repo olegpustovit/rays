@@ -2383,6 +2383,17 @@ impl Scope {
         let Some(mut holder) = self.retain_float(v) else { return Ok(None) };
         // The registry's reader must not own its own weakly keyed placeholder.
         let Some(placeholder) = holder.resident.take() else { return Ok(None) };
+        if let (Some(_), Value::Floats(width, data)) = (&self.resolve, &placeholder) {
+            if let Some(read) = run::retained_interleaved(data) {
+                let width = *width;
+                let holder = Arc::new(holder);
+                flow_eval::device::add(&placeholder, Arc::new(move || {
+                    let _keep_alive = &holder;
+                    Value::Floats(width, read().expect("a state's device array is read while its holder lives"))
+                }))?;
+                return Ok(Some(placeholder));
+            }
+        }
         // a host read copies: the state's buffer stays its, for the next step to bind
         let buffer = p.buffer.0.clone();
         let (count, width) = (holder.count, holder.width);

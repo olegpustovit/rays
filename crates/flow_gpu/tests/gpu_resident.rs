@@ -281,6 +281,33 @@ fn resident_state_stencil() {
     host::close(&h);
 }
 
+fn volume_state_snapshot_keeps_its_gpu_buffer() {
+    let Some(gpu) = start() else { return };
+    let host = host::create(&|| 0.0, &gpu);
+    let backend = host::backend(&host);
+    let scope = || backend.residency_with_resolver(true, Some(Arc::new(|value| Ok(value.clone())))).unwrap();
+    let first = scope();
+    let ty = flow_syntax::ty::Ty::Array(Box::new(flow_syntax::ty::Ty::Vec3));
+    let resident = first.executor();
+    let seed = tp::ok(resident.fill(&ty, 513, &Value::Vec3(1., -2., 3.))).unwrap();
+    let value = tp::ok(resident.keep(&seed)).unwrap();
+    resident.close();
+    let first_snapshot = flow_eval::device::thaw(&value);
+    let second_snapshot = flow_eval::device::thaw(&value);
+    assert!(same_identity(&first_snapshot, &second_snapshot));
+    assert_eq!(array(&first_snapshot), [1., -2., 3.].repeat(513));
+
+    let next = scope();
+    let resident = next.executor();
+    // Keeping another value reaps released buffers before trying to bind the prior step.
+    let other = tp::ok(resident.fill(&ty, 513, &Value::Vec3(0., 0., 0.))).unwrap();
+    let _kept = tp::ok(resident.keep(&other)).unwrap();
+    assert_eq!(resident.capacity(&value), Some(513));
+    resident.close();
+    host::close(&host);
+    assert!(same_identity(&first_snapshot, &flow_eval::device::thaw(&value)));
+}
+
 fn same_identity(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::IntArray(a), Value::IntArray(b)) => Arc::ptr_eq(a, b),
@@ -515,4 +542,4 @@ fn resident_scenarios() {
     common::release_keepalive();
     assert_eq!(ogpu_core::impl_::live_handles().expect("native handles"), baseline);
 }
-pub const CASES: &[(&str, fn())] = &[("resident_state", resident_state), ("resident_state_stencil", resident_state_stencil), ("resident_unfold", resident_unfold), ("resident_scenarios", resident_scenarios)];
+pub const CASES: &[(&str, fn())] = &[("resident_state", resident_state), ("resident_state_stencil", resident_state_stencil), ("volume_state_snapshot_keeps_its_gpu_buffer", volume_state_snapshot_keeps_its_gpu_buffer), ("resident_unfold", resident_unfold), ("resident_scenarios", resident_scenarios)];

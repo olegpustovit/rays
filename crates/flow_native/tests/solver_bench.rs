@@ -132,6 +132,17 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
                 sample_line(&format!("{site}: {reason} ({count})"));
             }
         }
+        if frame == 3 || probe {
+            let recent_start = (timing_before.submitted_epoch + 1).max(timing_after.submitted_epoch - 15);
+            let submission_ms: Vec<_> = (recent_start..=timing_after.submitted_epoch).map(|epoch| {
+                ogpu::gpu_duration(&queue, ogpu::Receipt { epoch }).map(|seconds| seconds * 1_000.0)
+            }).collect();
+            let readback = |stats: &host::Stats| {
+                stats.readback_bytes + stats.status_readback_bytes + stats.count_readback_bytes + stats.validation_readback_bytes
+            };
+            sample_line(&format!("frame {frame}: recent submission milliseconds {submission_ms:?}, {} uploaded bytes, {} total readback bytes",
+                after.input_uploaded_bytes - before.input_uploaded_bytes, readback(&after) - readback(&before)));
+        }
         if frame >= 3 {
             wall_ms.push(wall);
             gpu_ms.push(time);
