@@ -166,50 +166,60 @@
   (let* [m (/ (* x (fma 2.51 x 0.03)) (fma x (fma 2.43 x 0.59) 0.14))]
     (pow (min (max m 0.) 1.) 0.45454543828964233)))
 
-; Ray parameter where the ray leaves the slab [lo, hi] along d (far when parallel to it).
-(defn slab-exit :context value [(o : float) (d : float) (lo : float) (hi : float)]
-  (if (> d 0.) (/ (- hi o) d) (if (< d 0.) (/ (- lo o) d) 1e30)))
+; Ray parameter where the ray leaves [lo, hi] along an axis moving at d (cell units; inv = 1/d).
+(defn axis-exit :context value [(o : float) (d : float) (inv : float) (lo : float)]
+  (if (> d 0.) (* (- (+ lo 8.) o) inv) (if (< d 0.) (* (- lo o) inv) 1e30)))
 
 (defn brick-axis :context value [(u : float) (count : float)]
   (min (max (floor (* u 0.125)) 0.) (- count 1.)))
 
-; One march sample at p-local: in-scattered and emitted radiance over dt-world, per channel.
+(defn clamp-unit :context value [(u : float) (half : float)]
+  (min (max u half) (- 1. half)))
+
+; One march sample at cell coordinate u (world position p-world): in-scattered and emitted
+; radiance over dt-world, per channel. m holds the medium and the per-pixel constants.
 (defn march-sample :context value
-  [(params : (array float)) (acc-l : vec3) (acc-t : vec3) (p-local : vec3) (dt-world : float)
-   (ray-dir-w : vec3) (only-trans : bool) (has-temp : bool) (light-count : int)]
-  (let* [sample (sample-volume-3d params p-local)
-         rho (* (max sample.x 0.) (array/nth params 67))
-         emit-scale (array/nth params 87)
-         emit-t (if (> emit-scale 0.)
-                  (* (max (- (if has-temp sample.y rho) (array/nth params 88)) 0.) emit-scale)
+  [(params : (array float))
+   (m : {:inv-res vec3 :half vec3 :lhalf vec3 :lz float :layers float :density-scale float
+         :emit-scale float :emit-thresh float :emit-color vec3 :scattering vec3 :sigma-t vec3
+         :phase-g float :ambient vec3 :ray-dir-w vec3 :has-temp bool :only-trans bool :light-count int})
+   (acc-l : vec3) (acc-t : vec3) (u : vec3) (p-world : vec3) (dt-world : float)]
+  (let* [unit (* u m.inv-res)
+         sample (gpu/sample_3d 4 [(clamp-unit unit.x m.half.x) (clamp-unit unit.y m.half.y) (clamp-unit unit.z m.half.z)])
+         rho (* (max sample.x 0.) m.density-scale)
+         emit-t (if (> m.emit-scale 0.)
+                  (* (max (- (if m.has-temp sample.y rho) m.emit-thresh) 0.) m.emit-scale)
                   0.)]
     (if (and (<= rho 0.) (<= emit-t 0.))
       {:l acc-l :t acc-t}
-      (let* [scattering (at3 params 80)
-             st (* (+ (at3 params 76) scattering) rho)]
-        (if only-trans
+      (let* [st (* m.sigma-t rho)]
+        (if m.only-trans
           {:l acc-l
            :t [(* acc-t.x (exp (* (* -1. st.x) dt-world)))
                (* acc-t.y (exp (* (* -1. st.y) dt-world)))
                (* acc-t.z (exp (* (* -1. st.z) dt-world)))]}
-          (let* [ss (* scattering rho)
-                 p-world (transform-point params 16 p-local)
-                 phase-g (array/nth params 71)
-                 layers (float (if (int/lt light-count 1) 1 light-count))
-                 ; Phase direction: exact for directional, point and spot lights; an area light's
-                 ; centre (scene_core::volume::phase_direction).
-                 scatter (fold [s-acc (* (at3 params 96) 0.07957747154594767)] [li (range light-count)]
+          (let* [lx (clamp-unit unit.x m.lhalf.x)
+                 ly (clamp-unit unit.y m.lhalf.y)
+                 lz (min (max (* unit.z m.lz) 0.5) (- m.lz 0.5))
+                 depth (* m.lz m.layers)
+                 ; Light li's baked radiance: one filtered tap of texture 7, its z range clamped
+                 ; to the light's own texel centres. Phase direction: exact for directional,
+                 ; point and spot lights; an area light's centre (scene_core::volume::phase_direction).
+                 scatter (fold [s-acc m.ambient] [li (range m.light-count)]
                            (let* [base (int/add 128 (int/mul li 20))
                                   origin (at3 params (int/add base 1))
                                   direction (if (< (array/nth params base) 0.5) (unit3 (neg3 origin)) (unit3 (- origin p-world)))
-                                  phase (hg-phase (dot3 ray-dir-w direction) phase-g)]
-                             (fma3 (sample-light params li layers p-local) [phase phase phase] s-acc)))
-                 source (+ (* (at3 params 84) emit-t) (* ss scatter))
+                                  phase (hg-phase (dot3 m.ray-dir-w direction) m.phase-g)
+                                  light (gpu/sample_3d 7 [lx ly (/ (fma (float li) m.lz lz) depth)])]
+                             (fma3 (xyz light) [phase phase phase] s-acc)))
+                 source (+ (* m.emit-color emit-t) (* (* m.scattering rho) scatter))
                  ir (integrate-step-channel source.x st.x dt-world)
                  ig (integrate-step-channel source.y st.y dt-world)
                  ib (integrate-step-channel source.z st.z dt-world)]
             {:l [(fma acc-t.x ir.x acc-l.x) (fma acc-t.y ig.x acc-l.y) (fma acc-t.z ib.x acc-l.z)]
              :t [(* acc-t.x ir.y) (* acc-t.y ig.y) (* acc-t.z ib.y)]}))))))
+
+(defn recip :context value [(x : float)] (if (= x 0.) 0. (/ 1. x)))
 
 (defn volume-fragment :context value [(params : (array float)) (bricks : (array float))]
   (let* [fx (gpu/fragment_x) fy (gpu/fragment_y)
@@ -253,14 +263,27 @@
              jitter (if (> (array/nth params 91) 0.5)
                       (fract1 (* 52.9829189 (fract1 (+ (* 0.06711056 fx) (* 0.00583715 fy)))))
                       0.5)
+             light-count (let* [c (int (array/nth params 75))] (if (int/lt c 0) 0 (if (int/gt c 16) 16 c)))
+             res [(array/nth params 72) (array/nth params 73) (array/nth params 74)]
+             lres (at3 params 111)
+             cell (/ (at3 params 68) res)
+             ; The ray in cell coordinates u = ou + du t; the world position at t is
+             ; near-w + ray-dir-w (t world-per-local) (the model transform is affine).
+             ou (/ (- origin-l bmin) cell)
+             du (/ dir-l cell)
+             inv-du [(recip du.x) (recip du.y) (recip du.z)]
+             counts (at3 params 99)
              emit-scale (array/nth params 87)
              emit-thresh (array/nth params 88)
              has-temp (> (array/nth params 95) 0.5)
-             light-count (let* [c (int (array/nth params 75))] (if (int/lt c 0) 0 (if (int/gt c 16) 16 c)))
-             only-trans (and (> pass-mode 0.5) (< pass-mode 1.5))
-             cell (/ (at3 params 68) [(array/nth params 72) (array/nth params 73) (array/nth params 74)])
-             brick-size (* cell 8.)
-             counts (at3 params 99)
+             scattering (at3 params 80)
+             m {:inv-res (/ [1. 1. 1.] res) :half (/ [0.5 0.5 0.5] res) :lhalf (/ [0.5 0.5 0.5] lres) :lz lres.z
+                :layers (float (if (int/lt light-count 1) 1 light-count))
+                :density-scale (array/nth params 67) :emit-scale emit-scale :emit-thresh emit-thresh
+                :emit-color (at3 params 84) :scattering scattering :sigma-t (+ (at3 params 76) scattering)
+                :phase-g (array/nth params 71) :ambient (* (at3 params 96) 0.07957747154594767)
+                :ray-dir-w ray-dir-w :has-temp has-temp
+                :only-trans (and (> pass-mode 0.5) (< pass-mode 1.5)) :light-count light-count}
              ; Samples stay on the lattice t-near + (k + jitter) dt-local. A sample in a brick whose
              ; apron maxima hold no density (and no emission) adds nothing, and neither does any
              ; later sample before the ray leaves that brick, so k jumps past the brick's exit.
@@ -268,23 +291,22 @@
              marched (iterate steps {:k 0. :l [0. 0. 0.] :t [1. 1. 1.] :done false}
                        (fn [acc]
                          (let* [tm (+ t-near (* (+ acc.k jitter) dt-local))
-                                p-local (fma3 [tm tm tm] dir-l origin-l)
-                                u (/ (- p-local bmin) cell)
+                                u (fma3 [tm tm tm] du ou)
                                 b [(brick-axis u.x counts.x) (brick-axis u.y counts.y) (brick-axis u.z counts.z)]
                                 at (int/mul (int (fma (fma b.z counts.y b.y) counts.x b.x)) 2)
                                 occupied (or (> (array/nth bricks at) 0.)
                                              (and (> emit-scale 0.)
                                                   (> (if has-temp (array/nth bricks (int/add at 1)) 0.) emit-thresh)))
                                 next (if occupied
-                                       (march-sample params acc.l acc.t p-local dt-world ray-dir-w only-trans has-temp light-count)
+                                       (let* [wt (* tm world-per-local)]
+                                         (march-sample params m acc.l acc.t u (fma3 [wt wt wt] ray-dir-w near-w) dt-world))
                                        {:l acc.l :t acc.t})
                                 k-next (if occupied
                                          (+ acc.k 1.)
-                                         (let* [lo (fma3 b brick-size bmin)
-                                                hi (+ lo brick-size)
-                                                exit (min (slab-exit origin-l.x dir-l.x lo.x hi.x)
-                                                          (min (slab-exit origin-l.y dir-l.y lo.y hi.y)
-                                                               (slab-exit origin-l.z dir-l.z lo.z hi.z)))]
+                                         (let* [lo (* b 8.)
+                                                exit (min (axis-exit ou.x du.x inv-du.x lo.x)
+                                                          (min (axis-exit ou.y du.y inv-du.y lo.y)
+                                                               (axis-exit ou.z du.z inv-du.z lo.z)))]
                                            (max (+ acc.k 1.) (ceil (- (/ (- exit t-near) dt-local) (+ jitter 0.001))))))]
                            {:k k-next :l next.l :t next.t
                             :done (or (>= k-next steps-f)
@@ -299,7 +321,7 @@
                       (aces-channel (* marched.l.z exp-s))])
                    marched.l)]
         (cond
-          only-trans [marched.t.x marched.t.y marched.t.z alpha]
+          m.only-trans [marched.t.x marched.t.y marched.t.z alpha]
           (> pass-mode 1.5) [rad.x rad.y rad.z 0.]
           :else (let* [inv-a (if (> alpha 1e-5) (/ 1. alpha) 0.)]
                   [(* rad.x inv-a) (* rad.y inv-a) (* rad.z inv-a) alpha]))))))
