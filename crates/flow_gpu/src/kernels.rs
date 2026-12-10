@@ -218,6 +218,26 @@ pub fn bounds() -> &'static Kernel {
     })
 }
 
+/// A resident float array's extent: each lane of the grid the min, max and non-finite flag of every
+/// lanes-th element (or earlier triple) from it, at lane x 3. Buffers: the array, the lanes'
+/// floats, {count, lanes, triples}.
+pub fn extent() -> &'static Kernel {
+    static KERNEL: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
+    KERNEL.get_or_init(|| {
+        let (source, bytes) = shader!("extent");
+        Kernel {
+            source: source.to_owned(),
+            spirv: spirv(bytes, &range(3)),
+            entry: "chunk_extent".to_owned(),
+            uniform_bytes: 12,
+            output_widths: vec![3],
+            input_widths: vec![1],
+            interface: interface(3, 2),
+            ..compaction().clone()
+        }
+    })
+}
+
 /// A triangle mesh's display normals from its resident P, one thread a point over groups of 256.
 /// Buffers: P, the corners, the CSR offsets and corners of each point, the normals, the count.
 pub fn normals() -> &'static Kernel {

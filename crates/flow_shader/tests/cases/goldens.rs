@@ -82,7 +82,7 @@ pub fn ogpu_metal_present_matches_owned_printer_fixture() {
 
 pub fn flow_gpu_shaders_match_owned_printer_fixture() {
     let compared = compare("flow_gpu", "flow_gpu", "flow_gpu", &[]);
-    assert_eq!(compared.len(), 28);
+    assert_eq!(compared.len(), 30);
 }
 
 pub const CASES: &[(&str, fn())] = &[

@@ -45,6 +45,8 @@ fn compute_table(owner: &str) -> Vec<(&'static str, &'static str, &'static str, 
             ("triangles", "triangles", "triangle-indices", true, 256, 256),
             // a resident P's bounds
             ("bounds", "bounds", "chunk-bounds", true, 1024, 1024),
+            // a resident float array's min, max and non-finite flag
+            ("extent", "extent", "chunk-extent", true, 1024, 1024),
             // a triangle mesh's display normals from its resident P
             ("normals", "normals", "point-normal", true, 256, 256),
             // a resident array/concat's copy

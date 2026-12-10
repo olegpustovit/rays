@@ -219,6 +219,8 @@ pub(crate) struct Data {
     count_bytes: Cell<i64>,
     validation_bytes: Cell<i64>,
     validation_status: RefCell<Option<Buffer>>,
+    /// the lanes' triples of a resident float array's extent, two passes' worth
+    extent_out: RefCell<Option<[Buffer; 2]>>,
     /// the open resident fold's mark attributes, after its loop (`show`)
     showing: Cell<Option<i64>>,
     /// set by `close`: its runners' outputs are not read back
@@ -341,6 +343,7 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
         count_bytes: Cell::new(0),
         validation_bytes: Cell::new(0),
         validation_status: RefCell::new(None),
+        extent_out: RefCell::new(None),
         showing: Cell::new(None),
         shown_unsettled: RefCell::new(Vec::new()),
         discarding,
@@ -1691,6 +1694,73 @@ impl Scope {
         }
     }
 
+    /// The min and max of a float array this scope made, every element finite: its pending work and
+    /// a two- or three-pass reduction (shaders/extent.rays) committed, then 12 bytes read. None for
+    /// an array it does not hold, one of unknown count, or a non-finite element.
+    fn extent(&self, v: &Value) -> Result<Option<(f64, f64)>, Diagnostic> {
+        const LANES: i64 = 16 * 1024;
+        // Only an array the device made: `find` would pin a host array to look at it.
+        let found = match v {
+            Value::Floats(1, a) => self.lookup(Arc::as_ptr(a) as usize).or_else(|| flow_eval::device::held_by_device(v).then(|| self.durable(v)).flatten()),
+            _ => None,
+        };
+        let Some(p) = found else { return Ok(None) };
+        // A host array the scope uploaded folds on the CPU, where its value is remembered
+        // (core_exec `prepare_invoke`): a device fold would cost a submission and a wait each step.
+        let uploaded = float_array(&p.hold).is_some_and(|a| a.len() as i64 == p.length);
+        if uploaded || p.uint32 || !p.known || p.length <= 0 || !matches!(v, Value::Floats(1, _)) {
+            return Ok(None);
+        }
+        let compiled = pipelines::get(&self.t.0.pipelines, kernels::extent())?;
+        let out = {
+            let mut cached = self.t.0.extent_out.borrow_mut();
+            match &*cached {
+                Some(out) => out.clone(),
+                None => {
+                    let make = |lanes: i64| gpu_r(b::create_buffer(&device_of(&self.t), BufferDescriptor { label: Some("Flow extent".to_owned()), size: lanes * 12, usage: vec![BufferUsage::Storage, BufferUsage::CopySrc] }, None));
+                    let first = make(LANES)?;
+                    let second = match make(1024) {
+                        Ok(out) => out,
+                        Err(e) => { let _ = b::destroy_buffer(&first); return Err(e); }
+                    };
+                    self.t.0.resident_buffers.set(self.t.0.resident_buffers.get() + 2);
+                    *cached = Some([first, second]);
+                    cached.clone().unwrap()
+                }
+            }
+        };
+        let (_, encoder) = self.commands()?;
+        let mut input = p.buffer.0.clone();
+        let (mut points, mut lanes, mut triples, mut pass) = (p.length, p.length.min(LANES), 0, 0);
+        loop {
+            let mut bound = [0u8; 12];
+            run::put_i32(&mut bound, 0, points as i32);
+            run::put_i32(&mut bound, 4, lanes as i32);
+            run::put_i32(&mut bound, 8, triples);
+            gpu_r(b::set_pipeline(&encoder, &compiled.pipeline))?;
+            gpu_r(b::set_buffer(&encoder, 0, &input))?;
+            gpu_r(b::set_buffer(&encoder, 1, &out[pass % 2]))?;
+            gpu_r(b::set_bytes(&encoder, 2, &bound))?;
+            gpu_r(b::dispatch_threads(&encoder, (lanes, 1, 1), (lanes.min(1024), 1, 1)))?;
+            input = out[pass % 2].clone();
+            if lanes == 1 { break; }
+            points = lanes;
+            lanes = if lanes > 1024 { 1024 } else { 1 };
+            triples = 1;
+            pass += 1;
+        }
+        self.flush()?;
+        let epoch = self.s.borrow().epoch;
+        if epoch > b::completed_epoch(&self.queue) {
+            gpu_r(b::complete_through(&self.queue, epoch))?;
+        }
+        let bytes = gpu_r(b::read_buffer(&input, 0, 12))?;
+        self.t.0.count_bytes.set(self.t.0.count_bytes.get() + 12);
+        let word = |i: usize| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()) as f64;
+        let (lo, hi, bad) = (word(0), word(1), word(2));
+        Ok((bad == 0.0 && lo.is_finite() && hi.is_finite()).then_some((lo, hi)))
+    }
+
     fn read_count(&self, cell: &Buffer) -> Result<i64, Diagnostic> {
         let epoch = self.s.borrow().epoch;
         let k = run::read_count(&self.queue, cell, epoch)?;
@@ -2605,6 +2675,9 @@ impl core_exec::Resident for HostResident {
     fn compact(&self, mask: &Value) -> Result<Option<Value>, Diagnostic> {
         scope_of(&self.0).map_or(Ok(None), |s| s.compact(mask))
     }
+    fn extent(&self, v: &Value) -> Result<Option<(f64, f64)>, Diagnostic> {
+        scope_of(&self.0).map_or(Ok(None), |s| s.extent(v))
+    }
     fn coerce(&self, ty: &Ty, v: &Value) -> Result<Option<Value>, Diagnostic> {
         scope_of(&self.0).map_or(Ok(None), |s| s.coerce(ty, v))
     }
@@ -2760,6 +2833,9 @@ pub fn close(t: &T) {
     doomed.extend(std::mem::take(&mut *d.retired_buffers.borrow_mut()).into_iter().rev().map(|x| x.0));
     doomed.iter().for_each(|x| destroy_owned(&IOTA_OWNER, x));
     if let Some(b_) = d.validation_status.borrow_mut().take() {
+        let _ = b::destroy_buffer(&b_);
+    }
+    for b_ in d.extent_out.borrow_mut().take().into_iter().flatten() {
         let _ = b::destroy_buffer(&b_);
     }
     for (_, bs) in d.buffers.borrow_mut().drain() {
