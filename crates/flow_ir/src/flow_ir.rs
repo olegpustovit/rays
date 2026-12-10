@@ -150,6 +150,10 @@ pub mod gpu {
 
     pub trait Backend: Send + Sync {
         fn residency(&self, _fast: bool) -> Option<Box<dyn Residency>> { None }
+        /// A resident scope whose captured data sources can resolve through the current cook.
+        fn residency_with_resolver(&self, fast: bool, _resolve: Option<super::core_exec::ResolveFn>) -> Option<Box<dyn Residency>> {
+            self.residency(fast)
+        }
         /// With prepared inputs, measure their actual layout, uniforms and frame values. Without
         /// them the backend may offer a shape estimate; callers recheck after preparation.
         fn cost(&self, _inputs: Option<&packed::Inputs>, _fast: bool, _packed: &Packed, _count: i64) -> Option<f64> { None }

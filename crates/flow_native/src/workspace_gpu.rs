@@ -418,12 +418,16 @@ struct OwnerBackend(i64);
 
 impl G::Backend for OwnerBackend {
     fn residency(&self, fast: bool) -> Option<Box<dyn G::Residency>> {
+        self.residency_with_resolver(fast, None)
+    }
+
+    fn residency_with_resolver(&self, fast: bool, resolve: Option<c::ResolveFn>) -> Option<Box<dyn G::Residency>> {
         if !fast {
             return None;
         }
         let d = service(self.0)?;
         match owner(&d) {
-            Ok((_, host)) => h::backend(&host).residency(fast),
+            Ok((_, host)) => h::backend(&host).residency_with_resolver(fast, resolve),
             Err(_) => None,
         }
     }
@@ -691,10 +695,14 @@ struct ProxyBackend {
 
 impl G::Backend for ProxyBackend {
     fn residency(&self, fast: bool) -> Option<Box<dyn G::Residency>> {
+        self.residency_with_resolver(fast, None)
+    }
+
+    fn residency_with_resolver(&self, fast: bool, resolve: Option<c::ResolveFn>) -> Option<Box<dyn G::Residency>> {
         let real = self.real.clone();
         let (id, built) = route(&self.shared, false, move || {
             reap_scopes();
-            real.residency(fast).map(|scope| {
+            real.residency_with_resolver(fast, resolve).map(|scope| {
                 let id = NEXT_SCOPE.fetch_add(1, Ordering::SeqCst);
                 let incidence = scope.incidence();
                 SCOPES.with(|s| s.borrow_mut().insert(id, Rc::from(scope)));

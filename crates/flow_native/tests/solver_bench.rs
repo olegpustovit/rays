@@ -43,6 +43,7 @@ fn cook(session: &mut session::T, root: &node::T, frame: i64) -> session::Output
 
 fn smoke_strands_native() {
     let (host, _, config) = native();
+    flow_ir::fallback::reset();
     let text = include_str!("../../../sketches/smoke_strands.rays");
     let sop_only = format!("{})", &text[..text.find("\n  (graph scene").unwrap()]);
     let root = root(&sop_only, "strands", config);
@@ -59,6 +60,11 @@ fn smoke_strands_native() {
         println!("native smoke strands frame {frame}: {:?}", start.elapsed());
     }
     assert!(host::stats(&host).resident_dispatches > 0);
+    for (site, reason, _) in flow_ir::fallback::seen() {
+        if site.starts_with("def:fluid_") || site.starts_with("def:smoke_solve/") {
+            assert!(!reason.starts_with("its inputs could not be bound"), "{site}: {reason}");
+        }
+    }
     session::close(&mut session);
     host::close(&host);
 }
@@ -77,12 +83,13 @@ fn sample_line(line: &str) {
     }
 }
 
-fn workload(solver: &str, side: usize, tier_b: bool) {
+fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     if !enabled() { return; }
+    let [nx, ny, nz] = resolution;
     let (host, queue, config) = native();
     let source = format!(r#"(workspace solver_bench
       (defn box :context value [(k : float)]
-        (let* [s (volume_shape [{side} {side} {side}] [0 0 0] [1 1 1])
+        (let* [s (volume_shape [{nx} {ny} {nz}] [0 0 0] [1 1 1])
                n (grid_count s)]
           {{:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
             :velocity (array/vec3 n [0.0 (* k 0.1) 0.0])
@@ -91,7 +98,7 @@ fn workload(solver: &str, side: usize, tier_b: bool) {
       (graph simulation :context sop
         (sop/{solver}_solve (sop/volume_pack (box 1.0)) (sop/volume_pack (box 0.5))
           :dt 0.04 :sweeps 40 :tier_b {tier_b})))"#);
-    sample_line(&format!("{solver} {side}^3 tier {}, building workload", if tier_b { "B" } else { "A" }));
+    sample_line(&format!("{solver} {nx}x{ny}x{nz} tier {}, building workload", if tier_b { "B" } else { "A" }));
     let root = root(&source, "simulation", config);
     sample_line("workload ready");
     let mut session = session::create(8, 2 << 30).unwrap();
@@ -112,7 +119,7 @@ fn workload(solver: &str, side: usize, tier_b: bool) {
         let timing_after = ogpu::gpu_timing(&queue);
         let time = (timing_after.gpu_seconds - timing_before.gpu_seconds) * 1_000.0;
         let after = host::stats(&host);
-        assert_eq!(volume::resolution(&payload::volume(&cooked.payload).unwrap()), [side as i64; 3]);
+        assert_eq!(volume::resolution(&payload::volume(&cooked.payload).unwrap()), resolution);
         assert!(after.resident_dispatches > before.resident_dispatches && time > 0.0, "frame {frame} must execute on the device");
         sample_line(&format!("frame {frame}: wall {wall:.3} ms, GPU {time:.3} ms, {} resident dispatches, {} payload bytes, {} status reads, {} submissions, {} host waits",
             after.resident_dispatches - before.resident_dispatches,
@@ -135,7 +142,7 @@ fn workload(solver: &str, side: usize, tier_b: bool) {
         ((samples[9] + samples[10]) / 2.0, samples[17])
     };
     if !probe {
-        sample_line(&format!("{solver} {side}^3 tier {}: 20 warm samples, wall median/p90 {:?} ms, GPU median/p90 {:?} ms",
+        sample_line(&format!("{solver} {nx}x{ny}x{nz} tier {}: 20 warm samples, wall median/p90 {:?} ms, GPU median/p90 {:?} ms",
             if tier_b { "B" } else { "A" }, quantiles(wall_ms), quantiles(gpu_ms)));
     }
     session::close(&mut session);
@@ -145,13 +152,14 @@ fn workload(solver: &str, side: usize, tier_b: bool) {
 fn main() {
     common::window::run(&[
         ("smoke_strands_native", smoke_strands_native),
-        ("smoke_128_a", || workload("smoke", 128, false)),
-        ("smoke_128_b", || workload("smoke", 128, true)),
-        ("smoke_256_a", || workload("smoke", 256, false)),
-        ("smoke_256_b", || workload("smoke", 256, true)),
-        ("ink_128_a", || workload("ink", 128, false)),
-        ("ink_128_b", || workload("ink", 128, true)),
-        ("ink_256_a", || workload("ink", 256, false)),
-        ("ink_256_b", || workload("ink", 256, true)),
+        ("smoke_64_96_64_a", || workload("smoke", [64, 96, 64], false)),
+        ("smoke_128_a", || workload("smoke", [128; 3], false)),
+        ("smoke_128_b", || workload("smoke", [128; 3], true)),
+        ("smoke_256_a", || workload("smoke", [256; 3], false)),
+        ("smoke_256_b", || workload("smoke", [256; 3], true)),
+        ("ink_128_a", || workload("ink", [128; 3], false)),
+        ("ink_128_b", || workload("ink", [128; 3], true)),
+        ("ink_256_a", || workload("ink", [256; 3], false)),
+        ("ink_256_b", || workload("ink", [256; 3], true)),
     ]);
 }

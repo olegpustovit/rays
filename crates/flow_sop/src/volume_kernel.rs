@@ -374,7 +374,11 @@ pub fn node(
             if let Some((_, payload)) = cooked.last.as_ref().filter(|(previous, _)| frame == *previous) {
                 return Ok(Cooked { payload: payload.clone(), instances: None });
             }
-            let scope = if gpu.fast && !reference { gpu.backend.as_ref().and_then(|b| b.residency(true)) } else { None };
+            let scope = if gpu.fast && !reference {
+                gpu.backend.as_ref().and_then(|b| b.residency_with_resolver(true, options.resolve.clone()))
+            } else {
+                None
+            };
             options.resident = scope.as_ref().map(|s| s.executor().clone());
             options.state = Some(cooked.state.clone());
             let mut result = None;
