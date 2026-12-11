@@ -271,6 +271,13 @@ pub(crate) fn create_cache_context() -> CacheContext {
     })
 }
 
+pub(crate) fn release_strand_compute(context: &CacheContext) {
+    if let Some(compute) = context.0.strand_compute.borrow_mut().take() {
+        renderer::side_lru::clear(&mut context.0.prepared_cache.borrow_mut());
+        drop(compute);
+    }
+}
+
 struct Restore(Option<CacheContext>);
 
 impl Drop for Restore {
