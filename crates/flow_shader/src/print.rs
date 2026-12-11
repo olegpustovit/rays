@@ -14,6 +14,8 @@ fn raster_table(owner: &str) -> Vec<(&'static str, &'static str, &'static str, &
             ("scene3_sun_depth", "scene", "sun-vertex", "sun-fragment", false),
             ("scene3_world", "scene", "scene3-vertex", "world-fragment", false),
             ("scene3_volume", "volume", "volume-vertex", "volume-fragment", false),
+            ("scene3_volume_half", "volume", "volume-vertex", "volume-half-fragment", false),
+            ("scene3_volume_preview", "volume", "volume-vertex", "volume-preview-fragment", false),
             ("scene3_volume_depth", "volume", "volume-depth-vertex", "volume-depth-fragment", false),
             ("geometry", "marks", "geometry-vertex", "geometry-fragment", false),
             ("quad", "marks", "quad-vertex", "quad-fragment", true),

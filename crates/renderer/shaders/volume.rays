@@ -220,9 +220,8 @@
 
 (defn recip :context value [(x : float)] (if (= x 0.) 0. (/ 1. x)))
 
-(defn volume-fragment :context value [(params : (array float)) (bricks : (array float))]
-  (let* [fx (gpu/fragment_x) fy (gpu/fragment_y)
-         vx (array/nth params 103) vy (array/nth params 104)
+(defn volume-march :context value [(params : (array float)) (bricks : (array float)) (fx : float) (fy : float)]
+  (let* [vx (array/nth params 103) vy (array/nth params 104)
          vw (max (array/nth params 105) 1.) vh (max (array/nth params 106) 1.)
          ndc-x (- (* (/ (- fx vx) vw) 2.) 1.)
          ndc-y (- 1. (* (/ (- fy vy) vh) 2.))
@@ -353,3 +352,38 @@
           (> pass-mode 1.5) [rad.x rad.y rad.z 0.]
           :else (let* [inv-a (if (> alpha 1e-5) (/ 1. alpha) 0.)]
                   [(* rad.x inv-a) (* rad.y inv-a) (* rad.z inv-a) alpha]))))))
+
+(defn volume-fragment :context value [(params : (array float)) (bricks : (array float))]
+  (volume-march params bricks (gpu/fragment_x) (gpu/fragment_y)))
+
+(defn volume-half-fragment :context value [(params : (array float)) (bricks : (array float))]
+  (volume-march params bricks (* 2. (gpu/fragment_x)) (* 2. (gpu/fragment_y))))
+
+; Match the depth sampled by the half-resolution ray. Reject taps across a depth edge and
+; use the full-resolution ray when none sees the same surface (e.g. a one-pixel occluder).
+(defn volume-preview-tap :context value [(p : vec2) (extent : vec2) (depth : float) (spatial : float)]
+  (let* [q [(min (max p.x 0.) extent.x) (min (max p.y 0.) extent.y)]
+         d (decode-depth (gpu/read 6 (+ (* q 2.) [1. 1.])))
+         delta (abs (- d depth))
+         threshold (max 0.000002 (* 0.03 (- 1. depth)))
+         weight (if (= (>= d 0.999999) (>= depth 0.999999)) (* spatial (max 0. (- 1. (/ delta threshold)))) 0.)]
+    {:color (* (gpu/read 9 q) weight) :weight weight}))
+
+(defn volume-preview-fragment :context value [(params : (array float)) (bricks : (array float))]
+  (let* [fx (gpu/fragment_x) fy (gpu/fragment_y)
+         size (gpu/texture_size 9)]
+    (if (> (array/nth params 90) 0.5)
+      (let* [depth (decode-depth (gpu/read 6 [(floor fx) (floor fy)]))
+             px (- (* fx 0.5) 0.5) py (- (* fy 0.5) 0.5)
+             x (floor px) y (floor py)
+             dx (- px x) dy (- py y)
+             extent (- size [1. 1.])
+             a (volume-preview-tap [x y] extent depth (* (- 1. dx) (- 1. dy)))
+             b (volume-preview-tap [(+ x 1.) y] extent depth (* dx (- 1. dy)))
+             c (volume-preview-tap [x (+ y 1.)] extent depth (* (- 1. dx) dy))
+             d (volume-preview-tap [(+ x 1.) (+ y 1.)] extent depth (* dx dy))
+             total (+ (+ a.weight b.weight) (+ c.weight d.weight))]
+        (if (> total 0.001)
+          (/ (+ (+ a.color b.color) (+ c.color d.color)) total)
+          (volume-march params bricks fx fy)))
+      (gpu/sample 9 (/ [(* fx 0.5) (* fy 0.5)] size)))))

@@ -895,6 +895,13 @@ struct SunMap {
 
 pub type SunFactory = Rc<dyn Fn(&Device) -> Result<Pipeline, Error>>;
 pub type VolumeLightFactory = Rc<dyn Fn(&Device) -> Result<(backend::Library, Pipeline), Error>>;
+pub type VolumePreviewFactory = fn(&Device) -> Result<(Pipeline, Pipeline), Error>;
+
+struct VolumePreview {
+    march: Pipeline,
+    compose: Pipeline,
+    target: Option<(i64, i64, Texture)>,
+}
 
 /// 24-bit RGBA8 camera depth map for `Scene3Volume` opaque occlusion, allocated lazily on first
 /// frame with both a volume and opaque geometry.
@@ -968,6 +975,8 @@ pub struct SceneExecution {
     volume_depth: Option<VolumeDepthTarget>,
     volume_depth_valid: bool,
     volume_depth_passes: i64,
+    volume_preview_factory: Option<VolumePreviewFactory>,
+    volume_preview: Option<VolumePreview>,
     volume_light_factory: Option<VolumeLightFactory>,
     volume_light: Option<VolumeLightCompute>,
     volume_light_passes: i64,
@@ -1319,7 +1328,7 @@ pub fn create(
     device: Option<Device>,
     gpu_vertices: Option<GpuVerticesOwner>,
     sun_depth: Option<SunFactory>,
-    volume_factories: Option<(SunFactory, VolumeLightFactory)>,
+    volume_factories: Option<(SunFactory, VolumeLightFactory, Option<VolumePreviewFactory>)>,
     offscreen: bool,
     driver: Box<dyn backend::Driver>,
     configuration: &Configuration,
@@ -1441,11 +1450,13 @@ pub fn create(
                 sun_factory: sun_depth,
                 sun: None,
                 sun_passes: 0,
-                volume_depth_factory: volume_factories.as_ref().map(|(d, _)| d.clone()),
+                volume_depth_factory: volume_factories.as_ref().map(|(d, ..)| d.clone()),
                 volume_depth: None,
                 volume_depth_valid: false,
                 volume_depth_passes: 0,
-                volume_light_factory: volume_factories.map(|(_, l)| l),
+                volume_preview_factory: volume_factories.as_ref().and_then(|(_, _, preview)| *preview),
+                volume_preview: None,
+                volume_light_factory: volume_factories.map(|(_, l, _)| l),
                 volume_light: None,
                 volume_light_passes: 0,
                 device_volumes: Vec::new(),
@@ -3577,6 +3588,12 @@ fn encode_frame(value: &mut SceneExecution, frame: &Acquired, clear: (f64, f64, 
         && profile_raster_passes() && batches.iter().all(|batch| batch.ui.is_none());
     let encoded = (|| -> Result<(), Error> {
         run_frame_hooks(value, &commands, batches)?;
+        let preview = render_volume_preview(value, &commands, batches)?;
+        if profile && preview.is_some() {
+            let receipt = backend::commit(&commands)?;
+            complete_raster_pass(&value.queue, receipt, "volume_march_half")?;
+            commands = backend::begin_commands(&value.queue)?;
+        }
         let mut open: Option<backend::RenderEncoder> = None;
         let mut open_pass_start = 0;
         for (index, batch) in batches.iter().enumerate() {
@@ -3585,14 +3602,23 @@ fn encode_frame(value: &mut SceneExecution, frame: &Acquired, clear: (f64, f64, 
                 Some(encoder) => encoder,
                 None => begin_pass(value, &commands, clear, later, batch)?,
             };
-            let encoder = encode_batch(value, &encoder, &commands, batch)?.unwrap_or(encoder);
+            let preview_composite = preview.as_ref().filter(|(at, ..)| *at == index);
+            let encoder = if let Some((_, pipeline, texture, sampler)) = preview_composite {
+                let (_, _, width, height) = batch.state.viewport;
+                draw_volume_preview(&encoder, batch, pipeline, (width, height), Some((texture, sampler)))?;
+                encoder
+            } else {
+                encode_batch(value, &encoder, &commands, batch)?.unwrap_or(encoder)
+            };
             if joins_pass(batch) && later.first().is_some_and(|next| joins_pass(next)) {
                 open = Some(encoder);
             } else {
                 backend::end_render(&encoder)?;
                 if profile {
                     let receipt = backend::commit(&commands)?;
-                    let pass = if open_pass_start == index {
+                    let pass = if preview_composite.is_some() && open_pass_start == index {
+                        "volume_reconstruct"
+                    } else if open_pass_start == index {
                         raster_pass_name(batch)
                     } else if batches[open_pass_start..=index].iter().all(|joined| joined.family == Scene3Volume) {
                         "volume_march"
@@ -3801,6 +3827,88 @@ pub fn volume_light_passes(value: &SceneExecution) -> i64 {
 
 pub fn volume_depth_passes(value: &SceneExecution) -> i64 {
     value.volume_depth_passes
+}
+
+fn draw_volume_preview(
+    encoder: &backend::RenderEncoder,
+    batch: &BatchPlan,
+    pipeline: &Pipeline,
+    (width, height): (i64, i64),
+    preview: Option<(&Texture, &Sampler)>,
+) -> Result<(), Error> {
+    let bounds = Rect { x: 0, y: 0, width, height };
+    backend::set_viewport(encoder, bounds)?;
+    backend::set_scissor(encoder, bounds)?;
+    backend::set_cull(encoder, batch.state.cull)?;
+    backend::set_render_pipeline(encoder, pipeline)?;
+    let draw = &batch.draws[0];
+    for (stage, index, buffer, offset) in &draw.draw.buffers {
+        backend::set_stage_buffer(encoder, *stage, *index, Some(*offset), buffer)?;
+    }
+    for (stage, index, texture) in &draw.textures {
+        backend::set_stage_texture(encoder, *stage, *index, texture)?;
+    }
+    for (stage, index, sampler) in &draw.samplers {
+        backend::set_stage_sampler(encoder, *stage, *index, sampler)?;
+    }
+    if let Some((texture, sampler)) = preview {
+        backend::set_stage_texture(encoder, ShaderStage::Fragment, 9, texture)?;
+        backend::set_stage_sampler(encoder, ShaderStage::Fragment, 10, sampler)?;
+    }
+    let (index_type, indices, offset, count) = draw.draw.index.as_ref().expect("volume box indices");
+    backend::draw_indexed(encoder, draw.draw.primitive, *index_type, indices, *offset, *count, Some(1))
+}
+
+fn render_volume_preview(
+    value: &mut SceneExecution,
+    commands: &backend::Commands,
+    batches: &[Rc<BatchPlan>],
+) -> Result<Option<(usize, Pipeline, Texture, Sampler)>, Error> {
+    let Some(factory) = value.volume_preview_factory else { return Ok(None) };
+    let mut volumes = batches.iter().enumerate().filter(|(_, b)| b.family == Scene3Volume);
+    let Some((index, batch)) = volumes.next() else { return Ok(None) };
+    let width = value.configuration.physical_width;
+    let height = value.configuration.physical_height;
+    let full = (0, 0, width, height);
+    let word = |at: usize| batch.state.transform_uniforms.as_ref()
+        .and_then(|b| b.get(at * 4..at * 4 + 4))
+        .map_or(0.0, |bytes| f32::from_le_bytes(bytes.try_into().expect("float word")));
+    // ponytail: one tone-mapped neutral volume in an even, full-target viewport. Revisit when
+    // previews need multiple volumes, HDR intermediate color, MSAA, or inset viewports.
+    if batch.draws.len() != 1 || volumes.next().is_some() || batch.samples != 1
+        || batch.state.viewport != full || batch.state.scissor != full
+        || width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0
+        || word(89) != 3.0 || word(109) <= 0.0
+    {
+        return Ok(None);
+    }
+    let (width, height) = (width / 2, height / 2);
+    if value.volume_preview.is_none() {
+        let (march, compose) = factory(&value.device)?;
+        value.volume_preview = Some(VolumePreview { march, compose, target: None });
+    }
+    let preview = value.volume_preview.as_mut().expect("volume preview pipelines");
+    if preview.target.as_ref().is_none_or(|(w, h, _)| (*w, *h) != (width, height)) {
+        let target = backend::create_texture(&value.device, volume_depth_descriptor(
+            "scene-volume-preview", width, height, vec![TextureUsage::TextureBinding, TextureUsage::RenderAttachment],
+        ))?;
+        if let Some((_, _, old)) = preview.target.replace((width, height, target)) {
+            let _ = backend::destroy_texture(&old);
+        }
+    }
+    let target = preview.target.as_ref().expect("volume preview target").2.clone();
+    let encoder = backend::render_encoder(commands, &RenderTarget {
+        colors: vec![ColorAttachment {
+            texture: target.clone(), resolve: None, load: Load::Clear, store: Store::Store,
+            clear: (0.0, 0.0, 0.0, 0.0),
+        }],
+        depth: None,
+    })?;
+    draw_volume_preview(&encoder, batch, &preview.march, (width, height), None)?;
+    backend::end_render(&encoder)?;
+    let compose = preview.compose.clone();
+    let (_, sampler) = sampler_for(value, &volume_light_sampler())?;
+    Ok(Some((index, compose, target, sampler)))
 }
 
 fn volume_depth_descriptor(label: &str, width: i64, height: i64, usage: Vec<TextureUsage>) -> TextureDescriptor {
@@ -5460,6 +5568,13 @@ pub fn destroy(value: &mut SceneExecution) -> Result<(), Error> {
             record(backend::destroy_texture(&depth), &mut first);
         }
         record(backend::destroy_pipeline(&vd.pipeline), &mut first);
+    }
+    if let Some(preview) = value.volume_preview.take() {
+        if let Some((_, _, target)) = preview.target {
+            record(backend::destroy_texture(&target), &mut first);
+        }
+        record(backend::destroy_pipeline(&preview.march), &mut first);
+        record(backend::destroy_pipeline(&preview.compose), &mut first);
     }
     if let Some(vl) = value.volume_light.take() {
         for (_, texture) in vl.outputs {

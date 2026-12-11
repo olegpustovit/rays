@@ -13,6 +13,8 @@ pub const SCENE3_TEXTURED: &str = include_str!("../../../fixtures/shaders/render
 pub const SCENE3_WORLD: &str = include_str!("../../../fixtures/shaders/renderer/scene3_world.metal");
 pub const SCENE3_SUN_DEPTH: &str = include_str!("../../../fixtures/shaders/renderer/scene3_sun_depth.metal");
 pub const SCENE3_VOLUME: &str = include_str!(concat!(env!("OUT_DIR"), "/scene3_volume.metal"));
+pub const SCENE3_VOLUME_HALF: &str = include_str!(concat!(env!("OUT_DIR"), "/scene3_volume_half.metal"));
+pub const SCENE3_VOLUME_PREVIEW: &str = include_str!(concat!(env!("OUT_DIR"), "/scene3_volume_preview.metal"));
 pub const SCENE3_VOLUME_DEPTH: &str = include_str!(concat!(env!("OUT_DIR"), "/scene3_volume_depth.metal"));
 pub const VOLUME_LIGHT: &str = include_str!(concat!(env!("OUT_DIR"), "/volume_light.metal"));
 
@@ -56,12 +58,18 @@ mod test_volume_shaders {
         assert!(SCENE3_VOLUME.contains("volume_vertex") && SCENE3_VOLUME.contains("volume_fragment"));
         assert!(SCENE3_VOLUME.contains("texture3d<float> texture4"), "volume shader must bind a 3D texture");
         assert!(SCENE3_VOLUME.contains("texture4.sample(sampler5,float3("), "volume shader must sample 3D via gpu/sample_3d");
+        assert!(SCENE3_VOLUME_HALF.contains("volume_half_fragment"));
+        assert!(SCENE3_VOLUME_PREVIEW.contains("volume_preview_fragment"));
         assert!(SCENE3_VOLUME_DEPTH.contains("volume_depth_vertex") && SCENE3_VOLUME_DEPTH.contains("volume_depth_fragment"));
         assert!(VOLUME_LIGHT.contains("kernel void volume_light"));
 
         let modules: &[(&str, &[u8])] = &[
             ("scene3_volume.vert.spv", spirv::SCENE3_VOLUME_VERT),
             ("scene3_volume.frag.spv", spirv::SCENE3_VOLUME_FRAG),
+            ("scene3_volume_half.vert.spv", include_bytes!(concat!(env!("OUT_DIR"), "/scene3_volume_half.vert.spv"))),
+            ("scene3_volume_half.frag.spv", include_bytes!(concat!(env!("OUT_DIR"), "/scene3_volume_half.frag.spv"))),
+            ("scene3_volume_preview.vert.spv", include_bytes!(concat!(env!("OUT_DIR"), "/scene3_volume_preview.vert.spv"))),
+            ("scene3_volume_preview.frag.spv", include_bytes!(concat!(env!("OUT_DIR"), "/scene3_volume_preview.frag.spv"))),
             ("scene3_volume_depth.vert.spv", spirv::SCENE3_VOLUME_DEPTH_VERT),
             ("scene3_volume_depth.frag.spv", spirv::SCENE3_VOLUME_DEPTH_FRAG),
             ("volume_light.comp.spv", spirv::VOLUME_LIGHT_COMP),

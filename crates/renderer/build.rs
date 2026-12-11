@@ -47,7 +47,7 @@ fn main() {
         .current_dir(&manifest_dir)
         .arg("renderer")
         .arg(&out_dir)
-        .args(["scene3_volume", "scene3_volume_depth", "volume_light"])
+        .args(["scene3_volume", "scene3_volume_half", "scene3_volume_preview", "scene3_volume_depth", "volume_light"])
         .status()
         .unwrap_or_else(|e| fail(&format!("failed to run {}: {e}", printer.display())));
     if !print.success() {
