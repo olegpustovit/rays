@@ -16,6 +16,39 @@
   (grid_index s (int/add (int/mod c s.nx) di) (int/add (int/mod (int/div c s.nx) s.ny) dj)
     (int/add (int/div c (int/mul s.nx s.ny)) dk)))
 
+; Compact the x-fastest IDs of 8-cubed tiles. The scalar signal can be smoke
+; density or the largest dye channel. Include a full halo for diagonal samples.
+(defn fluid_active_tiles :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (signal : (array float)) (velocity : (array vec3)) (threshold : float)]
+  (let* [n (grid_count s)]
+    (if (and (and (int/eq (array/count signal) n) (int/eq (array/count velocity) n))
+             (and (vol_finite threshold) (>= threshold 0.0)))
+      (let* [tiles (volume_shape [(float (int/div (int/add s.nx 7) 8))
+                     (float (int/div (int/add s.ny 7) 8))
+                     (float (int/div (int/add s.nz 7) 8))] [0 0 0] [1 1 1])
+             flags (exact (map (fn [(d : float) (v : vec3)]
+                                  (if (or (> (abs d) threshold) (> (length v) threshold)) 1 0))
+                               signal velocity))
+             cells (array/compact flags)
+             keys (exact (map (fn [(c : int)]
+                           (grid_index tiles (int/div (int/mod c s.nx) 8)
+                             (int/div (int/mod (int/div c s.nx) s.ny) 8)
+                             (int/div (int/div c (int/mul s.nx s.ny)) 8))) cells))
+             counts (array/scatter_add keys (array/int (array/count cells) 1) (grid_count tiles))
+             halo (exact (fluid_map_cells tiles (fn [(tile : int)]
+                    (let* [result (iterate 27 {:offset 0 :hit false}
+                                     (fn [q]
+                                       (let* [dx (int/sub (int/mod q.offset 3) 1)
+                                              dy (int/sub (int/mod (int/div q.offset 3) 3) 1)
+                                              dz (int/sub (int/div q.offset 9) 1)
+                                              near (fluid_neighbour tiles tile dx dy dz)]
+                                         {:offset (int/add q.offset 1) :hit (int/gt (array/nth counts near) 0)}))
+                                     :until (fn [previous next] next.hit))]
+                      (if result.hit 1 0)))))]
+        (array/compact halo))
+      (error "E_VOLUME" "Active tiles need full signal and velocity grids and a finite nonnegative threshold."))))
+
 ; Solid occupancy is 1, fluid is 0. Store one open-face bit (as a float) per upper face.
 (defn fluid_faces :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (solid : (array float))]
   (fluid_faces_boundary s solid false))

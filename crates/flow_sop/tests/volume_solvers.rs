@@ -655,6 +655,45 @@ fn refined_ink_budget_and_large_grid_need_no_large_arrays() {
 }
 
 #[test]
+fn fluid_active_tiles_keep_corner_halos_and_partial_bricks() {
+    let rows = probe(
+        "(let* [s (volume_shape [25 17 9] [0 0 0] [25 17 9])
+         n (grid_count s)
+         signal (fluid_map_cells s (fn [(i : int)]
+                   (if (int/eq i (int/sub n 1)) scale 0.125)))
+         velocity (fluid_map_cells s (fn [(i : int)]
+                     (if (int/eq i 0) [0 0.5 0] [0 0 0])))
+         sparse (fluid_active_tiles s signal velocity 0.125)
+         all (fluid_active_tiles s (array/float n scale) velocity 0.125)
+         none (fluid_active_tiles s signal velocity 2.0)]
+       (array/concat
+         (array/vec3 1 [(float (array/count sparse)) (float (array/count all)) (float (array/count none))])
+         (map (fn [(id : int)] [(float id) 0.0 0.0]) (array/concat sparse all))))",
+    );
+    assert_eq!(rows[0], (16.0, 24.0, 0.0));
+    let ids: Vec<_> = rows[1..].iter().map(|row| row.0 as i64).collect();
+    assert_eq!(&ids[..16], &[0, 1, 4, 5, 6, 7, 10, 11, 12, 13, 16, 17, 18, 19, 22, 23]);
+    assert_eq!(&ids[16..], &(0..24).collect::<Vec<_>>());
+}
+
+#[test]
+fn refined_ink_direct_step_rejects_negative_time() {
+    let root = probe_node(
+        "(let* [v (volume_shape [1 1 1] [0 0 0] [1 1 1])
+         d (volume_shape [2 2 2] v.origin v.size)
+         velocity (array/vec3 1 [0 0 0]) dye (array/vec3 8 [1 0 0])
+         step (ink_refined_solve (assoc v :velocity velocity) (assoc d :dye dye)
+                {:velocity velocity :dye dye} (- 0.0 scale) 1.0 2 false)]
+      step.volume.dye)",
+    );
+    let mut session = session::create(64, 64 * 1024 * 1024).unwrap();
+    let context = context::create(context::Options::default()).unwrap();
+    let result = session::cook(&mut session, None, &context, &root);
+    session::close(&mut session);
+    assert_eq!(result.err().expect("negative dt must be refused").code, "E_PARAM");
+}
+
+#[test]
 fn refined_ink_refuses_a_grid_above_packed_vec3_addressing() {
     let root = probe_node(
         "(let* [v (volume_shape [1024 1024 1024] [0 0 0] [1 1 1])

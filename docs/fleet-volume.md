@@ -136,7 +136,11 @@ index sources (`specification/volume.md`, "Tiers").
   ponytail: the fast executor can retain supported grids for the next step, while the pack materializes
   the host-facing `Payload::Volume`. Introduce a resident payload when the next stage consumes grids on the device.
 - (V8) The same solver library adds `(ink_refined_solve flow volume source dt weight sweeps tier_b)` for a closed box without interior obstacles. The V0 records share bounds and the dye grid refines each axis independently by 2, 3 or 4. Source grids `:velocity` and `:dye` match their respective resolutions and hold rates per second. Feed the returned `:flow` and `:volume` records back into the next step. Mass repair stays between the old and limited advected value at each cell. It treats the box as a single fluid region. Export `:volume`, whose `:density` is the sum of the three `:dye` components. `(ink_half_budget flow volume channels)` computes the proposal's half-float model and excludes the CPU reference's f64 arrays and scratch.
-  Embedded with the solver library by integration; no node wraps it yet.
+  `sop/ink_solve_refined` wraps `ink_refined_step` and carries both grids in one state. Its four volume inputs are
+  the coarse and fine seeds and their respective source-rate grids. Each source must match its seed's shape and bounds.
+  The output defaults to fine dye and density, with a coarse velocity output selected by `:show_velocity`.
+  The limited transport mode uses a divergence-preserving refinement of the coarse face fluxes and conserves dye before
+  source injection. The linear mode retains the cubic velocity sampler and per-channel mass repair.
 - (V7) Register `sop::volume_raster_nodes::{volume_from_geometry, volume_from_points}()` in the native SOP registry and regenerate the manifest. Set their output to volume in the checker/catalog and use the V1 payload bridge for consumers; these are catalog-backed operators and need no separate duplicate op if the catalog supplies their signatures. A direct `:field (fn [(p : vec3)] (volume_sample shape grid p))` over a typed packed graph input checked, but returned `E_UNKNOWN: Unknown function volume_sample` at iso-surface cook on V0; verify function scope in the direct volume bridge. The V7 gate samples with `sop::volume::sample` and feeds that lattice through the shipped Lisp extractor.
   Satisfied by integration (`d18f56468`): native factories declare `output: Some("volume")`, kinds and the manifest
   carry `(output "vol" volume)`.
@@ -154,7 +158,8 @@ index sources (`specification/volume.md`, "Tiers").
 - (V0) Measure the per-frame `settle_inner` wait in `keep` against the 4 ms tier A gate.
   Open: V4 added the native timing case; it has not run on the M1.
 - (V8) Device particle binning should match `(ink_bin_particles shape points mass)`. Sort validated x-fastest cell IDs with `flow_gpu::run::encode_cell_order`, gather each cell in stable input order, and divide the channel sums by cell volume. `(ink_particles_step flow shape points mass dt)` returns advected `:points` plus a V0 `:volume`. Particles on the high boundary bin into the last cell.
-- (V4) PXUI request remains open for R16Float and explicit one-slice Texture3d creation. The Rays backer duplicates a one-slice volume using the ordinary constructor and keeps the logical resolution.
+- (V4) R16Float storage and explicit one-slice Texture3d creation are available in PXUI (060eae80 and 9901c1ae).
+  Rays keeps one-slice solver grids resident without duplicating slices.
 - (V7) Device point binning should match `rdk_ops::volume_raster::from_points`: half-open box, x fastest, stable input order within each cell, float/vec3 sums or counts when no attribute is selected.
 ### V5
 - (V6) Scene-command integration can install or clear one medium through `rays_pathtracer::rays_pathtracer::set_volume(&mut PathTracer, Option<&Volume>)`. Pass V0 bounds and x-fastest density, RGB absorption, scalar scattering, HG `anisotropy`, and optional `Temperature { grid, emission }`. For V5, use `from_scene` to preserve the `max(0, temperature - threshold) * emission` law. Direct tracer callers can set the temperature threshold to `None` for `density * temperature * emission`.
