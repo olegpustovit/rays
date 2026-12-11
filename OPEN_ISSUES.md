@@ -310,5 +310,5 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   access violation at teardown. The experimental fixture was reverted.
   The full-step host allocation spike remains open.
 - Rendered all 720 frames for the three checked-in sketches in both raster and
-  64-spp path-traced modes. The 1080p PNGs and per-frame timings are under
-  `D:\rays-vol-out\final\seq`. FFmpeg was unavailable.
+  64-spp path-traced modes. The 1080p PNGs, six verified 30 fps H.264 MP4s,
+  and per-frame timings are under `D:\rays-vol-out\final\seq`.
