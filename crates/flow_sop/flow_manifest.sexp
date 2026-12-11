@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "a7e7e6e6a310a4d7b8659114fc3b059f")
+  (digest "bebb9518067cbd73f30dbf2e25df6919")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -3862,7 +3862,7 @@
       (key "ink_solve")
       (operation "ink_solve")
       (label "Ink Solve")
-      (description "Advance the ink simulation once per frame. The volume's velocity and dye grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles. The output adds density, the dye channel sum. Linear and cubic select the velocity sampler. Multigrid also enables a clamped MacCormack correction for velocity. Dye uses conservative face fluxes.")
+      (description "Advance the ink simulation once per frame. The volume's velocity and dye grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles. The output adds density, the dye channel sum. Linear and cubic select the velocity sampler. Multigrid also enables a clamped MacCormack correction for velocity. Dye uses conservative face fluxes, with an optional second-order limited reconstruction. Confinement adds the same resolution-consistent vorticity force as Smoke Solve.")
       (category "Volume" "Solver")
       (slots (slot "volume" required volume) (slot "source" required volume))
       (fields
@@ -3870,7 +3870,9 @@
         (field "weight" "Dye weight" (folder) (float (soft -10 10) (hard nil nil)) (float 1) (primary false) (vec3))
         (field "sweeps" "Pressure sweeps" (folder) (int (soft 1 400) (hard 1 nil)) (int 40) (primary false) (vec3))
         (field "tier_b" "Multigrid" (folder) (bool) (bool false) (primary false) (vec3))
-        (field "advection" "Advection" (folder) (choice "linear" "cubic") (choice "linear") (primary false) (vec3)))
+        (field "advection" "Advection" (folder) (choice "linear" "cubic") (choice "linear") (primary false) (vec3))
+        (field "confinement" "Confinement" (folder) (float (soft 0 100) (hard 0 nil)) (float 0) (primary false) (vec3))
+        (field "dye_advection" "Dye advection" (folder) (choice "donor" "limited") (choice "donor") (primary false) (vec3)))
       (outputs (output "vol" volume))
       (body lisp)
       (calls))
@@ -3894,7 +3896,7 @@
       (key "smoke_solve")
       (operation "smoke_solve")
       (label "Smoke Solve")
-      (description "Advance the smoke simulation once per frame. The volume's velocity, density and temperature grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles. Confinement scales the vorticity confinement force confinement * dx * (N x curl), so a scene keeps its look when its resolution changes. Linear and cubic select the velocity and scalar sampler. Multigrid also enables a clamped MacCormack correction.")
+      (description "Advance the smoke simulation once per frame. The volume's velocity, density and temperature grids are the seed; the source volume's same grids are rates per second; an optional solid grid marks obstacles. Confinement scales the vorticity confinement force confinement * dx * (N x curl), so a scene keeps its look when its resolution changes. Linear and cubic select the velocity and scalar sampler. Multigrid also enables a clamped MacCormack correction. Open top lets smoke escape at +Y. Cooling and dissipation are exponential losses per second for temperature and density. Turbulence adds a time-varying curl force weighted by local smoke density, with its wavelength in world units.")
       (category "Volume" "Solver")
       (slots (slot "volume" required volume) (slot "source" required volume))
       (fields
@@ -3903,7 +3905,12 @@
         (field "confinement" "Confinement" (folder) (float (soft 0 100) (hard nil nil)) (float 0) (primary false) (vec3))
         (field "sweeps" "Pressure sweeps" (folder) (int (soft 1 400) (hard 1 nil)) (int 40) (primary false) (vec3))
         (field "tier_b" "Multigrid" (folder) (bool) (bool false) (primary false) (vec3))
-        (field "advection" "Advection" (folder) (choice "linear" "cubic") (choice "linear") (primary false) (vec3)))
+        (field "advection" "Advection" (folder) (choice "linear" "cubic") (choice "linear") (primary false) (vec3))
+        (field "open_top" "Open top" (folder) (bool) (bool false) (primary false) (vec3))
+        (field "cooling" "Cooling rate" (folder) (float (soft 0 10) (hard 0 nil)) (float 0) (primary false) (vec3))
+        (field "dissipation" "Dissipation rate" (folder) (float (soft 0 10) (hard 0 nil)) (float 0) (primary false) (vec3))
+        (field "turbulence" "Turbulence" (folder) (float (soft 0 25) (hard 0 nil)) (float 0) (primary false) (vec3))
+        (field "turbulence_scale" "Turbulence scale" (folder) (float (soft 0.02 2) (hard 0.0001 nil)) (float 0.4) (primary false) (vec3)))
       (outputs (output "vol" volume))
       (body lisp)
       (calls))

@@ -115,10 +115,36 @@ fn confined_smoke_source([nx, ny, nz]: [i64; 3], tier_b: bool) -> String {
 }
 
 fn solver_parity(solver: &str, tier_b: bool) {
+    let source = if solver == "confined" {
+        confined_smoke_source([8; 3], tier_b)
+    } else {
+        solver_source(solver, [8; 3], 3, tier_b)
+    };
+    solver_parity_source(solver, tier_b, &source);
+}
+
+fn smoke_outlet_parity(tier_b: bool) {
+    let source = confined_smoke_source([8; 3], tier_b).replace(
+        ":confinement 12.0",
+        ":confinement 12.0 :open_top true :cooling 0.8 :dissipation 0.35 :turbulence 9.0 :turbulence_scale 0.28",
+    );
+    solver_parity_source("smoke_outlet", tier_b, &source);
+}
+
+fn ink_limited_parity() {
+    let source = solver_source("ink", [8; 3], 3, true)
+        .replace(":dt 0.04", r#":dt 0.04 :dye_advection "limited" :confinement 16.0"#)
+        .replace(
+            ":dye (array/vec3 n [k (* k 0.5) 0.0])",
+            ":dye (exact (grid_map s (fn [(p : vec3)] [(* k p.x) (* k p.y) (* k p.z)])))",
+        );
+    solver_parity_source("ink_limited", true, &source);
+}
+
+fn solver_parity_source(solver: &str, tier_b: bool, source: &str) {
     let (host, _, config) = native();
-    let source = if solver == "confined" { confined_smoke_source([8; 3], tier_b) } else { solver_source(solver, [8; 3], 3, tier_b) };
-    let cpu = root(&source, "simulation", gpu::default());
-    let device = root(&source, "simulation", config);
+    let cpu = root(source, "simulation", gpu::default());
+    let device = root(source, "simulation", config);
     let mut cpu_session = session::create(8, 8 << 20).unwrap();
     let mut device_session = session::create(8, 8 << 20).unwrap();
     for frame in 0..2 {
@@ -327,10 +353,13 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
 
 // RAYS_BENCH_SCENE=<file.rays> [RAYS_BENCH_GRAPH=smoke] [RAYS_BENCH_FRAMES=61]: a scene's solver graph
 // cooked through this bench's session, per step: the reference for the editor's `rays render` route.
+// RAYS_BENCH_DIAGNOSTICS=<stride> reads the grids after timing for stability diagnostics.
 fn scene_workload() {
     let Some(path) = std::env::var_os("RAYS_BENCH_SCENE") else { return };
     let graph = std::env::var("RAYS_BENCH_GRAPH").unwrap_or_else(|_| "smoke".to_owned());
     let frames: i64 = std::env::var("RAYS_BENCH_FRAMES").ok().and_then(|f| f.parse().ok()).unwrap_or(61);
+    let diagnostics = std::env::var("RAYS_BENCH_DIAGNOSTICS").ok()
+        .and_then(|s| s.parse::<i64>().ok()).filter(|&stride| stride > 0);
     let (host, queue, config) = native();
     let text = std::fs::read_to_string(&path).unwrap();
     // the SOP graphs only: the scene, world and settings graphs need the editor's catalog
@@ -341,7 +370,7 @@ fn scene_workload() {
         let before = host::stats(&host);
         let timing = ogpu::gpu_timing(&queue);
         let started = Instant::now();
-        let _ = cook(&mut session, &root, frame);
+        let output = cook(&mut session, &root, frame);
         let submitted = ogpu::gpu_timing(&queue).submitted_epoch;
         if submitted > ogpu::completed_epoch(&queue) {
             ogpu::complete_through(&queue, submitted).unwrap();
@@ -350,6 +379,19 @@ fn scene_workload() {
         sample_line(&format!("scene step {frame}: wall {:.1} ms, GPU {:.1} ms, {} submissions, {} payload bytes",
             started.elapsed().as_secs_f64() * 1e3, (after.gpu_seconds - timing.gpu_seconds) * 1e3,
             after.submitted_epoch - timing.submitted_epoch, host::stats(&host).payload_readback_bytes - before.payload_readback_bytes));
+        if diagnostics.is_some_and(|stride| frame % stride == 0) {
+            let v = payload::volume(&output.payload).unwrap();
+            let velocity = &volume::find(&v, "velocity").unwrap().values;
+            let density = &volume::find(&v, "density").unwrap().values;
+            let max_speed = velocity.chunks_exact(3).map(|p| {
+                (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt()
+            }).fold(0.0, f64::max);
+            let nonfinite = velocity.iter().chain(density.iter()).filter(|v| !v.is_finite()).count();
+            let mass = density.iter().sum::<f64>() * volume::size(&v).iter().product::<f64>() / density.len() as f64;
+            let mean_residual = volume::find(&v, "pressure_residual")
+                .map(|r| r.values.iter().map(|x| x.abs()).sum::<f64>() / r.values.len() as f64);
+            sample_line(&format!("scene diagnostic {frame}: max speed {max_speed:e}, density mass {mass:e}, nonfinite {nonfinite}, mean pressure residual {mean_residual:?}"));
+        }
     }
     session::close(&mut session);
     host::close(&host);
@@ -403,6 +445,9 @@ fn main() {
         ("gpu_smoke_b_step_native_parity", || solver_parity("smoke", true)),
         ("gpu_confined_smoke_a_step_native_parity", || solver_parity("confined", false)),
         ("gpu_confined_smoke_b_step_native_parity", || solver_parity("confined", true)),
+        ("gpu_open_smoke_a_step_native_parity", || smoke_outlet_parity(false)),
+        ("gpu_open_smoke_b_step_native_parity", || smoke_outlet_parity(true)),
+        ("gpu_ink_limited_step_native_parity", ink_limited_parity),
         ("gpu_ink_a_step_native_parity", || solver_parity("ink", false)),
         ("gpu_ink_b_step_native_parity", || solver_parity("ink", true)),
         ("gpu_smoke_64_96_64_a", || workload("smoke", [64, 96, 64], false)),

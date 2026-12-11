@@ -464,7 +464,7 @@ fn volume_from_geometry_and_points_are_global_catalog_volume_nodes() {
 
 // Operators passed bare as functions ((map + a b)) have no packed helper: the multigrid and ink mass
 // repair paths fell back to the budgeted interpreter, which a 12x16x12 sketch plume exceeded.
-fn assert_tier_b_solver_step_lowers_to_kernels(solver: &str, advection: &str) {
+fn assert_tier_b_solver_step_lowers_to_kernels(solver: &str, advection: &str, options: &str) {
     let source = format!(r#"(workspace tier_b
       (defn box :context value [(k : float)]
         (let* [s (volume_shape [4 4 4] [0 0 0] [1 1 1])]
@@ -474,7 +474,7 @@ fn assert_tier_b_solver_step_lowers_to_kernels(solver: &str, advection: &str) {
            :temperature (exact (grid_map s (fn [(p : vec3)] (* k p.x))))
            :dye (exact (grid_map s (fn [(p : vec3)] [(* k p.x) p.y 0.0])))}}))
       (graph g :context sop
-        (sop/{solver}_solve (sop/volume_pack (box 1.0)) (sop/volume_pack (box 0.5)) :dt 0.05 :sweeps 2 :tier_b true :advection "{advection}")))"#);
+        (sop/{solver}_solve (sop/volume_pack (box 1.0)) (sop/volume_pack (box 0.5)) :dt 0.05 :sweeps 2 :tier_b true  :advection "{advection}" {options})))"#);
     flow_ir::fallback::reset();
     cook_volume(1, &lisp_sop::workspace_node(&[], &source));
     let interpreted: Vec<_> = flow_ir::fallback::seen().into_iter().filter(|(site, _, _)| site.contains("_solve")).collect();
@@ -483,22 +483,34 @@ fn assert_tier_b_solver_step_lowers_to_kernels(solver: &str, advection: &str) {
 
 #[test]
 fn tier_b_smoke_linear_step_lowers_to_kernels() {
-    assert_tier_b_solver_step_lowers_to_kernels("smoke", "linear");
+    assert_tier_b_solver_step_lowers_to_kernels("smoke", "linear", "");
 }
 
 #[test]
 fn tier_b_smoke_cubic_step_lowers_to_kernels() {
-    assert_tier_b_solver_step_lowers_to_kernels("smoke", "cubic");
+    assert_tier_b_solver_step_lowers_to_kernels("smoke", "cubic", "");
 }
 
 #[test]
 fn tier_b_ink_linear_step_lowers_to_kernels() {
-    assert_tier_b_solver_step_lowers_to_kernels("ink", "linear");
+    assert_tier_b_solver_step_lowers_to_kernels("ink", "linear", "");
 }
 
 #[test]
 fn tier_b_ink_cubic_step_lowers_to_kernels() {
-    assert_tier_b_solver_step_lowers_to_kernels("ink", "cubic");
+    assert_tier_b_solver_step_lowers_to_kernels("ink", "cubic", "");
+}
+
+#[test]
+fn tier_b_smoke_outlet_and_turbulence_lower_to_kernels() {
+    assert_tier_b_solver_step_lowers_to_kernels(
+        "smoke", "linear", ":open_top true :cooling 0.8 :dissipation 0.35 :turbulence 9.0 :turbulence_scale 0.28",
+    );
+}
+
+#[test]
+fn tier_b_ink_limited_dye_and_confinement_lower_to_kernels() {
+    assert_tier_b_solver_step_lowers_to_kernels("ink", "linear", ":confinement 16.0 :dye_advection \"limited\"");
 }
 
 #[test]
