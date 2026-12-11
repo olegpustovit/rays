@@ -292,7 +292,9 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   timed out under contention then passed on retry. `275c46a1f` checks the
   smoke reference and stateful node against the same bit patterns in separate
   cases (4.139 and 2.654 s). Ink passed in 4.838 s. All four showcase checks
-  passed, the slowest in 4.262 s. Windows origin/dev and the lane both reproduced
+  passed, the slowest in 4.262 s. The full Windows `cargo t -p flow_sop --lib`
+  run passed all 537 cases, with 65.461 s command wall including the build.
+  Windows origin/dev and the lane both reproduced
   the run_ui_frames allocation failure (3,928 scrub allocations per frame
   versus 3,915 for host edits), which remains open. `cf190b7d5` moved the empty
   workspace assertions to their own case and selects the visible camera label.
@@ -320,7 +322,8 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   step wall, 6,671,216 device bytes). A guarded 512^3 run with validation off
   progressed to 9,945 MiB sampled VRAM usage and 31% utilization but stopped
   at 11.611 s with 17.79 GB private and 6.41 GB working set. Its full-step
-  resource requirement and GPU timing remain open.
+  resource requirement and GPU timing remain open. The next retry was canceled
+  while another lane held the GPU and available physical RAM was below 3 GiB.
 - Rendered all 720 frames for the three checked-in sketches in both raster and
   64-spp path-traced modes. The 1080p PNGs, six verified 30 fps H.264 MP4s,
   and per-frame timings are under `D:\rays-vol-out\final\seq`.
