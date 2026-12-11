@@ -1984,7 +1984,7 @@ pub fn build_call(
             vec![body_overrides],
             Workspace {
                 graphs: vec![call].into(),
-                defs: checked.defs.iter().filter(|def| reached_has(def)).map(ck::capture_context).collect::<Vec<_>>().into(),
+                defs: checked.defs.iter().filter(|def| reached_has(def)).cloned().collect::<Vec<_>>().into(),
                 // This invocation's actual header was validated before binding its live slots.
                 // Revalidating those slots here would defer to this same catalog factory again.
                 nodes: checked.nodes.iter().map(|node| {
