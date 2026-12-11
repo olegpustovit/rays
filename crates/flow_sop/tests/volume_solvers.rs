@@ -213,6 +213,27 @@ fn limited_ink_flux_keeps_each_channel_positive_and_conservative() {
 }
 
 #[test]
+fn ink_donor_caps_preserve_mass_at_a_courant_number_above_one_half() {
+    // At a total Courant number of 1.8 this takes two 0.9 substeps. The dye
+    // ramp permits a reconstructed face value beyond the donor's cap.
+    let rows = probe(
+        "(let* [s (volume_shape [12 2 3] [0 0 0] [12 2 3]) n (grid_count s)
+                seed (grid_map s (fn [(p : vec3)]
+                        (let* [q (* scale (max 0.0 (- 1.0 (* 0.9 (abs (- p.x 5.25))))))]
+                          [q (* 0.5 q) (* q q)])))
+                faces (fluid_faces s (array/float n 0.0))
+                velocity (array/vec3 n [1.0 0.0 0.0])
+                flux (fluid_at_faces s velocity faces)
+                dye (ink_transport_limited s seed flux 1.8)]
+           (map (fn [(a : vec3) (b : vec3)] [(dot a [1 1 1]) (dot b [1 1 1])
+                  (min b.x (min b.y b.z))]) seed dye))",
+    );
+    let (before, after) = rows.iter().fold((0., 0.), |(a, b), &(x, y, _)| (a + x, b + y));
+    assert!((before - after).abs() < 1e-12, "mass {before} -> {after}");
+    assert!(rows.iter().all(|&(_, _, q)| q >= -1e-14));
+}
+
+#[test]
 fn one_vcycle_beats_forty_jacobi_sweeps_on_a_low_frequency_mode() {
     let rows = probe(
         "(let* [s (volume_shape [16 4 4] [0 0 0] [16 4 4]) n (grid_count s)
@@ -605,7 +626,7 @@ fn smoke_cpu_step_timing() {
     session::close(&mut session);
     samples.sort_by(f64::total_cmp);
     let median = (samples[9] + samples[10]) / 2.0;
-    println!("CPU smoke {size}Ã‚Â³, 8 domains, 20 cooks: median {median:.3} ms, p90 {:.3} ms", samples[17]);
+    println!("CPU smoke {size}Ãƒâ€šÃ‚Â³, 8 domains, 20 cooks: median {median:.3} ms, p90 {:.3} ms", samples[17]);
 }
 
 fn pressure_probe_source(resolution: u32) -> String {

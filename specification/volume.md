@@ -155,8 +155,9 @@ and the two decay rates and the turbulence amplitude default to zero.
 The default donor-cell dye transport and `:dye_advection "limited"` both move dye through shared
 face fluxes, conserving each channel in a closed domain. The limited transport reconstructs
 each channel with a monotonized-central slope and advances it with SSP RK2. It subdivides the
-step until the sum of outgoing Courant numbers at every cell is at most 1/2, preserving
-nonnegative dye.
+step until the sum of outgoing Courant numbers is at most 0.95 at every cell. Each outward
+reconstruction is also capped by the donor concentration divided by its total outgoing Courant
+number, so an Euler stage can move at most the available dye out of a cell.
 
 Graph projection of these nodes (the volume port type and colour, the slice preview, function zones with a typed
 `p` rail, inspector rows listing grids, resolution, bounds, value range and memory) is V2's.
