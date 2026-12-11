@@ -220,20 +220,28 @@
 (defn fluid_has_solids :context value [(solid : (array float))]
   (>= (reduce (fn [(a : float) (b : float)] (max a b)) 0.0 (exact solid)) 0.5))
 
-; Eight donor indices, in x-fastest order.
-(defn fluid_donors :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (p : vec3)]
-  (let* [c (volume_corners s p)]
-    {:a (grid_index s c.i c.j c.k) :b (grid_index s c.i1 c.j c.k)
-     :c (grid_index s c.i c.j1 c.k) :d (grid_index s c.i1 c.j1 c.k)
-     :e (grid_index s c.i c.j c.k1) :f (grid_index s c.i1 c.j c.k1)
-     :g (grid_index s c.i c.j1 c.k1) :h (grid_index s c.i1 c.j1 c.k1)}))
+; Ignore zero-weight neighbours in the unmasked limiter. At a cell centre,
+; taking the cell on the + side biases the correction under reflection.
+; Allow for f32 roundoff in the world-to-grid position on a cell plane.
+(defn fluid_donors :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (p : vec3) (unmasked : bool)]
+  (let* [c (volume_corners s p)
+         low (fn [(a : int) (b : int) (fraction : float)] (if (and unmasked (> fraction 0.9999)) b a))
+         high (fn [(a : int) (b : int) (fraction : float)] (if (and unmasked (< fraction 0.0001)) a b))
+         i (low c.i c.i1 c.tx) i1 (high c.i c.i1 c.tx)
+         j (low c.j c.j1 c.ty) j1 (high c.j c.j1 c.ty)
+         k (low c.k c.k1 c.tz) k1 (high c.k c.k1 c.tz)]
+    {:a (grid_index s i j k) :b (grid_index s i1 j k)
+     :c (grid_index s i j1 k) :d (grid_index s i1 j1 k)
+     :e (grid_index s i j k1) :f (grid_index s i1 j k1)
+     :g (grid_index s i j1 k1) :h (grid_index s i1 j1 k1)}))
 
 (defn fluid_departure :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (velocity : vec3) (solid : (array float))
    (masked : bool) (cell : int) (dt : float)]
   (let* [p (grid_position s cell) delta (* (- 0.0 dt) velocity) target (+ p delta)
          traced (if masked (fluid_trace s solid cell delta) {:cell cell :hit false})
-         d (fluid_donors s target)
+         d (fluid_donors s target (not masked))
          is_solid (fn [(i : int)] (>= (array/nth solid i) 0.5))
          blocked (if masked
                    (or traced.hit (or (or (or (is_solid d.a) (is_solid d.b)) (or (is_solid d.c) (is_solid d.d)))
@@ -246,7 +254,7 @@
    (masked : bool) (cell : int) (dt : float) (open_top : bool)]
   (let* [p (grid_position s cell) delta (* (- 0.0 dt) velocity) target (+ p delta)
          traced (if masked (fluid_trace_boundary s solid cell delta open_top) {:cell cell :hit false})
-         d (fluid_donors s target)
+         d (fluid_donors s target (not masked))
          is_solid (fn [(i : int)] (>= (array/nth solid i) 0.5))
          blocked (if masked
                    (or traced.hit (or (or (or (is_solid d.a) (is_solid d.b)) (or (is_solid d.c) (is_solid d.d)))
@@ -380,7 +388,7 @@
                        (~linear shape# grid# (+ pos# (* (- 0.0 step#) vel#))))))]
      (fluid_map_cells shape# (fn [(i# : int)]
        (let* [pos# (grid_position shape# i#) vel# (array/nth flow# i#)
-              donors# (fluid_donors shape# (+ pos# (* (- 0.0 step#) vel#)))
+              donors# (fluid_donors shape# (+ pos# (* (- 0.0 step#) vel#)) true)
               back# (~linear shape# forward# (+ pos# (* (- 0.0 (- 0.0 step#)) vel#)))
               corrected# (+ (array/nth forward# i#) (* 0.5 (- (array/nth grid# i#) back#)))]
          (finish# i# (fluid_limit grid# donors# corrected#)))))))
@@ -439,7 +447,7 @@
            (if (and open_top# (or (< (fluid_top_weight shape# departure#) 1.0)
                                   (< (fluid_top_weight shape# arrival#) 1.0)))
              advected#
-             (let* [donors# (fluid_donors shape# departure#)
+             (let* [donors# (fluid_donors shape# departure# true)
                     back# (~linear shape# forward# arrival#)
                     corrected# (+ advected# (* 0.5 (- (array/nth grid# i#) back#)))]
                (fluid_limit grid# donors# corrected#)))))))))
