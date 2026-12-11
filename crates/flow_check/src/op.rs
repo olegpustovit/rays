@@ -920,6 +920,7 @@ fn misc_value_ops()->Vec<Op>{
 /// material/film's tone curves, by the index the path tracer's film grade reads.
 pub const FILM_TONEMAPS:[&str;5]=["ACES","AgX","Filmic","Reinhard","Linear"];
 pub const STRAND_METHODS: [&str; 3] = ["ribbon", "tube", "instanced"];
+pub const STRAND_SIDES_DEFAULT: u8 = 5;
 fn panel_ops()->Vec<Op>{
     let panel=ty::panel();let scene=ty::scene();let drawing=named_ty("drawing");let mut ops=Vec::new();
     let curve:Body=Arc::new(|_,node,a|node("sop/curve",a));
@@ -934,11 +935,17 @@ fn panel_ops()->Vec<Op>{
     film.check=Arc::new(|a|one_of(a,"tonemap","A film's tonemap",&FILM_TONEMAPS.iter().map(|s|(*s).into()).collect::<Vec<_>>()));ops.push(film);
     ops.push(structure_op("material/standard",context::material(),vec![],vec![],None,vec![("name",Ty::Text),("color",Ty::Color),("roughness",Ty::Float),("emission",Ty::Color),("texture",named_ty("image"))],ty::material(),false,"Material"));
     let mut strand = structure_op("material/strand", context::material(), vec![], vec![], None, vec![
-        ("name", Ty::Text), ("color", Ty::Color), ("roughness", Ty::Float), ("emission", Ty::Color), ("method", Ty::Text),
+        ("name", Ty::Text), ("color", Ty::Color), ("roughness", Ty::Float), ("emission", Ty::Color), ("method", Ty::Text), ("sides", Ty::Int),
     ], ty::material(), false, "Strand material");
     let methods: Vec<String> = STRAND_METHODS.iter().map(|name| (*name).into()).collect();
     strand.choices = vec![("method".into(), methods.clone())];
-    strand.check = Arc::new(move |args| one_of(args, "method", "A strand material's method", &methods));
+    strand.check = Arc::new(move |args| {
+        one_of(args, "method", "A strand material's method", &methods)?;
+        if let Some(value) = args.opt_arg("sides") && !matches!(value, Value::Residual(_)) && !(3..=32).contains(&int_of(value)?) {
+            return Err(range_error("A strand cylinder has 3 to 32 sides."));
+        }
+        Ok(())
+    });
     ops.push(strand);
     ops.push(structure_op("world/none",context::world(),vec![],vec![],None,vec![],ty::world(),false,"World"));
     ops.push(structure_op("ui/workspace",context::editor(),vec![("root",panel.clone())],vec![],None,vec![("effects",Ty::Any)],ty::editor(),false,"Editor"));

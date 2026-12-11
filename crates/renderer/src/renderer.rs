@@ -429,7 +429,7 @@ pub fn prepared_draw(
     samples: Option<i64>,
     value: GeometryDraw,
 ) -> Draw {
-    Rc::new(SampledDraw { ui: None,
+    Rc::new(SampledDraw { instance_matrices: None, ui: None,
         family: family_,
         blend: blend_.unwrap_or(Blend::Replace),
         texture,

@@ -149,7 +149,7 @@ pub fn strand_material_methods() {
     use rays::material::StrandMethod::{Ribbon, Tube};
     use rdk_core::{geometry, packed};
     let source = r#"(workspace methods
-      (graph silk :context material (material/strand :method "ribbon"))
+      (graph silk :context material (material/strand :method "ribbon" :sides 8))
       (graph wire :context material (material/strand :method "tube"))
       (graph lines :context sop
         (let* [a (sop/line :origin [-1.0 0.0 0.0] :direction [0.0 1.0 0.0] :points 2)
@@ -169,17 +169,25 @@ pub fn strand_material_methods() {
             let slot = i32::from_le_bytes(id.try_into().unwrap()) as usize;
             traced.materials[slot].strand_method.unwrap()
         }).collect();
-        (packed::float3::data_id(geometry::positions(g)), methods)
+        let mut sides = Vec::new();
+        rays::scene3::walk::iter_batches(&mut |d, _| {
+            if rays::mesh::view::strand_widths(&d.mesh).is_some() {
+                sides.push(d.material.strand_sides);
+            }
+        }, scene);
+        (packed::float3::data_id(geometry::positions(g)), methods, sides)
     };
     let e = editor::update(open(source), &frame);
-    let (positions, methods) = draw(&e);
+    let (positions, methods, sides) = draw(&e);
+    assert_eq!(sides, [8, 5]);
     assert_eq!(methods, [Ribbon, Tube]);
     let updated = ok(editor::edit(e, &fe::Op::SetArg {
         node: vec!["silk".into(), "@result".into()], key: fe::ArgKey::Kw("method".into()), sub: vec![],
         value: flow_syntax::syntax::make(flow_syntax::syntax::Draft::Str(b"tube".to_vec())),
     }));
     let updated = editor::update(updated, &frame);
-    let (edited_positions, methods) = draw(&updated);
+    let (edited_positions, methods, sides) = draw(&updated);
+    assert_eq!(sides, [8, 5]);
     assert_eq!(methods, [Tube, Tube]);
     assert_eq!(positions, edited_positions, "a method-only edit re-cooked strand positions");
     editor::close(&updated);

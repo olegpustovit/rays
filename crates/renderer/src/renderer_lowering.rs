@@ -65,7 +65,7 @@ fn put_vertex(vertices: &mut [u8], index: usize, x: f64, y: f64, color: i32) {
 }
 
 fn scene2_draw(key: String, vertices: Vec<u8>, vertex_count: i64, indices: Vec<u8>, index_count: i64, viewport: (i64, i64, i64, i64), clip: (i64, i64, i64, i64), transform: &Transform) -> SampledDraw {
-    scene_execution::SampledDraw { ui: None,
+    scene_execution::SampledDraw { instance_matrices: None, ui: None,
         family: PipelineFamily::Scene2,
         blend: Blend::Alpha,
         texture: None,
@@ -247,7 +247,7 @@ pub fn ui_layer(value: &mut Lowering, framebuffer: (i64, i64, i64, i64), ui: sce
         value.ui_layers.push(draw.clone());
         return draw;
     }
-    let draw = Rc::new(SampledDraw {
+    let draw = Rc::new(SampledDraw { instance_matrices: None,
         ui: Some(ui),
         family: PipelineFamily::Ui,
         blend: Blend::Alpha,
@@ -399,7 +399,7 @@ fn quads_run(
     };
     let mut draw = match state_.image_runs.iter().position(fit) {
         Some(i) => state_.image_runs.swap_remove(i),
-        None => Rc::new(SampledDraw {
+        None => Rc::new(SampledDraw { instance_matrices: None,
             ui: None,
             family: PipelineFamily::Scene2Textured,
             blend: Blend::Alpha,
@@ -488,7 +488,7 @@ fn quad(
             result
         }
     };
-    let result: Draw = Rc::new(SampledDraw { ui: None,
+    let result: Draw = Rc::new(SampledDraw { instance_matrices: None, ui: None,
         family: PipelineFamily::Scene2Textured,
         blend: Blend::Alpha,
         texture: Some(texture.clone()),
@@ -671,7 +671,7 @@ pub fn lower_scene2(
                         Some(key) if key.starts_with("marks-fill:") => PipelineFamily::MarksFill,
                         Some(_) => PipelineFamily::Marks,
                     };
-                    let draw_: Draw = Rc::new(SampledDraw { ui: None,
+                    let draw_: Draw = Rc::new(SampledDraw { instance_matrices: None, ui: None,
                         family,
                         blend,
                         texture: if family == PipelineFamily::Ui { Some(ui_white_texture()) } else { None },

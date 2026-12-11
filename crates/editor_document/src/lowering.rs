@@ -1262,7 +1262,11 @@ pub(crate) fn lower_workspace(options: &Options, factories: Option<&[Factory]>, 
             Some(E::Text(name)) => name.clone(),
             _ => b"ribbon".as_slice().into(),
         };
-        Some((*id, method))
+        let sides = match fields.get_str("sides") {
+            Some(E::Int(n)) if (3..=32).contains(n) => *n as u8,
+            _ => flow_check::op::STRAND_SIDES_DEFAULT,
+        };
+        Some((*id, (method, sides)))
     }).collect::<document::IntMap<_>>();
     let strand_methods = match previous {
         Some(doc) if *doc.strand_methods == strand_methods => doc.strand_methods.clone(),

@@ -395,6 +395,7 @@ pub fn kind_fields(value: &Model, graph: &str, head: &str, authored: &dyn Fn(&st
         let field = |name: &str, default: Value, view: KindView| -> FieldView {
             let current = match (authored(name), &default) {
                 (Some(e), Value::Text(_)) if matches!(e.node, SNode::Str(_)) => match e.node { SNode::Str(t) => Value::Text(e.shared_bytes(t)), _ => unreachable!() },
+                (Some(e), Value::Int(_)) if let SNode::Num(t) = e.node => int_of(e.name(t)).map(Value::Int).unwrap_or_else(|| default.clone()),
                 (Some(e), Value::Choice(_)) if let SNode::Str(t) = e.node => Value::Choice(String::from_utf8_lossy(&e.shared_bytes(t)).into_owned()),
                 (Some(e), Value::Float(_)) => match number(&e) {
                     Some(f) => Value::Float(f),
@@ -413,6 +414,8 @@ pub fn kind_fields(value: &Model, graph: &str, head: &str, authored: &dyn Fn(&st
         if head == "material/strand" {
             let methods = flow_check::op::STRAND_METHODS.map(str::to_owned).to_vec();
             fields.push(field("method", Value::Choice(methods[0].clone()), KindView::Choice(methods)));
+            let sides = i64::from(flow_check::op::STRAND_SIDES_DEFAULT);
+            fields.push(field("sides", Value::Int(sides), KindView::Integer(IntRange { soft_min: 3, soft_max: 8, hard_min: Some(3), hard_max: Some(32) })));
         }
         return Some(fields);
     }

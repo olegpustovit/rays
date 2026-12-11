@@ -344,6 +344,7 @@ const DEVICE_VOLUME_CAPACITY: usize = 4;
 /// `texture` and `auxiliary` are `Rc`s: draws are merged only when they share the same ones.
 #[derive(Clone)]
 pub struct SampledDraw {
+    pub instance_matrices: Option<Rc<InstanceMatrices>>,
     pub family: PipelineFamily,
     pub blend: Blend,
     pub texture: Option<Rc<SampledTexture>>,
@@ -356,6 +357,30 @@ pub struct SampledDraw {
     /// A UI layer its owner paints into the frame's pass in this draw's place (no mesh, texture
     /// or pipeline of its own).
     pub ui: Option<UiLayer>,
+}
+
+/// A device-produced Scene3 table of clip, world and normal matrices, 192 bytes per instance.
+pub struct InstanceMatrices {
+    buffer: Buffer,
+    count: i64,
+}
+
+impl InstanceMatrices {
+    pub fn byte_len(&self) -> i64 { backend::buffer_size(&self.buffer) }
+
+    pub fn from_buffer(buffer: Buffer, count: i64) -> Result<Self, Error> {
+        if count <= 0 || count.checked_mul(192) != Some(backend::buffer_size(&buffer)) {
+            let _ = backend::destroy_buffer(&buffer);
+            return Err(failure_error("Scene3.instances", ErrorKind::InvalidArgument, "invalid instance matrix table size"));
+        }
+        Ok(Self { buffer, count })
+    }
+}
+
+impl Drop for InstanceMatrices {
+    fn drop(&mut self) {
+        let _ = backend::destroy_buffer(&self.buffer);
+    }
 }
 
 /// Where a UI layer is painted: the frame's open 1-sample, depth-free pass over its RGBA8 target
@@ -653,6 +678,7 @@ struct AutomaticSignature {
     buffer: i64,
     index_offset: i64,
     gpu_vertices: Option<(String, i64, Vec<i64>)>,
+    instance_matrices: Option<(i64, i64)>,
     vertex_attributes: Option<i64>,
     uniform_buffer: Option<i64>,
     uniform_offset: Option<i64>,
@@ -663,6 +689,7 @@ struct AutomaticSignature {
 
 #[derive(Clone)]
 struct PlanDraw {
+    _instance_matrices: Option<Rc<InstanceMatrices>>,
     draw: BatchDraw,
     textures: Vec<(ShaderStage, i64, Texture)>,
     samplers: Vec<(ShaderStage, i64, Sampler)>,
@@ -712,6 +739,7 @@ struct AutomaticCandidate {
 }
 
 struct PreparedSlot {
+    instance_matrices: Option<Rc<InstanceMatrices>>,
     family: PipelineFamily,
     blend: Blend,
     samples: i64,
@@ -1187,6 +1215,11 @@ pub fn prepare_scene3(clear: (f64, f64, f64, f64), clear_depth: f64, entries: &[
                 Primitive::TriangleList => mesh.index_count % 3 == 0,
                 Primitive::PointList | Primitive::TriangleStrip => true,
             }
+            && entry.instance_matrices.as_ref().is_none_or(|_| {
+                matches!(entry.family, Scene3 | Scene3Textured | Scene3World)
+                    && mesh.primitive == Primitive::TriangleList
+                    && entry.draw.state.transform_uniforms.as_ref().is_some_and(|b| blen(b) == 5456 && f32_at(b, 83) == 1.0)
+            })
             && valid_index_length(mesh)
             && valid_vertex_attributes(entry)
             && valid_extent(entry.draw.state.viewport)
@@ -2565,6 +2598,8 @@ fn coalesce_draws(draws: &[Draw]) -> Result<Vec<Draw>, Error> {
         matches!((&first.draw.mesh.key, &next.draw.mesh.key), (MeshKey::Host(_), MeshKey::Host(_)))
             && first.ui.is_none()
             && next.ui.is_none()
+            && first.instance_matrices.is_none()
+            && next.instance_matrices.is_none()
             && first.family == next.family
             && first.blend == next.blend
             && first.samples == next.samples
@@ -2630,6 +2665,7 @@ fn prepared_bytes_of(draws: &[Draw]) -> i64 {
 pub(crate) fn retained_draw_bytes(entry: &SampledDraw) -> i64 {
     let texture_bytes = crate::renderer_lowering::sampled_texture_bytes;
     entry.draw.mesh.retained_vertex_bytes()
+        .saturating_add(entry.instance_matrices.as_ref().map_or(0, |m| m.byte_len()))
         .saturating_add(entry.draw.mesh.indices.capacity() as i64)
         .saturating_add(entry.vertex_attributes.as_ref().map_or(0, |(_, b)| b.capacity() as i64))
         .saturating_add(entry.draw.state.transform_uniforms.as_ref().map_or(0, |b| b.capacity() as i64))
@@ -2690,7 +2726,7 @@ fn automatic_signature(slot: &PreparedSlot) -> AutomaticSignature {
     if let Some(ui) = &slot.ui {
         return AutomaticSignature {
             family: slot.family, blend: slot.blend, samples: slot.samples, state: signature_state, texture: None,
-            auxiliary: None, environment: None, buffer: 0, index_offset: 0, gpu_vertices: None, vertex_attributes: None,
+            auxiliary: None, environment: None, buffer: 0, index_offset: 0, gpu_vertices: None, vertex_attributes: None, instance_matrices: None,
             uniform_buffer: None, uniform_offset: None, vertex_count: 0, index_count: 0, ui: Some(ui.identity()),
         };
     }
@@ -2708,6 +2744,7 @@ fn automatic_signature(slot: &PreparedSlot) -> AutomaticSignature {
         environment: slot.environment.as_ref().map(|(source, cached)| texture_signature(source, cached)),
         buffer: backend::buffer_id(&item.buffer),
         gpu_vertices: slot.gpu_vertices.as_ref().map(gpu_identity),
+        instance_matrices: slot.instance_matrices.as_ref().map(|m| (backend::buffer_id(&m.buffer), m.count)),
         vertex_attributes: slot.vertex_attributes.as_ref().map(|a| backend::buffer_id(&a.borrow().buffer)),
         index_offset: item.index_offset,
         uniform_buffer: slot.uniform.as_ref().map(|u| backend::buffer_id(&u.buffer)),
@@ -2737,6 +2774,7 @@ fn same_plan_shape(left: &[AutomaticSignature], right: &[AutomaticSignature]) ->
                 && a.buffer == b.buffer
                 && a.index_offset == b.index_offset
                 && a.gpu_vertices == b.gpu_vertices
+                && a.instance_matrices == b.instance_matrices
                 && a.vertex_attributes == b.vertex_attributes
                 && a.uniform_buffer == b.uniform_buffer
                 && a.uniform_offset == b.uniform_offset
@@ -3014,6 +3052,7 @@ const PREPARED_SCRATCH_CAPACITY: usize = 65_536;
 
 fn make_prepared_slot() -> PreparedSlot {
     PreparedSlot {
+        instance_matrices: None,
         family: Scene2,
         blend: Blend::Replace,
         samples: 1,
@@ -3053,6 +3092,7 @@ fn clear_prepared_scratch(scratch: &mut PreparedScratch) {
         slot.auxiliary = None;
         slot.environment = None;
         slot.gpu_vertices = None;
+        slot.instance_matrices = None;
         slot.mesh = None;
         slot.uniform = None;
         slot.vertex_attributes = None;
@@ -3661,7 +3701,11 @@ fn render_sun(value: &mut SceneExecution) -> Result<(), Error> {
             )?;
             backend::set_stage_buffer(&encoder, ShaderStage::Vertex, 2, None, &world.borrow().buffer)?;
             backend::set_stage_buffer(&encoder, ShaderStage::Vertex, 3, Some(offset), &buffer)?;
-            backend::set_stage_buffer(&encoder, ShaderStage::Vertex, 4, Some(instances_offset), &buffer)?;
+            let (matrices, matrix_offset, instance_count) = slot.instance_matrices.as_ref().map_or_else(
+                || (&buffer, instances_offset, if bytes_ > 5456 { (bytes_ - 5456) / 192 } else { 1 }),
+                |m| (&m.buffer, 0, m.count),
+            );
+            backend::set_stage_buffer(&encoder, ShaderStage::Vertex, 4, Some(matrix_offset), matrices)?;
             let (indices, index_offset, index_count) = match slot.gpu_vertices.as_ref().and_then(|source| source.indices.clone()) {
                 Some((buffer, count)) => (buffer, 0, count),
                 None => (item.buffer.clone(), item.index_offset, item.index_count),
@@ -3673,7 +3717,7 @@ fn render_sun(value: &mut SceneExecution) -> Result<(), Error> {
                 &indices,
                 index_offset,
                 index_count,
-                Some(if bytes_ > 5456 { (bytes_ - 5456) / 192 } else { 1 }),
+                Some(instance_count),
             )?;
         }
         backend::end_render(&encoder)
@@ -3845,7 +3889,11 @@ fn render_volume_depth(value: &mut SceneExecution) -> Result<(), Error> {
                 },
             )?;
             backend::set_stage_buffer(&encoder, ShaderStage::Vertex, 1, Some(offset), &buffer)?;
-            backend::set_stage_buffer(&encoder, ShaderStage::Vertex, 2, Some(instances_offset), &buffer)?;
+            let (matrices, matrix_offset, instance_count) = slot.instance_matrices.as_ref().map_or_else(
+                || (&buffer, instances_offset, if bytes_ > 5456 { (bytes_ - 5456) / 192 } else { 1 }),
+                |m| (&m.buffer, 0, m.count),
+            );
+            backend::set_stage_buffer(&encoder, ShaderStage::Vertex, 2, Some(matrix_offset), matrices)?;
             let (indices, index_offset, index_count) = match slot.gpu_vertices.as_ref().and_then(|source| source.indices.clone()) {
                 Some((buffer, count)) => (buffer, 0, count),
                 None => (item.buffer.clone(), item.index_offset, item.index_count),
@@ -3857,7 +3905,7 @@ fn render_volume_depth(value: &mut SceneExecution) -> Result<(), Error> {
                 &indices,
                 index_offset,
                 index_count,
-                Some(if bytes_ > 5456 { (bytes_ - 5456) / 192 } else { 1 }),
+                Some(instance_count),
             )?;
         }
         backend::end_render(&encoder)
@@ -4221,6 +4269,7 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
     let slot_environment = slot.environment.clone();
     let slot_uniform = slot.uniform.clone();
     let slot_gpu_vertices = slot.gpu_vertices.clone();
+    let instance_matrices = slot.instance_matrices.clone();
     let slot_vertex_attributes = slot.vertex_attributes.clone();
     let transform_uniforms = slot.state.as_ref().expect("slot state").transform_uniforms.clone();
     let sun_requested = sun_key_of(slot).is_some();
@@ -4291,6 +4340,7 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
         let index = Some((IndexType::Uint32, item.buffer.clone(), item.index_offset, item.index_count));
         let driver_pipeline = value.pipelines[variant].pipeline.clone();
         return Ok(PlanDraw {
+            _instance_matrices: None,
             draw: BatchDraw {
                 pipeline: driver_pipeline,
                 buffers,
@@ -4415,6 +4465,14 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
         }
         (None, None) => {}
     }
+    if let Some(m) = &instance_matrices {
+        for (stage, slot, buffer, offset) in &mut buffers {
+            if *stage == vertex_stage && *slot == 7 {
+                *buffer = m.buffer.clone();
+                *offset = 0;
+            }
+        }
+    }
     // The generated pipelines bind in their Lisp declaration order (shaders/*.rays): ui.rays its
     // records as floats 0 and words 1, the affine 2, the atlas 3 (sampler 4); scene.rays its records
     // 0 and 1, surface 2, instances 3, attributes 4 and 5, the texture 6 (sampler 7), and for World
@@ -4486,14 +4544,15 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
             all
         }
     };
-    let instances = match (family, &transform_uniforms) {
+    let instances = instance_matrices.as_ref().map_or_else(|| match (family, &transform_uniforms) {
         (Scene3 | Scene3Points | Scene3Textured | Scene3World, Some(b)) if blen(b) > 5456 && (blen(b) - 5456).is_multiple_of(192) => {
             (blen(b) as i64 - 5456) / 192
         }
         _ => 1,
-    };
+    }, |m| m.count);
     let driver_pipeline = value.pipelines[variant].pipeline.clone();
     Ok(PlanDraw {
+        _instance_matrices: instance_matrices,
         draw: BatchDraw {
             pipeline: driver_pipeline,
             buffers,
@@ -5068,6 +5127,7 @@ fn prepare_all(
         slot.uniform = uniform;
         slot.vertex_attributes = attributes;
         slot.gpu_vertices = gpu_vertices;
+        slot.instance_matrices = entry.instance_matrices.clone();
         value.prepared_scratch.length += 1;
     }
     Ok(())

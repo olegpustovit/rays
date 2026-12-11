@@ -1,5 +1,7 @@
 //! Native lowering of `Scene3` views: packed meshes, Blinn-Phong and World uniforms, instance
 //! batches and the prepared-layer caches the renderer draws from.
+mod strand_instances;
+
 use rays_math::float::compare as float_compare;
 use crate::camera;
 use crate::idlist::{self, IdList, Item};
@@ -169,6 +171,7 @@ struct PreparedCacheEntry {
 
 #[derive(Clone)]
 struct ContextData {
+    strand_compute: Rc<RefCell<Option<strand_instances::Compute>>>,
     world_maps: Rc<RefCell<IdList>>,
     worlds: Rc<RefCell<IdList>>,
     sun_fits: Rc<RefCell<IdList>>,
@@ -216,6 +219,7 @@ const RETAINED_PAYLOAD_BYTE_CAPACITY: i64 = 256 * 1024 * 1024;
 
 pub(crate) fn create_cache_context() -> CacheContext {
     CacheContext(ContextData {
+        strand_compute: Rc::new(RefCell::new(None)),
         // physically keyed: the bake's specular chain and camera map (a stable address each)
         world_maps: Rc::new(RefCell::new(idlist::create(lru::cache("rays.scene3_world_maps"), WORLD_CAPACITY, Box::new(|a, b| a.downcast_ref::<(usize, usize)>().is_some_and(|x| b.downcast_ref::<(usize, usize)>() == Some(x))), None))),
         worlds: Rc::new(RefCell::new(idlist::create(lru::cache("rays.scene3_worlds"), WORLD_CAPACITY, Box::new(|a, b| a.downcast_ref::<(WorldId, Option<String>)>().is_some_and(|x| b.downcast_ref::<(WorldId, Option<String>)>() == Some(x))), None))),
@@ -785,6 +789,7 @@ fn prepared_bytes(p: &se::PreparedScene3) -> i64 {
             let m = &entry.draw.mesh;
             m.vertex_bytes_len() as i64
                 + m.indices.len() as i64
+                + entry.instance_matrices.as_ref().map_or(0, |m| m.byte_len())
                 + entry.vertex_attributes.as_ref().map_or(0, |(_, b)| b.len() as i64)
                 + entry.draw.state.transform_uniforms.as_ref().map_or(0, |b| b.len() as i64)
         })
@@ -1599,7 +1604,7 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
                     transform_uniforms: Some(new_bytes(uniforms)),
                 };
                 let (mesh_, attributes) = BACKGROUND.with(|b| (b.0.clone(), b.1.clone()));
-                entries = vec![Rc::new(SampledDraw { ui: None,
+                entries = vec![Rc::new(SampledDraw { instance_matrices: None, ui: None,
                     family: PipelineFamily::Scene3World,
                     blend: Blend::Replace,
                     texture: Some(w.camera_map.clone()),
@@ -1621,10 +1626,23 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
             if failure.is_some() || !nonempty {
                 return;
             }
-            let packed = if d.texture.is_some() && mesh::view::device(&d.mesh).is_some() {
-                packed_of_host(d.mode, &d.mesh)
+            let strand_widths = if d.mode == scene3::RenderMode::Faces && transforms.is_none()
+                && d.material.strand_method == Some(material::StrandMethod::Instanced) {
+                mesh::view::strand_widths(&d.mesh).filter(|widths| !widths.is_empty())
             } else {
-                packed_of_mesh(d.mode, &d.mesh)
+                None
+            };
+            let cylinder;
+            let drawable = if strand_widths.is_some() {
+                cylinder = strand_instances::cylinder(usize::from(d.material.strand_sides.clamp(3, 32)));
+                &cylinder
+            } else {
+                &d.mesh
+            };
+            let packed = if d.texture.is_some() && mesh::view::device(drawable).is_some() {
+                packed_of_host(d.mode, drawable)
+            } else {
+                packed_of_mesh(d.mode, drawable)
             };
             match packed {
                 Ok(packed) => {
@@ -1667,7 +1685,7 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
                         ),
                         None => (family, texture, None),
                     };
-                    let add = |mut transform_uniforms: Vec<u8>, entries: &mut Vec<Draw>| {
+                    let add = |mut transform_uniforms: Vec<u8>, instance_matrices: Option<Rc<se::InstanceMatrices>>, entries: &mut Vec<Draw>| {
                         // a device mesh's packed positions (word 79) and normals (word 80)
                         if let Some(normals) = &packed.gpu_normals {
                             put32(&mut transform_uniforms, 79, 1.);
@@ -1698,7 +1716,7 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
                             scene3::Blend::Alpha if d.texture.is_none() && d.material.diffuse.a == 255 && packed.opaque => Blend::Replace,
                             other => blend(other),
                         };
-                        entries.push(Rc::new(SampledDraw { ui: None,
+                        entries.push(Rc::new(SampledDraw { instance_matrices, ui: None,
                             family,
                             blend: blend_,
                             texture: texture.clone(),
@@ -1709,20 +1727,41 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
                         }));
                     };
                     let w_ref = world_here.as_deref();
-                    match transforms {
+                    let temporary_compute = RefCell::new(None);
+                    let context = current();
+                    let strand_transforms = strand_widths.map(|widths| {
+                        let mut base = uniforms(w_ref, cam, viewport, scene, d)?;
+                        let cache = context.as_ref().map_or(&temporary_compute, |c| c.0.strand_compute.as_ref());
+                        match strand_instances::device_matrices(cache, &d.mesh, widths, &base[..192])? {
+                            Some(matrices) => {
+                                put32(&mut base, 83, 1.);
+                                add(base, Some(matrices), &mut entries);
+                                Ok(None)
+                            }
+                            None => strand_instances::host_matrices(&d.mesh, widths).map(Some),
+                        }
+                    });
+                    let host_strands = match strand_transforms {
+                        Some(Ok(None)) => return,
+                        Some(Ok(Some(matrices))) if matrices.is_empty() => return,
+                        Some(Ok(Some(matrices))) => Some(matrices),
+                        Some(Err(e)) => { failure = Some(e); return; }
+                        None => None,
+                    };
+                    match transforms.or(host_strands.as_ref()) {
                         None => match uniforms(w_ref, cam, viewport, scene, d) {
-                            Ok(u) => add(u, &mut entries),
+                            Ok(u) => add(u, None, &mut entries),
                             Err(e) => failure = Some(e),
                         },
                         Some(transforms) => {
                             // ponytail: 8192 instances per draw caps the temporary upload near
                             // 1.6 MB; larger scenes become consecutive draws.
-                            let batch = 8192;
+                            let batch = host_strands.as_ref().map_or(8192, |frames| frames.len());
                             for start in 0..=(transforms.len() - 1) / batch {
                                 let first = start * batch;
                                 let count = std::cmp::min(batch, transforms.len() - first);
                                 match instance_uniforms(w_ref, cam, viewport, scene, d, transforms, first, count) {
-                                    Ok(u) => add(u, &mut entries),
+                                    Ok(u) => add(u, None, &mut entries),
                                     Err(e) => {
                                         failure = Some(e);
                                         break;
@@ -1815,7 +1854,7 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
             // Blend::Add (premultiplied in-scattered and emitted radiance) give exact per-channel
             // compositing without modifying OGPU's Blend enum; upgrade to single-pass dual-source
             // blend or Blend::Premultiplied + scene copy when OGPU adds it.
-            entries.push(Rc::new(SampledDraw {
+            entries.push(Rc::new(SampledDraw { instance_matrices: None,
                 ui: None,
                 family: PipelineFamily::Scene3Volume,
                 blend: Blend::Multiply,
@@ -1832,7 +1871,7 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
             if has_radiance {
                 let mut add_u = trans_u;
                 put32(&mut add_u, 89, 2.0);
-                entries.push(Rc::new(SampledDraw {
+                entries.push(Rc::new(SampledDraw { instance_matrices: None,
                     ui: None,
                     family: PipelineFamily::Scene3Volume,
                     blend: Blend::Add,

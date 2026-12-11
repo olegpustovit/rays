@@ -151,7 +151,7 @@ pub fn description(name: &str, sig: &op::Signature) -> String {
         "rand/at" => "Read a deterministic random value at an index.".into(),
         "material/film" => "Set exposure, tone mapping (ACES, AgX, Filmic, Reinhard or Linear), colour grade (contrast, saturation, vignette, tint), bloom and grain on a scene root's film.".into(),
         "material/standard" => "Set surface color, roughness and emission. A scene geometry can supply an image to tint color and emission through its UVs.".into(),
-        "material/strand" => "Set a strand surface's color, roughness, emission and render method. Ribbon shades a ray-facing strip with rounded normals. Tube traces a round strand. Assign the material with sop/material.".into(),
+        "material/strand" => "Set a strand surface's color, roughness, emission and render method. Ribbon shades a ray-facing strip with rounded normals. Tube traces a round strand. Instanced uses a GPU cylinder mesh in raster and an analytic cylinder in the path tracer. Sides sets raster tessellation from 3 to 32, with 5 by default. Assign the material with sop/material.".into(),
         "noise3" => "Sample seeded three-dimensional coherent noise.".into(),
         _ => {
             let action = name.replace(['/', '_', '-'], " ");

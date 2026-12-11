@@ -483,7 +483,23 @@ fn gpu_strand_display_stays_resident() {
             let moved = surface::scene3_result(None, Some(&bind), &moved).unwrap();
             let actual = trace_scene(&device, Some(&moved));
             assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
+            let instanced = |scene: &rays::scene3::Scene3| rays::scene3::walk::map_materials(&|material| {
+                let mut material = material.clone();
+                material.strand_method = Some(rays::material::StrandMethod::Instanced);
+                material.emissive = rays_math::color::white();
+                material
+            }, scene);
+            let raster = |scene| {
+                canvas::render(None, &canvas, &[scene::view3d(None, &camera, scene)]).unwrap();
+                canvas::pixels(&canvas).unwrap()
+            };
+            let gpu_pixels = raster(instanced(&device));
+            assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
             let host = surface::scene3_result(None, None, &surface).unwrap();
+            let host_pixels = raster(instanced(&host));
+            assert!(gpu_pixels.iter().any(|pixel| pixel.r > 128), "the strand should be visible");
+            assert!(gpu_pixels.iter().zip(&host_pixels).all(|(a, b)| a.r.abs_diff(b.r) <= 1 && a.g.abs_diff(b.g) <= 1 && a.b.abs_diff(b.b) <= 1 && a.a == b.a),
+                "the GPU instance should match the ordinary draw of the transformed cylinder");
             let expected = trace_scene(&host, None);
             assert_eq!(actual, expected);
         }

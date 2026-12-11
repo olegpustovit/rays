@@ -34,18 +34,6 @@ pub(crate) fn error_to_string(e: &Error) -> String {
     s
 }
 
-fn draw_of_scene3_entry(entry: &se::Scene3Entry) -> rr::Draw {
-    rr::prepared_draw(
-        entry.family,
-        Some(entry.blend),
-        entry.texture.clone(),
-        entry.auxiliary.clone(),
-        entry.vertex_attributes.clone(),
-        Some(entry.samples),
-        entry.draw.clone(),
-    )
-}
-
 struct RetainedDraws {
     /// a frame with several 3D layers caches each (held so the cached draws keep their layer alive)
     _layer: Rc<se::PreparedScene3>,
@@ -118,7 +106,7 @@ fn sweep_retained(owner: &se::GpuVerticesOwner) {
 }
 
 pub(crate) fn draws_of_prepared(staged: &layer::StagedNative, prepared: &Rc<se::PreparedScene3>) -> Vec<rr::Draw> {
-    let direct = || prepared.entries.iter().map(draw_of_scene3_entry).collect::<Vec<_>>();
+    let direct = || prepared.entries.clone();
     if staged.retained.is_none() {
         return direct();
     }

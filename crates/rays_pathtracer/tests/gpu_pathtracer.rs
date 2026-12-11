@@ -387,32 +387,45 @@ fn strands() {
 
 fn ribbon_hit_normal() {
     use ogpu_core::{backend as b, types::{BufferDescriptor, BufferUsage, Memory}};
+    use rays::material::StrandMethod::{Instanced, Ribbon, Tube};
     if !common::gpu() { return; }
     let black = rgb(0., 0., 0.);
-    let mut surface = p::material(None, None, None, None, black.clone());
-    surface.strand_method = Some(rays::material::StrandMethod::Ribbon);
-    let scene = p::Scene {
-        objects: vec![], spheres: vec![], lights: vec![],
-        strands: vec![p::Strand {
-            points: vec![vec3::create(0., -1., 0.), vec3::create(0., 1., 0.)],
+    let segment = |method, x| {
+        let mut surface = p::material(None, None, None, None, black.clone());
+        surface.strand_method = Some(method);
+        p::Strand {
+            points: vec![vec3::create(x, -1., 0.), vec3::create(x, 1., 0.)],
             thickness: 0.2, strand_material: surface,
-        }],
-        environment: p::Environment { sky: black.clone(), ground: black, panels: vec![] },
+        }
+    };
+    let mut scene = p::Scene {
+        objects: vec![], spheres: vec![], lights: vec![],
+        strands: vec![segment(Ribbon, 0.)],
+        environment: p::Environment { sky: black.clone(), ground: black.clone(), panels: vec![] },
+    };
+    let camera = |x| get(rays::camera::perspective(Some(0.00001), None, None, vec3::create(x, 0., 3.), vec3::create(x, 0., 0.)));
+    let hit = |tracer: &mut p::PathTracer, x: f64, depth| {
+        let output = b::create_buffer(&tracer.device, BufferDescriptor {
+            label: Some("strand-normal-test".into()), size: 16, usage: vec![BufferUsage::Storage],
+        }, Some(Memory::Shared)).unwrap();
+        let slot = tracer.history_slot ^ 1;
+        let old = std::mem::replace(&mut tracer.film.as_mut().unwrap().history_geometry[slot], output.clone());
+        b::destroy_buffer(&old).unwrap();
+        frame(tracer, &camera(x));
+        let data = b::read_buffer(&output, 0, 16).unwrap();
+        let got: Vec<_> = data.chunks_exact(4).map(|p| f32::from_le_bytes(p.try_into().unwrap())).collect();
+        for (got, want) in got.iter().zip([0.5, 0., 0.75f32.sqrt(), depth]) {
+            assert!((*got - want).abs() < 0.001, "x={x}: {got} vs {want}");
+        }
     };
     let mut tracer = get(p::create(&pt::options(1), 1, 1, &scene));
-    let output = b::create_buffer(&tracer.device, BufferDescriptor {
-        label: Some("ribbon-normal-test".into()), size: 16, usage: vec![BufferUsage::Storage],
-    }, Some(Memory::Shared)).unwrap();
-    let slot = tracer.history_slot ^ 1;
-    let old = std::mem::replace(&mut tracer.film.as_mut().unwrap().history_geometry[slot], output.clone());
-    b::destroy_buffer(&old).unwrap();
-    let camera = |x| get(rays::camera::perspective(Some(0.00001), None, None, vec3::create(x, 0., 3.), vec3::create(x, 0., 0.)));
-    frame(&mut tracer, &camera(0.05));
-    let data = b::read_buffer(&output, 0, 16).unwrap();
-    let got: Vec<_> = data.chunks_exact(4).map(|p| f32::from_le_bytes(p.try_into().unwrap())).collect();
-    for (got, want) in got.iter().zip([0.5, 0., 0.75f32.sqrt(), 3.]) {
-        assert!((*got - want).abs() < 0.001, "{got} vs {want}");
-    }
+    hit(&mut tracer, 0.05, 3.);
+    p::destroy(&mut tracer);
+    scene.strands.extend([segment(Tube, 1.), segment(Instanced, -1.)]);
+    let mut tracer = get(p::create(&pt::options(1), 1, 1, &scene));
+    hit(&mut tracer, 0.05, 3.);
+    hit(&mut tracer, 1.05, 3. - 0.0075f32.sqrt());
+    hit(&mut tracer, -0.95, 3. - 0.0075f32.sqrt());
     p::destroy(&mut tracer);
 }
 

@@ -70,7 +70,7 @@ pub struct DrawnEntry {
     pub rendered: d3::Scene3,
     pub texture: Option<texture::Texture>,
     pub material: Option<rays::material::Material>,
-    pub strand_methods: std::sync::Arc<editor_document::document::IntMap<std::sync::Arc<[u8]>>>,
+    pub strand_methods: std::sync::Arc<editor_document::document::IntMap<(std::sync::Arc<[u8]>, u8)>>,
     pub medium: Option<rays::volume::Medium>,
     pub error: Option<String>,
 }
@@ -765,6 +765,9 @@ pub fn compose(value: &LoopModel, core: &m::EditorModel, live: &Input, changed: 
                     Some(Value::Text(method)) => material::StrandMethod::from_name(method).ok()?,
                     _ => Some(material::StrandMethod::Ribbon),
                 };
+                if let Some(Value::Int(n)) = fields.get_str("sides") && (3..=32).contains(n) {
+                    surface.strand_sides = *n as u8;
+                }
             }
             Some(surface)
         });
@@ -800,9 +803,10 @@ pub fn compose(value: &LoopModel, core: &m::EditorModel, live: &Input, changed: 
                     };
                     let scene3 = if strand_methods.is_empty() { scene3 } else {
                         walk::map_materials(&|material| {
-                            let Some(method) = material.strand_reference.and_then(|id| strand_methods.get(&id)) else { return material.clone() };
+                            let Some((method, sides)) = material.strand_reference.and_then(|id| strand_methods.get(&id)) else { return material.clone() };
                             let mut material = material.clone();
                             material.strand_method = rays::material::StrandMethod::from_name(method).ok().flatten();
+                            material.strand_sides = *sides;
                             material
                         }, &scene3)
                     };

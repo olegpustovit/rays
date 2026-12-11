@@ -31,6 +31,7 @@ pub struct Material {
     /// of this radius without changing geometry. Raster ignores it.
     pub round: f64,
     pub strand_method: Option<StrandMethod>,
+    pub strand_sides: u8,
     /// The evaluated material slot, resolved by the editor after cooking the geometry.
     pub strand_reference: Option<i64>,
 }
@@ -59,6 +60,7 @@ pub fn create(
         shininess,
         round,
         strand_method: None,
+        strand_sides: 5,
         strand_reference: None,
     })
 }
