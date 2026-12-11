@@ -1,4 +1,4 @@
-//! Host preparation for the packed float tables consumed by volume_transport.rays.
+//! Preparation for the packed float tables consumed by volume_transport.rays.
 
 /// One density bound for every eight-cell brick, x fastest, in the same order as the fine grid.
 /// Each bound includes a one-cell halo because trilinear gathers can read across the brick wall.
@@ -78,7 +78,7 @@ pub struct Volume {
 }
 
 impl Volume {
-    pub fn majorants(&self) -> Result<Vec<f64>, String> {
+    pub(crate) fn validate_medium(&self) -> Result<(), String> {
         let usable_box = (0..3).all(|axis| {
             let o = self.origin[axis] as f32;
             let e = self.size[axis] as f32;
@@ -106,6 +106,11 @@ impl Volume {
                     .into(),
             );
         }
+        Ok(())
+    }
+
+    pub fn majorants(&self) -> Result<Vec<f64>, String> {
+        self.validate_medium()?;
         let mut bounds = majorant_grid(self.resolution, &self.density)?;
         if self.look.remaps() {
             // the remap is monotone, so the remapped bound bounds every remapped trilinear sample;
@@ -164,12 +169,19 @@ impl std::fmt::Display for SceneVolumeError {
 
 impl std::error::Error for SceneVolumeError {}
 
-/// Resolve the scene's single medium to the same description accepted by set_volume.
-pub fn from_scene(scene: &rays::scene3::Scene3) -> Result<Option<Volume>, SceneVolumeError> {
+/// A scene medium with its source grids still in their original storage.
+pub struct SceneVolume {
+    // Grid storage stays in source until the installation path has chosen its backend.
+    pub(crate) description: Volume,
+    pub(crate) source: rays::volume::Volume,
+    pub(crate) density_scale: f64,
+}
+
+/// Resolve the box and coefficients without materializing device grids.
+pub fn scene_volume(scene: &rays::scene3::Scene3) -> Result<Option<SceneVolume>, SceneVolumeError> {
     use rays::scene3::walk::iter_volumes;
     use rays::volume as source;
     use rays_math::mat4;
-    use std::sync::Arc;
 
     let mut drawing = None;
     let mut multiple = false;
@@ -209,27 +221,46 @@ pub fn from_scene(scene: &rays::scene3::Scene3) -> Result<Option<Volume>, SceneV
             }
         }
     }
-    let raw = source::density(v);
-    let density = if m.density_scale == 1. && raw.iter().all(|&d| d >= 0.) {
-        raw.clone()
-    } else {
-        Arc::new(raw.iter().map(|&d| d.max(0.) * m.density_scale).collect())
-    };
     let emission = rgb(m.emission.color).map(|c| c * m.emission.scale);
     let temperature = emission.iter().any(|&v| v != 0.).then(|| Temperature {
-        grid: source::temperature(v).unwrap_or(&density).clone(),
+        grid: Default::default(),
         emission,
         threshold: Some(m.emission.threshold),
     });
-    Ok(Some(Volume {
+    let description = Volume {
         resolution: source::resolution(v).map(|n| n as usize),
         origin: rgb(mat4::transform_point(&node.transform, source::origin(v))),
         size: rgb(mat4::transform_direction(&node.transform, source::size(v))),
-        density,
+        density: Default::default(),
         absorption: rgb(m.absorption),
         scattering: sx,
         anisotropy: m.phase_g,
         temperature,
         look: m.look,
-    }))
+    };
+    Ok(Some(SceneVolume { description, source: v.clone(), density_scale: m.density_scale }))
+}
+
+impl SceneVolume {
+    pub(crate) fn materialize(&self) -> Volume {
+        use rays::volume as source;
+        use std::sync::Arc;
+
+        let raw = source::density(&self.source);
+        let mut v = self.description.clone();
+        v.density = if self.density_scale == 1. && raw.iter().all(|&d| d >= 0.) {
+            raw.clone()
+        } else {
+            Arc::new(raw.iter().map(|&d| d.max(0.) * self.density_scale).collect())
+        };
+        if let Some(t) = &mut v.temperature {
+            t.grid = source::temperature(&self.source).unwrap_or(&v.density).clone();
+        }
+        v
+    }
+}
+
+/// Resolve and materialize the scene's single medium for a CPU consumer.
+pub fn from_scene(scene: &rays::scene3::Scene3) -> Result<Option<Volume>, SceneVolumeError> {
+    Ok(scene_volume(scene)?.map(|v| v.materialize()))
 }

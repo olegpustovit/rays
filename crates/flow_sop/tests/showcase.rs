@@ -170,6 +170,26 @@ fn ink_drop_sinks_conserves_mass_and_matches_across_domains() {
 }
 
 #[test]
+fn ink_hero_jet_feeds_the_sinking_drop() {
+    let res = [10, 16, 10];
+    let (one, eight) = cook_volume_pair("ink_dark.rays", "ink", res, 2);
+    assert_eq!(
+        volume_bits(&one[1], &["density", "dye"]),
+        volume_bits(&eight[1], &["density", "dye"]),
+    );
+    let (m0, _) = density_mass_and_com_y(&one[0], res);
+    let (m1, _) = density_mass_and_com_y(&one[1], res);
+    assert!(m0 > 1e-6 && m1 > m0 + 1e-6, "jet did not feed dye: mass {m0} -> {m1}");
+    let below_jet = |state: &volume::T| {
+        volume::find(state, "density").unwrap().values.iter().enumerate()
+            .filter(|(cell, _)| volume::position(state, *cell as i64)[1] < 0.5)
+            .map(|(_, density)| density)
+            .sum::<f64>()
+    };
+    assert!(below_jet(&one[1]) > below_jet(&one[0]), "dye did not advect below the drop");
+}
+
+#[test]
 fn plume_rises_and_matches_across_domains() {
     let res = [3, 7, 3];
     let (one, eight) = cook_volume_pair("plume.rays", "smoke", res, 2);

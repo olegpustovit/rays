@@ -2,7 +2,7 @@
 use crate::run::{gpu, one_pass};
 use flow_syntax::value;
 use ogpu_core::backend::{self as b, BlitEncoder, Buffer, Device, Queue, Texture};
-use ogpu_core::types::{self, BufferDescriptor, BufferUsage, Extent, Memory, Origin, TextureDescriptor, TextureFormat, TextureUsage};
+use ogpu_core::types::{self, BufferDescriptor, BufferUsage, Extent, Memory, TextureDescriptor, TextureFormat, TextureUsage};
 use rays_diagnostic::Diagnostic;
 
 fn bounds() -> Diagnostic {
@@ -28,11 +28,8 @@ impl VolumeTexture {
         let row = width.checked_mul(types::texel_bytes(format)).and_then(|n| n.checked_add(255)).ok_or_else(bounds)? & !255;
         let image = row.checked_mul(height).ok_or_else(bounds)?;
         let bytes = image.checked_mul(depth).ok_or_else(bounds)?;
-        let texture = gpu(b::create_texture(device, TextureDescriptor {
-            label: Some("Flow volume grid".into()), width, height,
-            // ponytail: ordinary OGPU creation infers the kind from depth. Repeat a single
-            // slice until the public constructor can specify Texture3d for depth one.
-            depth: depth.max(2),
+        let texture = gpu(b::create_volume_texture(device, TextureDescriptor {
+            label: Some("Flow volume grid".into()), width, height, depth,
             mip_levels: 1, sample_count: 1, format,
             usage: vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst],
         }))?;
@@ -47,12 +44,7 @@ impl VolumeTexture {
     /// Copy an already packed resident RGBA buffer. Keep the source alive until submission completes.
     /// A caller can encode this after a compute pass and sample the texture in a later pass.
     pub fn encode_copy(&self, encoder: &BlitEncoder, source: &Buffer) -> Result<(), Diagnostic> {
-        gpu(b::buffer_to_texture(encoder, source, None, self.row, self.image, &self.texture, None, None, self.extent.clone()))?;
-        if self.extent.depth == 1 {
-            gpu(b::buffer_to_texture(encoder, source, None, self.row, self.image, &self.texture,
-                None, Some(Origin { x: 0, y: 0, z: 1 }), self.extent.clone()))?;
-        }
-        Ok(())
+        gpu(b::buffer_to_texture(encoder, source, None, self.row, self.image, &self.texture, None, None, self.extent.clone()))
     }
 
     /// Upload one to four channels per cell in x-fast order. Missing channels are zero.
@@ -199,7 +191,8 @@ mod tests {
         drop(wide);
 
         let half = VolumeTexture::create(&device, [2, 1, 1], TextureFormat::Rgba16Float).unwrap();
-        assert_eq!(b::texture_descriptor(half.texture()).depth, 2);
+        // a one-slice volume is one slice: OGPU makes it Texture3d without a second copy
+        assert_eq!(b::texture_descriptor(half.texture()).depth, 1);
         assert!(half.upload(&device, &queue, 1, &[1.0, f64::INFINITY]).is_err());
         assert!(half.upload(&device, &queue, 1, &[1.0]).is_err());
         half.upload(&device, &queue, 3, &[1.0, -0.5, 0.25, 2.0, -0.0, 0.0]).unwrap();

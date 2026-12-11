@@ -10,7 +10,7 @@ use ogpu_core::pipeline::Blend;
 use ogpu_core::render_pass::{Comparison, Cull, IndexType, Load, Primitive, Rect, Store};
 use ogpu_core::surface::Configuration;
 use ogpu_core::types::{
-    AddressMode, BufferDescriptor, BufferUsage, Extent, MipFilter, Origin, Memory, SamplerDescriptor, SamplerFilter,
+    AddressMode, BufferDescriptor, BufferUsage, Extent, MipFilter, Memory, SamplerDescriptor, SamplerFilter,
     TextureDescriptor, TextureFormat, TextureUsage,
 };
 use std::cell::{Cell, RefCell};
@@ -2118,7 +2118,7 @@ fn valid_texture_3d(source: &SampledTexture, volume_depth: Option<i64>) -> bool 
         && match &source.gpu {
             Some(texture) => {
                 let descriptor = backend::texture_descriptor(texture);
-                let expected_depth = volume_depth.map_or(1, |d| d.max(2));
+                let expected_depth = volume_depth.unwrap_or(1);
                 !backend::texture_destroyed(texture)
                     && source.levels.len() == 1
                     && source.levels[0].width == descriptor.width
@@ -2293,7 +2293,6 @@ fn upload_texture(
     }
     let texel = texel_bytes(source, volume_depth);
     let depth = volume_depth.unwrap_or(1);
-    let gpu_depth = volume_depth.map_or(1, |d| d.max(2));
     use std::fmt::Write as _;
     let mut shape = String::new();
     if texel != 4 {
@@ -2337,16 +2336,20 @@ fn upload_texture(
     let cacheable = charge <= TEXTURE_CACHE_BYTE_CAPACITY;
     let (texture, created) = match &reusable {
         Some(item) if cacheable => (item.borrow().texture.clone(), false),
-        _ => (backend::create_texture(&value.device, TextureDescriptor {
-            label: Some(format!("scene-texture-{}", source.key)),
-            width: source.levels[0].width,
-            height: source.levels[0].height,
-            depth: gpu_depth,
-            mip_levels: source.levels.len() as i64,
-            sample_count: 1,
-            format: if volume_depth.is_some() { volume_texel_format(texel) } else { texel_format(texel) },
-            usage: vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst],
-        })?, true),
+        _ => {
+            let descriptor = TextureDescriptor {
+                label: Some(format!("scene-texture-{}", source.key)),
+                width: source.levels[0].width,
+                height: source.levels[0].height,
+                depth,
+                mip_levels: source.levels.len() as i64,
+                sample_count: 1,
+                format: if volume_depth.is_some() { volume_texel_format(texel) } else { texel_format(texel) },
+                usage: vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst],
+            };
+            let texture = if volume_depth.is_some() { backend::create_volume_texture(&value.device, descriptor) } else { backend::create_texture(&value.device, descriptor) };
+            (texture?, true)
+        }
     };
     let destroy_created = |texture: &Texture| {
         if created {
@@ -2402,20 +2405,6 @@ fn upload_texture(
                     None,
                     extent.clone(),
                 )?;
-                // Mirror V4's VolumeTexture single-slice duplication when OGPU infers Texture3d from depth >= 2.
-                if volume_depth == Some(1) {
-                    backend::buffer_to_texture(
-                        &blit,
-                        &staging,
-                        Some(offset),
-                        pitch,
-                        image_pitch,
-                        &texture,
-                        Some(index as i64),
-                        Some(Origin { x: 0, y: 0, z: 1 }),
-                        extent,
-                    )?;
-                }
             }
             backend::end_blit(&blit)?;
             backend::commit(&commands)
@@ -4216,10 +4205,10 @@ fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
             None => {
                 let overflow = || failure_error("Renderer.submit", ErrorKind::Capacity, "device volume size overflow");
                 let pitch = device_volume_row_pitch(nx);
-                let depth = nz.max(2);
+                let depth = nz;
                 let texel_bytes = pitch.checked_mul(ny).and_then(|n| n.checked_mul(nz)).and_then(|n| n.checked_mul(4)).ok_or_else(overflow)?;
                 let [bx, by, bz] = resolution.map(|n| (n + 7) / 8);
-                let texture = backend::create_texture(&value.device, TextureDescriptor {
+                let texture = backend::create_volume_texture(&value.device, TextureDescriptor {
                     label: Some("scene-volume-device".to_owned()),
                     width: nx,
                     height: ny,
@@ -4290,10 +4279,6 @@ fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
             let [nx, ny, nz] = *resolution;
             let row = device_volume_row_pitch(nx) * 4;
             backend::buffer_to_texture(&blit, &target.texels, Some(0), row, row * ny, &target.texture, Some(0), None, Extent { width: nx, height: ny, depth: nz })?;
-            // a one-slice volume fills both slices of its (3D) texture
-            if nz == 1 {
-                backend::buffer_to_texture(&blit, &target.texels, Some(0), row, row * ny, &target.texture, Some(0), Some(Origin { x: 0, y: 0, z: 1 }), Extent { width: nx, height: ny, depth: 1 })?;
-            }
         }
         backend::end_blit(&blit)
     })();

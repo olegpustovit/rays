@@ -133,6 +133,7 @@ The regression is `crates/flow_sop/src/lisp_sop/test_volume.rs` (`cargo t -p flo
 | `sop/volume_from_geometry` | closed mesh; ray parity (density) or jump flooding (sdf) | volume | V7 |
 | `sop/volume_from_points` | points with attributes; sort by cell, then gather | volume | V7 (device binning V4) |
 | `sop/smoke_solve`, `sop/ink_solve` | sources, obstacles; stateful | volume | V3 |
+| `sop/ink_solve_refined` | coarse flow and fine dye with separate sources; stateful | volume | V8 |
 | `scene/volume` | volume, medium parameters | scene object | V5 (raster), V6 (path tracer) |
 
 `sop/smoke_solve` vorticity confinement adds `confinement * dx * (N x omega)` per unit time, with `omega` the
@@ -162,8 +163,30 @@ step until the sum of outgoing Courant numbers is at most 0.95 at every cell. Ea
 reconstruction is also capped by the donor concentration divided by its total outgoing Courant
 number, so an Euler stage can move at most the available dye out of a cell.
 
+`sop/ink_solve_refined` uses aligned velocity and dye grids with the same bounds and an
+integer refinement of 2 to 4 on each axis. `:dye_advection "limited"` uses the same
+conservative face-flux scheme on the fine grid. Each fine face interpolates between the
+two coarse faces along its normal, with constant values across the transverse directions
+inside each coarse face. This preserves the coarse divergence in every child cell and keeps
+the closed walls impermeable. `:confinement` acts on the coarse velocity grid.
+The default `:dye_advection "linear"` retains the semi-Lagrangian transport and mass correction.
+
 Graph projection of these nodes (the volume port type and colour, the slice preview, function zones with a typed
 `p` rail, inspector rows listing grids, resolution, bounds, value range and memory) is V2's.
+
+For a reusable density ramp on a cooked grid, pass a scalar function to `sop/volume_map`. This example
+maps densities below 0.1 to zero and those above 0.3 to one, with a cubic transition between them.
+
+```lisp
+(sop/volume_map volume
+  :grid "density"
+  :function (fn [(p : vec3) (density : float)]
+    (let* [u (min 1.0 (max 0.0 (/ (- density 0.1) 0.2)))]
+      (* (* u u) (- 3.0 (* 2.0 u))))))
+```
+
+For appearance alone, `scene/volume` applies `density_scale`, then `density_floor` and
+`density_gamma` at sample time. This keeps the solver's carried dye and density intact.
 
 ## 7. Not built yet
 

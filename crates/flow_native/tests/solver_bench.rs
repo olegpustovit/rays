@@ -104,6 +104,74 @@ fn smoke_strands_native() {
     host::close(&host);
 }
 
+/// Emit all successful packed candidates in compilation order. A backend can refuse a candidate
+/// before code generation, so refusals are part of the snapshot.
+fn lowered_shaders(programs: &[flow_ir::packed::T]) -> std::collections::BTreeMap<String, Vec<u8>> {
+    use flow_shader::emit;
+
+    assert!(!programs.is_empty(), "lowering compiled no register programs");
+    let mut files = std::collections::BTreeMap::new();
+    for (i, program) in programs.iter().enumerate() {
+        let options = emit::Options { fast: true, tiled: true, spirv: true, ..Default::default() };
+        match emit::kernel(&options, program) {
+            Ok(kernel) => {
+                files.insert(format!("{i:03}.metal"), kernel.source.into_bytes());
+                let (spirv, _, _) = ok(kernel.spirv.force());
+                files.insert(format!("{i:03}.spv"), spirv);
+            }
+            Err(error) => {
+                files.insert(format!("{i:03}.native-refusal"), error.code.into_bytes());
+            }
+        }
+        let (extension, shader) = match flow_web::wgsl::kernel_fast(program) {
+            Ok(wgsl) => ("wgsl", wgsl.source),
+            Err(error) => ("wgsl-refusal", error.code),
+        };
+        files.insert(format!("{i:03}.{extension}"), shader.into_bytes());
+    }
+    files
+}
+
+/// FNV-1a over sorted file names, lengths and emitted bytes, including backend refusals.
+fn lowering_shader_hash(solver: &str, cells: [i64; 3], expected: u64) {
+    let (_host, _queue, config) = native();
+    let source = solver_source(solver, cells, 3, false);
+    let programs = flow_ir::packed::collect_compiled(&mut || {
+        let _root = root(&source, "simulation", config.clone());
+    });
+    let files = lowered_shaders(&programs);
+    let mut hash = 0xcbf29ce484222325_u64;
+    let directory = std::env::var_os("RAYS_LOWERING_DUMP").map(|path| std::path::PathBuf::from(path).join(solver));
+    if let Some(directory) = &directory {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    for (name, bytes) in files {
+        if let Some(directory) = &directory {
+            std::fs::write(directory.join(&name), &bytes).unwrap();
+        }
+        let length = (bytes.len() as u64).to_le_bytes();
+        for byte in name.bytes().chain([0]).chain(length).chain(bytes) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+    assert_eq!(hash, expected, "{solver} lowered shader bytes");
+}
+
+// Lowering alone (parse, check, lower, root) with the phase timers. The editor pays this
+// once per solver at startup.
+fn lowering_profile(solver: &str, cells: [i64; 3]) {
+    let (_host, _queue, config) = native();
+    let source = solver_source(solver, cells, 3, false);
+    let started = Instant::now();
+    let clock: Arc<dyn Fn() -> f64 + Send + Sync> = Arc::new(move || started.elapsed().as_secs_f64());
+    let timing = flow_syntax::phase_timer::SampleGuard::start_arc(clock);
+    let _root = root(&source, "simulation", config);
+    let timer = timing.finish();
+    sample_line(&format!("{solver} lower_profile total {:.3}s", timer.total));
+    for entry in &timer.entries {
+        sample_line(&format!("{solver} lower_profile {:<32} calls {:>6} {:.3}s", entry.phase, entry.calls, entry.seconds));
+    }
+}
 fn enabled() -> bool {
     ["RAYS_BENCH", "RAYS_SLOW"].into_iter().any(|key| std::env::var(key).as_deref() == Ok("1"))
 }
@@ -728,6 +796,10 @@ fn main() {
         ("gpu_smoke_strands_native", smoke_strands_native),
         ("gpu_smoke_step_consumes_resident_volumes", smoke_step_consumes_resident_volumes),
         ("gpu_scene_workload", scene_workload),
+        ("gpu_lowering_profile_smoke", || lowering_profile("smoke", [32; 3])),
+        ("gpu_lowering_profile_ink", || lowering_profile("ink", [16; 3])),
+        ("gpu_lowering_shader_hash_smoke", || lowering_shader_hash("smoke", [32; 3], 0xf8bbbb551ef04edc)),
+        ("gpu_lowering_shader_hash_ink", || lowering_shader_hash("ink", [16; 3], 0x129817f4753d9193)),
         ("gpu_smoke_step_keeps_state_resident", || step_keeps_state_resident("smoke", 32, false, 1)),
         ("gpu_smoke_b_step_keeps_state_resident", || step_keeps_state_resident("smoke", 64, true, 1)),
         ("gpu_open_smoke_b_step_keeps_state_resident", || step_keeps_state_resident_extra("smoke", 64, true, 1, " :open_top true")),

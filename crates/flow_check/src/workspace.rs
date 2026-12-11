@@ -477,7 +477,7 @@ impl Info {
             && self.approx_sources == other.approx_sources && self.state_dep == other.state_dep && self.list_fields == other.list_fields
     }
 
-    fn derive(ty: Ty, values: &[Info]) -> Self {
+    fn derive<'a>(ty: Ty, values: impl IntoIterator<Item = &'a Info>) -> Self {
         let mut result = Self::leaf(ty);
         for value in values {
             result.live |= value.live;
@@ -2062,7 +2062,7 @@ impl Checker {
              self.error(&named.unwrap().form, "E_DUPLICATE_PARAM", &format!("{} input {n} is given twice.", d.name));
          }
          let (term, value) = if let Some(a) = bypos.or(named) {
-             self.need(a, &format!("{} :{n}", d.name), want);
+             self.need(a, format_args!("{} :{n}", d.name), want);
              let mut value = a.info.clone();
              value.ty = ty::coerce(&value.ty, want);
              (a.term, value)
@@ -2192,15 +2192,15 @@ impl Checker {
      let mut args = Vec::with_capacity(arguments.len());
      for argument in arguments {
          let want = if let Some(key) = &argument.key {
-             operator.signature.kw.iter().find(|(name, _)| name == key).map(|(_, ty)| ty.clone())
+             operator.signature.kw.iter().find(|(name, _)| name == key).map(|(_, ty)| ty)
          } else {
              let index = position;
              position += 1;
-             operator.signature.pos.iter().chain(&operator.signature.opt).nth(index).map(|(_, ty)| ty.clone())
-                 .or_else(|| operator.signature.rest.as_ref().map(|(_, ty)| ty.clone()))
+             operator.signature.pos.iter().chain(&operator.signature.opt).nth(index).map(|(_, ty)| ty)
+                 .or_else(|| operator.signature.rest.as_ref().map(|(_, ty)| ty))
          };
          args.push(match want {
-             Some(Ty::Fn(Some(signature))) => Cow::Owned(self.instantiate_fn(cx, argument, &signature, true)),
+             Some(Ty::Fn(Some(signature))) => Cow::Owned(self.instantiate_fn(cx, argument, signature, true)),
              _ => Cow::Borrowed(argument),
          });
      }
@@ -2224,24 +2224,29 @@ impl Checker {
      }
 
      let positional = args.iter().filter(|argument| argument.key.is_none()).collect::<Vec<_>>();
-     let slots = operator.signature.pos.iter().chain(&operator.signature.opt).collect::<Vec<_>>();
+     let fixed_count = operator.signature.pos.len();
+     let slots = fixed_count + operator.signature.opt.len();
      if positional.len() < operator.signature.pos.len()
-         || operator.signature.rest.is_none() && positional.len() > slots.len()
+         || operator.signature.rest.is_none() && positional.len() > slots
      {
          self.error(form, "E_ARITY", &format!("{} takes {} positional inputs; got {}. Expected {}", operator.name, operator.signature.pos.len(), positional.len(), crate::registry::op_signature(operator)));
      }
-     let mut named = Vec::new();
-     let fixed = if operator.signature.rest.is_some() { operator.signature.pos.len() } else { slots.len() };
+     let mut named = Vec::with_capacity(args.len());
+     let fixed = if operator.signature.rest.is_some() { fixed_count } else { slots };
      for (index, argument) in positional.iter().enumerate() {
          if index < fixed {
-             let (name, want) = slots[index];
+             let (name, want) = if index < fixed_count {
+                 &operator.signature.pos[index]
+             } else {
+                 &operator.signature.opt[index - fixed_count]
+             };
              let compatible_number = operator.any_num && match argument.info.ty {
                  Ty::Int | Ty::Float | Ty::Vec3 => true,
                  Ty::Vec2 | Ty::Vec4 => operator.arithmetic.is_some(),
                  _ => false,
              };
              if !compatible_number {
-                 self.need(argument, &format!("{} {}", operator.name, name), want);
+                 self.need(argument, format_args!("{} {}", operator.name, name), want);
              }
              named.push((*name, argument.term));
          } else if let Some((name, want)) = &operator.signature.rest {
@@ -2251,7 +2256,7 @@ impl Checker {
                      self.error(&argument.form, "E_TIME_COUNT", &format!("The list passed to {} changes length with t. The network keeps its shape while playing; animate parameters instead, for example scale a piece to 0.", operator.name));
                  }
              } else {
-                 self.need(argument, &format!("{} {}", operator.name, name), want);
+                 self.need(argument, format_args!("{} {}", operator.name, name), want);
              }
              named.push((*name, argument.term));
          }
@@ -2268,7 +2273,7 @@ impl Checker {
                  self.error(&argument.form, "E_DUPLICATE_PARAM", &format!(":{key} is given twice"));
              }
              Some((_, want)) => {
-                self.need(argument, &format!("{} :{key}", operator.name), want);
+                self.need(argument, format_args!("{} :{key}", operator.name), want);
                  named.push((symbol::intern(key), argument.term));
              }
          }
@@ -2301,11 +2306,11 @@ impl Checker {
          }
      };
      self.literal_checks(form, operator, &args);
-     let values = args.iter().map(|argument| argument.info.clone()).collect::<Vec<_>>();
-     let mut info = Info::derive(result.clone(), &values);
-     info.live = operator.live || values.iter().any(|value| value.live);
+     let values = || args.iter().map(|argument| &argument.info);
+     let mut info = Info::derive(result.clone(), values());
+     info.live = operator.live || values().any(|value| value.live);
      info.live_len = match operator.name.as_str() {
-         "range" | "linspace" => values.iter().any(|value| value.live),
+         "range" | "linspace" => values().any(|value| value.live),
          "take" | "drop" => positional.first().is_some_and(|value| value.info.live)
              || positional.get(1).is_some_and(|value| value.info.live_len),
          "rest" | "reverse" => positional.first().is_some_and(|value| value.info.live_len),
@@ -2326,7 +2331,7 @@ impl Checker {
      };
      let capability = metadata.packed_kind;
      info.approx = match capability {
-         Some(op::PackedKind::Binary(_) | op::PackedKind::Unary(_) | op::PackedKind::Length | op::PackedKind::Noise3 | op::PackedKind::Fma) => values.iter().any(|value| value.approx),
+         Some(op::PackedKind::Binary(_) | op::PackedKind::Unary(_) | op::PackedKind::Length | op::PackedKind::Noise3 | op::PackedKind::Fma) => values().any(|value| value.approx),
          _ => false,
      };
      if capability == Some(op::PackedKind::Exact) || shape_ty(&result) {
@@ -2988,7 +2993,7 @@ fn iterate(&mut self, cx: &Cx, f: &Syntax, forms: &[packed::SyntaxId]) -> (TermI
      v.packed = [cx.path].into_iter().collect();
     (self.make_term(f, ty, Draft::Hof(HofKind::Iterate, terms)), v)
  }
- fn need(&mut self, a: &Arg, what: &str, want: &Ty) -> bool {
+ fn need(&mut self, a: &Arg, what: std::fmt::Arguments<'_>, want: &Ty) -> bool {
      if ty::fits(&a.info.ty, want) || (a.info.ty == Ty::Fn(None) && a.info.callable.is_none() && matches!(want, Ty::Fn(_))) { return true; }
      self.error(&a.form, "E_TYPE", &format!("{what}: expected {}, got {}.", show(want), show(&a.info.ty)));
      false
@@ -3023,7 +3028,7 @@ fn ref_form(&mut self, cx: &Cx, x: &Syntax, forms: &[packed::SyntaxId]) -> (Term
                         self.exact_sink(cx, &value, &format!("ref {g} :{k}"), &v);
                         self.no_fn(&value, &v.ty, &format!("Input :{k} of {g}"));
                         let arg = self.value_arg(&value, &v);
-                         self.need(&arg, &format!(":{k} of {g}"), want);
+                         self.need(&arg, format_args!(":{k} of {g}"), want);
                         overrides.push((symbol::intern(k), t));
                          vs.push(v);
                      }
