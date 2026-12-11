@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "ac0394104056a5d7a9984777ad87ca7f")
+  (digest "dec859e09fcdb403afda9e8385d96ef4")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -3932,6 +3932,7 @@
         (field "confinement" "Confinement" (folder) (float (soft 0 100) (hard nil nil)) (float 0) (primary false) (vec3))
         (field "sweeps" "Pressure sweeps" (folder) (int (soft 1 400) (hard 1 nil)) (int 40) (primary false) (vec3))
         (field "tier_b" "Multigrid" (folder) (bool) (bool false) (primary false) (vec3))
+        (field "storage" "Scalar storage" (folder) (choice "f32" "half") (choice "f32") (primary false) (vec3))
         (field "advection" "Advection" (folder) (choice "linear" "cubic") (choice "linear") (primary false) (vec3))
         (field "open_top" "Open top" (folder) (bool) (bool false) (primary false) (vec3))
         (field "cooling" "Cooling rate" (folder) (float (soft 0 10) (hard 0 nil)) (float 0) (primary false) (vec3))

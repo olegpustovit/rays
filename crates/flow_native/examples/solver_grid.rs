@@ -1,6 +1,6 @@
 //! Measure one closed-box multigrid step on the native GPU.
 //! cargo run -p flow_native --example solver_grid -- smoke 256 256 256
-//! Solver names: smoke, ink (donor cell), or ink-limited.
+//! Solver names: smoke, smoke-half, ink (donor cell), or ink-limited.
 //! RAYS_BENCH_TIMING_ONLY=1 omits the untimed dense readback for large grids.
 //! RAYS_BENCH_FRAMES measures successive cold and warm solver steps.
 //! RAYS_BENCH_BUFFER_LEDGER includes startup memory and queue counters.
@@ -29,13 +29,15 @@ fn ok<T>(result: Result<T, rays_diagnostic::Diagnostic>) -> T {
 
 fn main() -> ExitCode {
     let [case, x, y, z]: [String; 4] = std::env::args().skip(1).collect::<Vec<_>>().try_into()
-        .expect("usage: solver_grid <smoke|ink|ink-limited> <nx> <ny> <nz>");
+        .expect("usage: solver_grid <smoke|smoke-half|ink|ink-limited> <nx> <ny> <nz>");
     let resolution = [x, y, z].map(|arg| arg.parse::<i64>().expect("integer resolution"));
     let frames: i64 = std::env::var("RAYS_BENCH_FRAMES").map_or(1, |arg| arg.parse().expect("integer frame count"));
     assert!(frames > 0);
     let [nx, ny, nz] = resolution;
+    let half = case == "smoke-half";
     let (solver, extra, expected) = match case.as_str() {
         "smoke" => ("smoke", ":confinement 1.0", 1.02),
+        "smoke-half" => ("smoke", r#":confinement 1.0 :storage "half""#, 1.02),
         "ink" => ("ink", "", 1.53),
         "ink-limited" => ("ink", r#":dye_advection "limited""#, 1.53),
         _ => panic!("unknown solver {case}"),
@@ -70,9 +72,13 @@ fn main() -> ExitCode {
     resources("factories ready");
     let scope = host::resident_exact(&host);
     let resident = scope.executor();
-    factories.push(solver_fixture::fixture(resident.as_ref(), "bench_seed", resolution, solver == "smoke", 1.0));
+    let fixture = |name, k| {
+        if half { solver_fixture::fixture_with_storage(resident.as_ref(), name, resolution, true, k, true) }
+        else { solver_fixture::fixture(resident.as_ref(), name, resolution, solver == "smoke", k) }
+    };
+    factories.push(fixture("bench_seed", 1.0));
     resources("seed filled");
-    factories.push(solver_fixture::fixture(resident.as_ref(), "bench_source", resolution, solver == "smoke", 0.5));
+    factories.push(fixture("bench_source", 0.5));
     resident.close();
     drop(scope);
     resources("source filled");
@@ -150,7 +156,8 @@ fn main() -> ExitCode {
         println!("all grids finite, density mean {mean:.6}, range [{lo:.6}, {hi:.6}]");
         let rate = if solver == "smoke" { 0.02 } else { 0.03 };
         let increment = (frames - 1) as f64 * rate;
-        assert!(lo >= 0.0 && hi < 2.0 + increment && (mean - (expected + increment)).abs() <= 1e-4);
+        let tolerance = if half { frames as f64 * 0.0006 } else { 1e-4 };
+        assert!(lo >= 0.0 && hi < 2.0 + increment && (mean - (expected + increment)).abs() <= tolerance);
     }
     for (site, reason, count) in flow_ir::fallback::seen() {
         eprintln!("{site}: {reason} ({count})");

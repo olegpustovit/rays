@@ -299,6 +299,36 @@ fn packed_half_grid_reads_both_lanes() {
     validate_spirv_bytes(&bytes);
 }
 
+fn binary16_storage_keeps_float32_arithmetic() {
+    let source = r#"(let* [g (map (fn [(i : int)] (float i)) (array/range 8 :type int))]
+                       (map (fn [(i : int)] (+ (array/nth g i) 0.125))
+                            (array/range (int/add 8 (frame/index)) :type int)))"#;
+    let program = tp::compile_with(None, true, "", source);
+    let options = spirv::Options {
+        fast: true,
+        half_tables: vec![0],
+        half_outputs: vec![0],
+        ..Default::default()
+    };
+    let kernel = tp::ok(spirv::kernel(&options, &program));
+    validate_spirv_bytes(&kernel.bytes);
+    let words: Vec<u32> = kernel.bytes.chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    let mut operands = &words[5..];
+    let mut widths = Vec::new();
+    let mut conversions = 0;
+    while let Some(&head) = operands.first() {
+        let n = (head >> 16) as usize;
+        match head & 0xffff {
+            22 => widths.push(operands[2]),
+            115 => conversions += 1,
+            _ => {}
+        }
+        operands = &operands[n..];
+    }
+    assert!(widths.contains(&16) && widths.contains(&32));
+    assert!(conversions >= 2, "one load widens and one store narrows");
+}
 fn tiled_integer_range_uses_invocation_id() {
     let program = tp::compile("(map (fn [(i : int)] (float (int/mod (int/add i (frame/index)) 4093))) (array/range 16777473 :type int))");
     let kernel = tp::ok(emit::kernel(&emit::Options { fast: true, tiled: true, ..Default::default() }, &program));
@@ -310,6 +340,7 @@ fn tiled_integer_range_uses_invocation_id() {
 }
 
 pub const CASES: &[(&str, fn())] = &[
+    ("binary16_storage_keeps_float32_arithmetic", binary16_storage_keeps_float32_arithmetic),
     ("tiled_integer_range_uses_invocation_id", tiled_integer_range_uses_invocation_id),
     ("printed_state_stencil", printed_state_stencil),
     ("packed_half_grid_reads_both_lanes", packed_half_grid_reads_both_lanes),

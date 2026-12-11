@@ -684,7 +684,7 @@ fn signature(primitive: &Primitive) -> Option<Vec<&'static str>> {
         P::Fma | P::CheckedFma => vec!["a", "b", "c"],
         P::CheckedMul => vec!["a", "b"],
         P::Fail(..) | P::FailDiagnostic(_) => vec![],
-        P::TextConcat | P::SequenceConcat | P::Rand | P::ColorParse => return None,
+        P::TextConcat | P::SequenceConcat | P::Rand | P::ColorParse | P::ArrayHalf => return None,
     })
 }
 

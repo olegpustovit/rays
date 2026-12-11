@@ -135,6 +135,7 @@ pub struct Emitter {
     uniform_pointer: i64,
     storage_pointer: i64,
     uint_storage_pointer: i64,
+    half_storage: Option<(i64, i64, Vec<i64>)>,
     #[allow(dead_code)]
     status: i64,
     uint_function_pointer: i64,
@@ -254,13 +255,30 @@ impl Emitter {
     }
     fn load(&mut self, variable: i64, index: i64) -> i64 {
         let zero = self.u(0);
+        let float = self.float;
+        if let Some((half, pointer, vars)) = &self.half_storage {
+            if vars.contains(&variable) {
+                let half = *half;
+                let ptr = self.result(*pointer, 65, &[variable, zero, index]);
+                let value = self.result(half, 61, &[ptr]);
+                return self.result(float, 115, &[value]);
+            }
+        }
         let ty = self.storage_pointer;
         let pointer = self.result(ty, 65, &[variable, zero, index]);
-        let float = self.float;
         self.result(float, 61, &[pointer])
     }
     fn store(&mut self, variable: i64, index: i64, value: i64) {
         let zero = self.u(0);
+        if let Some((half, pointer, vars)) = &self.half_storage {
+            if vars.contains(&variable) {
+                let half = *half;
+                let ptr = self.result(*pointer, 65, &[variable, zero, index]);
+                let narrow = self.result(half, 115, &[value]);
+                self.body(62, &[ptr, narrow]);
+                return;
+            }
+        }
         let ty = self.storage_pointer;
         let pointer = self.result(ty, 65, &[variable, zero, index]);
         self.body(62, &[pointer, value]);
@@ -469,10 +487,10 @@ fn unary(e: &mut Emitter, operation: Unary, value: i64) -> i64 {
 }
 
 /// A runtime-array storage type: (the struct's, the element's) pointer types.
-fn storage_type(words: &mut Words, scalar: i64) -> (i64, i64) {
+fn storage_type(words: &mut Words, scalar: i64, stride: i64) -> (i64, i64) {
     let array = words.declare(29, &[scalar]);
     let structure = words.declare(30, &[array]);
-    instruction(&mut words.annotations, 71, &[array, 6, 4]);
+    instruction(&mut words.annotations, 71, &[array, 6, stride]);
     instruction(&mut words.annotations, 71, &[structure, 2]);
     instruction(&mut words.annotations, 72, &[structure, 0, 35, 0]);
     let a = words.declare(32, &[12, structure]);
@@ -2068,7 +2086,12 @@ impl EP {
         let uint = self.e.uint;
         let at = self.e.result(uint, if self.e.int32 { 124 } else { 113 }, &[at]);
         let offset = self.e.offset(at, width, component);
-        self.e.load_uint(self.gathers[k], offset)
+        let buffer = self.gathers[k];
+        if self.e.half_storage.as_ref().is_some_and(|(_, _, vars)| vars.contains(&buffer)) {
+            let value = self.e.load(buffer, offset);
+            return self.e.result(uint, 124, &[value]);
+        }
+        self.e.load_uint(buffer, offset)
     }
     /// OpConvertUToF of a uint32 word, or OpConvertSToF when the words are signed Ints
     fn word_to_float(&self) -> i64 {
@@ -2956,6 +2979,9 @@ pub struct Options {
     pub uint32_outputs: Vec<i64>,
     pub uint32_inputs: Vec<i64>,
     pub uint32_tables: Vec<i64>,
+    pub half_inputs: Vec<i64>,
+    pub half_tables: Vec<i64>,
+    pub half_outputs: Vec<i64>,
     pub unfold: Option<i64>,
 }
 
@@ -2975,6 +3001,9 @@ impl Default for Options {
             uint32_outputs: vec![],
             uint32_inputs: vec![],
             uint32_tables: vec![],
+            half_inputs: vec![],
+            half_tables: vec![],
+            half_outputs: vec![],
             unfold: None,
         }
     }
@@ -3060,6 +3089,17 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
             _ => return Err(fail_d("Uint32 output requires a scalar integer result in fast precision.")),
         }
     }
+    let half_inputs = &options.half_inputs;
+    let half_tables = &options.half_tables;
+    let half_outputs = &options.half_outputs;
+    let half_enabled = !half_inputs.is_empty() || !half_tables.is_empty() || !half_outputs.is_empty();
+    if half_enabled && (!fast || options.unfold.is_some()
+        || half_inputs.iter().any(|&i| i < 0 || i as usize >= input_uint32.len() || input_uint32[i as usize] || index_inputs[i as usize])
+        || half_tables.iter().any(|i| options.uint32_tables.contains(i) || !layout.gathers.iter().any(|(_, (table, _))| table == i))
+        || half_outputs.iter().any(|&i| i < 0 || i >= layout.output_count || output_uint32[i as usize]))
+    {
+        return Err(fail_d("Binary16 storage requires fast floating-point buffers."));
+    }
     let mut uint32_words: Vec<i64> = Vec::new();
     if options.uint32_scalars {
         if !fast {
@@ -3094,8 +3134,16 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
     let _vector4 = m.words.declare(23, &[uint, 4]);
     let vector4 = _vector4;
     let function_type = m.words.declare(33, &[void]);
-    let (storage, storage_pointer) = storage_type(&mut m.words, float);
-    let (uint_storage, uint_storage_pointer) = storage_type(&mut m.words, uint);
+    let (storage, storage_pointer) = storage_type(&mut m.words, float, 4);
+    let (uint_storage, uint_storage_pointer) = storage_type(&mut m.words, uint, 4);
+    let (half, half_block, half_pointer) = if half_enabled {
+        let half = m.words.declare(22, &[16]);
+        let (block, pointer) = storage_type(&mut m.words, half, 2);
+        (half, block, pointer)
+    } else {
+        (0, 0, 0)
+    };
+    let mut half_vars = Vec::new();
     let uint_function_pointer = m.words.declare(32, &[7, uint]);
     let uniform_length = m.words.constant(uint, kernel_layout::uniform_words(&layout) as i32);
     let uniform_array = m.words.declare(28, &[vector4, uniform_length]);
@@ -3108,18 +3156,29 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
     let invocation_pointer = m.words.declare(32, &[1, vector3]);
     let mut inputs = Vec::new();
     for (index, used) in layout.input_used.iter().enumerate() {
-        inputs.push(if *used && !index_inputs[index] { m.bind(if input_uint32[index] { uint_storage } else { storage }, 12, index as i64, BindingKind::StorageBuffer) } else { 0 });
+        let narrow = half_inputs.contains(&(index as i64));
+        let layout = if narrow { half_block } else if input_uint32[index] { uint_storage } else { storage };
+        let var = if *used && !index_inputs[index] { m.bind(layout, 12, index as i64, BindingKind::StorageBuffer) } else { 0 };
+        if narrow && var != 0 { half_vars.push(var); }
+        inputs.push(var);
     }
     let mut outputs = Vec::new();
     for index in 0..layout.output_count {
-        outputs.push(m.bind(if output_uint32[index as usize] { uint_storage } else { storage }, 12, layout.input_count + index, BindingKind::StorageBuffer));
+        let narrow = half_outputs.contains(&index);
+        let block = if narrow { half_block } else if output_uint32[index as usize] { uint_storage } else { storage };
+        let var = m.bind(block, 12, layout.input_count + index, BindingKind::StorageBuffer);
+        if narrow { half_vars.push(var); }
+        outputs.push(var);
     }
     let uniform_buffer = m.bind(uniform_type, 2, layout.uniform_binding, BindingKind::UniformBuffer);
     let status = m.bind(uint_storage, 12, layout.status_binding, BindingKind::StorageBuffer);
     let table = layout.table_binding.map(|binding| m.bind(uint_storage, 12, binding, BindingKind::StorageBuffer));
     let mut gathers = Vec::new();
-    for k in 0..layout.gathers.len() {
-        gathers.push(m.bind(uint_storage, 12, layout.gather_base + k as i64, BindingKind::StorageBuffer));
+    for (k, (_, (table, _))) in layout.gathers.iter().enumerate() {
+        let narrow = half_tables.contains(table);
+        let var = m.bind(if narrow { half_block } else { uint_storage }, 12, layout.gather_base + k as i64, BindingKind::StorageBuffer);
+        if narrow { half_vars.push(var); }
+        gathers.push(var);
     }
     let counts = layout.counts.map(|_| {
         let input = m.bind(uint_storage, 12, layout.count_base, BindingKind::StorageBuffer);
@@ -3220,6 +3279,7 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
         uniform_pointer,
         storage_pointer,
         uint_storage_pointer,
+        half_storage: half_enabled.then_some((half, half_pointer, half_vars)),
         status,
         uint_function_pointer,
         status_bits: 0,
@@ -3337,6 +3397,9 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
         add_word(&mut module_bytes, w);
     }
     instruction(&mut module_bytes, 17, &[1]);
+    if half_enabled {
+        instruction(&mut module_bytes, 17, &[4433]); // StorageBuffer16BitAccess
+    }
     if long.is_some() && !e.int32 {
         instruction(&mut module_bytes, 17, &[11]);
     }
@@ -3434,8 +3497,8 @@ pub fn stage(s: &StageSpec, program: &packed::T) -> Result<Vec<u8>, Diagnostic> 
     };
     st.vec2 = st.vector(&mut e, 2);
     st.vec4 = st.vector(&mut e, 4);
-    let (storage, storage_pointer) = storage_type(&mut e.words, float);
-    let (uint_storage, uint_storage_pointer) = storage_type(&mut e.words, uint);
+    let (storage, storage_pointer) = storage_type(&mut e.words, float, 4);
+    let (uint_storage, uint_storage_pointer) = storage_type(&mut e.words, uint, 4);
     for (location, width, flat) in &s.inputs {
         let id = st.io(&mut e, 0, 1, *width, Some(*location), *flat);
         st.inputs.push(id);

@@ -81,6 +81,62 @@ fn cook(session: &mut session::T, root: &node::T, frame: i64) -> session::Output
     ok(session::cook(session, None, &context, root))
 }
 
+fn smoke_half_storage_parity() {
+    let (host, queue, config) = native();
+    let source = r#"(workspace smoke_storage
+      (defn fixture :context value [(gain : float)]
+        (let* [s (volume_shape [32 32 32] [0 0 0] [1 1 1])]
+          {:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
+           :velocity (array/vec3 (grid_count s) [0.01 0.02 -0.01])
+           :density (grid_map s (fn [(p : vec3)] (* gain (+ 0.1 (* p.x 0.8)))))
+           :temperature (grid_map s (fn [(p : vec3)] (* gain (+ 0.2 (* p.y 0.6)))))}))
+      (graph seed :context sop (sop/volume_pack (fixture 1.0)))
+      (graph emit :context sop (sop/volume_pack (fixture 0.5)))
+      (graph full :context sop (sop/smoke_solve (ref seed) (ref emit) :sweeps 2))
+      (graph half :context sop (sop/smoke_solve (ref seed) (ref emit) :sweeps 2 :storage "half")))"#;
+    let forms = syntax::parse(source).unwrap();
+    let workspace = ok(lower::workspace(None, vec![], lower::Options { gpu: config, ..Default::default() }, &forms));
+    let get = |name| lisp_sop::root(&workspace, workspace.graphs.iter().find(|g| g.name == name).unwrap()).unwrap();
+    let [full, half] = ["full", "half"].map(get);
+    let mut full_session = session::create(8, 24 << 20).unwrap();
+    let mut half_session = session::create(8, 24 << 20).unwrap();
+    let mut outputs = None;
+    for frame in 0..4 {
+        let want = cook(&mut full_session, &full, frame);
+        let before = host::stats(&host);
+        let got = cook(&mut half_session, &half, frame);
+        let after = host::stats(&host);
+        assert!(after.resident_dispatches > before.resident_dispatches);
+        assert_eq!(after.payload_readback_bytes, before.payload_readback_bytes);
+        outputs = Some((want, got));
+    }
+    let epoch = ogpu::gpu_timing(&queue).submitted_epoch;
+    ogpu::complete_through(&queue, epoch).unwrap();
+    let (want, got) = outputs.unwrap();
+    let want = payload::volume(&want.payload).unwrap();
+    let got = payload::volume(&got.payload).unwrap();
+    assert_eq!(volume::device(&got).len(), 3);
+    for field in ["density", "temperature"] {
+        let (_, grid) = volume::device(&got).iter().find(|(name, _)| name == field).unwrap();
+        let (buffer, len, _, unpin) = flow_gpu::run::pin_half(&grid.handle).expect("binary16 device storage");
+        assert_eq!(len, 32 * 32 * 32);
+        assert!(ogpu::buffer_size(&buffer) >= len * 2 && ogpu::buffer_size(&buffer) < len * 4);
+        unpin();
+    }
+    for (name, expected) in volume::grids(&want) {
+        let actual = volume::find(&got, name).unwrap();
+        assert_eq!(actual.values.len(), expected.values.len());
+        // Four binary16 stores near 1.0 can accumulate about 0.002 absolute rounding error.
+        for (&a, &b) in actual.values.iter().zip(expected.values.iter()) {
+            assert!((a - b).abs() <= 0.0025, "{name}: half {a}, f32 {b}");
+        }
+    }
+    session::close(&mut full_session);
+    session::close(&mut half_session);
+    drop(workspace);
+    host::close(&host);
+}
+
 fn smoke_step_consumes_resident_volumes() {
     let resolution = [32; 3];
     let (host, _, config) = native();
@@ -644,6 +700,7 @@ fn main() {
         ("gpu_open_pressure_192x464x192_divergence", || open_pressure_projection_native([192, 464, 192], [2.6, 6.2833, 2.6])),
         ("gpu_open_pressure_192x512x192_divergence", || open_pressure_projection_native([192, 512, 192], [2.6, 6.9333, 2.6])),
         ("gpu_smoke_strands_native", smoke_strands_native),
+        ("gpu_smoke_half_storage_parity", smoke_half_storage_parity),
         ("gpu_smoke_step_consumes_resident_volumes", smoke_step_consumes_resident_volumes),
         ("gpu_scene_workload", scene_workload),
         ("gpu_smoke_step_keeps_state_resident", || step_keeps_state_resident("smoke", 32, false, 1)),

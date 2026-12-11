@@ -15,6 +15,7 @@
    (confinement : float 0.0 :label "Confinement" :min 0 :max 100)
    (sweeps : int 40 :label "Pressure sweeps" :min 1 :max 400 :hard_min 1)
    (tier_b : bool false :label "Multigrid")
+   (storage : text "f32" :label "Scalar storage" :choices ["f32" "half"])
    (advection : text "linear" :label "Advection" :choices ["linear" "cubic"])
    (open_top : bool false :label "Open top")
    (cooling : float 0.0 :label "Cooling rate" :min 0 :max 10 :hard_min 0)
@@ -28,13 +29,19 @@
          solid (if (sop/volume_has_grid volume "solid")
                  (sop/volume_grid volume "solid" :type "float")
                  (array/float 0))
+         store (fn [(field : (array float))] (if (equal? storage "half") (array/half field) field))
          src {:velocity (sop/volume_grid source "velocity" :type "vec3")
-              :density (sop/volume_grid source "density" :type "float")
-              :temperature (sop/volume_grid source "temperature" :type "float")}
+              :density (store (sop/volume_grid source "density" :type "float"))
+              :temperature (store (sop/volume_grid source "temperature" :type "float"))}
          seed {:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
                :velocity (sop/volume_grid volume "velocity" :type "vec3")
-               :density (sop/volume_grid volume "density" :type "float")
-               :temperature (sop/volume_grid volume "temperature" :type "float")}]
-    (sop/volume_pack (state [v seed] (smoke_solve_step v src solid dt buoyancy confinement sweeps tier_b
-      (equal? advection "cubic") open_top cooling dissipation turbulence turbulence_scale
-      (if (= turbulence 0.0) 0.0 (* dt (sop/context_frame))))))))
+               :density (store (sop/volume_grid volume "density" :type "float"))
+               :temperature (store (sop/volume_grid volume "temperature" :type "float"))}]
+    (sop/volume_pack
+      (state [v seed]
+        (let* [next (smoke_solve_step v src solid dt buoyancy confinement sweeps tier_b
+                      (equal? advection "cubic") open_top cooling dissipation turbulence turbulence_scale
+                      (if (= turbulence 0.0) 0.0 (* dt (sop/context_frame))))]
+          (if (equal? storage "half")
+            (assoc (assoc next :density (array/half next.density)) :temperature (array/half next.temperature))
+            next))))))

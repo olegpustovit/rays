@@ -41,6 +41,8 @@ fn ix(n: i64) -> usize { n as usize }
 /// The no-device default of every method declines (`Ok(None)`, `None`), finishes a value as itself and
 /// closes and settles nothing, so an implementation overrides what its device does.
 pub trait Resident: Send + Sync {
+    fn half(&self, _value: &Value) -> Result<Option<Value>, Diagnostic> { Ok(None) }
+    fn half_fill(&self, _count: i64, _value: f64) -> Result<Option<Value>, Diagnostic> { Ok(None) }
     fn fill(&self, _ty: &Ty, _length: i64, _value: &Value) -> Result<Option<Value>, Diagnostic> { Ok(None) }
     /// run the region with these arguments on the device (`locals`: the draw's); None leaves it to the CPU
     fn invoke(&self, _region: &Packed, _args: &[Value], _locals: &[Value], _live: &Frame) -> Result<Option<Value>, Diagnostic> { Ok(None) }
@@ -950,7 +952,7 @@ fn resident_loop(program: &Program, s: &Statement) -> bool {
     let expr = |e: &Expr| -> bool {
         match e {
             Expr::Constant(_) | Expr::Local(_) | Expr::Field(..) | Expr::Frame(_) | Expr::CallIndex(_) => true,
-            Expr::Prim(Primitive::ArrayCompact | Primitive::Coerce(_) | Primitive::ArrayCount, _) => true,
+            Expr::Prim(Primitive::ArrayCompact | Primitive::ArrayHalf | Primitive::Coerce(_) | Primitive::ArrayCount, _) => true,
             Expr::Prim(_, args) => scalars(&args.iter().map(|(_, n)| *n).collect::<Vec<_>>()),
             Expr::Vec(ns) | Expr::Items(ns) => scalars(ns),
             Expr::Fields(xs) => scalars(&xs.iter().map(|(_, n)| *n).collect::<Vec<_>>()),
@@ -2071,6 +2073,26 @@ impl Ctx {
     fn statement(&self, s: &Statement) -> Run {
         let program = self.program.clone();
         match &s.node {
+            StatementNode::Assign(n, Expr::Prim(Primitive::ArrayHalf, args)) if args.len() == 1 => {
+                let (n, arg) = (ix(*n), ix(args[0].1));
+                Arc::new(move |st| {
+                    let source = &st.values[arg];
+                    let mut source = if source.is_data_source() {
+                        e::host::force_reference(source, &st.live, None, None, st.resolve.clone())?
+                    } else {
+                        source.clone()
+                    };
+                    if let Some(resident) = st.resident.clone().filter(|_| st.resident_on) {
+                        if let Some(device) = resident.half(&source)? {
+                            st.values[n] = device;
+                            return Ok(());
+                        }
+                        source = resident.finish(&source)?;
+                    }
+                    st.values[n] = v::binary16_array(&e::device::thaw(&source))?;
+                    Ok(())
+                })
+            }
             StatementNode::Assign(n, e @ Expr::Prim(op @ (Primitive::ArrayCompact | Primitive::Coerce(Ty::Array(_))), args)) if args.len() == 1 => {
                 // in a resident fold the device compacts and retypes its own arrays; the host otherwise
                 let value = self.expression(e);

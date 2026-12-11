@@ -125,6 +125,7 @@ pub(crate) struct Placeholder {
     hold: Value,
     kind: i64,
     uint32: bool,
+    half: Cell<bool>,
     buffer: (Buffer, i64),
     length: i64,
     cell: Option<(Buffer, i64)>,
@@ -166,6 +167,7 @@ impl Placeholder {
             hold: self.hold.clone(),
             kind: self.kind,
             uint32: self.uint32,
+            half: Cell::new(self.half.get()),
             buffer: self.buffer.clone(),
             length: self.length,
             cell: self.cell.clone(),
@@ -197,6 +199,7 @@ struct Site {
     inputs: RefCell<Option<phost::Inputs>>,
     /// its kernel run n passes in a lane, by n
     unfolds: RefCell<Vec<(i64, Option<run::T>)>>,
+    half_runs: RefCell<Vec<(Vec<i64>, Vec<i64>, run::T)>>,
 }
 
 pub(crate) struct Data {
@@ -867,6 +870,7 @@ impl Scope {
     fn durable(&self, v: &Value) -> Option<Rc<Placeholder>> {
         let held = flow_eval::device::held_by_device(v);
         // an integer array's words are signed ones: only an exact scope binds them
+        let mut half = false;
         let (key, (buffer, count, _, unpin), uint32) = match v {
             Value::IntArray(a) if held && self.signed => {
                 let (buffer, whole, valid, unpin) = run::pin_words(&flow_ir::packed::host::integer_input(a)?, true)?;
@@ -874,7 +878,11 @@ impl Scope {
             }
             _ => {
                 let a = float_array(v)?;
-                let pin = if held { run::pin(a) } else if self.resolve.is_some() { run::pin_snapshot(a) } else { None };
+                let pin = if held {
+                    let narrow = run::pin_half(a);
+                    half = narrow.is_some();
+                    narrow.or_else(|| run::pin(a))
+                } else if self.resolve.is_some() { run::pin_snapshot(a) } else { None };
                 (Arc::as_ptr(a) as usize, pin?, false)
             }
         };
@@ -885,6 +893,7 @@ impl Scope {
             hold: v.clone(),
             kind: if uint32 { 0 } else { kind_of(v) },
             uint32,
+            half: Cell::new(half),
             buffer: (buffer.clone(), buffer_bytes(&buffer)),
             length: count,
             cell: None,
@@ -943,6 +952,7 @@ impl Scope {
             hold: v.clone(),
             kind,
             uint32: self.uint32 && *ty == int_array_ty(),
+            half: Cell::new(false),
             buffer,
             length,
             cell,
@@ -1131,6 +1141,9 @@ impl Scope {
         let buffer = gpu_r(b::create_mapped_buffer(&device, BufferDescriptor { label: Some("Flow resident".to_owned()), size, usage: vec![BufferUsage::Storage, BufferUsage::CopySrc, BufferUsage::CopyDst] }))?;
         t.0.resident_buffers.set(t.0.resident_buffers.get() + 1);
         mem::charge(&RESIDENT_OWNER, resident_bytes(&buffer));
+        if large && self.s.borrow().ledger {
+            eprintln!("resident-allocated\t{}", b::allocated_size(&device));
+        }
         Ok((buffer, bytes))
     }
 
@@ -1240,6 +1253,7 @@ impl Scope {
             hold: v.clone(),
             kind,
             uint32: false,
+            half: Cell::new(false),
             buffer: b_,
             length: f.len() as i64 / kind,
             cell: None,
@@ -1267,7 +1281,11 @@ impl Scope {
 
     /// a region's kernel; `unfold` n runs it n passes in each lane (`Emit.kernel ~unfold`)
     fn emit(&self, unfold: Option<i64>, packed: &Packed) -> Result<Kernel, Diagnostic> {
-        let base = emit::Options { tiled: true, spirv: is_vulkan(), fast: true, unfold, ..emit::Options::default() };
+        self.emit_with_storage(unfold, packed, vec![], vec![])
+    }
+
+    fn emit_with_storage(&self, unfold: Option<i64>, packed: &Packed, half_inputs: Vec<i64>, half_tables: Vec<i64>) -> Result<Kernel, Diagnostic> {
+        let base = emit::Options { tiled: true, spirv: is_vulkan(), fast: true, unfold, half_inputs, half_tables, ..emit::Options::default() };
         if !self.uint32 {
             return emit::kernel(&base, packed);
         }
@@ -1310,6 +1328,7 @@ impl Scope {
         let site = Rc::new(Site {
             run: run_,
             unfolds: RefCell::new(vec![]),
+            half_runs: RefCell::new(vec![]),
             slots: RefCell::new(vec![]),
             shown: RefCell::new(None),
             plan: RefCell::new(None),
@@ -1667,6 +1686,32 @@ impl Scope {
             Ok(level) => level,
         };
         let Level { mut count, n, held: held_, inputs, bound_arrays, bound_tables } = level;
+        let run_ = if self.s.borrow().table.iter().any(|p| p.half.get() && !p.dead.get()) {
+            let state = self.s.borrow();
+            let narrow = |b: &Buffer| state.table.iter().rev().find(|p| !p.dead.get() && same_buffer(b, &p.buffer.0)).is_some_and(|p| p.half.get());
+            let half_inputs: Vec<i64> = bound_arrays.iter().enumerate()
+                .filter_map(|(i, b)| b.as_ref().is_some_and(narrow).then_some(i as i64)).collect();
+            let half_tables: Vec<i64> = bound_tables.iter().enumerate()
+                .filter_map(|(i, b)| b.as_ref().is_some_and(|(buffer, _)| narrow(buffer)).then_some(i as i64)).collect();
+            if half_inputs.is_empty() && half_tables.is_empty() {
+                run_
+            } else {
+                if steps > 0 { return Ok(None); }
+                let cached = site.half_runs.borrow().iter().find(|(i, t, _)| *i == half_inputs && *t == half_tables)
+                    .map(|(_, _, run)| run.clone());
+                match cached {
+                    Some(run) => run,
+                    None => {
+                        let msl = self.emit_with_storage(None, packed, half_inputs.clone(), half_tables.clone())?;
+                        let run = run::create(None, &self.t.0.gpu, &self.t.0.pipelines, &msl);
+                        site.half_runs.borrow_mut().push((half_inputs, half_tables, run.clone()));
+                        run
+                    }
+                }
+            }
+        } else {
+            run_
+        };
         // A literal map still writes a device buffer for later grid consumers. Its extent
         // is known without dispatching a reduction or constructing an array on the host.
         let literal_extent = if steps == 0 && count.is_none() && n > 0
@@ -1845,6 +1890,7 @@ impl Scope {
     /// a two- or three-pass reduction (shaders/extent.rays) committed, then 12 bytes read. None for
     /// an array it does not hold, one of unknown count, or a non-finite element.
     fn extent(&self, v: &Value) -> Result<Option<(f64, f64)>, Diagnostic> {
+        if self.find(v).is_some_and(|p| p.half.get()) { return Ok(None); }
         const LANES: i64 = 16 * 1024;
         // Only an array the device made: `find` would pin a host array to look at it.
         let found = match v {
@@ -1997,7 +2043,7 @@ impl Scope {
         };
         let side = |v: &Value| -> Option<Side> {
             match self.find(v) {
-                Some(p) if p.known && !p.uint32 => Some(Side::Device(p)),
+                Some(p) if p.known && !p.uint32 && !p.half.get() => Some(Side::Device(p)),
                 Some(_) => None,
                 None => float_array(v).map(|f| Side::Host(f.clone())),
             }
@@ -2172,6 +2218,16 @@ impl Scope {
             t.0.resident_payload_bytes.set(t.0.resident_payload_bytes.get() + length * 4);
             return Ok(Value::IntArray(Arc::new(values)));
         }
+        if p.half.get() {
+            if epoch > b::completed_epoch(&self.queue) {
+                gpu_r(b::complete_through(&self.queue, epoch))?;
+            }
+            let bytes = gpu_r(b::read_buffer(&p.buffer.0, 0, (length * 2 + 3) & !3))?;
+            t.0.resident_payload_bytes.set(t.0.resident_payload_bytes.get() + length * 2);
+            let data = bytes.chunks_exact(2).take(length as usize)
+                .map(|word| value::binary16_to_float(u16::from_le_bytes(word.try_into().unwrap()))).collect();
+            return Ok(Value::Floats(1, Arc::new(data)));
+        }
         let xs = run::read_floats(&self.queue, &p.buffer.0, epoch, length * width)?;
         t.0.resident_payload_bytes.set(t.0.resident_payload_bytes.get() + length * width * 4);
         Ok(match v {
@@ -2328,6 +2384,66 @@ impl Scope {
             }
             _ => Ok(None),
         }
+    }
+
+    fn half_slot(&self) -> Rc<HSlot> {
+        let slot = self.range_slot();
+        if !self.s.borrow().extra_slots.iter().any(|s| Rc::ptr_eq(s, &slot)) {
+            self.s.borrow_mut().extra_slots.push(slot.clone());
+        }
+        slot
+    }
+
+    fn half_output(&self, slot: &Rc<HSlot>, buffer: (Buffer, i64), count: i64) -> Value {
+        let ty = Ty::Array(Box::new(Ty::Float));
+        let result = self.placeholder(false, true, i64::MAX, None, slot, &ty, buffer, None, count);
+        self.find(&result).unwrap().half.set(true);
+        result
+    }
+
+    fn half_fill(&self, count: i64, v: f64) -> Result<Option<Value>, Diagnostic> {
+        if !is_vulkan() || !self.live_ok() || count <= 0 || count > u32::MAX as i64 { return Ok(None); }
+        let words = (count + 1) / 2;
+        let slot = self.half_slot();
+        let buffer = self.alloc_with_trim(&slot, words * 4, true)?;
+        let bits = ogpu_core::types::half_of_float(v.clamp(-65504.0, 65504.0));
+        let result = self.commands().and_then(|(_, encoder)| {
+            run::encode_fill(&encoder, &self.t.0.pipelines, Some(bits | (bits << 16)), &buffer.0, words)
+        });
+        if let Err(e) = result { slot.spent.borrow_mut().push(buffer); return Err(e); }
+        Ok(Some(self.half_output(&slot, buffer, count)))
+    }
+
+    fn half(&self, v: &Value) -> Result<Option<Value>, Diagnostic> {
+        if !is_vulkan() || !self.live_ok() { return Ok(None); }
+        let Value::Floats(1, data) = v else { return Ok(None) };
+        let resident = self.find(v);
+        if resident.as_ref().is_some_and(|p| p.half.get()) { return Ok(Some(v.clone())); }
+        if resident.is_none() && flow_eval::device::held_by_device(v) { return Ok(None); }
+        let count = match &resident {
+            Some(p) => self.count_of(p)?,
+            None => data.len() as i64,
+        };
+        if count == 0 { return Ok(Some(v.clone())); }
+        if count < 0 || count > u32::MAX as i64 { return Ok(None); }
+        let bytes = (count * 2 + 3) & !3;
+        let slot = self.half_slot();
+        let buffer = self.alloc_with_trim(&slot, bytes, true)?;
+        let result = if let Some(p) = resident {
+            self.commands().and_then(|(_, encoder)| {
+                run::encode_binary16(&encoder, &self.t.0.pipelines, &p.buffer.0, &buffer.0, count)
+            })
+        } else {
+            let mut raw = Vec::with_capacity(bytes as usize);
+            for &x in data.iter() {
+                let half = ogpu_core::types::half_of_float(x.clamp(-65504.0, 65504.0));
+                raw.extend_from_slice(&(half as u16).to_le_bytes());
+            }
+            raw.resize(bytes as usize, 0);
+            gpu_r(b::write_buffer(&buffer.0, 0, &raw))
+        };
+        if let Err(e) = result { slot.spent.borrow_mut().push(buffer); return Err(e); }
+        Ok(Some(self.half_output(&slot, buffer, count)))
     }
 
     fn fill(&self, ty: &Ty, length: i64, v: &Value) -> Result<Option<Value>, Diagnostic> {
@@ -2597,9 +2713,11 @@ impl Scope {
         let p = self.find(value_).filter(|p| !p.uint32 && p.kind > 0 && !self.s.borrow().durables.contains(&p.key) && !self.s.borrow().adopted.contains(&p.key))?;
         self.settle_inner().ok()?;
         let aliases: Vec<Rc<Placeholder>> = self.s.borrow().table.iter().rev().filter(|a| !a.dead.get() && same_buffer(&a.buffer.0, &p.buffer.0)).cloned().collect();
-        let holder = run::adopt_float(&self.owner(), &p.buffer.0, self.count_of(&p).ok()?, p.kind).ok()?;
+        let count = self.count_of(&p).ok()?;
+        let holder = if p.half.get() { run::adopt_half(&self.owner(), &p.buffer.0, count) }
+            else { run::adopt_float(&self.owner(), &p.buffer.0, count, p.kind) }.ok()?;
         if let Some(Value::Floats(1..=4, a)) = &holder.resident {
-            if let Some((_, _, _, unpin)) = run::pin(a) {
+            if let Some((_, _, _, unpin)) = run::pin_half(a).or_else(|| run::pin(a)) {
                 self.s.borrow_mut().on_close.push(Box::new(move || unpin()));
             }
         }
@@ -2621,7 +2739,7 @@ impl Scope {
         let held = |keys: &Vec<usize>| keys.contains(&p.key);
         // a held array is settled and complete: its words are read with no wait on this scope's work
         let durable = held(&self.s.borrow().durables);
-        if (durable && !p.uint32) || held(&self.s.borrow().adopted) || (p.kind == 0 && !p.uint32) {
+        if p.half.get() || (durable && !p.uint32) || held(&self.s.borrow().adopted) || (p.kind == 0 && !p.uint32) {
             return Ok(None);
         }
         if !durable {
@@ -2822,6 +2940,12 @@ fn resident_words(uint32: bool, signed: bool, t: &T, resolve: Option<core_exec::
 struct HostResident(Arc<Guard>, std::sync::Weak<HostResident>);
 
 impl core_exec::Resident for HostResident {
+    fn half(&self, v: &Value) -> Result<Option<Value>, Diagnostic> {
+        scope_of(&self.0).map_or(Ok(None), |s| s.half(v))
+    }
+    fn half_fill(&self, count: i64, v: f64) -> Result<Option<Value>, Diagnostic> {
+        scope_of(&self.0).map_or(Ok(None), |s| s.half_fill(count, v))
+    }
     fn fill(&self, ty: &Ty, length: i64, v: &Value) -> Result<Option<Value>, Diagnostic> {
         scope_of(&self.0).map_or(Ok(None), |s| s.fill(ty, length, v))
     }

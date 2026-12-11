@@ -1,0 +1,14 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer Source { float values[]; } source_grid;
+layout(set = 0, binding = 1, std430) writeonly buffer Target { float16_t values[]; } target_grid;
+layout(set = 0, binding = 2, std140) uniform Params { uint count; } params;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256u;
+    if (i < params.count) {
+        target_grid.values[i] = float16_t(clamp(source_grid.values[i], -65504.0, 65504.0));
+    }
+}
