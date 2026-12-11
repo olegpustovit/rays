@@ -84,8 +84,14 @@ fn cook(session: &mut session::T, root: &node::T, frame: i64) -> session::Output
 // The reference and half cases share this uniform closed-box workload. The
 // fields stay uniform through transport and accumulate their source each step.
 fn smoke_storage_precision(half: bool) {
-    let (host, queue, config) = native();
     let storage = if half { ":half" } else { ":f32" };
+    let started = Instant::now();
+    let log = std::env::var_os("RAYS_BENCH_LOG").is_some();
+    let mark = |phase: &str| {
+        if log { sample_line(&format!("{storage} {phase} {:.3} s", started.elapsed().as_secs_f64())); }
+    };
+    let (host, queue, config) = native();
+    mark("device");
     let resolution = [16; 3];
     let cells = ok(volume::cell_count(resolution));
     let mut factories = lisp_sop::factories();
@@ -95,18 +101,21 @@ fn smoke_storage_precision(half: bool) {
     factories.push(solver_fixture::fixture_with_storage(resident.as_ref(), "bench_source", resolution, true, 0.5, half));
     resident.close();
     drop(scope);
+    mark("fixtures");
     let source = format!(r#"(workspace smoke_storage
       (graph simulation :context sop
         (sop/smoke_solve (sop/bench_seed) (sop/bench_source) :sweeps 1 :storage {storage})))"#);
     let forms = syntax::parse(&source).unwrap();
     let workspace = ok(lower::workspace(Some(factories), vec![], lower::Options { gpu: config, ..Default::default() }, &forms));
     let node = lisp_sop::root(&workspace, &workspace.graphs[0]).unwrap();
+    mark("lowered");
     let mut session = session::create(8, 24 << 20).unwrap();
     let frames = 2;
     let mut output = None;
     for frame in 0..frames {
         let before = host::stats(&host);
         output = Some(cook(&mut session, &node, frame));
+        if log { mark(&format!("frame {frame}")); }
         let after = host::stats(&host);
         assert!(after.resident_dispatches > before.resident_dispatches);
         assert_eq!(after.payload_readback_bytes, before.payload_readback_bytes);
@@ -138,6 +147,7 @@ fn smoke_storage_precision(half: bool) {
             assert!((a - expected).abs() <= tolerance, "{field}: device {a}, f32 reference {expected}");
         }
     }
+    mark("fields checked");
     session::close(&mut session);
     drop(node);
     host::close(&host);

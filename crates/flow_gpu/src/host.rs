@@ -1144,6 +1144,12 @@ impl Scope {
                     }
                 }
                 if self.s.borrow().ledger {
+                    eprintln!("resident-admission-refused\t{size}\t{}\t{}\t{}",
+                        mem::attributed_device(), mem::device_budget(), b::allocated_size(&device));
+                    let report = mem::report_with(mem::ReportOptions { walk: false, ..Default::default() });
+                    for owner in report.owners.iter().filter(|owner| owner.pool == mem::Pool::Device && owner.bytes > 0) {
+                        eprintln!("resident-refusal-owner\t{}\t{}\t{}", owner.name, owner.bytes, owner.peak);
+                    }
                     for p in self.s.borrow().table.iter().filter(|p| b::buffer_size(&p.buffer.0) >= 1 << 20) {
                         eprintln!("resident-refusal\t{}\t{}\t{}\t{}\t{}", b::buffer_id(&p.buffer.0), b::buffer_size(&p.buffer.0), p.last_handle(), p.owned.get(), p.dead.get());
                     }
