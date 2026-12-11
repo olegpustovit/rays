@@ -731,58 +731,69 @@ pub fn library_navigation() {
 }
 
 pub fn vocabulary_refresh() {
-    if !gpu() {
-        return;
-    }
-    let text = |field: Option<&str>| match field {
+    vocabulary_refresh_part(None, |r, file| {
+        assert!(!has_vocab_kind(r), "new vocabulary kind existed before declaration");
+        write(file, &vocabulary_source(Some("distance")));
+        r.advance(36);
+        assert!(has_vocab_kind(r) && has_vocab_field(r, "distance"), "reload did not add local kind and parameter");
+        r.keys(&[Key::Meta], vec![meta('z')]);
+        assert!(!has_vocab_kind(r), "undo retained removed declaration");
+        r.keys(&[Key::Meta, Key::Shift], vec![meta('z')]);
+        assert!(has_vocab_kind(r), "redo did not restore declaration");
+    });
+}
+
+pub fn vocabulary_schema_refresh() {
+    vocabulary_refresh_part(Some("distance"), |r, file| {
+        write(file, &vocabulary_source(Some("amount")));
+        r.advance(36);
+        assert!(has_vocab_field(r, "amount") && !has_vocab_field(r, "distance"), "schema edit kept old keyword vocabulary");
+        r.edit(set_arg(&["g", "@result"], "amount", S::Draft::Num("0.75".into())));
+        assert!(has_vocab_kind(r) && has_vocab_field(r, "amount"), "scalar scrub lost declaration vocabulary");
+        r.keys(&[Key::Meta], vec![meta('z')]);
+    });
+}
+
+fn vocabulary_source(field: Option<&str>) -> String {
+    match field {
         None => "(workspace w (graph g :context sop (sop/line)))\n".to_string(),
         Some(f) => format!("(workspace w\n      (defnode sop/vocab_card :label \"Vocabulary card\" :category [\"Test\"]\n        [(geo : geometry) ({f} : float 0.5)] geo)\n      (graph g :context sop (sop/vocab_card (sop/line) :{f} 0.5)))\n"),
-    };
+    }
+}
+
+fn has_vocab_kind(r: &Run) -> bool {
+    r.e().core.lisp_vocab.force().by_name.contains_key("sop/vocab_card")
+}
+
+fn has_vocab_field(r: &Run, name: &str) -> bool {
+    let v = r.e().core.lisp_vocab.force();
+    v.by_name.get("sop/vocab_card").is_some_and(|&i| v.kinds[i].fields.iter().any(|f| f.name == name))
+}
+
+pub fn vocabulary_removal() {
+    vocabulary_refresh_part(Some("amount"), |r, file| {
+        write(file, &vocabulary_source(None));
+        r.advance(36);
+        assert!(!has_vocab_kind(r), "reload retained removed local kind");
+        // The text-pane completion probe is part of slow qualification.
+        if std::env::var("RAYS_SLOW").as_deref() == Ok("1") {
+            write(file, &vocabulary_source(Some("distance")));
+            r.advance(36);
+            let labels: Vec<String> = editor::private::lisp_completions(r.e(), "(workspace w (graph g :context sop (sop/vocab_card geo :dis")
+                .into_iter().map(|c| c.label).collect();
+            assert!(labels.iter().any(|l| l == ":distance"), "completions missed :distance");
+        }
+    });
+}
+
+fn vocabulary_refresh_part(field: Option<&str>, check: impl FnOnce(&mut Run, &str)) {
+    if !gpu() { return; }
     let dir = temp_dir("src-vocab");
     let file = format!("{dir}/sketch.rays");
-    write(&file, &text(None));
-    let mut r = Run::new(editor(None, vec![], source_file::at(&file, &sha(&text(None))), &text(None)), (450., 300.));
-    // Poll interval is 0.5 s; 36 frames (~0.6 s clock, 2 UI steps) is enough.
-    let poll = |r: &mut Run| {
-        r.advance(36);
-    };
-    // lisp_completions after a live defnode reload is multi-second; assert the vocab table instead.
-    let has_kind = |r: &Run| r.e().core.lisp_vocab.force().by_name.contains_key("sop/vocab_card");
-    let has_field = |r: &Run, name: &str| {
-        let v = r.e().core.lisp_vocab.force();
-        v.by_name.get("sop/vocab_card").is_some_and(|&i| v.kinds[i].fields.iter().any(|f| f.name == name))
-    };
-    assert!(!has_kind(&r), "new vocabulary kind existed before declaration");
-    write(&file, &text(Some("distance")));
-    poll(&mut r);
-    assert!(has_kind(&r) && has_field(&r, "distance"), "reload did not add local kind and parameter");
-    let step = |r: &mut Run, a: rays_editor::editor_commands::Action| {
-        r.d.count += 1;
-        let f = frame(&Opts::default(), (450., 300.), vec![], r.d.count);
-        let e = r.d.ed.take().unwrap();
-        r.d.ed = Some(rays_editor::reduce::step(e, None, None, &[a], &f).unwrap());
-    };
-    step(&mut r, rays_editor::editor_commands::Action::Undo);
-    assert!(!has_kind(&r), "undo retained removed declaration");
-    step(&mut r, rays_editor::editor_commands::Action::Redo);
-    assert!(has_kind(&r), "redo did not restore declaration");
-    write(&file, &text(Some("amount")));
-    poll(&mut r);
-    assert!(has_field(&r, "amount") && !has_field(&r, "distance"), "schema edit kept old keyword vocabulary");
-    r.edit(set_arg(&["g", "@result"], "amount", S::Draft::Num("0.75".into())));
-    assert!(has_kind(&r) && has_field(&r, "amount"), "scalar scrub lost declaration vocabulary");
-    step(&mut r, rays_editor::editor_commands::Action::Undo);
-    write(&file, &text(None));
-    poll(&mut r);
-    assert!(!has_kind(&r), "reload retained removed local kind");
-    // One completions probe keeps the text-pane surface covered without repeating it on every step.
-    if std::env::var("RAYS_SLOW").as_deref() == Ok("1") {
-        write(&file, &text(Some("distance")));
-        poll(&mut r);
-        let labels: Vec<String> = editor::private::lisp_completions(r.e(), "(workspace w (graph g :context sop (sop/vocab_card geo :dis")
-            .into_iter().map(|c| c.label).collect();
-        assert!(labels.iter().any(|l| l == ":distance"), "completions missed :distance");
-    }
+    let initial = vocabulary_source(field);
+    write(&file, &initial);
+    let mut r = Run::new(editor(None, vec![], source_file::at(&file, &sha(&initial)), &initial), (450., 300.));
+    check(&mut r, &file);
     r.d.close();
     let _ = fs::remove_dir_all(&dir);
 }
