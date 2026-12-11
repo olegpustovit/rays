@@ -161,16 +161,14 @@ integration box was WSL2 without a GPU. Open or unverified:
   a 2^3 box. Fix: a CPU core_exec path for state-writing records, or seed the walk from compiled
   regions. Integration fixed the other cause (bare `+`/`-` passed as functions had no packed helper;
   regression `tier_b_solver_steps_lower_to_kernels`).
-- **Explicit one-slice Texture3d creation is missing in OGPU**; a one-slice volume is duplicated. (R16Float /
-  Rg16Float landed on vol-rtx, pxui 060eae80; Metal mapping not exercised.)
+- **One-slice volumes** use explicit Texture3d with the vol-ptdev PXUI pin.
 - **512^3 solver qualification is open.** Dense and refined solver shape checks now allow up to
   1,431,655,765 cells for uint32 packed vec3 addressing, subject to device memory and buffer limits.
   See "Smoke looks pass" below for the previous 2^24 limit.
 - Fixed on vol-rtx: solver nodes keep state and output on the device (zero warm readback), and `scene/volume`
   consumes the device grids directly.
-- **Not implemented:** spectral volume scattering (RGB ratio tracking only), a moving-camera volume
-  preview (accumulation resets), flow maps, sparse stepping (needs an active-neighbour expansion),
-  device particle binning, and the V8 `ink_refined_solve` node.
+- **Not implemented:** spectral volume scattering (RGB ratio tracking only), flow maps,
+  sparse stepping (needs an active-neighbour expansion), and device particle binning.
 - Sketches `ink_drop` and `plume` were written on vol-rtx.
 - **Cases near the 5 s cap:** `rays_editor` `sopcat_manifest` (4.0 s), `sopcat_membership` (3.7 s),
   `flow_sop` `tier_b_solver_steps_lower_to_kernels` (3.75 s) and
@@ -278,9 +276,9 @@ Vulkan ICB re-encoding rebinds its slot. Open:
 
 ## Ink hero studies, refined dye
 
-- Both hero scenes use 128×224×128 velocity and 256×448×256 dye on the RTX 2080 Ti.
+- Both hero scenes used 128×224×128 velocity and 256×448×256 dye in this pass on the RTX 2080 Ti.
   The refined limited solver preserves the coarse divergence in the fine cells and
-  conserves dye under closed-wall transport. The renderer still reads back the density
+  conserves dye under closed-wall transport. The renderer still read back the density
   for traced frames. The Vulkan full-grid smoke render exported two frames.
 - The dark scene uses a steeper density curve and a narrower side light with lower fill.
   The white scene uses a tighter frame and more saturation. On an eight-pixel sampling
@@ -294,3 +292,25 @@ Vulkan ICB re-encoding rebinds its slot. Open:
 - The dark 120-frame sequence at 64 spp took 502 s wall time, with 526 ms median warm cook
   and 2.63 s median trace. Both 1080p sequences, stills, reference comparisons and timing
   CSVs are under `D:/rays-vol-out/hero/round2`.
+
+## Dark ink close-up, shear-driven ribbon
+
+- The dark scene now injects two thin ribbons into a 1.12×1.88×1.08 tank, with opposing
+  transverse acceleration across the slit and confinement reduced from 14 to 0.8.
+  The portrait and landscape cameras look into the lower folds. One large upper-left
+  key provides the illumination, and the density contrast and film saturation isolate
+  the steel-blue creases.
+- Merged `vol-ptdev` at `eb017fd37` with its published PXUI pin `f6009130`.
+  The resident tracer exported frame 0 at 384×672×384 dye. Windows memory pressure
+  still stopped the next solver cook. A smaller 352×616×352 trial passed 13 cooks,
+  then hit the memory guard later in the simulation. The renderer readback fix
+  alone is insufficient to qualify that grid on this machine.
+- The final dark scene uses 160×280×160 velocity and 320×560×320 dye. The smaller
+  tank brings the dye cell spacing to 3.35–3.50 mm. The high-coverage 1080p crops
+  use fused tracing with `RAYS_RENDER_MAX_BATCH=1`. The full-frame wavefront
+  scratch exceeded the memory headroom, and fused batches of eight lost the Vulkan
+  device. The native resident-volume and one-sample batch regressions passed.
+- At frame 122 and 1024 spp, the 1080×1920 portrait traced in 750 s and the
+  1920×1080 landscape traced in 687 s. The portrait fills the frame. The landscape
+  retains some background along the left edge, and the folds remain softer than
+  the reference photograph. The white plume scene stays unchanged.
