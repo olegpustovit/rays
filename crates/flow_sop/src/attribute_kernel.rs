@@ -2149,7 +2149,11 @@ impl Kernel {
         let target_geometry = if payloads.is_empty() { None } else { Some(sop::payload::geometry(&payloads[0])?) };
         let geo: GeometryLookup = crate::volume_kernel::geometry_lookup(payloads, &self.sources);
         let vol: crate::volume_kernel::VolumeLookup = crate::volume_kernel::lookup(payloads, &self.sources);
-        let all_geometries_host = payloads.iter().filter_map(|p| sop::payload::geometry(p).ok()).all(|g| geometry::releasers(&g).is_empty());
+        let all_inputs_host = payloads.iter().all(|p| match p {
+            sop::payload::T::Geometry(g) => geometry::releasers(g).is_empty(),
+            sop::payload::T::Volume(v) => sop::volume::on_host(v),
+            _ => true,
+        });
         let resolver: flow_ir::core_exec::ResolveFn = {
             let (g, vl, c) = (geo.clone(), vol.clone(), context.clone());
             crate::lisp_node::resolver(Arc::new(move |v| crate::volume_kernel::resolve(&vl, v).unwrap_or_else(|| resolve(Some(&c), &g, v))))
@@ -2193,11 +2197,11 @@ impl Kernel {
                 let device: Option<Vec<(Symbol, gpu::Planes)>> = if self.reference || self.elems.is_some() || context::device_refused(context, node_id) {
                     None
                 } else {
-                    let resident: Option<Arc<dyn Fn(&Value) -> Option<(Value, i64)> + Send + Sync>> = if all_geometries_host {
+                    let resident: Option<Arc<dyn Fn(&Value) -> Option<(Value, i64)> + Send + Sync>> = if all_inputs_host {
                         None
                     } else {
-                        let g = geo.clone();
-                        Some(Arc::new(move |v| resident_read(&g, v)))
+                        let (g, vl) = (geo.clone(), vol.clone());
+                        Some(Arc::new(move |v| crate::volume_kernel::resident_grid(&vl, v).or_else(|| resident_read(&g, v))))
                     };
                     // a display borrows only a mesh resident whole: positions held already or written
                     // here, with this write's other outputs

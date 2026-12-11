@@ -45,16 +45,14 @@
 
   ; Soft world-space deflection driven by density and velocity (no raw 1/dx gradient).
   ; One RK-style substep of the guide field; scale is resolution-independent.
-  (defn strand_guide_step :context value
-    [(shape : {:nx int :ny int :nz int :origin vec3 :size vec3})
-     (density : (array float)) (velocity : (array vec3))
-     (push : float) (spread : float) (drift : float) (amount : float) (p : vec3)]
-    (let* [d (volume_sample shape density p)
-           v (volume_sample_vec3 shape velocity p)
+  (defn strand_guide_step :context value [(shape : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float)) (velocity : (array vec3)) (push : float) (spread : float) (drift : float) (amount : float) (p : vec3)]
+    (let* [d (fluid_sample_float shape density p)
+           v (fluid_sample_vec3 shape velocity p)
            ; Height along the 3-unit curtain (base y=-1.45); taper deflection to 0 over the top 15%.
            along (max 0.0 (min 1.0 (/ (- p.y -1.45) 3.0)))
            top_taper (min 1.0 (/ (max 0.0 (- 0.85 along)) 0.15))
-           fade (* top_taper (max 0.0 (min 1.0 (* (- 2.1 (abs (- p.y 0.15))) 1.15))))
+           fade (* top_taper
+                   (max 0.0 (min 1.0 (* (- 2.1 (abs (- p.y 0.15))) 1.15))))
            u (max 0.0 (min 1.0 (* d 0.75)))
            w (* fade (* u (* u (- 3.0 (* 2.0 u)))))
            soft_x (/ p.x (+ (abs p.x) 0.22))
@@ -63,6 +61,61 @@
            dy (* 0.05 (* fade v.y))
            dz (+ (* push w) (* drift (* fade v.z)))]
       (+ p [(* amount dx) (* amount dy) (* amount dz)])))
+
+  ; Compose all Taubin sweeps as a single symmetric stencil. The small weight table depends
+  ; only on the iteration count. Each output point gathers its own strand in one map.
+  (defn strand_weights :context value [(passes : int)]
+    (let* [size (int/add 1 (int/mul 2 passes))
+           indices (array/range size :type int)
+           impulse (map (fn [(i : int)] (if (= i passes) 1.0 0.0)) indices)
+           state (iterate passes
+                          {:pass 0 :weights impulse}
+                          (fn [s]
+                            (let* [w s.weights
+                                   amount (if (= (int/mod s.pass 2) 0) 0.5 -0.53)]
+                              {:pass (int/add s.pass 1)
+                               :weights (map (fn [(i : int)]
+                                               (let* [p (array/nth w i)
+                                                      left (if (> i 0) (array/nth w (int/sub i 1)) 0.0)
+                                                      right (if (< (int/add i 1) size)
+                                                                (array/nth w (int/add i 1))
+                                                                0.0)]
+                                                 (+ p
+                                                    (* amount (- (* 0.5 (+ left right)) p)))))
+                                             indices)})))]
+      state.weights))
+
+  ; Odd reflection about the endpoint values gives the pinned-end stencil, even when
+  ; the stencil extends past both ends of a short strand.
+  (defn strand_smooth_point :context value [(points : (array vec3)) (weights : (array float)) (passes : int) (segments : int) (i : int)]
+    (let* [stride (int/add segments 1)
+           local (int/mod i stride)
+           base (int/sub i local)]
+      (if (or (= local 0) (= local segments))
+          (array/nth points i)
+          (let* [first (array/nth points base)
+                 last (array/nth points (int/add base segments))
+                 span (int/mul 2 segments)
+                 result (iterate (int/add 1 (int/mul 2 passes))
+                                 {:tap 0 :sum [0.0 0.0 0.0]}
+                                 (fn [acc]
+                                   (let* [j (int/sub (int/add local acc.tap) passes)
+                                          wrapped (-> j
+                                                      (int/mod span)
+                                                      (int/add span)
+                                                      (int/mod span))
+                                          turns (int/div (int/sub j wrapped) span)
+                                          reflected (> wrapped segments)
+                                          at (if reflected
+                                                 (int/sub span wrapped)
+                                                 wrapped)
+                                          p (array/nth points (int/add base at))
+                                          extended (+ (if reflected (- (* 2.0 last) p) p)
+                                                      (* (* 2.0 (float turns)) (- last first)))]
+                                     {:tap (int/add acc.tap 1)
+                                      :sum (+ acc.sum
+                                              (* (array/nth weights acc.tap) extended))})))]
+            result.sum))))
 
   ; Buoyant plume solved with V3's clamped MacCormack + 3-level multigrid V-cycle (tier_b = true on multiples of 4).
   ; sop/smoke_solve advances one step per cooked frame from the seed; play the timeline to evolve the plume.
@@ -88,9 +141,7 @@
 
   ; Vertical curtain of strands softly parted by smoke density and plume velocity, then curve-smoothed.
   ; Open polylines with a point float `width` (world-space diameter) are traced as strands.
-  (graph strands :context sop
-    [(count : int 160) (segments : int 160) (push : float 0.72) (spread : float 0.28)
-     (drift : float 0.2) (width : float 0.007) (smooth_iters : int 22)]
+  (graph strands :context sop [(count : int 160) (segments : int 160) (push : float 0.72) (spread : float 0.28) (drift : float 0.2) (width : float 0.007) (smooth_iters : int 22)]
     (let* [anchors (sop/line :kind "Points"
                              :origin [-1.55 -1.45 0.0]
                              :direction [1.0 0.0 0.0]
@@ -102,25 +153,47 @@
                                           :points 2)
                                 :segments segments)
            curtain (sop/copy_to_points strand anchors)
+           sized (sop/with_attr curtain
+                                "width"
+                                (array/float (sop/count curtain :points) width)
+                                :owner "point"
+                                :type float)
+           shaded (sop/material sized
+                                :material "smoke_strand"
+                                :color [0.85 0.87 0.9]
+                                :roughness 0.38)
            plume (ref smoke)
            shape (sop/volume_shape plume)
            density (sop/volume_grid plume "density" :type "float")
            velocity (sop/volume_grid plume "velocity" :type "vec3")
-           ; One full soft deflection (world-space; no 1/dx gradient), then curve smooth/resample.
            guided (exact (map (fn [(p : vec3)]
-                                (strand_guide_step shape density velocity push spread drift 1.0 p))
-                              (sop/attr curtain "P")))
-           bent (sop/with_attr curtain "P" guided :owner "point" :type "vec3")
-           smoothed (sop/curve_smooth bent :iterations smooth_iters :mode "Taubin" :step 0.5 :pin_ends true)
-           refined (sop/curve_resample smoothed :segments segments :method_ "Catmull-Rom")]
-      (sop/material (sop/with_attr refined
-                                 "width"
-                                 (exact (map (fn [(p : vec3)] width) (sop/attr refined "P")))
-                                 :owner "point"
-                                 :type float)
-                    :material "smoke_strand"
-                    :color [0.85 0.87 0.9]
-                    :roughness 0.38)))
+                                (strand_guide_step shape
+                                    density
+                                    velocity
+                                    push
+                                    spread
+                                    drift
+                                    1.0
+                                    p))
+                              (sop/attr shaded "P")))
+           bent (sop/with_attr shaded "P" guided :owner "point" :type vec3)
+           ; The second map gathers the completed guide positions as a device table.
+           bent_stage (sop/null bent)
+           positions (sop/attr bent_stage "P")
+           weights (if (>= smooth_iters 0)
+                       (strand_weights smooth_iters)
+                       (error "E_PARAM"
+                              "Strand smoothing iterations must be nonnegative"))
+           refined (exact (map (fn [(i : int)]
+                                 (strand_smooth_point positions
+                                     weights
+                                     smooth_iters
+                                     segments
+                                     i))
+                               (array/range (int/mul count (int/add segments 1))
+                                            :type int)))]
+      ; Catmull-Rom at the existing uniform knot indices is the identity.
+      (sop/with_attr bent "P" refined :owner "point" :type vec3)))
 
   (graph scene :context scene
     (let* [strands_geo (scene/geometry (ref strands) :name "smoke_strands")

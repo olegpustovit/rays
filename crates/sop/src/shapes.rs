@@ -28,7 +28,7 @@ pub mod null {
     }
 
     pub fn operator(label: &str, _values: &decl::Values<'_>, inputs: &[Option<node::T>]) -> Result<node::T, String> {
-        Ok(build::make_geometry(
+        let node = build::make_geometry(
             build::Args {
                 label: Some(label.to_owned()),
                 cook_mode: CookMode::Passthrough(0),
@@ -38,7 +38,8 @@ pub mod null {
             },
             None,
             Arc::new(|_, _, inputs| support::cooked(inputs[0].clone())),
-        ))
+        );
+        Ok(build::with_input_use(node::InputUse::Forward(0), &node))
     }
 
     pub fn factory() -> Factory {

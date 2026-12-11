@@ -54,6 +54,30 @@ fn not_cooked<R>() -> Result<R, Diagnostic> {
     err("E_DATA_SOURCE", "A volume source was not cooked before evaluation.")
 }
 
+fn grid_request(volumes: &VolumeLookup, args: &V::Record) -> Result<(volume::T, String, usize), Diagnostic> {
+    let (Some(id), Some(name)) = (args.get_str("volume").and_then(volume_id), args.get_str("grid").and_then(text_of)) else {
+        return err("E_VOLUME", "sop/volume_grid needs a volume and grid name.");
+    };
+    let Some(v) = volumes(id) else { return not_cooked() };
+    let want = match args.get_str("type").and_then(text_of).as_deref() {
+        None | Some("float") => 1,
+        Some("vec3") => 3,
+        Some(other) => return err("E_VOLUME", &format!("Volume grid type must be float or vec3, not {other}.")),
+    };
+    Ok((v, name, want))
+}
+
+/// Bind an unread solver grid as a packed kernel table without materializing the volume.
+pub(crate) fn resident_grid(volumes: &VolumeLookup, value: &Value) -> Option<(Value, i64)> {
+    let (Value::Struct(g) | Value::Source(g)) = value else { return None };
+    if g.name != "sop/volume_grid" { return None; }
+    let (v, name, want) = grid_request(volumes, &g.fields).ok()?;
+    if volume::on_host(&v) { return None; }
+    let (_, grid) = volume::device(&v).iter().find(|(n, grid)| n == &name && grid.components == want)?;
+    let held = Value::Floats(want, grid.handle.clone());
+    E::device::held_by_device(&held).then_some((held, volume::cells(&v)))
+}
+
 /// Resolve volume read sources (`sop/volume_shape`, `sop/volume_grid`, `sop/volume_has_grid`,
 /// `sop/volume_grid_type`, `sop/volume_grid_names`, and `$core/cooked` volume handles).
 /// Returns `None` for values that are not volume sources so the caller falls through.
@@ -81,15 +105,9 @@ pub fn resolve(volumes: &VolumeLookup, value: &Value) -> Option<Result<Value, Di
             })
         }
         Value::Struct(g) | Value::Source(g) if g.name == "sop/volume_grid" => {
-            let args = &g.fields;
-            let (Some(id), Some(name)) = (args.get_str("volume").and_then(volume_id), args.get_str("grid").and_then(text_of)) else {
-                return Some(err("E_VOLUME", "sop/volume_grid needs a volume and grid name."));
-            };
-            let v = match volumes(id) { Some(v) => v, None => return Some(not_cooked()) };
-            let want = match args.get_str("type").and_then(text_of).as_deref() {
-                None | Some("float") => 1usize,
-                Some("vec3") => 3usize,
-                Some(other) => return Some(err("E_VOLUME", &format!("Volume grid type must be float or vec3, not {other}."))),
+            let (v, name, want) = match grid_request(volumes, &g.fields) {
+                Ok(request) => request,
+                Err(diagnostic) => return Some(Err(diagnostic)),
             };
             let Some(grid) = volume::find(&v, &name) else {
                 return Some(err("E_VOLUME", &format!("Volume has no grid {name:?}.")));
