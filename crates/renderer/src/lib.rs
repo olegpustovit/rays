@@ -9,6 +9,7 @@ pub mod renderer_leases;
 pub mod renderer_retained_plans;
 pub mod renderer_lowering;
 pub mod renderer;
+pub mod volume_flow_bake;
 
 #[cfg(test)]
 mod test_mock_backend;

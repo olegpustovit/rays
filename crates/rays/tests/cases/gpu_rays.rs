@@ -503,6 +503,99 @@ fn gpu_rays_volume_sphere_and_beer_lambert() {
     assert_eq!(live_handles(), baseline, "volume native live-handle delta");
 }
 
+fn gpu_rays_baked_flow_matches_grid() {
+    if !common::gpu() { return; }
+    let [nx, ny, nz] = [18, 12, 12];
+    let resolution = [nx, ny, nz];
+    let origin = vec3::create(-1., -1., -0.5);
+    let size = vec3::create(2., 2., 1.);
+    let cells = (nx * ny * nz) as usize;
+    let raw = Arc::new(vec![0.8; cells]);
+    let offset = vec3::create(0.19, 0.13, -0.08);
+    let offsets = Arc::new([offset.x, offset.y, offset.z].repeat(cells));
+    let flow = volume::create_with_flow_map(resolution, origin, size, raw, None, Some(offsets)).unwrap();
+    let mut medium = volume::smoke(1.0, 0.4, 0.).unwrap();
+    medium.emission = volume::emission(vec3::create(0.3, 0.2, 0.1), 0.4, 0.1).unwrap();
+    medium.density_scale = 1.25;
+    medium.look.density_floor = 0.15;
+    medium.look.density_gamma = 1.4;
+    medium.flow_strength = 0.9;
+    medium.flow_frequency = 8.;
+    medium.flow_phase = 0.37;
+    let per_sample = |a: f64, p: vec3::T| {
+        let b = (a + 0.5).fract();
+        let ramp = 1. - (2. * a - 1.).abs();
+        let weight = ramp * ramp * (3. - 2. * ramp);
+        let pattern = |p: vec3::T| {
+            let p = vec3::scale(p, medium.flow_frequency);
+            (p.x + 0.41 * p.y).sin() * (p.y + 0.63 * p.z).sin() * (p.z + 0.57 * p.x).sin()
+        };
+        let pa = pattern(vec3::sub(p, vec3::scale(offset, a)));
+        let pb = pattern(vec3::sub(p, vec3::scale(offset, b)));
+        medium.look.remap(1.) * (1. + 0.5 * medium.flow_strength * (weight * pa + (1. - weight) * pb - pattern(p)))
+    };
+    let reference = |phase| {
+        let density = (0..nx * ny * nz).map(|i| {
+            let p = vec3::create(2. * ((i % nx) as f64 + 0.5) / nx as f64,
+                2. * ((i / nx % ny) as f64 + 0.5) / ny as f64, ((i / (nx * ny)) as f64 + 0.5) / nz as f64);
+            per_sample(phase, p)
+        }).collect();
+        volume::create(resolution, origin, size, Arc::new(density), Some(Arc::new(vec![1.; cells]))).unwrap()
+    };
+    let light = rays::light::directional(None, Some(4.), vec3::create(-0.2, -0.5, -0.8)).unwrap();
+    let scene = |medium, grid| d3::create(Some(vec![light.clone()]), None, None, None, vec![d3::volume(Some(medium), grid)]).unwrap();
+    let canvas_ = canvas::create(36, 24).unwrap();
+    let cam = camera::orthographic(2.4, vec3::create(0., 0., 3.), vec3::zero()).unwrap();
+    let orbit = camera::orthographic(2.4, vec3::create(0.4, 0., 3.), vec3::zero()).unwrap();
+    let capture = |cam, scene| {
+        render(&canvas_, None, &[scene::clear(color::white()), scene::view3d(None, cam, scene)]);
+        snapshot(&canvas_)
+    };
+    let baked_scene = scene(medium, flow.clone());
+    let baked = capture(&cam, baked_scene.clone());
+    let fills = || canvas::private::native_stats(&canvas_).unwrap().device_volume_fills;
+    let initial_fills = fills();
+    capture(&orbit, baked_scene);
+    assert_eq!(fills(), initial_fills, "camera motion rebaked the density");
+    let later = capture(&cam, scene(volume::Medium { flow_phase: 0.62, ..medium }, flow.clone()));
+    assert_eq!(fills(), initial_fills + 1, "changing flow phase must update the baked density");
+    assert_ne!(baked, later);
+    let mut plain = medium;
+    plain.density_scale = 1.;
+    plain.look.density_floor = 0.;
+    plain.look.density_gamma = 1.;
+    for (phase, actual) in [(0.37, baked), (0.62, later)] {
+        let expected = capture(&cam, scene(plain, reference(phase)));
+        let worst = expected.iter().zip(actual).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+        println!("raster flow phase {phase}: max channel difference {worst}/255");
+        assert!(worst <= 3, "baked grid differs from the reference at phase {phase}");
+    }
+    // Integrate the continuous flow-modulated field along orthographic rays as a per-sample
+    // reference, independent of both grid interpolation and the GPU's jittered march.
+    let ink = volume::Medium {
+        absorption: vec3::create(1., 1., 1.), scattering: vec3::zero(),
+        emission: volume::no_emission(), ..medium
+    };
+    let rendered = capture(&cam, scene(ink, flow));
+    let mut total_error: f64 = 0.;
+    let mut worst: f64 = 0.;
+    for y in 2..22 {
+        for x in 8..28 {
+            let px = 1. + (x as f64 + 0.5 - 18.) * 0.1;
+            let py = 1. + (12. - y as f64 - 0.5) * 0.1;
+            let depth = (0..128).map(|z| per_sample(medium.flow_phase,
+                vec3::create(px, py, (f64::from(z) + 0.5) / 128.))).sum::<f64>() / 128.;
+            let error = (f64::from(rendered[4 * (y * 36 + x)]) - 255. * (-depth).exp()).abs();
+            total_error += error;
+            worst = worst.max(error);
+        }
+    }
+    let mae = total_error / 400.;
+    println!("raster bake vs continuous per-sample reference: mean {mae:.3}/255, max {worst:.3}/255");
+    assert!(mae < 2. && worst < 6.);
+    canvas::destroy(&canvas_).unwrap();
+}
+
 fn gpu_rays_resident_volume_bounds() {
     if !common::gpu() { return; }
     use ogpu_core::{backend, types::{BufferDescriptor, BufferUsage}};
@@ -927,6 +1020,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("gpu_rays_float32_attribute_stream", gpu_rays_float32_attribute_stream),
     ("gpu_rays_volume_sphere_and_beer_lambert", gpu_rays_volume_sphere_and_beer_lambert),
     ("gpu_rays_resident_volume_bounds", gpu_rays_resident_volume_bounds),
+    ("gpu_rays_baked_flow_matches_grid", gpu_rays_baked_flow_matches_grid),
     ("gpu_rays_volume_sphere_golden", gpu_rays_volume_sphere_golden),
     ("gpu_rays_volume_look_matches_cpu", gpu_rays_volume_look_matches_cpu),
     ("gpu_rays_volume_beer_lambert_and_depth", gpu_rays_volume_beer_lambert_and_depth),

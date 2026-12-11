@@ -174,8 +174,10 @@ integration box was WSL2 without a GPU. Open or unverified:
 - `161dc51a1` traces volumes in the moving-camera preview and resets accumulation on camera changes.
 - **Not implemented:** sparse stepping (needs an active-neighbour expansion) and device particle binning.
 - Wave 2 adds opt-in three-band spectral tracking and flow-map density detail to the path tracer.
-  The flow-map SOP materializes the extra displacement grid on the host. Raster flow-map detail and
-  a colorimetric spectral pipeline for emitters and surfaces remain open.
+  Raster and path tracing bake flow detail into a device grid at the solver resolution.
+  The path tracer can evaluate sub-voxel detail per sample. The flow-map SOP still materializes
+  the displacement grid on the host. A colorimetric spectral pipeline for emitters and surfaces
+  remains open.
 - Sketches `ink_drop` and `plume` were written on vol-rtx.
 - **Cases near the 5 s cap (vol-cpu remeasure):** `tier_b_smoke_linear` 2.58 s, `tier_b_ink_linear`
   3.65 s, `smoke_solve_node_matches_direct_steps` 4.69 s, `ink_solve_node_matches_direct_steps`

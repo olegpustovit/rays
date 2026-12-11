@@ -206,11 +206,13 @@ impl std::fmt::Display for SceneVolumeError {
 impl std::error::Error for SceneVolumeError {}
 
 /// A scene medium with its source grids still in their original storage.
+#[derive(Clone)]
 pub struct SceneVolume {
     // Grid storage stays in source until the installation path has chosen its backend.
     pub(crate) description: Volume,
     pub(crate) source: rays::volume::Volume,
     pub(crate) density_scale: f64,
+    pub(crate) flow_bake: Option<renderer::volume_flow_bake::Input>,
 }
 
 /// Resolve the box and coefficients without materializing device grids.
@@ -281,7 +283,8 @@ pub fn scene_volume(scene: &rays::scene3::Scene3) -> Result<Option<SceneVolume>,
         temperature,
         look: m.look,
     };
-    Ok(Some(SceneVolume { description, source: v.clone(), density_scale: m.density_scale }))
+    let flow_bake = if m.flow_per_sample { None } else { renderer::volume_flow_bake::Input::new(v, m) };
+    Ok(Some(SceneVolume { description, source: v.clone(), density_scale: m.density_scale, flow_bake }))
 }
 
 impl SceneVolume {

@@ -294,6 +294,41 @@ fn spectral_grey_is_identical() {
     assert_eq!(rgb, spectral, "spectral toggle changed a grey medium");
 }
 
+fn baked_flow_fused_wavefront() {
+    if !common::gpu() { return; }
+    use rays::{scene3, volume};
+    let resolution = [32, 24, 16];
+    let cells = resolution.into_iter().product::<i64>() as usize;
+    let origin = vec3::create(-1., -1., -0.5);
+    let size = vec3::create(2., 2., 1.);
+    let density = Arc::new(vec![0.8; cells]);
+    let offsets = Arc::new([0.19, 0.13, -0.08].repeat(cells));
+    let grid = volume::create_with_flow_map(resolution, origin, size, density, None, Some(offsets)).unwrap();
+    let mut medium = volume::ink(vec3::create(1.6, 0.9, 0.5), 0.).unwrap();
+    medium.density_scale = 1.25;
+    medium.look.density_floor = 0.14;
+    medium.look.density_gamma = 1.3;
+    medium.flow_frequency = 8.;
+    medium.flow_strength = 0.9;
+    medium.flow_phase = 0.36;
+    let scene = scene(vec![hidden()], vec![], environment([0.6; 3], [0.6; 3]), vec![]);
+    let camera = looking([0., 0., 3.], [0., 0., 0.], 0.45);
+    let options = p::CreateOptions { spp: Some(8), bounces: Some(1), ..Default::default() };
+    let mut tracer = get(p::create(&options, 36, 27, &scene));
+    let scene = scene3::create(None, None, None, None, vec![scene3::volume(Some(medium), grid)]).unwrap();
+    let source = rays_pathtracer::volume::scene_volume(&scene).unwrap().unwrap();
+    get(p::set_scene_volume(&mut tracer, Some(&source)));
+    let mut capture = |wavefront| {
+        p::private::set_wavefront_override(&mut tracer, Some(wavefront));
+        p::reset(&mut tracer);
+        pt::frame(&mut tracer, &camera);
+        pt::pixels(&tracer)
+    };
+    assert_eq!(capture("0"), capture("1"));
+    assert!(p::private::wavefront_active(&tracer));
+    p::destroy(&mut tracer);
+}
+
 fn wavefront_medium_determinism(spectral: bool) {
     if !common::gpu() { return; }
     let (scene, mut volume, camera) = smoke_scene();
@@ -467,6 +502,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("medium_transmission", transmission),
     ("medium_furnace", furnace),
     ("spectral_grey_is_identical", spectral_grey_is_identical),
+    ("baked_flow_fused_wavefront", baked_flow_fused_wavefront),
     ("medium_shadow", shadow),
     ("medium_emission", emission),
     ("medium_smoke", smoke),
