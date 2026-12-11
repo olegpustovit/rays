@@ -6,6 +6,7 @@ use crate::mesh_build::{advance_build, destroy_gpu, discard_build, finish_build,
 use crate::mesh_data;
 use ogpu_core::backend::{self as b, Accel, AccelDescriptor, Buffer, Commands, Device, Geometry, Queue, Receipt, Status, Texture};
 use ogpu_core::types::{BufferUsage, Memory};
+use rays::material::StrandMethod;
 use rays_math::color::linear;
 use rays_math::vec3;
 use std::rc::Rc;
@@ -27,6 +28,7 @@ pub struct Material {
     /// Round-corners radius in scene units (0 = off). A render-time shading bevel: the normal rolls over
     /// onto adjacent faces within this distance of an edge, without changing geometry.
     pub round: f64,
+    pub strand_method: Option<StrandMethod>,
 }
 
 pub fn material(roughness: Option<f64>, metallic: Option<f64>, emission: Option<LinearColor>, round: Option<f64>, albedo: LinearColor) -> Material {
@@ -37,6 +39,7 @@ pub fn material(roughness: Option<f64>, metallic: Option<f64>, emission: Option<
         emission: emission.unwrap_or(linear::rgb(0., 0., 0.)),
         texture: None,
         round: round.unwrap_or(0.),
+        strand_method: None,
     }
 }
 
@@ -418,14 +421,20 @@ pub fn with_device_strands(mut mesh: Mesh, source: &rays::mesh::Mesh, material: 
     {
         return Err("path tracer device strands need a flat mesh and registered line positions".to_owned());
     }
-    let mut edges = Vec::with_capacity(widths.len() * 12);
+    let mut edges = Vec::with_capacity(widths.len() * 16);
     let mut indices = Vec::with_capacity(widths.len() * 4);
     let mut ids = Vec::with_capacity(widths.len() * 4);
+    let method = match material.strand_method {
+        Some(StrandMethod::Ribbon) => 1u32,
+        Some(StrandMethod::Instanced) => 2,
+        _ => 0,
+    };
     for (ends, &width) in view::unread(source).indices.chunks_exact(2).zip(widths) {
         if width == 0.0 { continue; }
         edges.extend_from_slice(&ends[0].to_le_bytes());
         edges.extend_from_slice(&ends[1].to_le_bytes());
         add_f32(&mut edges, width * 0.5);
+        edges.extend_from_slice(&method.to_le_bytes());
         indices.extend_from_slice(&(((ids.len() / 4) as i32) * 2).to_le_bytes());
         ids.extend_from_slice(&(mesh.materials.len() as i32).to_le_bytes());
     }
@@ -1070,6 +1079,7 @@ fn device_build(t: &PathTracer, o: &mut DeviceOwned, m: &Mesh, d: &mesh_data::De
             colors: soup_colors,
             materials,
             curves: None,
+            device_strand_refit: None,
             native_curves: false,
             prototypes: None,
             structure: blas,
@@ -1108,8 +1118,16 @@ fn build_async(t: &mut PathTracer, m: &Mesh) -> Result<Option<MeshBuild>, String
             if t.strand_pack.is_none() {
                 t.strand_pack = Some(crate::mesh_build::strand_pack_pipeline(&t.device)?);
             }
-            let packed = (&positions, &t.strand_pack.as_ref().unwrap().1, t.profile);
-            crate::mesh_build::upload_mesh_async(None, &material_bytes(&m.materials), &t.device, &t.queue, m, Some(packed)).map(Some)
+            let pipeline = &t.strand_pack.as_ref().unwrap().1;
+            let materials = material_bytes(&m.materials);
+            if crate::mesh_build::refit_device_strands(&t.queue, &t.gpu, m, &materials, &positions, pipeline, t.profile)? {
+                t.refits += 1;
+                edited(t);
+                Ok(None)
+            } else {
+                let packed = (&positions, pipeline, t.profile);
+                crate::mesh_build::upload_mesh_async(None, &materials, &t.device, &t.queue, m, Some(packed)).map(Some)
+            }
         }
         None => upload_mesh_async(Some(&t.gpu), &t.device, &t.queue, m).map(Some),
     }
@@ -1348,7 +1366,7 @@ fn lisp_facts(t: &PathTracer) -> lisp_kernel::Facts {
         } else if t.gpu.native_curves {
             Some(flow_shader::emit::Curves::Native)
         } else {
-            Some(flow_shader::emit::Curves::Loop)
+            Some(t.gpu.shape.curve_method)
         },
         spheres: t.gpu.tables.sphere_count > 0,
         volume: t.volume.is_some(),

@@ -106,6 +106,7 @@ fn device_refusal(g: &geometry::T) -> Option<String> {
             (Owner::Primitive, "material_roughness"),
             (Owner::Primitive, "material_emission"),
             (Owner::Primitive, "material_round"),
+            (Owner::Primitive, "material_strand_reference"),
         ]
         .iter()
         .find_map(|(owner, name)| geometry::find_attribute(*owner, name, g).map(|_| format!("Attribute {name} requires the host bridge.")))
@@ -215,7 +216,14 @@ fn of_host(instances: Option<Vec<mat4::T>>, reason: String, g: &geometry::T) -> 
         Some(Storage::Float4(a)) => Some(a),
         Some(_) => return Err("material_color must be primitive float4".to_owned()),
     };
-    let has_material = roughness.is_some() || emission.is_some() || color_.is_some() || round.is_some();
+    let strand_references = if curves {
+        match primitive_storage(&g, "material_strand_reference") {
+            None => None,
+            Some(Storage::Text(a)) => Some(a),
+            Some(_) => return Err("material_strand_reference must be primitive text".to_owned()),
+        }
+    } else { None };
+    let has_material = roughness.is_some() || emission.is_some() || color_.is_some() || round.is_some() || strand_references.is_some();
     if !round.as_ref().is_none_or(|a| a.iter().all(|x| x.is_finite() && *x >= 0.0)) {
         return Err("material_round must be finite and non-negative".to_owned());
     }
@@ -225,9 +233,9 @@ fn of_host(instances: Option<Vec<mat4::T>>, reason: String, g: &geometry::T) -> 
     let batches = if !has_material {
         Vec::new()
     } else {
-        let mut table: HashMap<[u64; 8], usize> = HashMap::new();
+        let mut table = HashMap::new();
         // first-appearance order of each key, with the primitives it holds
-        let mut order: Vec<([f64; 8], Vec<i64>)> = Vec::new();
+        let mut order = Vec::new();
         for primitive in 0..count {
             let at = primitive as usize;
             let rough = roughness.as_ref().map_or((2.0f64 / 34.0).sqrt(), |a| a[at]);
@@ -247,11 +255,16 @@ fn of_host(instances: Option<Vec<mat4::T>>, reason: String, g: &geometry::T) -> 
             };
             let round = round.as_ref().map_or(0.0, |a| a[at]);
             let key = [rough, r, g, b, er, eg, eb, round];
-            let slot = *table.entry(key_bits(key)).or_insert_with(|| {
-                order.push((key, Vec::new()));
+            let strand_reference = match strand_references.as_ref().map(|a| &a[at]).filter(|s| !s.is_empty()) {
+                Some(key) => Some(std::str::from_utf8(key).ok().and_then(|s| s.parse::<i64>().ok()).filter(|id| *id >= 0)
+                    .ok_or("material_strand_reference must be a nonnegative integer")?),
+                None => None,
+            };
+            let slot = *table.entry((key_bits(key), strand_reference)).or_insert_with(|| {
+                order.push((key, strand_reference, Vec::new()));
                 order.len() - 1
             });
-            order[slot].1.push(primitive);
+            order[slot].2.push(primitive);
         }
         let mut offsets = vec![0];
         if curves {
@@ -261,12 +274,12 @@ fn of_host(instances: Option<Vec<mat4::T>>, reason: String, g: &geometry::T) -> 
             }
         }
         let mut batches = Vec::with_capacity(order.len());
-        for ([rough, r, g, b, er, eg, eb, round], primitives) in order {
+        for ([rough, r, g, b, er, eg, eb, round], strand_reference, primitives) in order {
             let indices = primitives.into_iter().flat_map(|p| {
                 if curves { offsets[p as usize]..offsets[p as usize + 1] } else { p * 3..p * 3 + 3 }
             }).collect();
             let shininess = f64::max(0.0, 2.0 / f64::max(0.0001, rough * rough) - 2.0);
-            let material = material::create(
+            let mut material = material::create(
                 Some(color::of_floats(r, g, b, 1.0)),
                 None,
                 None,
@@ -274,6 +287,7 @@ fn of_host(instances: Option<Vec<mat4::T>>, reason: String, g: &geometry::T) -> 
                 Some(shininess),
                 Some(round),
             )?;
+            material.strand_reference = strand_reference;
             batches.push((material, indices));
         }
         batches

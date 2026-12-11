@@ -2,7 +2,7 @@
 ; read field is its hit) at each scene/trace of a traced kernel, specialised by the scene's static facts:
 ; instanced (an instance structure and its table, 16 words an instance or 32 with both keyframes),
 ; motion (the query's time: instance transforms, or vertex keyframes in a flat scene), strands (0 none,
-; 1 a capsule test in swept-AABB candidates, 2 native round linear curves), and spheres (whether it has any).
+; 1 capsules, 2 native round curves, 3 ribbons, 4 mixed strands, 5 instanced cylinders), and spheres.
 ; The ray queries and the scene tables are the gpu/ intrinsics the printers emit. Vector arithmetic is written
 ; intrinsics: dot is a fused chain from x, normalize scales by rsqrt and cross is one fma a component.
 (defn tdot :context value [(a : vec3) (b : vec3)] (fma a.z b.z (fma a.y b.y (* a.x b.x))))
@@ -45,19 +45,30 @@
          :inst (if instanced (float k) 0.)})
       (miss))))
 
-; Strand segment k's hit at distance at, curve parameter u: the offset from the axis point at u, less its
-; tangential part, is the normal; the instance is -2.
-(defn strand-hit :context value [(o : vec3) (dn : vec3) (at : float) (k : int) (u : float)]
-  (let* [a (txyz (gpu/scene_strand k 0)) b (txyz (gpu/scene_strand k 1)) tangent (- b a)
-         off (- (+ o (* dn at)) (tmix a b u))
-         axial (- off (* tangent (/ (tdot off tangent) (max (tdot tangent tangent) 1e-8))))]
-    {:t at :prim (float k) :u u :v 0. :n (tunit axial) :hit true :inst -2.}))
-; A strand query uses its native curve or swept-AABB candidate structure; the backend resolves its capsules.
+; Strand segment k's hit at distance at, curve parameter u. A ribbon's signed second radius marks
+; the flat hit and its normal rolls across the width like the front of a round tube.
+(defn strand-hit :context value [(o : vec3) (dn : vec3) (at : float) (k : int) (u : float) (kind : int)]
+  (let* [sa (gpu/scene_strand k 0) sb (gpu/scene_strand k 1)
+         a (txyz sa) b (txyz sb)
+         cylinder (or (int/eq kind 5) (and (int/eq kind 4) (= sb.w 0.)))
+         tangent (if cylinder b (- b a))
+         off (- (+ o (* dn at)) (if cylinder a (tmix a b u)))
+         n (cond
+             (and cylinder (<= u 0.)) (* -1. (tunit tangent))
+             (and cylinder (>= u 1.)) (tunit tangent)
+             (or (int/eq kind 3) (and (int/eq kind 4) (< sb.w 0.)))
+             (let* [side (tunit (tcross dn tangent))
+                    s (min 1. (max -1. (/ (tdot off side) sa.w)))
+                    front (tunit (tcross side tangent))]
+               (+ (* side s) (* front (sqrt (max 0. (- 1. (* s s)))))))
+             :else (tunit (- off (* tangent (/ (tdot off tangent) (max (tdot tangent tangent) 1e-8))))))]
+    {:t at :prim (float k) :u u :v 0. :n n :hit true :inst -2.}))
+; A strand query uses its native curve or swept-AABB candidate structure.
 (defn strands :context value [(h : {:t float :prim float :u float :v float :n vec3 :hit bool :inst float})
                               (o : vec3) (dn : vec3) (tmin : float) (tmax : float) (kind : int)]
   (if (int/eq kind 0) h
     (let* [c (gpu/trace_curves o dn tmin (if h.hit h.t tmax))]
-      (if c.hit (strand-hit o dn c.t c.prim c.u) h))))
+      (if c.hit (strand-hit o dn c.t c.prim c.u kind) h))))
 
 ; Sphere k (centre, radius) met in [tmin, tmax], the nearer root first.
 (defn sphere-t :context value [(o : vec3) (dn : vec3) (tmin : float) (k : int)]

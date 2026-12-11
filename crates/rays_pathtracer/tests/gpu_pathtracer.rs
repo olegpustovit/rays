@@ -385,6 +385,71 @@ fn strands() {
     println!("pathtracer: strands ok");
 }
 
+fn ribbon_hit_normal() {
+    use ogpu_core::{backend as b, types::{BufferDescriptor, BufferUsage, Memory}};
+    if !common::gpu() { return; }
+    let black = rgb(0., 0., 0.);
+    let mut surface = p::material(None, None, None, None, black.clone());
+    surface.strand_method = Some(rays::material::StrandMethod::Ribbon);
+    let scene = p::Scene {
+        objects: vec![], spheres: vec![], lights: vec![],
+        strands: vec![p::Strand {
+            points: vec![vec3::create(0., -1., 0.), vec3::create(0., 1., 0.)],
+            thickness: 0.2, strand_material: surface,
+        }],
+        environment: p::Environment { sky: black.clone(), ground: black, panels: vec![] },
+    };
+    let mut tracer = get(p::create(&pt::options(1), 1, 1, &scene));
+    let output = b::create_buffer(&tracer.device, BufferDescriptor {
+        label: Some("ribbon-normal-test".into()), size: 16, usage: vec![BufferUsage::Storage],
+    }, Some(Memory::Shared)).unwrap();
+    let slot = tracer.history_slot ^ 1;
+    let old = std::mem::replace(&mut tracer.film.as_mut().unwrap().history_geometry[slot], output.clone());
+    b::destroy_buffer(&old).unwrap();
+    let camera = |x| get(rays::camera::perspective(Some(0.00001), None, None, vec3::create(x, 0., 3.), vec3::create(x, 0., 0.)));
+    frame(&mut tracer, &camera(0.05));
+    let data = b::read_buffer(&output, 0, 16).unwrap();
+    let got: Vec<_> = data.chunks_exact(4).map(|p| f32::from_le_bytes(p.try_into().unwrap())).collect();
+    for (got, want) in got.iter().zip([0.5, 0., 0.75f32.sqrt(), 3.]) {
+        assert!((*got - want).abs() < 0.001, "{got} vs {want}");
+    }
+    p::destroy(&mut tracer);
+}
+
+fn curve_tube_agreement(method: rays::material::StrandMethod) {
+    use rays::material::StrandMethod;
+    if !common::gpu() { return; }
+    let camera = get(rays::camera::perspective(Some(0.5), None, None, vec3::create(0., 0., 4.), vec3::zero()));
+    let black = rgb(0., 0., 0.);
+    let mut surface = p::material(Some(0.6), None, None, None, rgb(0.75, 0.55, 0.35));
+    surface.strand_method = Some(StrandMethod::Tube);
+    let mut scene = p::Scene {
+        objects: vec![], spheres: vec![],
+        lights: vec![p::rect_light(6., (1., 1.), vec3::zero(), vec3::create(1., 1., 3.))],
+        strands: vec![p::Strand {
+            points: vec![vec3::create(-0.2, -0.8, 0.), vec3::create(0.2, 0.8, 0.)],
+            thickness: 0.12, strand_material: surface,
+        }],
+        environment: p::Environment { sky: black.clone(), ground: black, panels: vec![] },
+    };
+    let mut tracer = get(p::create(&p::CreateOptions { spp: Some(4), bounces: Some(1), ..Default::default() }, 40, 40, &scene));
+    let tube = capture(&mut tracer, &camera, 2);
+    scene.strands[0].strand_material.strand_method = Some(method);
+    let mesh = get(p::mesh(None, Some(&scene.strands), &[]));
+    get(p::replace_mesh(&mut tracer, &mesh));
+    let comparison = capture(&mut tracer, &camera, 2);
+    let mut error = 0;
+    let mut coverage = 0;
+    for (a, b) in tube.chunks_exact(4).zip(comparison.chunks_exact(4)) {
+        if a[0] > 8 || b[0] > 8 { coverage += 1; }
+        error += (0..3).map(|i| usize::from(a[i].abs_diff(b[i]))).sum::<usize>();
+    }
+    assert!(coverage > 40, "{coverage} lit pixels");
+    let mean = error as f64 / (3 * coverage) as f64;
+    assert!(mean < 25., "{method:?} lit-region mean RGB error {mean}/255");
+    p::destroy(&mut tracer);
+}
+
 fn image_emission() {
     use rays::mesh::{Vec3Buffer, view::create_packed_owned};
     use rays_math::{color, vec2};
@@ -453,4 +518,7 @@ pub const CASES: &[(&str, fn())] = &[
         ("sphere_furnace", sphere_furnace),
         ("materials_motion", materials_motion),
         ("strands", strands),
+        ("ribbon_hit_normal", ribbon_hit_normal),
+        ("ribbon_tube_agreement", || curve_tube_agreement(rays::material::StrandMethod::Ribbon)),
+        ("instanced_strand_tube_agreement", || curve_tube_agreement(rays::material::StrandMethod::Instanced)),
     ];

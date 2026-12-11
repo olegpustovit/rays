@@ -260,7 +260,7 @@ pub fn material_graph<'a>(value: &ModelView<'a>, path: &str) -> Option<String> {
     }
     let ev = pane_laid(value)?.evaluated.as_ref()?;
     ev.results.iter().find_map(|(graph, v)| match v {
-        EvalValue::Struct(g) if g.name == "material/standard" && materials.iter().any(|name| name == graph.as_str()) && g.fields.iter().find(|(k, _)| k == "name").map(|(_, v)| v) == Some(&EvalValue::Text(path.as_bytes().into())) => Some(graph.to_string()),
+        EvalValue::Struct(g) if matches!(g.name.as_str(), "material/standard" | "material/strand") && materials.iter().any(|name| name == graph.as_str()) && g.fields.iter().find(|(k, _)| k == "name").map(|(_, v)| v) == Some(&EvalValue::Text(path.as_bytes().into())) => Some(graph.to_string()),
         _ => None,
     })
 }

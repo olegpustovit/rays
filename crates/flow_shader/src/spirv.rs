@@ -146,6 +146,7 @@ pub struct Emitter {
     trace_cache: Vec<(Vec<i64>, i64, Vec<i64>)>,
     /// the strand segments' storage variable
     strands: Option<i64>,
+    strand_variant: Option<trace::Curves>,
     loop_depth: i64,
     failure: Option<Diagnostic>,
 }
@@ -1054,10 +1055,168 @@ fn moving_instances_query(e: &mut Emitter, scene: &Scene, ray: &[i64], any: bool
     vec![t, p, bu, bv, hit, instance]
 }
 
-fn capsule_intersection(e: &mut Emitter, ray: &[i64], primitive: i64) -> (i64, i64, i64) {
+fn curve_intersection(e: &mut Emitter, ray: &[i64], primitive: i64) -> (i64, i64, i64) {
+    let c8 = e.u(8);
+    let base = e.result(e.uint, 132, &[primitive, c8]);
+    let table = e.strands.expect("strand segments");
+    let strand = |e: &mut Emitter, component: i64| {
+        let c = e.u(component);
+        let word = e.result(e.uint, 128, &[base, c]);
+        e.load(table, word)
+    };
+    let a = [strand(e, 0), strand(e, 1), strand(e, 2)];
+    let b = [strand(e, 4), strand(e, 5), strand(e, 6)];
+    let radius = strand(e, 3);
+    let vec3 = e.scene.as_ref().expect("strand scene").vec3;
+    match e.strand_variant {
+        Some(trace::Curves::Ribbon) => return ribbon_intersection(e, ray, a, b, radius, vec3),
+        Some(trace::Curves::Cylinder) => return cylinder_intersection(e, ray, a, b, radius, vec3),
+        Some(trace::Curves::Mixed) => (),
+        _ => return capsule_intersection(e, ray, a, b, radius),
+    }
+    let signed_radius = strand(e, 7);
+    let zero = e.f(0.);
+    let one = e.f(1.);
+    let ribbon = e.compare(184, signed_radius, zero);
+    let cylinder = e.compare(180, signed_radius, zero);
+    let pack = |e: &mut Emitter, (hit, t, u)| {
+        let bit = e.select_f(hit, one, zero);
+        e.result(vec3, 80, &[bit, t, u])
+    };
+    let result = e.conditional(vec3, cylinder, &mut |e| {
+        let hit = cylinder_intersection(e, ray, a, b, radius, vec3);
+        pack(e, hit)
+    }, &mut |e| {
+        e.conditional(vec3, ribbon, &mut |e| {
+            let hit = ribbon_intersection(e, ray, a, b, radius, vec3);
+            pack(e, hit)
+        }, &mut |e| {
+            let hit = capsule_intersection(e, ray, a, b, radius);
+            pack(e, hit)
+        })
+    });
+    let bit = e.result(e.float, 81, &[result, 0]);
+    let hit = e.compare(186, bit, zero);
+    let t = e.result(e.float, 81, &[result, 1]);
+    let u = e.result(e.float, 81, &[result, 2]);
+    (hit, t, u)
+}
+
+fn cylinder_intersection(e: &mut Emitter, ray: &[i64], center: [i64; 3], row: [i64; 3], radius: i64, v3: i64) -> (i64, i64, i64) {
+    let zero = e.f(0.);
+    let one = e.f(1.);
+    let half = e.f(0.5);
+    let minus_half = e.f(-0.5);
+    let center = e.result(v3, 80, &center);
+    let row = e.result(v3, 80, &row);
+    let o = e.result(v3, 80, &ray[..3]);
+    let direction = e.result(v3, 80, &ray[3..6]);
+    let delta = e.result(v3, 131, &[o, center]);
+    let offset = e.floating(148, &[delta, direction]);
+    let shift = e.floating(127, &[offset]);
+    let displacement = e.result(v3, 142, &[direction, shift]);
+    let delta = e.result(v3, 129, &[delta, displacement]);
+    let size = e.floating(148, &[row, row]);
+    let valid = e.compare(186, size, zero);
+    let size = e.select_f(valid, size, one);
+    let inverse_radius = e.floating(136, &[one, radius]);
+    let radial = |e: &mut Emitter, v| {
+        let y = e.floating(148, &[row, v]);
+        let at = e.floating(136, &[y, size]);
+        let axial = e.result(v3, 142, &[row, at]);
+        let r = e.result(v3, 131, &[v, axial]);
+        (e.result(v3, 142, &[r, inverse_radius]), y)
+    };
+    let (o, y) = radial(e, delta);
+    let (d, dy) = radial(e, direction);
+    let qa = e.floating(148, &[d, d]);
+    let qb = e.floating(148, &[d, o]);
+    let oo = e.floating(148, &[o, o]);
+    let qc = e.floating(131, &[oo, one]);
+    let qb2 = e.floating(133, &[qb, qb]);
+    let ac = e.floating(133, &[qa, qc]);
+    let disc = e.floating(131, &[qb2, ac]);
+    let side = e.compare(186, qa, zero);
+    let real = e.compare(190, disc, zero);
+    let side_hit = e.result(e.boolean, 167, &[side, real]);
+    let safe_qa = e.select_f(side, qa, one);
+    let radicand = e.select_f(real, disc, zero);
+    let root = e.ext(31, &[radicand]);
+    let minus_qb = e.floating(127, &[qb]);
+    let cap = e.compare(182, dy, zero);
+    let safe_dy = e.select_f(cap, dy, one);
+    let min = e.floating(131, &[ray[6], shift]);
+    let max = e.floating(131, &[ray[7], shift]);
+    let inf = e.f(f64::INFINITY);
+    let mut best = inf;
+    let mut best_u = zero;
+    for (op, cap_y, cap_u) in [(131, minus_half, zero), (129, half, one)] {
+        let num = e.floating(op, &[minus_qb, root]);
+        let side_t = e.floating(136, &[num, safe_qa]);
+        let dy_t = e.floating(133, &[dy, side_t]);
+        let height = e.floating(129, &[y, dy_t]);
+        let absolute = e.ext(4, &[height]);
+        let in_height = e.compare(184, absolute, half);
+        let side_hit = e.result(e.boolean, 167, &[side_hit, in_height]);
+        let side_u = e.floating(129, &[height, half]);
+        let cap_delta = e.floating(131, &[cap_y, y]);
+        let cap_t = e.floating(136, &[cap_delta, safe_dy]);
+        let travel = e.result(v3, 142, &[d, cap_t]);
+        let hitpoint = e.result(v3, 129, &[o, travel]);
+        let disk = e.floating(148, &[hitpoint, hitpoint]);
+        let in_disk = e.compare(188, disk, one);
+        let cap_hit = e.result(e.boolean, 167, &[cap, in_disk]);
+        for (t, u, hit) in [(side_t, side_u, side_hit), (cap_t, cap_u, cap_hit)] {
+            let above = e.compare(190, t, min);
+            let below = e.compare(188, t, max);
+            let closer = e.compare(184, t, best);
+            let range = e.result(e.boolean, 167, &[above, below]);
+            let eligible = e.result(e.boolean, 167, &[range, hit]);
+            let take = e.result(e.boolean, 167, &[eligible, closer]);
+            best = e.select_f(take, t, best);
+            best_u = e.select_f(take, u, best_u);
+        }
+    }
+    let found = e.compare(184, best, inf);
+    let hit = e.result(e.boolean, 167, &[valid, found]);
+    let distance = e.floating(129, &[best, shift]);
+    (hit, e.select_f(hit, distance, zero), best_u)
+}
+
+fn ribbon_intersection(e: &mut Emitter, ray: &[i64], a: [i64; 3], b: [i64; 3], radius: i64, vec3: i64) -> (i64, i64, i64) {
+    let a = e.result(vec3, 80, &a);
+    let b = e.result(vec3, 80, &b);
+    let o = e.result(vec3, 80, &ray[..3]);
+    let d = e.result(vec3, 80, &ray[3..6]);
+    let axis = e.result(vec3, 131, &[b, a]);
+    let oa = e.result(vec3, 131, &[o, a]);
+    let side = e.result(vec3, 12, &[e.glsl, 68, d, axis]); // GLSL Cross
+    let span = e.floating(148, &[side, side]);
+    let offset = e.floating(148, &[oa, side]);
+    let offset2 = e.floating(133, &[offset, offset]);
+    let radius2 = e.floating(133, &[radius, radius]);
+    let limit = e.floating(133, &[radius2, span]);
+    let across = e.result(vec3, 12, &[e.glsl, 68, side, d]);
+    let along = e.floating(148, &[oa, across]);
+    let zero = e.f(0.);
+    let one = e.f(1.);
+    let nonparallel = e.compare(186, span, zero);
+    let span = e.select_f(nonparallel, span, one);
+    let u = e.floating(136, &[along, span]);
+    let point = e.result(vec3, 142, &[axis, u]);
+    let travel = e.result(vec3, 131, &[point, oa]);
+    let t = e.floating(148, &[travel, d]);
+    let mut hit = nonparallel;
+    for (op, x, y) in [(188, offset2, limit), (190, u, zero), (188, u, one), (190, t, ray[6]), (188, t, ray[7])] {
+        let inside = e.compare(op, x, y);
+        hit = e.result(e.boolean, 167, &[hit, inside]);
+    }
+    (hit, t, u)
+}
+
+fn capsule_intersection(e: &mut Emitter, ray: &[i64], a: [i64; 3], b: [i64; 3], radius: i64) -> (i64, i64, i64) {
     let float = e.float;
     let boolean = e.boolean;
-    let uint = e.uint;
     let add = |e: &mut Emitter, a: i64, b: i64| e.floating(129, &[a, b]);
     let sub = |e: &mut Emitter, a: i64, b: i64| e.floating(131, &[a, b]);
     let mul = |e: &mut Emitter, a: i64, b: i64| e.floating(133, &[a, b]);
@@ -1066,17 +1225,6 @@ fn capsule_intersection(e: &mut Emitter, ray: &[i64], primitive: i64) -> (i64, i
         let boolean = e.boolean;
         e.result(boolean, 167, &[a, b])
     };
-    let c8 = e.u(8);
-    let base = e.result(uint, 132, &[primitive, c8]);
-    let strands = e.strands.expect("strand segments");
-    let strand = |e: &mut Emitter, component: i64| -> i64 {
-        let c = e.u(component);
-        let w = e.result(uint, 128, &[base, c]);
-        e.load(strands, w)
-    };
-    let a = [strand(e, 0), strand(e, 1), strand(e, 2)];
-    let b = [strand(e, 4), strand(e, 5), strand(e, 6)];
-    let radius = strand(e, 3);
     let origin = sub3(ray, 0);
     let direction = sub3(ray, 3);
     let dot = |e: &mut Emitter, a: &[i64; 3], b: &[i64; 3]| -> i64 {
@@ -1249,7 +1397,7 @@ fn curves_query(e: &mut Emitter, ray: &[i64], any: bool) -> Vec<i64> {
     }
     let scene = e.scene.clone().expect("a scene");
     let query = scene.curve_query.expect("a curve query");
-    ray_query_init(e, &scene, query, scene.curve_accel.expect("a curve structure"), 0, sub3(ray, 0), ray[6], sub3(ray, 3), ray[7]);
+    ray_query_init(e, &scene, query, scene.curve_accel.expect("a curve structure"), if any { 4 } else { 0 }, sub3(ray, 0), ray[6], sub3(ray, 3), ray[7]);
     ray_query_loop(e, query, &mut |e: &mut Emitter| {
         let uint = e.uint;
         let z = e.u(0);
@@ -1274,7 +1422,7 @@ fn curves_query(e: &mut Emitter, ray: &[i64], any: bool) -> Vec<i64> {
                 let limit = e.select_f(has, committed_t, ray[7]);
                 let mut bounded = ray.to_vec();
                 bounded[7] = limit;
-                let (hit, distance, _) = capsule_intersection(e, &bounded, primitive);
+                let (hit, distance, _) = curve_intersection(e, &bounded, primitive);
                 e.conditional(
                     uint,
                     hit,
@@ -1297,10 +1445,10 @@ fn curves_query(e: &mut Emitter, ray: &[i64], any: bool) -> Vec<i64> {
     let raw_primitive = e.result(uint, 6023, &[query, one]);
     let z = e.u(0);
     let primitive = e.select_u(hit, raw_primitive, z);
-    let (_test, _, parameter) = capsule_intersection(e, ray, primitive);
     let values = if any {
         vec![hit]
     } else {
+        let (_test, _, parameter) = curve_intersection(e, ray, primitive);
         let t = e.result(float, 6018, &[query, one]);
         let zf = e.f(0.0);
         let first = e.select_f(hit, t, zf);
@@ -2767,6 +2915,7 @@ pub struct Options {
     pub instanced: bool,
     pub motion: bool,
     pub curves: bool,
+    pub strand_variant: Option<trace::Curves>,
     pub spheres: bool,
     pub uint32_scalars: bool,
     /// uint32 words hold a signed 32-bit Int: an output below zero is exact, not a range error
@@ -2785,6 +2934,7 @@ impl Default for Options {
             instanced: false,
             motion: false,
             curves: false,
+            strand_variant: None,
             spheres: true,
             uint32_scalars: false,
             signed_words: false,
@@ -2833,7 +2983,13 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
     if let Some(d) = packed::gpu_refusals(true, fast, program).into_iter().next() {
         return Err(d);
     }
-    let (program, back) = noise::helpers(options.instanced, options.motion, if options.curves { Some(trace::Curves::Loop) } else { None }, options.spheres, program)?;
+    let strand_variant = if options.curves {
+        Some(match options.strand_variant {
+            Some(trace::Curves::Native) | None => trace::Curves::Loop,
+            Some(mode) => mode,
+        })
+    } else { None };
+    let (program, back) = noise::helpers(options.instanced, options.motion, strand_variant, options.spheres, program)?;
     let layout = noise::checked(
         &back,
         kernel_layout::plan(
@@ -3038,6 +3194,7 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
         block: 0,
         trace_cache: vec![],
         strands,
+        strand_variant,
         loop_depth: 0,
         failure: None,
     };

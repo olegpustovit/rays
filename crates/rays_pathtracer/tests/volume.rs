@@ -700,18 +700,52 @@ fn mixed_scene_strand_shaders() {
     let mut scene = facts();
     scene.lone = false;
     scene.instanced = true;
-    scene.curves = Some(emit::Curves::Loop);
+    scene.curves = Some(emit::Curves::Mixed);
     let t = lisp_kernel::compile(&scene).unwrap();
     let (kernel, _, _) = lisp_kernel::print_kernel(&t, "trace").unwrap();
     assert!(kernel.source.contains("instance_acceleration_structure"));
     assert!(kernel.source.contains("rays_curve_intersect(r.origin"));
-    validate_spirv(&kernel, "mixed_scene_capsules", "vulkan1.1spv1.4");
+    validate_spirv(&kernel, "mixed_scene_tube_and_ribbon", "vulkan1.1spv1.4");
 
     scene.curves = Some(emit::Curves::Native);
     let t = lisp_kernel::compile(&scene).unwrap();
     let (kernel, _, _) = lisp_kernel::print_kernel(&t, "trace").unwrap();
     assert!(kernel.source.contains("instance_acceleration_structure"));
     assert!(kernel.source.contains("assume_curve_type(curve_type::round)"));
+}
+
+fn ribbon_aabb_volume() {
+    use rays_math::vec3;
+    use rays_pathtracer::mesh_build::strand_bounds;
+    let a = [0., 0., 0.];
+    let b = [0.05, 0.6, 0.02];
+    let radius = 0.02;
+    let (lo, hi) = strand_bounds(a, b, radius, true);
+    let (tube_lo, tube_hi) = strand_bounds(a, b, radius, false);
+    let volume: f64 = (0..3).map(|i| hi[i] - lo[i]).product();
+    let tube_volume: f64 = (0..3).map(|i| tube_hi[i] - tube_lo[i]).product();
+    assert!(volume < 0.95 * tube_volume);
+    let axis = vec3::normalize(vec3::create(b[0], b[1], b[2]));
+    let u = vec3::normalize(vec3::cross(axis, vec3::unit_z()));
+    let v = vec3::cross(axis, u);
+    for angle in 0..360 {
+        let (s, c) = (angle as f64).to_radians().sin_cos();
+        for endpoint in [a, b] {
+            let side = vec3::add(vec3::scale(u, radius * s), vec3::scale(v, radius * c));
+            for (i, off) in [side.x, side.y, side.z].into_iter().enumerate() {
+                assert!((lo[i]..=hi[i]).contains(&(endpoint[i] + off)));
+            }
+        }
+    }
+}
+
+fn strand_instance_frame() {
+    use rays_pathtracer::mesh_build::cylinder_frame;
+    assert_eq!(cylinder_frame([1., 2., 3.], [1., 6., 3.]), ([1., 4., 3.], [0., 0.25, 0.]));
+    let (mid, y) = cylinder_frame([1., 2., 3.], [3., 5., 9.]);
+    assert_eq!(mid, [2., 3.5, 6.]);
+    let local_y = y[0] + 1.5 * y[1] + 3. * y[2];
+    assert!((local_y - 0.5).abs() < 1e-14);
 }
 
 /// A medium with every look fact prints and validates; its kernel reads the look's uniforms.
@@ -824,6 +858,8 @@ fn main() {
             ("volume_look_shader", volume_look_shader),
             ("look_transport", look_transport),
             ("mixed_scene_strand_shaders", mixed_scene_strand_shaders),
+            ("ribbon_aabb_volume", ribbon_aabb_volume),
+            ("strand_instance_frame", strand_instance_frame),
         ],
     )]);
 }

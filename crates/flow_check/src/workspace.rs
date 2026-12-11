@@ -2448,7 +2448,7 @@ impl Checker {
                  }
              }
          }
-         "material/standard" => for argument in args {
+         "material/standard" | "material/strand" => for argument in args {
              match (argument.key.as_deref(), terms.node(argument.term)) {
                  (Some("color" | "emission"), PackedNode::Text(bytes)) if !hex_colour(terms.raw_bytes(bytes)) => error(&argument.form, "E_TYPE", "A material colour is #rrggbb or a vec3."),
                  (Some("roughness"), _) if number(argument).is_some_and(|value| !(0.0..=1.0).contains(&value)) => error(&argument.form, "E_RANGE", "Material roughness must be in [0,1]."),

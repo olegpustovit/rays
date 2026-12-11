@@ -319,6 +319,41 @@ pub const CURVE_CAPSULE_MSL: &str = concat!(
     "  return valid && value>=tmin && value<=tmax && value<best ? value : best;\n",
     "}\n",
     "inline bool rays_curve_intersect(float3 origin,float3 direction,float tmin,float tmax,float4 sa,float4 sb,thread float &distance,thread float &parameter) {\n",
+    "#if !defined(RAYS_TUBE_ONLY)\n",
+    "  if(RAYS_RIBBON_ONLY || (!RAYS_CYLINDER_ONLY && sb.w<0.0f)) {\n",
+    "    float3 axis=sb.xyz-sa.xyz,oa=origin-sa.xyz,side=cross(direction,axis);\n",
+    "    float span=dot(side,side),offset=dot(oa,side);\n",
+    "    if(!(span>0.0f) || offset*offset>sa.w*sa.w*span) return false;\n",
+    "    float u=dot(oa,cross(side,direction))/span;\n",
+    "    float t=dot(axis*u-oa,direction);\n",
+    "    if(u<0.0f || u>1.0f || t<tmin || t>tmax) return false;\n",
+    "    distance=t;parameter=u;return true;\n",
+    "  }\n",
+    "  if(!RAYS_RIBBON_ONLY && (RAYS_CYLINDER_ONLY || sb.w==0.0f)) {\n",
+    "    float3 row=sb.xyz;float size=dot(row,row);\n",
+    "    if(!(size>0.0f)) return false;\n",
+    "    float shift=dot(sa.xyz-origin,direction);\n",
+    "    float3 delta=origin-sa.xyz+direction*shift;\n",
+    "    float y=dot(row,delta),dy=dot(row,direction);\n",
+    "    float3 o=(delta-row*(y/size))/sa.w,d=(direction-row*(dy/size))/sa.w;\n",
+    "    float qa=dot(d,d),qb=dot(d,o),qc=dot(o,o)-1.0f;\n",
+    "    float disc=qb*qb-qa*qc,best=INFINITY;\n",
+    "    tmin-=shift;tmax-=shift;\n",
+    "    if(qa>0.0f && disc>=0.0f) {\n",
+    "      float root=sqrt(disc),a=(-qb-root)/qa,b=(-qb+root)/qa;\n",
+    "      best=rays_curve_nearer(best,a,abs(y+a*dy)<0.5f,tmin,tmax);\n",
+    "      best=rays_curve_nearer(best,b,abs(y+b*dy)<0.5f,tmin,tmax);\n",
+    "    }\n",
+    "    if(dy!=0.0f) {\n",
+    "      float a=(-0.5f-y)/dy,b=(0.5f-y)/dy;\n",
+    "      float3 pa=o+d*a,pb=o+d*b;\n",
+    "      best=rays_curve_nearer(best,a,dot(pa,pa)<=1.0f,tmin,tmax);\n",
+    "      best=rays_curve_nearer(best,b,dot(pb,pb)<=1.0f,tmin,tmax);\n",
+    "    }\n",
+    "    if(!isfinite(best)) return false;\n",
+    "    distance=best+shift;parameter=clamp(y+best*dy+0.5f,0.0f,1.0f);return true;\n",
+    "  }\n",
+    "#endif\n",
     "  float shift=dot((sa.xyz+sb.xyz)*0.5f-origin,direction);\n",
     "  float3 o=origin+direction*shift,ba=sb.xyz-sa.xyz,oa=o-sa.xyz,ob=o-sb.xyz;\n",
     "  tmin-=shift;tmax-=shift;\n",
@@ -382,6 +417,7 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<Kernel, Diagnost
                     instanced: o.instanced,
                     motion: o.motion,
                     curves: o.curves.is_some(),
+                    strand_variant: o.curves,
                     spheres: o.spheres,
                     uint32_scalars: o.uint32_scalars,
                     signed_words: o.signed_words,
@@ -691,12 +727,17 @@ impl Gen {
                     let a7 = self.float_of(r[7]);
                     let committed = "q.get_committed_intersection_type()==intersection_type::bounding_box";
                     let tail = if any {
-                        format!("{name}={committed};")
+                        String::new()
                     } else {
                         format!("{name}_h={committed};{name}_t=q.get_committed_distance();{name}_p=q.get_committed_primitive_id();{name}_u=best_parameter;")
                     };
+                    let accept = if any {
+                        format!("{name}=true;break;")
+                    } else {
+                        "q.commit_bounding_box_intersection(t);if(t<best){best=t;best_parameter=u;}".to_owned()
+                    };
                     let body = format!(
-                        "{{ray r(float3({},{},{}),float3({},{},{}),{},{});intersection_params params;intersection_query<> q(r,scene_curves,params);float best=INFINITY;uint best_primitive=0u;float best_parameter=0.0f;while(q.next()){{if(q.get_candidate_intersection_type()==intersection_type::bounding_box){{uint k=q.get_candidate_primitive_id();float t,u;if(rays_curve_intersect(r.origin,r.direction,{},min({},best),scene_strands[2u*k],scene_strands[2u*k+1u],t,u)){{q.commit_bounding_box_intersection(t);if(t<best){{best=t;best_primitive=k;best_parameter=u;}}}}}}}}{}}}",
+                        "{{ray r(float3({},{},{}),float3({},{},{}),{},{});intersection_params params;intersection_query<> q(r,scene_curves,params);float best=INFINITY;float best_parameter=0.0f;while(q.next()){{if(q.get_candidate_intersection_type()==intersection_type::bounding_box){{uint k=q.get_candidate_primitive_id();float t,u;if(rays_curve_intersect(r.origin,r.direction,{},min({},best),scene_strands[2u*k],scene_strands[2u*k+1u],t,u)){{{accept}}}}}}}{}}}",
                         a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a6, a7, tail
                     );
                     let scope = self.current();
@@ -1561,7 +1602,15 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     let prefix = format!(
         "#include <metal_stdlib>\nusing namespace metal;\n{}{}{}{}",
         if layout.scene_binding.is_none() { "" } else { "#include <metal_raytracing>\nusing namespace metal::raytracing;\n" },
-        if o.curves == Some(Curves::Loop) && layout.scene_strands.is_some() { format!("{CURVE_CAPSULE_MSL}\n") } else { String::new() },
+        if layout.scene_strands.is_some() && !native {
+            let mode = match o.curves {
+                Some(Curves::Ribbon) => "#define RAYS_RIBBON_ONLY 1\n#define RAYS_CYLINDER_ONLY 0\n",
+                Some(Curves::Cylinder) => "#define RAYS_RIBBON_ONLY 0\n#define RAYS_CYLINDER_ONLY 1\n",
+                Some(Curves::Mixed) => "#define RAYS_RIBBON_ONLY 0\n#define RAYS_CYLINDER_ONLY 0\n",
+                _ => "#define RAYS_TUBE_ONLY 1\n",
+            };
+            format!("{mode}{CURVE_CAPSULE_MSL}\n")
+        } else { String::new() },
         if body.contains("rays_mod(") { RAYS_MOD_MSL } else { "" },
         if body.contains("rays_int(") { RAYS_INT_MSL } else { "" }
     );

@@ -1,6 +1,25 @@
 //! Surface properties for 3D lighting.
 use rays_math::color;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StrandMethod {
+    Ribbon,
+    Tube,
+    Instanced,
+}
+
+impl StrandMethod {
+    pub fn from_name(name: &[u8]) -> Result<Option<Self>, String> {
+        match name {
+            b"" => Ok(None),
+            b"ribbon" => Ok(Some(Self::Ribbon)),
+            b"tube" => Ok(Some(Self::Tube)),
+            b"instanced" => Ok(Some(Self::Instanced)),
+            _ => Err("Strand material method must be ribbon, tube or instanced".to_owned()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
     pub diffuse: color::T,
@@ -11,6 +30,9 @@ pub struct Material {
     /// Round-corners radius in scene units for the path tracer (0 = off): edges shade as a bevel
     /// of this radius without changing geometry. Raster ignores it.
     pub round: f64,
+    pub strand_method: Option<StrandMethod>,
+    /// The evaluated material slot, resolved by the editor after cooking the geometry.
+    pub strand_reference: Option<i64>,
 }
 
 pub fn create(
@@ -36,6 +58,8 @@ pub fn create(
         emissive: emissive.unwrap_or_else(color::black),
         shininess,
         round,
+        strand_method: None,
+        strand_reference: None,
     })
 }
 

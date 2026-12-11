@@ -454,7 +454,7 @@ fn gpu_strand_display_stays_resident() {
         canvas::render(None, &canvas, &[scene::view3d(None, &camera, device.clone())]).unwrap();
         assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
         if trace::device_strands_supported() {
-            let trace_scene = |scene| {
+            let trace_scene = |scene, moved: Option<&rays::scene3::Scene3>| {
                 let (_, mesh, first, _) = editor_renderer::traced_scene(&editor_renderer::empty_meshes(), scene).unwrap();
                 let input = trace::Scene {
                     objects: vec![first], spheres: vec![], strands: vec![], lights: vec![],
@@ -465,13 +465,26 @@ fn gpu_strand_display_stays_resident() {
                 trace::render(&mut tracer, &camera).unwrap();
                 trace::flush(&mut tracer).unwrap();
                 let bytes = rays::image::pixels(&trace::image(&tracer)).unwrap();
+                if let Some(moved) = moved {
+                    let (_, mesh, _, _) = editor_renderer::traced_scene(&editor_renderer::empty_meshes(), moved).unwrap();
+                    trace::replace_mesh(&mut tracer, &mesh).unwrap();
+                    assert_eq!(trace::private::refits(&tracer), 1);
+                    trace::reset(&mut tracer);
+                    trace::render(&mut tracer, &camera).unwrap();
+                    trace::flush(&mut tracer).unwrap();
+                    assert_ne!(rays::image::pixels(&trace::image(&tracer)).unwrap(), bytes);
+                }
                 trace::destroy(&mut tracer);
                 bytes
             };
-            let actual = trace_scene(&device);
+            let later = context::create(context::Options { time: Some(0.35), ..Default::default() }).unwrap();
+            let moved = ok(session::cook(&mut session, Some(0), &later, &root));
+            let moved = surface::of_geometry(None, &payload::geometry(&moved.payload).unwrap()).unwrap();
+            let moved = surface::scene3_result(None, Some(&bind), &moved).unwrap();
+            let actual = trace_scene(&device, Some(&moved));
             assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
             let host = surface::scene3_result(None, None, &surface).unwrap();
-            let expected = trace_scene(&host);
+            let expected = trace_scene(&host, None);
             assert_eq!(actual, expected);
         }
         canvas::destroy(&canvas).unwrap();

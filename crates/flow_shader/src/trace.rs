@@ -18,6 +18,9 @@ pub const SOURCE: &str = include_str!("../trace.rays");
 pub enum Curves {
     Loop,
     Native,
+    Ribbon,
+    Mixed,
+    Cylinder,
 }
 
 /// Each new register's original slot (-1 for a helper's); the identity when nothing was spliced.
@@ -205,6 +208,9 @@ pub fn expand(instanced: bool, motion: bool, curves: Option<Curves>, spheres: bo
         None => 0,
         Some(Curves::Loop) => 1,
         Some(Curves::Native) => 2,
+        Some(Curves::Ribbon) => 3,
+        Some(Curves::Mixed) => 4,
+        Some(Curves::Cylinder) => 5,
     };
     // the innermost loop around each slot
     let mut scope = vec![-1i64; n];

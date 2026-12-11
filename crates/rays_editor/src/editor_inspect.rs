@@ -391,11 +391,11 @@ pub fn kind_fields(value: &Model, graph: &str, head: &str, authored: &dyn Fn(&st
             _ => None,
         }
     };
-    if head == "material/standard" {
-        // a built-in of the workspace, not a catalog kind: its four keywords
+    if matches!(head, "material/standard" | "material/strand") {
         let field = |name: &str, default: Value, view: KindView| -> FieldView {
             let current = match (authored(name), &default) {
                 (Some(e), Value::Text(_)) if matches!(e.node, SNode::Str(_)) => match e.node { SNode::Str(t) => Value::Text(e.shared_bytes(t)), _ => unreachable!() },
+                (Some(e), Value::Choice(_)) if let SNode::Str(t) = e.node => Value::Choice(String::from_utf8_lossy(&e.shared_bytes(t)).into_owned()),
                 (Some(e), Value::Float(_)) => match number(&e) {
                     Some(f) => Value::Float(f),
                     None => default.clone(),
@@ -404,12 +404,17 @@ pub fn kind_fields(value: &Model, graph: &str, head: &str, authored: &dyn Fn(&st
             };
             plain_field(name, name, vec![], None, None, view, default, current)
         };
-        return Some(vec![
+        let mut fields = vec![
             field("name", text_value(""), KindView::Text),
             field("color", text_value("#cccccc"), KindView::Text),
             field("roughness", Value::Float(0.5), KindView::Floating(FloatRange { soft_min: 0.0, soft_max: 1.0, hard_min: Some(0.0), hard_max: Some(1.0) })),
             field("emission", text_value("#000000"), KindView::Text),
-        ]);
+        ];
+        if head == "material/strand" {
+            let methods = flow_check::op::STRAND_METHODS.map(str::to_owned).to_vec();
+            fields.push(field("method", Value::Choice(methods[0].clone()), KindView::Choice(methods)));
+        }
+        return Some(fields);
     }
     let catalog = flow_catalog(value)?;
     let context = ctx?;

@@ -1,3 +1,4 @@
+strand_material_methods
 alloc_budget_paint_storage
 bloom_studio_run
 commands_guide_preference

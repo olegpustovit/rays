@@ -194,7 +194,7 @@ pub fn chips(ev: &flow_eval::Eval) -> Vec<(String, Color)> {
     ev.results
         .iter()
         .filter_map(|(name, v)| match v {
-            Value::Struct(p) if p.name == "material/standard" => {
+            Value::Struct(p) if matches!(p.name.as_str(), "material/standard" | "material/strand") => {
                 let fields = &p.fields;
                 let colour = match fields.get_str("color") {
                     Some(Value::Vec3(r, g, b)) => Some(Color::rgb(byte(*r) as u8, byte(*g) as u8, byte(*b) as u8)),
@@ -214,7 +214,7 @@ pub fn notes(ev: &flow_eval::Eval) -> Vec<(String, String)> {
     ev.results
         .iter()
         .filter_map(|(name, v)| match v {
-            Value::Struct(p) if p.name == "material/standard" => match p.fields.get_str("roughness") {
+            Value::Struct(p) if matches!(p.name.as_str(), "material/standard" | "material/strand") => match p.fields.get_str("roughness") {
                 Some(Value::Float(r)) => Some((name.as_str().to_owned(), format!("rough {}", cfmt::g(*r, 2)))),
                 Some(Value::Int(r)) => Some((name.as_str().to_owned(), format!("rough {}", r))),
                 _ => None,

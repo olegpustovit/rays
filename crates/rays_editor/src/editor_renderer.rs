@@ -161,7 +161,9 @@ fn linear(c: &color::T) -> p::LinearColor {
 }
 
 pub fn traced_material(m: &material::Material) -> p::Material {
-    p::material(Some((2.0 / (m.shininess.max(0.0) + 2.0)).sqrt()), None, Some(linear(&m.emissive)), Some(m.round), linear(&m.diffuse))
+    let mut traced = p::material(Some((2.0 / (m.shininess.max(0.0) + 2.0)).sqrt()), None, Some(linear(&m.emissive)), Some(m.round), linear(&m.diffuse));
+    traced.strand_method = m.strand_method;
+    traced
 }
 
 pub fn wire_scene(scene: &d3::Scene3) -> d3::Scene3 {

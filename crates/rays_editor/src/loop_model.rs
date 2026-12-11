@@ -70,6 +70,7 @@ pub struct DrawnEntry {
     pub rendered: d3::Scene3,
     pub texture: Option<texture::Texture>,
     pub material: Option<rays::material::Material>,
+    pub strand_methods: std::sync::Arc<editor_document::document::IntMap<std::sync::Arc<[u8]>>>,
     pub medium: Option<rays::volume::Medium>,
     pub error: Option<String>,
 }
@@ -714,6 +715,8 @@ pub fn compose(value: &LoopModel, core: &m::EditorModel, live: &Input, changed: 
         _ => false,
     };
     let texture_changed = value.drawn.iter().any(|(id, e)| !same_texture(e.texture.as_ref(), textures.get(id)));
+    let strand_methods = &core.doc.strand_methods;
+    let strands_changed = value.drawn.values().any(|e| !std::sync::Arc::ptr_eq(&e.strand_methods, strand_methods));
     let (scene_rc, level_, shell_) = composition_key(core, scene);
     let same = match &value.composed {
         Some((s, l, sh)) => {
@@ -728,6 +731,7 @@ pub fn compose(value: &LoopModel, core: &m::EditorModel, live: &Input, changed: 
         None => false,
     };
     if !(texture_changed
+        || strands_changed
         || changed
         || !same
         || !same_baked(baked, &value.baked)
@@ -740,9 +744,12 @@ pub fn compose(value: &LoopModel, core: &m::EditorModel, live: &Input, changed: 
     let mut drawn: Drawn = BTreeMap::new();
     for (_, piece) in &placed {
         let texture = textures.get(&piece.id).cloned();
-        let material = core.doc.scene_materials.get(&piece.id).and_then(|v| v.geo_fields()).and_then(|fields| {
+        let material = core.doc.scene_materials.get(&piece.id).and_then(|value| {
             use flow_syntax::value::Value;
+            use rays::material;
             use rays_math::color;
+            let Value::Struct(value) = value else { return None };
+            let fields = &value.fields;
             let colour = |key, fallback| match fields.get_str(key) {
                 Some(Value::Vec3(r, g, b)) => color::of_floats(*r, *g, *b, 1.),
                 Some(Value::Text(text)) => color::hex(&String::from_utf8_lossy(text)).unwrap_or(fallback),
@@ -752,12 +759,19 @@ pub fn compose(value: &LoopModel, core: &m::EditorModel, live: &Input, changed: 
             let emission = colour("emission", color::black());
             let rough = match fields.get_str("roughness") { Some(Value::Float(r)) => *r, Some(Value::Int(r)) => *r as f64, _ => 0.4 };
             let shine = (2. / (rough * rough).max(0.0001) - 2.).max(0.);
-            rays::material::create(Some(diffuse), Some(diffuse), Some(color::black()), Some(emission), Some(shine), None).ok()
+            let mut surface = material::create(Some(diffuse), Some(diffuse), Some(color::black()), Some(emission), Some(shine), None).ok()?;
+            if value.name == "material/strand" {
+                surface.strand_method = match fields.get_str("method") {
+                    Some(Value::Text(method)) => material::StrandMethod::from_name(method).ok()?,
+                    _ => Some(material::StrandMethod::Ribbon),
+                };
+            }
+            Some(surface)
         });
         let medium = piece.prepared.volume.as_ref().and_then(|_| kg::find(scene, piece.id))
             .filter(|node| node.kind == "volume").map(objects::volume::to_medium).transpose();
         match value.drawn.get(&piece.id) {
-            Some(prev) if node::ptr_eq(&prev.graph, &piece.graph) && Rc::ptr_eq(&prev.prepared, &piece.prepared) && same_texture(prev.texture.as_ref(), texture.as_ref()) && prev.material == material && medium.as_ref().is_ok_and(|m| prev.medium == *m) => {
+            Some(prev) if node::ptr_eq(&prev.graph, &piece.graph) && Rc::ptr_eq(&prev.prepared, &piece.prepared) && same_texture(prev.texture.as_ref(), texture.as_ref()) && prev.material == material && medium.as_ref().is_ok_and(|m| prev.medium == *m) && std::sync::Arc::ptr_eq(&prev.strand_methods, strand_methods) => {
                 drawn.insert(piece.id, prev.clone());
             }
             _ => {
@@ -784,9 +798,17 @@ pub fn compose(value: &LoopModel, core: &m::EditorModel, live: &Input, changed: 
                     } else {
                         scene3
                     };
+                    let scene3 = if strand_methods.is_empty() { scene3 } else {
+                        walk::map_materials(&|material| {
+                            let Some(method) = material.strand_reference.and_then(|id| strand_methods.get(&id)) else { return material.clone() };
+                            let mut material = material.clone();
+                            material.strand_method = rays::material::StrandMethod::from_name(method).ok().flatten();
+                            material
+                        }, &scene3)
+                    };
                     (scene3, error)
                 };
-                drawn.insert(piece.id, DrawnEntry { graph: piece.graph.clone(), prepared: piece.prepared.clone(), rendered: scene3, texture, material, medium: medium.ok().flatten(), error });
+                drawn.insert(piece.id, DrawnEntry { graph: piece.graph.clone(), prepared: piece.prepared.clone(), rendered: scene3, texture, material, strand_methods: strand_methods.clone(), medium: medium.ok().flatten(), error });
             }
         }
     }

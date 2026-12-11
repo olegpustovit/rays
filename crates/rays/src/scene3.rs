@@ -226,12 +226,20 @@ pub mod walk {
     }
 
     pub fn with_surface(material: Option<&material::Material>, texture: Option<&Texture>, scene: &Scene3) -> Scene3 {
-        fn visit(material: Option<&material::Material>, texture: Option<&Texture>, n: &Node) -> Node {
+        map_surfaces(&|m| material.unwrap_or(m).clone(), &|t| texture.cloned().or_else(|| t.clone()), scene)
+    }
+
+    pub fn map_materials(material: &dyn Fn(&material::Material) -> material::Material, scene: &Scene3) -> Scene3 {
+        map_surfaces(material, &Clone::clone, scene)
+    }
+
+    fn map_surfaces(material: &dyn Fn(&material::Material) -> material::Material, texture: &dyn Fn(&Option<Texture>) -> Option<Texture>, scene: &Scene3) -> Scene3 {
+        fn visit(material: &dyn Fn(&material::Material) -> material::Material, texture: &dyn Fn(&Option<Texture>) -> Option<Texture>, n: &Node) -> Node {
             let many = |children: &Rc<Vec<Node>>| Rc::new(children.iter().map(|c| visit(material, texture, c)).collect::<Vec<Node>>());
             match n {
-                Node::Mesh(m, mat, tex, mode, cull_, shading_) => Node::Mesh(m.clone(), material.unwrap_or(mat).clone(), texture.cloned().or_else(|| tex.clone()), *mode, *cull_, *shading_),
+                Node::Mesh(m, mat, tex, mode, cull_, shading_) => Node::Mesh(m.clone(), material(mat), texture(tex), *mode, *cull_, *shading_),
                 Node::Instances(m, mat, tex, mode, cull_, shading_, transforms) => {
-                    Node::Instances(m.clone(), material.unwrap_or(mat).clone(), texture.cloned().or_else(|| tex.clone()), *mode, *cull_, *shading_, transforms.clone())
+                    Node::Instances(m.clone(), material(mat), texture(tex), *mode, *cull_, *shading_, transforms.clone())
                 }
                 Node::Volume(v, m) => Node::Volume(v.clone(), *m),
                 Node::Group(children) => Node::Group(many(children)),

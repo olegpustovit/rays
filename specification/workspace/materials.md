@@ -17,6 +17,12 @@ an empty name, white, 0.4, and black. Material graphs support the ordinary
 value expressions and typed inputs. Their fields are static in the editor;
 time-dependent material graphs are refused by its existing context check.
 
+A material graph can use `material/strand` for thin surfaces with point `width`.
+It accepts the same name, color, roughness and emission. Its `:method` choice
+selects `"ribbon"`, a ray-facing strip with rounded shading normals, or
+`"tube"`, the reference round strand. A `sop/material` assignment can give different
+primitive groups their own methods.
+
 The registered `sop/material` node has one geometry input, `:group`, and
 `:material`. A material reference supplies its surface fields. The node also
 accepts inline `:color`, `:roughness`, and `:emission`; a text `:material`
