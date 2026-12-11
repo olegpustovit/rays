@@ -86,17 +86,20 @@ fn cook(session: &mut session::T, root: &node::T, frame: i64) -> session::Output
 fn smoke_storage_precision(half: bool) {
     let (host, queue, config) = native();
     let storage = if half { ":half" } else { ":f32" };
+    let resolution = [32; 3];
+    let mut factories = lisp_sop::factories();
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    factories.push(solver_fixture::fixture_with_storage(resident.as_ref(), "bench_seed", resolution, true, 1.0, half));
+    factories.push(solver_fixture::fixture_with_storage(resident.as_ref(), "bench_source", resolution, true, 0.5, half));
+    resident.close();
+    drop(scope);
     let source = format!(r#"(workspace smoke_storage
-      (defn fixture :context value [(gain : float)]
-        (let* [s (volume_shape [32 32 32] [0 0 0] [1 1 1])]
-          {{:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
-           :velocity (array/vec3 (grid_count s) [0.01 0.02 -0.01])
-           :density (array/float (grid_count s) (* gain 0.93))
-           :temperature (array/float (grid_count s) (* gain 0.67))}}))
       (graph simulation :context sop
-        (sop/smoke_solve (sop/volume_pack (fixture 1.0)) (sop/volume_pack (fixture 0.5))
-          :sweeps 1 :storage {storage})))"#);
-    let node = root(&source, "simulation", config);
+        (sop/smoke_solve (sop/bench_seed) (sop/bench_source) :sweeps 1 :storage {storage})))"#);
+    let forms = syntax::parse(&source).unwrap();
+    let workspace = ok(lower::workspace(Some(factories), vec![], lower::Options { gpu: config, ..Default::default() }, &forms));
+    let node = lisp_sop::root(&workspace, &workspace.graphs[0]).unwrap();
     let mut session = session::create(8, 24 << 20).unwrap();
     let mut output = None;
     for frame in 0..3 {
@@ -119,12 +122,12 @@ fn smoke_storage_precision(half: bool) {
         assert!(if half { bytes == len * 2 } else { bytes >= len * 4 });
         unpin();
     }
-    for (field, base) in [("density", 0.93), ("temperature", 0.67)] {
+    for field in ["density", "temperature"] {
         let actual = volume::find(&output, field).unwrap();
         assert_eq!(actual.values.len(), 32 * 32 * 32);
         // F32 and binary16 are compared against the same three-step reference.
         // 0.0025 allows the accumulated error from three binary16 stores.
-        let expected = base * (1.0 + 3.0 * 0.04 * 0.5);
+        let expected = 1.0 + 3.0 * 0.04 * 0.5;
         let tolerance = if half { 0.0025 } else { 1e-5 };
         for &a in actual.values.iter() {
             assert!((a - expected).abs() <= tolerance, "{field}: device {a}, f32 reference {expected}");

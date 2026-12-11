@@ -1090,7 +1090,8 @@ impl Scope {
     }
 
     fn alloc_with_trim(&self, slot: &HSlot, bytes: i64, trim: bool, narrow: bool) -> Result<(Buffer, i64), Diagnostic> {
-        let permitted = |buffer: &Buffer| !narrow || b::buffer_size(buffer) <= run::size_class(bytes);
+        let max_capacity = if narrow { run::size_class(bytes) } else { 2 * bytes };
+        let permitted = |buffer: &Buffer| !narrow || b::buffer_size(buffer) <= max_capacity;
         {
             let mut spare = slot.spare.borrow_mut();
             if let Some(at) = spare.iter().rposition(|(b, n)| *n == bytes && permitted(b)) {
@@ -1109,12 +1110,12 @@ impl Scope {
         let device = device_of(t);
         let share = bytes >= 1 << 16 && self.s.borrow().reuse_scratch;
         if share {
-            if let Some(buffer) = self.reuse_scratch(bytes, if narrow { run::size_class(bytes) } else { 2 * bytes }) {
+            if let Some(buffer) = self.reuse_scratch(bytes, max_capacity) {
                 return Ok((buffer, bytes));
             }
         }
         if large {
-            if let Some((buffer, _)) = run::recycled(&t.0.shared, &device, bytes) {
+            if let Some((buffer, _)) = run::recycled_at_most(&t.0.shared, &device, bytes, max_capacity) {
                 mem::charge(&RESIDENT_OWNER, resident_bytes(&buffer));
                 return Ok((buffer, bytes));
             }

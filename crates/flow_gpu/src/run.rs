@@ -347,9 +347,9 @@ fn drain_pool(pool: &Pool) {
     }
 }
 
-fn take_free(pool: &Pool, length: i64) -> Option<(Buffer, i64)> {
+fn take_free(pool: &Pool, length: i64, maximum: i64) -> Option<(Buffer, i64)> {
     let mut s = pool.0.s.borrow_mut();
-    let at = s.free.iter().rposition(|(_, capacity)| *capacity >= length && *capacity <= 2 * length)?;
+    let at = s.free.iter().rposition(|(_, capacity)| *capacity >= length && *capacity <= maximum)?;
     let (buffer, capacity) = s.free.remove(at);
     s.free_ages.remove(&b::buffer_id(&buffer));
     mem::release(&FREE_OWNER, capacity);
@@ -397,11 +397,15 @@ fn reclaim(pool: &Pool, device: &Device) {
 }
 
 pub fn recycled(pool: &Pool, device: &Device, length: i64) -> Option<(Buffer, i64)> {
-    if let Some(found) = take_free(pool, length) {
+    recycled_at_most(pool, device, length, 2 * length)
+}
+
+pub(crate) fn recycled_at_most(pool: &Pool, device: &Device, length: i64, maximum: i64) -> Option<(Buffer, i64)> {
+    if let Some(found) = take_free(pool, length, maximum) {
         return Some(found);
     }
     reclaim(pool, device);
-    take_free(pool, length)
+    take_free(pool, length, maximum)
 }
 
 /// Tell the pool's pacing of bytes made outside it.
