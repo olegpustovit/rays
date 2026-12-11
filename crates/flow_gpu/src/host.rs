@@ -147,6 +147,10 @@ pub(crate) struct Placeholder {
 }
 
 impl Placeholder {
+    fn idle_scratch(&self) -> bool {
+        self.owned.get() && !self.dead.get() && !self.counted && self.last_handle()
+    }
+
     fn last_handle(&self) -> bool {
         match &self.hold {
             Value::Floats(_, data) => Arc::strong_count(data) == 1,
@@ -1041,9 +1045,8 @@ impl Scope {
             let capacity = b::buffer_size(buffer);
             capacity >= bytes && capacity <= maximum
         };
-        let idle = |p: &Placeholder| p.owned.get() && !p.dead.get() && !p.counted && p.last_handle();
-        let candidate = state.table.iter().rev().filter(|p| idle(p) && fits(&p.buffer.0)).filter(|p| {
-            state.table.iter().all(|other| !same_buffer(&p.buffer.0, &other.buffer.0) || other.dead.get() || idle(other))
+        let candidate = state.table.iter().rev().filter(|p| p.idle_scratch() && fits(&p.buffer.0)).filter(|p| {
+            state.table.iter().all(|other| !same_buffer(&p.buffer.0, &other.buffer.0) || other.dead.get() || other.idle_scratch())
         }).min_by_key(|p| b::buffer_size(&p.buffer.0)).map(|p| p.buffer.0.clone()).or_else(|| {
             let sites = self.t.0.sites.borrow();
             for (_, site) in sites.iter() {
@@ -1109,11 +1112,11 @@ impl Scope {
         if large {
             if let Err(refusal) = run::admit(size) {
                 if share {
-                    if let Some(buffer) = self.reuse_scratch(bytes, 3 * bytes) {
-                        return Ok((buffer, bytes));
-                    }
                     if trim && self.drop_idle_scratch(size)? {
                         return self.alloc_with_trim(slot, bytes, false);
+                    }
+                    if let Some(buffer) = self.reuse_scratch(bytes, 3 * bytes) {
+                        return Ok((buffer, bytes));
                     }
                 }
                 if self.s.borrow().ledger {
@@ -1135,8 +1138,19 @@ impl Scope {
     fn drop_idle_scratch(&self, requested: i64) -> Result<bool, Diagnostic> {
         let slots: Vec<_> = self.t.0.sites.borrow().iter().flat_map(|(_, site)| site.slots.borrow().clone()).collect();
         let mut candidates: Vec<_> = slots.iter().flat_map(|slot| slot.spare.borrow().clone()).collect();
+        {
+            let state = self.s.borrow();
+            for entry in state.table.iter().filter(|p| p.idle_scratch()) {
+                let buffer = &entry.buffer.0;
+                let live_alias = state.table.iter().any(|other| {
+                    same_buffer(buffer, &other.buffer.0) && !other.dead.get() && !other.idle_scratch()
+                });
+                if !live_alias { candidates.push(entry.buffer.clone()); }
+            }
+        }
         candidates.retain(|(buffer, _)| b::buffer_size(buffer) >= 1 << 20);
-        candidates.sort_unstable_by_key(|(buffer, _)| std::cmp::Reverse(b::buffer_size(buffer)));
+        candidates.sort_unstable_by_key(|(buffer, _)| (std::cmp::Reverse(b::buffer_size(buffer)), b::buffer_id(buffer)));
+        candidates.dedup_by(|(a, _), (b, _)| same_buffer(a, b));
         if candidates.is_empty() { return Ok(false); }
         self.settle_inner()?;
         complete(&self.t, self.s.borrow().epoch)?;
