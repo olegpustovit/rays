@@ -33,6 +33,7 @@ macro_rules! cases {
 
 cases! {
     run_ui_frames => part10::run_ui_frames;
+    run_ui_empty_frames => part10::run_ui_empty_frames;
     run_lowering => part1::run_lowering;
     run_editor => part1::run_editor;
     run_frame_key => part1::run_frame_key;

@@ -146,7 +146,7 @@ fn workspace(name: &str, text: &str) {
         for _ in 0..4 {
             to(&mut r, camera);
         }
-        let fov = named(&r, "FOV").expect("the FOV row");
+        let fov = named(&r, "FOV (°)").expect("the FOV row");
         let at = (fov.0 + 90.0, fov.1);
         // the same drag twice: the first warms the texts it shows (the values it passes through)
         let mut scrub = None;
@@ -469,9 +469,12 @@ pub fn run_ui_frames() {
     card_scrub();
     navigator_scrub();
     workspace("basic", &sketch("basic"));
-    workspace("empty", include_str!("../../../rays_bin/src/empty.rays"));
     workspace("floating", &with_editor("(let* [main (ui/graph) ins (ui/inspector) window (ui/floating ins) tiles (ui/tile main window)] (ui/workspace tiles))"));
     if std::env::var_os("RAYS_SLOW").is_some() {
         workspace("orrery", &case("orrery"));
     }
+}
+
+pub fn run_ui_empty_frames() {
+    workspace("empty", include_str!("../../../rays_bin/src/empty.rays"));
 }
