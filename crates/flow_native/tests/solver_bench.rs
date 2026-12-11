@@ -70,6 +70,22 @@ fn smoke_strands_native() {
     host::close(&host);
 }
 
+// Lowering alone (parse, check, lower, root) for the smoke and ink solver graphs, with the
+// phase timers: the editor's render startup pays this once per solver.
+fn lowering_profile(solver: &str, cells: [i64; 3]) {
+    let (_host, _queue, config) = native();
+    let source = solver_source(solver, cells, 3, false);
+    let started = Instant::now();
+    let clock: Arc<dyn Fn() -> f64 + Send + Sync> = Arc::new(move || started.elapsed().as_secs_f64());
+    let timing = flow_syntax::phase_timer::SampleGuard::start_arc(clock);
+    let _root = root(&source, "simulation", config);
+    let timer = timing.finish();
+    sample_line(&format!("{solver} lower_profile total {:.3}s", timer.total));
+    for entry in &timer.entries {
+        sample_line(&format!("{solver} lower_profile {:<32} calls {:>6} {:.3}s", entry.phase, entry.calls, entry.seconds));
+    }
+}
+
 fn enabled() -> bool {
     ["RAYS_BENCH", "RAYS_SLOW"].into_iter().any(|key| std::env::var(key).as_deref() == Ok("1"))
 }
@@ -555,6 +571,8 @@ fn main() {
         ("gpu_open_pressure_192x448x192_divergence", || open_pressure_projection_native([192, 448, 192], [2.6, 6.0667, 2.6])),
         ("gpu_smoke_strands_native", smoke_strands_native),
         ("gpu_scene_workload", scene_workload),
+        ("gpu_lowering_profile_smoke", || lowering_profile("smoke", [32; 3])),
+        ("gpu_lowering_profile_ink", || lowering_profile("ink", [16; 3])),
         ("gpu_smoke_step_keeps_state_resident", || step_keeps_state_resident("smoke", 32, false, 1)),
         ("gpu_smoke_b_step_keeps_state_resident", || step_keeps_state_resident("smoke", 64, true, 1)),
         ("gpu_open_smoke_b_step_keeps_state_resident", || step_keeps_state_resident_extra("smoke", 64, true, 1, " :open_top true")),
