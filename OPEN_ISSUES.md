@@ -161,7 +161,10 @@ integration box was WSL2 without a GPU. Open or unverified:
   a 2^3 box. Fix: a CPU core_exec path for state-writing records, or seed the walk from compiled
   regions. Integration fixed the other cause (bare `+`/`-` passed as functions had no packed helper;
   regression `tier_b_solver_steps_lower_to_kernels`).
-- **Explicit one-slice Texture3d creation is missing in OGPU**; a one-slice volume is duplicated. (R16Float /
+- **Fixed on vol-ptdev (Rays 060d20df0, pxui 9901c1ae): explicit one-slice Texture3d in OGPU.** `admit_volume_texture` /
+  `create_volume_texture` keep Texture3d at depth one; renderer and flow_gpu no longer repeat the slice. Regression:
+  pxui `one_slice_volume_is_texture3d_and_ordinary_depth_one_is_not`, flow_gpu `mock_volume_blit_and_upload`. Still open:
+  the Vulkan GPU parity run on a one-slice scene and the Metal R16Float/Rg16Float mapping (coordinator, Metal). (R16Float /
   Rg16Float landed on vol-rtx, pxui 060eae80; Metal mapping not exercised.)
 - **512^3 solver qualification is open.** Dense and refined solver shape checks now allow up to
   1,431,655,765 cells for uint32 packed vec3 addressing, subject to device memory and buffer limits.
@@ -169,7 +172,7 @@ integration box was WSL2 without a GPU. Open or unverified:
 - Fixed on vol-rtx: solver nodes keep state and output on the device (zero warm readback), and `scene/volume`
   consumes the device grids directly.
 - **Not implemented:** spectral volume scattering (RGB ratio tracking only), a moving-camera volume
-  preview (accumulation resets), flow maps, sparse stepping (needs an active-neighbour expansion),
+  preview (accumulation resets; still open on vol-ptdev, not started), flow maps, sparse stepping (needs an active-neighbour expansion),
   device particle binning, and the V8 `ink_refined_solve` node.
 - Sketches `ink_drop` and `plume` were written on vol-rtx.
 - **Cases near the 5 s cap:** `rays_editor` `sopcat_manifest` (4.0 s), `sopcat_membership` (3.7 s),
@@ -196,9 +199,16 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   UI/inspector cases (run_ui_frames, run_movers, inspector/spreadsheet/text cases) at base 41e69474a on Windows.
 - **Solver host gap 9-25 ms per step** (dispatch-count bound encoding, validation layer 3-13 ms); ink needs 2
   submissions (data-dependent transport substeps).
-- **The path tracer reads the device volume back per written frame** (`traced_scene`) and re-uploads it.
+- **The path tracer reads the device volume back per written frame** (`traced_scene`) and re-uploads it. **Still open** on
+  vol-ptdev: `volume::from_scene` calls `density()`/`temperature()`, which read the device grids to the host once per
+  volume, and `Volume::majorants` (`majorant_grid`) is built on the host. Zero-readback needs a device majorant pass and a
+  device-to-device copy into the tracer's buffers; not started.
 - **Session accounting charges device grids as host f64**; the 4 GiB editor ceiling is a ponytail (editor_setup.rs).
-- **Solver lowering 3.3 s (smoke) / 4.6 s (ink)** in release; render startup ~4 s.
+- **Solver lowering 3.3 s (smoke) / 4.6 s (ink)** in release; render startup ~4 s. **Measured on vol-ptdev**
+  (`gpu_lowering_profile_{smoke,ink}`, debug-optimized test profile, 32^3 / 16^3 cells): smoke 3.013 s, ink 3.686 s. Phases:
+  evaluate 0.69/1.08 s (3 calls), check.functions 0.60/0.84 s, qualify.index 0.39/0.68 s (the walker runs twice), check.seal_* ~0.36 s,
+  kernel compile (`packed.compile`) 0.14/0.03 s. Kernel caching by content hash would not help: most time is the check and
+  evaluate passes, which run before kernels. Still open; no speedup landed yet.
 - **Ink at 192x272x192 shows faint centre-line streaks** in the wake from about frame 26. (vol-smoke: still open in the solver;
   it is a symmetric-seed artifact and the showcase ink breaks symmetry with a noisy asymmetric seed. See below.)
 - **A failing GPU parity assert hangs to the 60 s cap; one solver .rays parse error silently drops the node library.**
