@@ -470,3 +470,49 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   needs a Vulkan rerun. No caps changed.
 - Logs are under D:/rays-vol-out/vol-rtx8-grid512-tier-a and
   D:/rays-vol-out/vol-rtx8-parity16.log.
+
+### RTX 2080 Ti final 512^3 qualification
+
+- `bc4d60f8d` releases previous cook locals, recycles returned holders
+  at the cook boundary, and trims idle pool and slot buffers before
+  refusing an allocation. The GPU pool regression passed in 0.452 s
+  and all five focused resident IR cases passed. The smoke manifest
+  golden and default f32 direct-step comparison also passed.
+- The guarded Vulkan Tier A run used five planned steps, 40 pressure
+  sweeps and zero confinement. Step 0 was 687.461 ms GPU and 3792.458 ms
+  wall. Step 1 was 745.952 ms GPU and 1116.128 ms wall. Both ended
+  at 9,663,682,360 device bytes. On step 1 the allocator reclaimed
+  536,870,912 and 1,610,612,736 bytes of idle scratch in two trims.
+  Both retained scalars stayed binary16 at 268,435,456 bytes apiece.
+  Scalar transport still produces a 536,870,912-byte f32 working
+  buffer before narrowing. The final finite scan and confined run
+  did not run.
+- Step 2 reclaimed another 536,870,912 bytes and then refused the next
+  536,870,912-byte request. Exactly 10,737,424,184 bytes were resident
+  and attributed before that request, against a 10,980,319,232-byte
+  budget. The request would have reached 11,274,295,096 bytes, a gap
+  of 293,975,864. Device owners were flow_gpu.held 8,053,063,680,
+  flow_gpu.resident 2,684,355,640, and flow_gpu.slots 4,864 bytes.
+  The held total equals the fixed fixtures (3,758,096,384 bytes)
+  plus two state records (2,147,483,648 bytes each). Volume cooking
+  checkpoints both state maps before the frame advances, so the old
+  input can still be retained for rollback after the next input has
+  become current. Idle reclamation cannot discard that live holder.
+  Peak sampled private bytes were 12,233,105,408. Whole-run wall
+  time was 12.423 s.
+- The cold command had one submit and one wait, as did the rtx7 cold
+  reference. Two rtx8 cold timings with the conversion were about
+  2.24 s and 3.90 s wall. The longer cold time varies between runs
+  and does not correspond to an additional queue wait. The RTX
+  samples moved from P8 at startup through P5 to P0 during this run.
+  No persistent conversion-specific cold sync was identified.
+- Both 16^3 Vulkan parity cases still reached the unchanged 5 s cap
+  on a rerun. Device and fixture setup took 0.21-0.25 s. Workspace
+  checking and lowering consumed roughly 4.4-4.5 s before the first
+  cook. The tested reduction to just the smoke library did not
+  materially cut that cost. The production fixture and its existing
+  assertions remain in place. The automated parity gate is open.
+- Qualification remains 256^3 and 192x512x192. The current 512^3
+  workload requires a 12 GB or larger device class for further
+  qualification. Exact loss-of-admission logs and GPU clock samples
+  are in D:/rays-vol-out/vol-rtx9-grid512-final.
