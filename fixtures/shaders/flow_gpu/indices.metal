@@ -3,8 +3,7 @@ using namespace metal;
 kernel void write_indices(
     device uint* buffer0 [[buffer(0)]],
     device const uint* buffer1 [[buffer(1)]],
-    uint3 gid [[thread_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]]) {
+    uint3 gid [[thread_position_in_grid]]) {
   uint sb=0u;
   uint r4=0u;
   float r10=0.0f;

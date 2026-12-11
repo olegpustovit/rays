@@ -180,7 +180,7 @@ struct Site {
     plan: RefCell<Option<Option<phost::Plan>>>,
     /// the uniform widths and code of the region: a site outlives its lowering, so it keeps no
     /// `Packed.t`, which holds that lowering's whole program and source
-    shape: RefCell<Option<(Vec<usize>, Arc<Vec<Instruction>>, Vec<bool>)>>,
+    shape: RefCell<Option<(Vec<usize>, Arc<Vec<Instruction>>)>>,
     /// the plan's inputs, refilled per call
     inputs: RefCell<Option<phost::Inputs>>,
     /// its kernel run n passes in a lane, by n
@@ -1331,7 +1331,7 @@ impl Scope {
 
     /// A region's inputs, through its site's plan (from the arguments, nothing bound or
     /// evaluated).
-    fn planned(&self, site: &Site, plan: &phost::Plan, args: &[Value], live_: &Frame) -> Result<Level, String> {
+    fn planned(&self, site: &Site, plan: &phost::Plan, args: &[Value], live_: &Frame, index_inputs: &[bool]) -> Result<Level, String> {
         let mut device: Option<(Buffer, i64, i64)> = None;
         let mut agree = true;
         let mut n = i64::MAX;
@@ -1360,7 +1360,7 @@ impl Scope {
                 None => n = n.min(value::array_length(arg).unwrap_or(0) as i64 * mul / div),
             }
         }
-        let (widths, code, virtual_indices) = site.shape.borrow().clone().unwrap();
+        let (widths, code) = site.shape.borrow().clone().unwrap();
         let mut slot_inputs = site.inputs.borrow_mut();
         if slot_inputs.is_none() {
             *slot_inputs = Some(phost::Inputs {
@@ -1376,7 +1376,7 @@ impl Scope {
         for s in 0..plan.plan_sources.len() {
             bound_arrays.push(match &plan.plan_sources[s] {
                 phost::Argument::Argument(i) => self.bound(&args[*i as usize]),
-                phost::Argument::ArgumentRange(..) if virtual_indices[s] => None,
+                phost::Argument::ArgumentRange(..) if index_inputs.get(s) == Some(&true) => None,
                 phost::Argument::ArgumentRange(..) => self.iota(Some(self.integer_source(&code, s as i64)), n),
             });
         }
@@ -1430,11 +1430,10 @@ impl Scope {
 
     /// Bound and prepared: a region's device count, its count, whether it reads a placeholder, and
     /// its device inputs with the buffers bound in place of placeholders and ranges.
-    fn prepared(&self, packed: &Packed, live_: &Frame) -> Result<Level, String> {
+    fn prepared(&self, packed: &Packed, live_: &Frame, index_inputs: &[bool]) -> Result<Level, String> {
         let count = self.device_count(packed)?;
         let shapes = phost::source_shapes(packed);
         let indices = phost::index_sources(packed);
-        let virtual_indices = phost::integer_index_sources(packed);
         // A range source has a known length and uses the lane ID or a shared device index buffer.
         let lengths: Arc<dyn Fn(usize) -> Option<usize> + Send + Sync> = {
             let (g, shapes) = (self.id, shapes.clone());
@@ -1464,7 +1463,7 @@ impl Scope {
         // a bound input is not uploaded: it needs no float copy, only its length
         let mut bound_inputs: Vec<Option<Buffer>> = vec![];
         for i in 0..values.arrays.len() {
-            if virtual_indices[i] {
+            if index_inputs.get(i) == Some(&true) {
                 bound_inputs.push(None);
                 continue;
             }
@@ -1511,7 +1510,7 @@ impl Scope {
         let site = self.site(packed);
         if site.plan.borrow().is_none() {
             *site.plan.borrow_mut() = Some(phost::plan(packed));
-            *site.shape.borrow_mut() = Some((phost::view(packed).uniform_widths, packed.code.clone(), phost::integer_index_sources(packed)));
+            *site.shape.borrow_mut() = Some((phost::view(packed).uniform_widths, packed.code.clone()));
         }
         // `steps` > 0: the kernel run that many passes in each lane, its output `steps` times as long
         let run_: Option<run::T> = if steps == 0 {
@@ -1537,11 +1536,12 @@ impl Scope {
             };
             return Ok(self.off(packed, &reason).map(|v| vec![v]));
         };
+        let index_inputs = run::index_inputs(&run_);
         let plan = site.plan.borrow().clone();
         let level = match plan {
-            Some(Some(plan)) if self.resolve.is_none() || !args.iter().any(Value::is_data_source) => self.planned(&site, &plan, args, live_),
+            Some(Some(plan)) if self.resolve.is_none() || !args.iter().any(Value::is_data_source) => self.planned(&site, &plan, args, live_, index_inputs),
             _ => match phost::bind_arguments(packed, args, Some(false)) {
-                Ok(bound) => self.prepared(&bound, live_),
+                Ok(bound) => self.prepared(&bound, live_, index_inputs),
                 Err(d) => Err(d.message),
             },
         };
@@ -2280,7 +2280,6 @@ impl Scope {
                 Arc::new(move |v| scope_by(g).and_then(|s| s.capacity(v)).map(|c| c as usize))
             };
             let indices = phost::index_sources(packed);
-            let virtual_indices = phost::integer_index_sources(packed);
             let values = phost::prepare_values(packed, &phost::PrepareOptions { index: true, lengths: Some(lengths), capacity: Some(capacity), ..Default::default() }, live_).ok()?;
             if values.count == 0 {
                 return None;
@@ -2303,10 +2302,11 @@ impl Scope {
                         Some(runner)
                     }
                 }
-            };
+            }?;
+            let index_inputs = run::index_inputs(&runner.run);
             let mut bound_inputs: Vec<Option<Buffer>> = vec![];
             for i in 0..values.arrays.len() {
-                if virtual_indices[i] {
+                if index_inputs.get(i) == Some(&true) {
                     bound_inputs.push(None);
                     continue;
                 }
@@ -2325,7 +2325,6 @@ impl Scope {
                 count: values.count,
             };
             let inputs = phost::device_inputs(&device_values).ok()?;
-            let runner = runner?;
             self.flush().ok()?;
             admit(t).ok()?;
             *runner.output.borrow_mut() = None;

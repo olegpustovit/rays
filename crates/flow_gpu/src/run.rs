@@ -494,6 +494,10 @@ struct Data {
 #[derive(Clone)]
 pub struct T(Rc<Data>);
 
+pub(crate) fn index_inputs(t: &T) -> &[bool] {
+    &t.0.kernel.index_inputs
+}
+
 pub(crate) fn spirv(t: &T) -> flow_shader::emit::SpirvLazy {
     t.0.kernel.spirv.clone()
 }

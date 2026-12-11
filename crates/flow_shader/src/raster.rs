@@ -386,7 +386,7 @@ pub(crate) fn compute_msl_grid(grid: bool, tiled: bool, size: i64, declarations:
     if grid {
         arguments.push(if tiled { "uint3 gid [[thread_position_in_grid]]" } else { "uint gid [[thread_position_in_grid]]" }.to_owned());
     }
-    arguments.push("uint lid [[thread_position_in_threadgroup]]".to_owned());
+    if !tiled { arguments.push("uint lid [[thread_position_in_threadgroup]]".to_owned()); }
     Ok(format!("#include <metal_stdlib>\nusing namespace metal;\nkernel void {}(\n    {}) {{\n{}}}\n", identifier(entry), arguments.join(",\n    "), text))
 }
 

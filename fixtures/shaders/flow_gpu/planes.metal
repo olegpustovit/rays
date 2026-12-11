@@ -6,8 +6,7 @@ kernel void pack_planes(
     device const float* buffer2 [[buffer(2)]],
     device float* buffer3 [[buffer(3)]],
     device const uint* buffer4 [[buffer(4)]],
-    uint3 gid [[thread_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]]) {
+    uint3 gid [[thread_position_in_grid]]) {
   uint sb=0u;
   uint r7=0u,r10=3u,r14=1u,r18=2u,r23=0u;
   long r0=long(gid.x+gid.y*1048576u);
