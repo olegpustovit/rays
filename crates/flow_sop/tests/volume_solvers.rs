@@ -709,6 +709,34 @@ fn sparse_ink_matches_dense_across_an_inactive_and_partial_edge_brick() {
 
 
 #[test]
+fn symmetric_ink_drop_stays_symmetric_over_four_steps() {
+    let rows = probe_at(8, "(let* [s (volume_shape [8 12 8] [0 0 0] [1 1.5 1])
+         n (grid_count s) zero (array/float n 0.0) empty (array/vec3 n [0 0 0])
+         drop (fn [(p : vec3)] (max 0.0 (- 1.0 (* 3.0 (length (- p [0.5 1.0 0.5]))))))
+         dye (grid_map s (fn [(p : vec3)] (* (drop p) [0.2 0.5 0.9])))
+         velocity (grid_map s (fn [(p : vec3)] [0.0 (* -1.6 (drop p)) 0.0]))
+         seed (assoc (assoc s :velocity velocity) :dye dye)
+         source {:velocity empty :dye empty}
+         result (iterate 4 {:volume seed :error 0.0} (fn [st]
+           (let* [v (ink_solve_step st.volume source zero 0.06 2.4 8 true false 0.0 true)
+                  errors (fluid_map_cells s (fn [(c : int)]
+                    (let* [x (int/mod c s.nx) row (int/div c s.nx)
+                           y (int/mod row s.ny) z (int/div row s.ny)
+                           mx (grid_index s (int/sub 7 x) y z)
+                           mz (grid_index s x y (int/sub 7 z))
+                           q (array/nth v.dye c) w (array/nth v.velocity c)
+                           dx (length (- q (array/nth v.dye mx)))
+                           dz (length (- q (array/nth v.dye mz)))
+                           vx (length (- w (* [-1 1 1] (array/nth v.velocity mx))))
+                           vz (length (- w (* [1 1 -1] (array/nth v.velocity mz))))]
+                      (max (max dx dz) (max vx vz)))))]
+             {:volume v :error (reduce (fn [(a : float) (b : float)] (max a b)) st.error (exact errors))})))]
+       (array/vec3 1 [result.error 0.0 0.0]))");
+    let peak = rows[0].0;
+    assert!(peak <= 1e-5, "peak reflected dye or velocity error over four steps: {peak}");
+}
+
+#[test]
 fn smoke_cpu_step_timing() {
     if std::env::var("RAYS_BENCH").as_deref() != Ok("1") {
         return;
