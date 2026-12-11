@@ -441,7 +441,19 @@ pub fn node(
             // are not held across the step (a held state grid is read to the host to keep it).
             cooked.last = None;
             let scope = if gpu.fast && !reference {
-                gpu.backend.as_ref().and_then(|b| b.residency_with_resolver(true, options.resolve.clone()))
+                let fallback = options.resolve.clone().expect("volume resolver");
+                let vols = vols.clone();
+                let resolve: flow_ir::core_exec::ResolveFn = Arc::new(move |value| {
+                    match resident_grid(&vols, value) {
+                        Some((held, _)) => Ok(held),
+                        None => fallback(value),
+                    }
+                });
+                let scope = gpu.backend.as_ref().and_then(|b| b.residency_with_resolver(true, Some(resolve.clone())));
+                if scope.is_some() {
+                    options.resolve = Some(resolve);
+                }
+                scope
             } else {
                 None
             };

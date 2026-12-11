@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use flow_gpu::host;
-use flow_ir::flow_ir::gpu;
+use flow_ir::flow_ir::gpu::{self, Residency};
 use flow_sop::{lisp_sop, lower};
 use flow_syntax::syntax;
 use ogpu_core::backend as ogpu;
@@ -11,6 +11,8 @@ use sop::{context, node, payload, session, volume};
 
 mod common;
 mod sampler;
+#[path = "common/solver_fixture.rs"]
+mod solver_fixture;
 
 fn ok<T>(result: Result<T, rays_diagnostic::Diagnostic>) -> T {
     result.unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)))
@@ -40,6 +42,38 @@ fn root(source: &str, name: &str, gpu: gpu::Config) -> node::T {
 fn cook(session: &mut session::T, root: &node::T, frame: i64) -> session::Output {
     let context = context::create(context::Options { frame: Some(frame), ..Default::default() }).unwrap();
     ok(session::cook(session, None, &context, root))
+}
+
+fn smoke_step_consumes_resident_volumes() {
+    let (host, _, config) = native();
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    let mut factories = lisp_sop::factories();
+    factories.push(solver_fixture::fixture(resident.as_ref(), "bench_seed", [8; 3], true, 1.0));
+    factories.push(solver_fixture::fixture(resident.as_ref(), "bench_source", [8; 3], true, 0.5));
+    resident.close();
+    drop(scope);
+    let forms = syntax::parse(r#"(workspace resident_fixture
+      (graph simulation :context sop
+        (sop/smoke_solve (sop/bench_seed) (sop/bench_source) :dt 0.04 :sweeps 3 :tier_b true)))"#).unwrap();
+    let workspace = ok(lower::workspace(Some(factories), vec![], lower::Options { gpu: config, ..Default::default() }, &forms));
+    let root = lisp_sop::root(&workspace, &workspace.graphs[0]).unwrap();
+    let mut session = session::create(1, 1 << 20).unwrap();
+    let before = host::stats(&host);
+    let output = cook(&mut session, &root, 0);
+    let after = host::stats(&host);
+    let volume = ok(payload::volume(&output.payload));
+    assert_eq!(volume::device(&volume).len(), 3);
+    assert!(after.resident_dispatches > before.resident_dispatches);
+    assert_eq!(after.payload_readback_bytes, before.payload_readback_bytes);
+    let density = &volume::find(&volume, "density").unwrap().values;
+    assert!(density.iter().all(|v| (v - 1.02).abs() < 1e-4));
+    session::close(&mut session);
+    drop(volume);
+    drop(output);
+    drop(root);
+    drop(workspace);
+    host::close(&host);
 }
 
 fn smoke_strands_native() {
@@ -557,6 +591,7 @@ fn main() {
         ("gpu_open_pressure_192x464x192_divergence", || open_pressure_projection_native([192, 464, 192], [2.6, 6.2833, 2.6])),
         ("gpu_open_pressure_192x512x192_divergence", || open_pressure_projection_native([192, 512, 192], [2.6, 6.9333, 2.6])),
         ("gpu_smoke_strands_native", smoke_strands_native),
+        ("gpu_smoke_step_consumes_resident_volumes", smoke_step_consumes_resident_volumes),
         ("gpu_scene_workload", scene_workload),
         ("gpu_smoke_step_keeps_state_resident", || step_keeps_state_resident("smoke", 32, false, 1)),
         ("gpu_smoke_b_step_keeps_state_resident", || step_keeps_state_resident("smoke", 64, true, 1)),
