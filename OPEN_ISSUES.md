@@ -445,3 +445,28 @@ Vulkan ICB re-encoding rebinds its slot. Open:
 - Benchmark logs and allocation samples are in
   D:/rays-vol-out/vol-rtx7-grid512-pool and
   D:/rays-vol-out/vol-rtx7-grid32-scalars.
+
+### RTX binary16 retention on cold and warm cooks
+
+- 3d79b56ef fixes cold retention. Binary16 conversion now uses the known
+  dense length while the producer is still queued. A dynamic producer
+  must settle before its count cell is read. In the 512^3 ledger, both
+  published scalar buffers fell from 536,870,912 to 268,435,456 bytes.
+- The guarded Tier A invocation planned five steps at 40 pressure
+  sweeps and zero confinement. Step 0 completed in 798.431 ms GPU and
+  3897.148 ms wall. It ended with 9,663,682,360 device bytes. The
+  highest observed device allocation sample was 10,468,988,728 bytes
+  and peak sampled private bytes were 12,800,221,184. Step 1 requested
+  11.01 GB against the 10.98 GB budget while allocating a full-size
+  scalar transport buffer. The process exited after 11.737 s.
+  Both retained scalar buffers are compact. Warm steps and the
+  full-grid finite scan remain open because step 1 did not complete.
+  The confined Tier B run was not repeated.
+- The two storage parity cases now use 16^3 over two steps, check
+  retained format on both frames, and keep the 0.0025 absolute half
+  tolerance. Both still hit the 5 s cap on the first run. The fixture
+  was calling complete_through even for an already completed epoch,
+  which the backend rejects. The revised wait compiles and still
+  needs a Vulkan rerun. No caps changed.
+- Logs are under D:/rays-vol-out/vol-rtx8-grid512-tier-a and
+  D:/rays-vol-out/vol-rtx8-parity16.log.
