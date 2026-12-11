@@ -67,12 +67,21 @@ pub(super) fn run(start: usize, end: usize) {
             let ws=ok(wd::edit(&catalog,&doc.workspace.ws,&op));
             let index = (i >= start).then(|| {
                 let text=wd::to_text(&ws).unwrap();
-                fresh.iter().position(|(t,_,_)|*t==text).unwrap_or_else(|| {
-                let (input,output)=(dir.join(format!("source{i}.rays")),dir.join(format!("geometry{i}.bin")));std::fs::write(&input,&text).unwrap();
-                let child=std::process::Command::new(std::env::current_exe().unwrap()).env("RAYS_NATIVE_SCRUB_INPUT",&input).env("RAYS_NATIVE_SCRUB_OUTPUT",&output)
-                    .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap();
-                fresh.push((text,output,child));fresh.len()-1
-                })
+                if let Some(index) = fresh.iter().position(|(source, _, _)| *source == text) {
+                    return index;
+                }
+                let input = dir.join(format!("source{i}.rays"));
+                let output = dir.join(format!("geometry{i}.bin"));
+                std::fs::write(&input, &text).unwrap();
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .env("RAYS_NATIVE_SCRUB_INPUT", &input)
+                    .env("RAYS_NATIVE_SCRUB_OUTPUT", &output)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                fresh.push((text, output, child));
+                fresh.len() - 1
             });
             let before=wg::image_stats(&gpu).0;
             doc=ok(lowering::of_workspace(&lowering::Options {previous:Some(doc.clone()),..Default::default()},&ws));let scrubbed=cook_doc(&doc);let after=wg::image_stats(&gpu).0;

@@ -14,7 +14,7 @@ use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
 pub fn cases() -> Vec<(&'static str, fn())> {
     vec![("native_grid_gpu", grid), ("native_chain_gpu", chain), ("native_chain_frames_offset", || frames::run(0)), ("native_chain_frames_octaves", || frames::run(1)), ("native_chain_frames_int_octaves", || frames::run(2)),
-        ("native_chain_frames_triangles", || frames::run(3)), ("native_chain_frames_normals", || frames::run(4)), ("native_chain_frames_bare", || frames::run(5)), ("native_scrub_gpu", || scrub::run(0, 4)), ("native_scrub_gpu_revisit", || scrub::run(4, 8))]
+        ("native_chain_frames_triangles", || frames::run(3)), ("native_chain_frames_normals", || frames::run(4)), ("native_chain_frames_bare", || frames::run(5)), ("native_scrub_gpu", || scrub::run(0, 2)), ("native_scrub_gpu_nested", || scrub::run(2, 5)), ("native_scrub_gpu_revisit", || scrub::run(5, 8))]
 }
 fn ok<T>(v: Result<T, rays_diagnostic::Diagnostic>) -> T { v.unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d))) }
 fn side() -> i64 { std::env::var("GRID_SIDE").map(|s| s.parse().expect("GRID_SIDE integer")).unwrap_or(256) }
