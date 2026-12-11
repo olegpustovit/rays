@@ -257,8 +257,12 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   button and passed in 0.265 s. Other Windows editor UI, inspector, and allocation
   failures remain open. The unsharded `gpu_editor` and `flow_sop --lib` runs hit the
   60 s cap. PXUI `a40c2fd1`, pinned by Rays `40ace9b12`, adds `cargo t --shard N/M`
-  to run the same cases across capped invocations. Separate cases still need fixes
-  where their assertions fail or their individual runtimes exceed 5 s.
+  to run the same cases across capped invocations. All 536 Flow SOP library cases were
+  reached in three shards. Two shards passed, and the smoke/ink direct-step cases
+  exceeded 5 s in the first shard. The editor covered 590 cases with shards 1/4, 3/4,
+  4/4, 2/8 and 6/8. The original 2/4 shard timed out at the whole-run cap. All editor
+  shards still had individual failures or case timeouts, including inspector gestures,
+  viewport rendering and allocation budgets. Full failure output is in the shard logs.
 - Fixed in `68bbaeb4b`: regenerated the flow manifest with the shipped
   `sop/material` strand reference. `node_goldens_3` passed after regeneration.
 - Three consecutive frames per checked-in sketch (plume 22-24, ink_drop 60-62,
