@@ -270,6 +270,27 @@ fn determinism() {
     p::destroy(&mut fresh);
 }
 
+fn wavefront_medium_determinism() {
+    if !common::gpu() { return; }
+    let (scene, volume, camera) = smoke_scene();
+    let options = p::CreateOptions { spp: Some(2), bounces: Some(3), ..Default::default() };
+    let mut tracer = get(p::create(&options, 24, 18, &scene));
+    get(p::set_volume(&mut tracer, Some(&volume)));
+    let capture = |tracer: &mut p::PathTracer| {
+        p::reset(tracer);
+        for _ in 0..2 { pt::frame(tracer, &camera); }
+        pt::pixels(tracer)
+    };
+    let fused = capture(&mut tracer);
+    p::private::enable_wavefront(&mut tracer, false);
+    let wavefront = capture(&mut tracer);
+    assert!(p::private::wavefront_active(&tracer));
+    let worst = fused.iter().zip(&wavefront).map(|(&a, &b)| a.abs_diff(b)).max().unwrap();
+    assert!(worst <= 2, "wavefront medium differs by {worst}/255");
+    assert_eq!(capture(&mut tracer), wavefront);
+    p::destroy(&mut tracer);
+}
+
 fn strand_scene() -> (p::Scene, rays::camera::Camera) {
     let floor = (meshes::box_mesh(vec3::create(0., -0.05, 0.), vec3::create(4., 0.1, 4.)), pt::material(rgb(0.5, 0.5, 0.5)));
     let mut strands = Vec::new();
@@ -347,6 +368,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("medium_smoke", smoke),
     ("medium_smoke_emission", smoke_emission),
     ("medium_determinism", determinism),
+    ("wavefront_medium_determinism", wavefront_medium_determinism),
     ("strand_parity", strands),
     ("strand_parity_smoke", strands_in_smoke),
     ("strand_order", strand_order),

@@ -463,6 +463,49 @@ fn curve_tube_agreement(method: rays::material::StrandMethod) {
     p::destroy(&mut tracer);
 }
 
+fn wavefront_strand_determinism(split_shadows: bool, mixed_materials: bool) {
+    if !common::gpu() { return; }
+    let black = rgb(0., 0., 0.);
+    let mut scene = p::Scene {
+        objects: vec![], spheres: vec![],
+        lights: vec![p::rect_light(6., (1., 1.), vec3::zero(), vec3::create(1., 1., 3.))],
+        strands: vec![p::Strand {
+            points: vec![vec3::create(-0.2, -0.8, 0.), vec3::create(0.2, 0.8, 0.)],
+            thickness: 0.16, strand_material: matte(),
+        }],
+        environment: p::Environment { sky: black.clone(), ground: black, panels: vec![] },
+    };
+    if mixed_materials {
+        scene.strands.push(p::Strand {
+            points: vec![vec3::create(0.7, -0.8, 0.), vec3::create(0.6, 0.8, 0.)],
+            thickness: 0.16, strand_material: metal(),
+        });
+    }
+    let camera = get(rays::camera::perspective(Some(0.5), None, None, vec3::create(0., 0., 4.), vec3::zero()));
+    let options = p::CreateOptions { spp: Some(2), bounces: Some(2), ..Default::default() };
+    let mut tracer = get(p::create(&options, 40, 40, &scene));
+    let fused = capture(&mut tracer, &camera, 2);
+    p::private::enable_wavefront(&mut tracer, split_shadows);
+    let wavefront = capture(&mut tracer, &camera, 2);
+    assert!(p::private::wavefront_active(&tracer));
+    assert_eq!(p::private::wavefront_shadows_split(&tracer), split_shadows);
+    assert_eq!(p::private::wavefront_materials_split(&tracer), mixed_materials);
+    let peak = fused.iter().zip(&wavefront).map(|(&a, &b)| a.abs_diff(b)).max().unwrap();
+    assert!(fused.iter().any(|&v| v > 32 && v < 255));
+    assert!(peak <= 2, "wavefront strand differs by {peak}/255");
+    assert_eq!(capture(&mut tracer, &camera, 2), wavefront);
+    p::destroy(&mut tracer);
+
+    scene.strands.clear();
+    scene.objects = lit_scene().scene.objects;
+    let mut tracer = get(p::create(&options, 16, 16, &scene));
+    let fused = capture(&mut tracer, &camera, 1);
+    p::private::enable_wavefront(&mut tracer, split_shadows);
+    assert_eq!(capture(&mut tracer, &camera, 1), fused);
+    assert!(!p::private::wavefront_active(&tracer));
+    p::destroy(&mut tracer);
+}
+
 fn image_emission() {
     use rays::mesh::{Vec3Buffer, view::create_packed_owned};
     use rays_math::{color, vec2};
@@ -531,6 +574,9 @@ pub const CASES: &[(&str, fn())] = &[
         ("sphere_furnace", sphere_furnace),
         ("materials_motion", materials_motion),
         ("strands", strands),
+        ("wavefront_strand_determinism", || wavefront_strand_determinism(false, false)),
+        ("wavefront_shadow_determinism", || wavefront_strand_determinism(true, false)),
+        ("wavefront_material_determinism", || wavefront_strand_determinism(true, true)),
         ("ribbon_hit_normal", ribbon_hit_normal),
         ("ribbon_tube_agreement", || curve_tube_agreement(rays::material::StrandMethod::Ribbon)),
         ("instanced_strand_tube_agreement", || curve_tube_agreement(rays::material::StrandMethod::Instanced)),

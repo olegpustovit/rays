@@ -1,0 +1,73 @@
+; A path packs six consecutive vec4s per slot. Split the PCG word to keep all 32 bits in float32 storage.
+(defn wf-rng :context value [(row : vec4)]
+  (int/or (int row.x) (int/shl (int row.y) 16)))
+(defn wf-rng-row :context value [(rng : int) (alive : float)]
+  [(float (int/and rng 65535)) (float (int/and (int/shr rng 16) 65535)) alive 0.])
+(defn wf-read :context value [(path : (array vec4)) (slot : int)]
+  (let* [i (int/mul slot 6)]
+    {:p0 (array/nth path i)
+     :p1 (array/nth path (int/add i 1))
+     :p2 (array/nth path (int/add i 2))
+     :p3 (array/nth path (int/add i 3))
+     :p4 (array/nth path (int/add i 4))
+     :p5 (array/nth path (int/add i 5))}))
+(defn wf-read-rng :context value [(path : (array vec4)) (slot : int)]
+  (wf-rng (array/nth path (int/add (int/mul slot 6) 5))))
+(defn wf-unpack :context value [(p : {:p0 vec4 :p1 vec4 :p2 vec4 :p3 vec4 :p4 vec4 :p5 vec4})]
+  {:o (xyz p.p0) :d (xyz p.p1) :thr (xyz p.p2) :rad (xyz p.p3) :ind (xyz p.p4)
+   :rng (wf-rng p.p5) :cov p.p3.w :last-pdf p.p2.w :b (int p.p1.w) :alive (> p.p5.z 0.)$phase-read})
+(defn wf-pack :context value [(st : $state) (time : float)]
+  {:p0 [st.o.x st.o.y st.o.z time] :p1 [st.d.x st.d.y st.d.z (float st.b)]
+   :p2 [st.thr.x st.thr.y st.thr.z st.last-pdf] :p3 [st.rad.x st.rad.y st.rad.z st.cov]
+   :p4 [st.ind.x st.ind.y st.ind.z $phase-pack] :p5 (wf-rng-row st.rng (if st.alive 1. 0.))})
+
+; First sample starts at the original pixel seed. Later samples continue the prior path's PCG stream.
+(defn wf-generate :context value [(path : (array vec4)) (u : $uniform) (sample : int) (slot : int) (pixel : int)]
+  (let* [rng (if (int/eq sample 0) (pixel-seed pixel u.frame) (wf-read-rng path slot))
+         cam (sample-ray u rng (int/mod pixel u.width) (int/div pixel u.width))]
+    (wf-pack {:rng cam.rng :o cam.o :d cam.d :thr [1. 1. 1.] :rad [0. 0. 0.] :ind [0. 0. 0.]
+              :cov 0. :last-pdf 0. :b 0 :alive true$phase-init} cam.time)))
+
+; The primary query's tmin is strictly positive and trace.rays returns t=0 for misses.
+(defn wf-extend :context value [(path : (array vec4)) (slot : int)]
+  (let* [p (wf-read path slot)
+         hit (if (> p.p5.z 0.) (scene/trace 1 (xyz p.p0) (xyz p.p1) 0.0001 1000000000000. p.p0.w) (no-hit))]
+    {:h0 [hit.t hit.u hit.v (float hit.prim)] :h1 [hit.normal.x hit.normal.y hit.normal.z (float hit.instance)]}))
+(defn wf-read-hit :context value [(h0 : (array vec4)) (h1 : (array vec4)) (lane : int)]
+  (let* [a (array/nth h0 lane) b (array/nth h1 lane)]
+    {:t a.x :u a.y :v a.z :prim (int a.w) :normal (xyz b) :instance (int b.w) :hit (> a.x 0.)}))
+
+; Accumulate the frame-local sum in sample order. Finish adds the previous film once, at frame end.
+(defn wf-accumulate :context value [(path : (array vec4)) (film : (array vec4)) (u : $uniform) (sample : int) (slot : int)]
+  (let* [p (wf-read path slot)
+         rad (if (> u.world 0) (+ (xyz p.p3) (firefly (xyz p.p4))) (firefly (xyz p.p3)))
+         prior (if (int/eq sample 0) [0. 0. 0. 0.] (array/nth film slot))]
+    (+ prior [rad.x rad.y rad.z p.p3.w])))
+(defn wf-finish :context value [(film : (array vec4)) (accum : (array vec4)) (u : $uniform)
+                               (lo : int) (hi : int) (transparent : bool) (slot : int) (pixel : int)]
+  (let* [a (array/nth accum slot)]
+    (if (and (int/ge pixel lo) (int/lt pixel hi))
+      (let* [s (array/nth film slot)
+             fresh [s.x s.y s.z (if transparent s.w (float u.spp))]]
+        (if (int/eq u.frame 0) fresh (+ fresh a)))
+      a)))
+;@volume
+; All five output planes are vec4. v0: transmittance/t. v1: emission/hit. v2: light/near.
+; v3: crossed-light contribution/tmax. v4: RNG low/high words, then zeros.
+(defn wf-volume :context value [(path : (array vec4)) (h0 : (array vec4)) (h1 : (array vec4))
+                               (u : $uniform) (lights : (array vec4)) (slot : int) (lane : int)]
+  (let* [p (wf-read path slot)]
+    (if (> p.p5.z 0.)
+      (let* [v (wf-flight (wf-unpack p) u lights (wf-read-hit h0 h1 lane))]
+        {:v0 [v.flight.tr.x v.flight.tr.y v.flight.tr.z v.flight.t]
+         :v1 [v.flight.light.x v.flight.light.y v.flight.light.z (if v.flight.hit 1. 0.)]
+         :v2 [v.crossed.seen.x v.crossed.seen.y v.crossed.seen.z v.crossed.near]
+         :v3 [v.crossed.e.x v.crossed.e.y v.crossed.e.z v.tmax]
+         :v4 (wf-rng-row v.flight.rng 0.)})
+      {:v0 [1. 1. 1. 0.] :v1 [0. 0. 0. 0.] :v2 [0. 0. 0. 0.] :v3 [0. 0. 0. 0.] :v4 [0. 0. 0. 0.]})))
+(defn wf-unpack-flight :context value [(a : vec4) (b : vec4) (c : vec4) (e : vec4) (rng : vec4)]
+  {:flight {:tr (xyz a) :t a.w :light (xyz b) :hit (> b.w 0.) :rng (wf-rng rng)}
+   :crossed {:seen (xyz c) :near c.w :e (xyz e)} :tmax e.w})
+(defn wf-read-flight :context value [(v0 : (array vec4)) (v1 : (array vec4)) (v2 : (array vec4))
+                                    (v3 : (array vec4)) (v4 : (array vec4)) (lane : int)]
+  (wf-unpack-flight (array/nth v0 lane) (array/nth v1 lane) (array/nth v2 lane) (array/nth v3 lane) (array/nth v4 lane)))

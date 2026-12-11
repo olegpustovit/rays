@@ -1,0 +1,38 @@
+#version 450
+// Regenerate: glslangValidator --target-env vulkan1.1 -V -Os --source-entrypoint main -e scatter_paths wavefront_scatter.comp -o wavefront_scatter.spv
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer Plane0 { vec4 p0[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Plane1 { vec4 p1[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Plane2 { vec4 p2[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Plane3 { vec4 p3[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Plane4 { vec4 p4[]; };
+layout(set = 0, binding = 5, std430) readonly buffer Plane5 { vec4 p5[]; };
+struct PathState { vec4 planes[6]; };
+layout(set = 0, binding = 6, std430) writeonly buffer State { PathState state[]; };
+layout(set = 0, binding = 7, std430) writeonly buffer Alive { uint alive[]; };
+layout(set = 0, binding = 8, std430) readonly buffer Indices { uint indices[]; };
+layout(set = 0, binding = 9, std430) readonly buffer Count { uint count; };
+layout(set = 0, binding = 10, std140) uniform Params { uvec2 params; };
+layout(set = 0, binding = 11, std430) readonly buffer Parent { uint parent[]; };
+
+void main() {
+    // Match Flow's tiled dispatch arguments when there is more than one row.
+    uint lane = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * 1048576u;
+    uint capacity = params.x;
+    bool compacted = (params.y & 1u) != 0u;
+    if (lane >= capacity || (compacted && lane >= count)) return;
+    if ((params.y & 4u) != 0u) {
+        state[lane] = PathState(vec4[6](p0[lane], p1[lane], p2[lane], p3[lane], p4[lane], p5[lane]));
+        return;
+    }
+    uint slot = compacted ? indices[lane] : lane;
+    if ((params.y & 2u) != 0u) slot = uint(uintBitsToFloat(slot));
+    if (slot >= capacity) return;
+    if ((params.y & 2u) != 0u) slot = parent[slot];
+    if (slot >= capacity) return;
+
+    vec4 last = p5[lane];
+    state[slot] = PathState(vec4[6](p0[lane], p1[lane], p2[lane], p3[lane], p4[lane], last));
+    alive[slot] = last.z > 0.0 ? 1u : 0u;
+}
