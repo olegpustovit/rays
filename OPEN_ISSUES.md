@@ -249,7 +249,7 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   lowered graph for CPU and Metal execution. The focused Metal transport parity case passes, and the
   128³ Metal pressure gate reports mean absolute divergence 0.00334.
 
-## Ink hero studies (vol-ink-hero)
+## Ink hero studies, first pass (vol-ink-hero)
 
 - `sketches/ink_dark.rays` and `sketches/ink_plume.rays` use a 256×448×256 closed tank,
   a textured dye jet, limited transport, and confinement. A 120-frame RTX 2080 Ti Vulkan
@@ -261,10 +261,9 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   includes the nozzle and uses forward differences where all three neighbors exist.
 - The path tracer accepts RGB absorption and a shared scattering coefficient. The scenes use
   blue-channel albedo 0.95 and RGB absorption for the color. Raster uses its three-octave
-  shadowed scattering approximation. Independent dye refinement remains a separate qualification
-  target because the refined node lacks the limited face-flux transport and confinement controls.
-  A two-frame Vulkan probe exported at 2× dye refinement (64×112×64 fine grid).
-  Full-size refined throughput and device residency remain unmeasured.
+  shadowed scattering approximation. At this stage the refined node had no limited face-flux
+  transport or confinement controls. A two-frame Vulkan probe exported at 2× dye refinement
+  with a 64×112×64 fine grid.
 - The Vulkan PNG export of traced frames requires PXUI `971dfd1b` or later with the
   premultiplied pipeline fix. The earlier PXUI pin completes tracing and then fails the
   canvas copy with an invalid render pipeline descriptor.
@@ -276,3 +275,22 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   Warm editor cook median/p90 was 659/847 ms and trace median/p90 was 3.74/5.47 s.
   The Windows artifact directory `D:/rays-vol-out/hero` has the JPEGs, comparisons,
   iterations, density slices, and per-frame CSVs.
+
+## Ink hero studies, refined dye
+
+- Both hero scenes use 128×224×128 velocity and 256×448×256 dye on the RTX 2080 Ti.
+  The refined limited solver preserves the coarse divergence in the fine cells and
+  conserves dye under closed-wall transport. The renderer still reads back the density
+  for traced frames. The Vulkan full-grid smoke render exported two frames.
+- The dark scene uses a steeper density curve and a narrower side light with lower fill.
+  The white scene uses a tighter frame and more saturation. On an eight-pixel sampling
+  grid, pixels with blue minus red greater than 40 span 89% of the image height in the
+  refined white still, up from 82% in the first pass.
+- The refined white still traced in 9.9 s at 256 spp. Its 120-frame sequence at 64 spp
+  completed in 404 s wall time, with 490 ms median warm cook and 2.05 s median trace.
+- The refined dark still traced in 184.0 s at 1024 spp. The comparison shows darker
+  creases and less grain. The largest lobes remain rounder and softer than the
+  tight sheets in the reference.
+- The dark 120-frame sequence at 64 spp took 502 s wall time, with 526 ms median warm cook
+  and 2.63 s median trace. Both 1080p sequences, stills, reference comparisons and timing
+  CSVs are under `D:/rays-vol-out/hero/round2`.
