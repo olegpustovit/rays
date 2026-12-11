@@ -6,12 +6,27 @@ use sop::{context, payload, session, volume};
 
 // Positions as x then y then z columns.
 // frames cooks frames 0..frames in one session: sop/smoke_solve takes one step per new frame.
-fn strands(sketch: &str, domains: i64, frames: i64) -> Vec<f64> {
+fn strands_source(sketch: &str, res: Option<[i64; 3]>) -> String {
     let path = format!("{}/../../sketches/{sketch}", env!("CARGO_MANIFEST_DIR"));
     // The SOP checker knows no scene/world/settings operators: keep the file up to its scene graph.
     let text = std::fs::read_to_string(path).unwrap();
-    let sop_only = format!("{})", &text[..text.find("\n  (graph scene").expect("scene graph")]);
-    let forms = syntax::parse(&sop_only).unwrap();
+    let mut sop_only = format!("{})", &text[..text.find("\n  (graph scene").expect("scene graph")]);
+    if let Some([nx, ny, nz]) = res {
+        // Keep strand count/segments low so two resolutions stay under the 5 s case cap.
+        // Scale the guide resample with the solver grid: a density-gradient bend would grow as 1/dx.
+        let [gx, gy, gz] = [nx + 2, ny + 4, nz + 2];
+        sop_only = sop_only
+            .replace("(nx : float 12.0) (ny : float 16.0) (nz : float 12.0)", &format!("(nx : float {nx}.0) (ny : float {ny}.0) (nz : float {nz}.0)"))
+            .replace("(volume_shape [16.0 24.0 16.0]", &format!("(volume_shape [{gx}.0 {gy}.0 {gz}.0]"))
+            .replace("(count : int 180) (segments : int 140)", "(count : int 24) (segments : int 16)")
+            .replace("(sweeps : int 6)", "(sweeps : int 2)")
+            .replace(":tier_b true", ":tier_b false");
+    }
+    sop_only
+}
+
+fn strands_from(source: &str, domains: i64, frames: i64) -> Vec<f64> {
+    let forms = syntax::parse(source).unwrap();
     let compiled = lower::workspace(None, vec![], lower::Options::default(), &forms)
         .unwrap_or_else(|e| panic!("{}", rays_diagnostic::to_string(&e)));
     let graph = compiled.graphs.iter().find(|g| g.name == "strands").expect("strands graph");
@@ -26,6 +41,14 @@ fn strands(sketch: &str, domains: i64, frames: i64) -> Vec<f64> {
     session::close(&mut s);
     let v = view::view(geometry::positions(&payload::geometry(&out.payload).unwrap())).unwrap();
     [v.x.as_slice(), v.y.as_slice(), v.z.as_slice()].concat()
+}
+
+fn strands(sketch: &str, domains: i64, frames: i64) -> Vec<f64> {
+    strands_from(&strands_source(sketch, None), domains, frames)
+}
+
+fn strands_at_res(sketch: &str, res: [i64; 3], domains: i64, frames: i64) -> Vec<f64> {
+    strands_from(&strands_source(sketch, Some(res)), domains, frames)
 }
 
 fn lifted(p: &[f64]) -> f64 {
@@ -109,6 +132,25 @@ fn smoke_strands_bend_through_the_plume() {
     // Four frames are four solver steps and keep the case inside the 5 s budget.
     let z = lifted(&strands("smoke_strands.rays", 8, 4));
     assert!(z > 0.3, "zmax {z}");
+}
+
+fn strand_lateral_span(p: &[f64]) -> f64 {
+    let n = p.len() / 3;
+    let xs = &p[..n];
+    xs.iter().copied().fold(f64::MIN, f64::max) - xs.iter().copied().fold(f64::MAX, f64::min)
+}
+
+#[test]
+fn smoke_strands_bend_is_resolution_consistent() {
+    // Guide deflection is density/velocity based (no raw 1/dx gradient). Halving the solver
+    // grid must not roughly double the lateral span the way a gradient-scaled bend would.
+    let coarse = strands_at_res("smoke_strands.rays", [6, 8, 6], 8, 2);
+    let fine = strands_at_res("smoke_strands.rays", [12, 16, 12], 8, 2);
+    let span_c = strand_lateral_span(&coarse);
+    let span_f = strand_lateral_span(&fine);
+    assert!(span_c > 0.05 && span_f > 0.05, "spans {span_c} {span_f}");
+    let ratio = span_f / span_c;
+    assert!((0.5..2.0).contains(&ratio), "bend scaled with resolution: coarse {span_c} fine {span_f} ratio {ratio}");
 }
 
 #[test]

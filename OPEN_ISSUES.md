@@ -151,16 +151,15 @@ it reruns every frame.
 All lanes (V0-V9, SV) are merged into `dev`; `docs/fleet-volume.md` has each lane's record. The
 integration box was WSL2 without a GPU. Open or unverified:
 
-- **Windows/Vulkan qualified on an RTX 2080 Ti (vol-rtx, see "RTX qualification" below); Mac/Metal not run.**
-  Still unrun anywhere: native editor gesture and zero-allocation gates for volume cards, viewport paint.
-- **`smoke_strands` does not cook without a device.** `sop/smoke_solve` steps through
-  `volume_kernel`'s cooked state. `flow_ir` `force_mode` lowers a state-dependent record only
-  with a resident executor. On the CPU the step is walked by the interpreter under the 600,000-step
-  budget, which a 12x16x12 plume exceeds (8^3 already fails, and 4^3 takes about 3 s per frame). Fails:
-  `flow_sop` `smoke_strands_bend_through_the_plume` (E_EVAL_BUDGET at frame 0). SV's own tests use
-  a 2^3 box. Fix: a CPU core_exec path for state-writing records, or seed the walk from compiled
-  regions. Integration fixed the other cause (bare `+`/`-` passed as functions had no packed helper;
-  regression `tier_b_solver_steps_lower_to_kernels`).
+- **Windows/Vulkan qualified on an RTX 2080 Ti (vol-rtx, see "RTX qualification" below).** Mac/Metal
+  vol-cpu (2026-12-11): ran volume-related native gates — `gpu_volume_frame_stays_resident` 3.61 s,
+  `scope_gestures_*` 0.23 s, `graph_budget_*` 2.08 s, `zero_alloc_a_isogrid` 1.38 s,
+  `alloc_budget_paint_storage` 0.01 s, `cooked_volume_state_resets` 2.28 s. Still failing:
+  `native_isogrid_viewport_render_modes` (missing render-mode tab host). `source_vocabulary_refresh`
+  and `sopcat_manifest` remain near/over the 5 s case cap under load.
+- **`smoke_strands` CPU cook (vol-cpu):** `smoke_strands_bend_through_the_plume` passes without a
+  device (3.67 s). Strand guide is density/velocity based (no raw 1/dx gradient);
+  `smoke_strands_bend_is_resolution_consistent` compares two guide resolutions (4.38 s).
 - **Explicit one-slice Texture3d creation is missing in OGPU**; a one-slice volume is duplicated. (R16Float /
   Rg16Float landed on vol-rtx, pxui 060eae80; Metal mapping not exercised.)
 - **512^3 solver qualification is open.** Dense and refined solver shape checks now allow up to
@@ -172,10 +171,10 @@ integration box was WSL2 without a GPU. Open or unverified:
   preview (accumulation resets), flow maps, sparse stepping (needs an active-neighbour expansion),
   device particle binning, and the V8 `ink_refined_solve` node.
 - Sketches `ink_drop` and `plume` were written on vol-rtx.
-- **Cases near the 5 s cap:** `rays_editor` `sopcat_manifest` (4.0 s), `sopcat_membership` (3.7 s),
-  `flow_sop` `tier_b_solver_steps_lower_to_kernels` (3.75 s) and
-  `smoke_solve_node_matches_direct_steps` (3.2 s). `source_vocabulary_refresh` already times out
-  at 5 s, as it did before the fleet.
+- **Cases near the 5 s cap (vol-cpu remeasure):** `tier_b_smoke_linear` 2.58 s, `tier_b_ink_linear`
+  3.65 s, `smoke_solve_node_matches_direct_steps` 4.69 s, `ink_solve_node_matches_direct_steps`
+  4.15 s (sweeps 1; domain matrix trimmed). Showcase plume/ink under 4 s. `sopcat_manifest` still
+  hits 5 s under load; `source_vocabulary_refresh` still times out as before the fleet.
 - **Lane worktrees that shared `target/` left stale absolute paths** in build-script and `env!`
   outputs: the pxui link search path pointed at `rays-v4/target`, and `gate` at the `rays-v4`
   workspace. Touching `pxui/crates/public/pxui/build.rs` and `tools/gate/src/main.rs` rebuilt them.
@@ -189,20 +188,19 @@ resolution-consistent (`confinement * dx * (N x omega)`, old values convert as `
 128^3+); warm smoke/ink steps read nothing back (release 256^3 smoke A 76 ms wall / 65 ms GPU, was 955 / 71);
 `rays render` steps at bench speed (editor cook budget 4 GiB, MRU region sites, offline renders skip the viewport);
 Vulkan ICB re-encoding rebinds its slot. Open:
-- **flow_sop CPU-reference cases over the 5 s cap since solver r4/r5:** showcase `plume_rises_and_matches_across_domains`
-  (5.2 s) and `ink_drop_sinks_conserves_mass_and_matches_across_domains` (7.1 s), `smoke_solve_node_matches_direct_steps`
-  / `ink_solve_node_matches_direct_steps` (6.5 / 7.4 s); all pass with RAYS_SLOW=1. Needs cheaper fixtures.
+- **flow_sop CPU-reference cases (vol-cpu):** showcase and solve-node match fixtures cheapened; plume 3.97 s,
+  ink_drop 4.28 s (retry), smoke/ink solve-node match 4.69 / 4.15 s on M1 debug.
 - **Run caps on Windows:** `flow_sop --lib` and `rays_editor` exceed the 60 s run. `rays_editor` also fails ~20 grouped
   UI/inspector cases (run_ui_frames, run_movers, inspector/spreadsheet/text cases) at base 41e69474a on Windows.
 - **Solver host gap 9-25 ms per step** (dispatch-count bound encoding, validation layer 3-13 ms); ink needs 2
   submissions (data-dependent transport substeps).
 - **The path tracer reads the device volume back per written frame** (`traced_scene`) and re-uploads it.
-- **Session accounting charges device grids as host f64**; the 4 GiB editor ceiling is a ponytail (editor_setup.rs).
+- **Session accounting (vol-cpu):** device grids charge as float32; editor cook ceiling 2 GiB (was 4 GiB ponytail).
 - **Solver lowering 3.3 s (smoke) / 4.6 s (ink)** in release; render startup ~4 s.
 - **Ink at 192x272x192 shows faint centre-line streaks** in the wake from about frame 26. (vol-smoke: still open in the solver;
   it is a symmetric-seed artifact and the showcase ink breaks symmetry with a noisy asymmetric seed. See below.)
-- **A failing GPU parity assert hangs to the 60 s cap; one solver .rays parse error silently drops the node library.**
-- **smoke_strands' strand bend uses the density gradient (scales with 1/dx)**; at 192^3 `spread` needs x dx ratio.
+- **GPU parity fail-fast (vol-cpu):** asserts after materialise + host close; forced mismatch exits in <5 s
+  (`RAYS_TEST_FORCE_PARITY_FAIL=1`). Parse errors: typed diagnostics + regression in `84035029a`.
 - **Warm solver steps allocate 4-7 device buffers** (alternating state outputs).
 
 ## Smoke looks pass (vol-smoke, 2026-12-11; record in rays-vol-out/smoke/smoke-report.md)

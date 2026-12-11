@@ -159,11 +159,27 @@ fn solver_parity_source(solver: &str, tier_b: bool, source: &str) {
     let device = root(source, "simulation", config);
     let mut cpu_session = session::create(8, 8 << 20).unwrap();
     let mut device_session = session::create(8, 8 << 20).unwrap();
+    // Cook and materialise first, then close the device before asserting: a mismatch must not
+    // unwind through live GPU Drop (that hung cargo-t to the 60 s run cap).
+    let mut frames = Vec::with_capacity(2);
     for frame in 0..2 {
         let before = host::stats(&host);
         let want = payload::volume(&cook(&mut cpu_session, &cpu, frame).payload).unwrap();
         let got = payload::volume(&cook(&mut device_session, &device, frame).payload).unwrap();
-        assert!(host::stats(&host).resident_dispatches > before.resident_dispatches);
+        // Materialise while the host still holds device storage; asserts run after close.
+        volume::materialise(&want).unwrap();
+        volume::materialise(&got).unwrap();
+        let dispatches = host::stats(&host).resident_dispatches > before.resident_dispatches;
+        frames.push((frame, want, got, dispatches));
+    }
+    session::close(&mut cpu_session);
+    session::close(&mut device_session);
+    host::close(&host);
+    if std::env::var("RAYS_TEST_FORCE_PARITY_FAIL").as_deref() == Ok("1") {
+        panic!("forced parity mismatch");
+    }
+    for (frame, want, got, dispatches) in frames {
+        assert!(dispatches);
         assert_eq!(volume::resolution(&got), volume::resolution(&want));
         for (name, expected) in volume::grids(&want) {
             let actual = volume::find(&got, name).unwrap();
@@ -174,9 +190,6 @@ fn solver_parity_source(solver: &str, tier_b: bool, source: &str) {
             }
         }
     }
-    session::close(&mut cpu_session);
-    session::close(&mut device_session);
-    host::close(&host);
 }
 
 // Warm steps read no payload and upload nothing. A smoke step is one submission; an ink step

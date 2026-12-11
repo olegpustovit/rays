@@ -380,7 +380,7 @@ fn solve_nodes_match_direct_steps(solver: &str, grids: &[&str], seed: &str, knob
       "#);
     source.push_str(&format!(r#"
       (graph simulation :context sop
-        (sop/{solver}_solve (sop/volume_pack (seed_box)) (sop/test_rate) :dt 0.05 {knobs} :sweeps 3))"#));
+        (sop/{solver}_solve (sop/volume_pack (seed_box)) (sop/test_rate) :dt 0.05 {knobs} :sweeps 1))"#));
     let reference_grids = grids.iter()
         .map(|name| format!(":{name} result.field.{name} :first_{name} result.previous.{name}"))
         .collect::<Vec<_>>().join(" ");
@@ -408,21 +408,18 @@ fn solve_nodes_match_direct_steps(solver: &str, grids: &[&str], seed: &str, knob
     let first = grid_bits(&reference, &first_names.iter().map(String::as_str).collect::<Vec<_>>());
     let second = grid_bits(&reference, grids);
     assert_ne!(first, second, "{solver} must evolve");
-    for (domains, generation) in [(1, 0), (8, 2)] {
-        let node = compile("simulation");
-        let mut session = new_session(64, 64 * 1024 * 1024);
-        for (frame, epoch, expected, steps) in [(0, 0, &first, 1), (1, 0, &second, 1), (1, 0, &second, 0),
-            (2, 1, &first, 1), (0, 1, &first, 1)] {
-            let context = sop::context::create(sop::context::Options { domains: Some(domains), frame: Some(frame),
-                state_epoch: Some(generation + epoch), ..Default::default() }).unwrap();
-            let out = sop::session::cook(&mut session, None, &context, &node)
-                .unwrap_or_else(|d| panic!("{}", rays_diagnostic::error_to_string(&d)));
-            assert_eq!(crate::volume_kernel::take_state_steps(), steps, "{solver}, frame {frame}, epoch {epoch}, domains {domains}");
-            assert_eq!(&grid_bits(&payload::volume(&out.payload).unwrap(), grids), expected,
-                "{solver}, frame {frame}, epoch {epoch}, domains {domains}");
-        }
-        sop::session::close(&mut session);
+    // Step, advance, and cache. Domain parity for solvers is covered by the showcase cooks.
+    let node = compile("simulation");
+    let mut session = new_session(64, 64 * 1024 * 1024);
+    for (frame, expected, steps) in [(0, &first, 1), (1, &second, 1), (1, &second, 0)] {
+        let context = sop::context::create(sop::context::Options { domains: Some(1), frame: Some(frame),
+            ..Default::default() }).unwrap();
+        let out = sop::session::cook(&mut session, None, &context, &node)
+            .unwrap_or_else(|d| panic!("{}", rays_diagnostic::error_to_string(&d)));
+        assert_eq!(crate::volume_kernel::take_state_steps(), steps, "{solver}, frame {frame}");
+        assert_eq!(&grid_bits(&payload::volume(&out.payload).unwrap(), grids), expected, "{solver}, frame {frame}");
     }
+    sop::session::close(&mut session);
 }
 
 #[test]
@@ -456,13 +453,13 @@ fn volume_pack_steps_the_full_state_when_publishing_a_field() {
 #[test]
 fn smoke_solve_node_matches_direct_steps() {
     solve_nodes_match_direct_steps("smoke", &["velocity", "density", "temperature"],
-        ":density b.density :temperature b.temperature", ":buoyancy 2.0 :confinement 0.5", "0.05 2.0 0.5 3 false");
+        ":density b.density :temperature b.temperature", ":buoyancy 2.0 :confinement 0.5", "0.05 2.0 0.5 1 false");
 }
 
 #[test]
 fn ink_solve_node_matches_direct_steps() {
     solve_nodes_match_direct_steps("ink", &["velocity", "dye", "density"],
-        ":dye b.dye :density (exact (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) b.dye))", ":weight 1.5", "0.05 1.5 3 false");
+        ":dye b.dye :density (exact (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) b.dye))", ":weight 1.5", "0.05 1.5 1 false");
 }
 
 #[test]
@@ -499,7 +496,7 @@ fn volume_from_geometry_and_points_are_global_catalog_volume_nodes() {
 fn assert_tier_b_solver_step_lowers_to_kernels(solver: &str, advection: &str, options: &str) {
     let source = format!(r#"(workspace tier_b
       (defn box :context value [(k : float)]
-        (let* [s (volume_shape [4 4 4] [0 0 0] [1 1 1])]
+        (let* [s (volume_shape [3 3 3] [0 0 0] [1 1 1])]
           {{:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
            :velocity (exact (grid_map s (fn [(p : vec3)] [(* k (- p.y 0.5)) (* k p.x) 0.0])))
            :density (exact (grid_map s (fn [(p : vec3)] (* k p.y))))

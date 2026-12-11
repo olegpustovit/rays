@@ -129,11 +129,10 @@ pub struct CreateOpts {
 }
 
 /// Cook-session payload ceiling (an upper bound, not an allocation). A carried volume solver keeps its
-/// seed and source volumes (host f64) plus the live state cached; at 256 MiB a 192^3 smoke solve evicted
-/// both sources every frame and rebuilt them on the CPU (~2.5 s per frame instead of ~0.1 s).
-/// ponytail: device-resident grids are charged as host f64; charge them to a device ledger and scale this
-/// with host memory if a smaller machine needs a lower ceiling.
-pub const DEFAULT_COOK_BYTES: i64 = 4 << 30;
+/// seed and source volumes plus the live state cached; at 256 MiB a 192^3 smoke solve evicted both
+/// sources every frame and rebuilt them on the CPU (~2.5 s per frame instead of ~0.1 s). Device grids
+/// are charged as float32; 2 GiB holds four 256^3 smoke working sets (seed, source, current, next).
+pub const DEFAULT_COOK_BYTES: i64 = 2 << 30;
 
 impl Default for CreateOpts {
     fn default() -> CreateOpts {
@@ -306,10 +305,10 @@ fn layout_default() -> panels::Panels {
 #[cfg(test)]
 mod cook_budget_tests {
     /// The default cook budget holds a 256^3 smoke solve's seed, source, current and next state
-    /// (5 f64 values per cell each) so stepping never evicts and re-cooks its sources.
+    /// (5 device-f32 values per cell each) so stepping never evicts and re-cooks its sources.
     #[test]
     fn default_cook_budget_holds_a_256_cubed_smoke_working_set() {
-        let volume = 256i64.pow(3) * 5 * 8;
+        let volume = 256i64.pow(3) * 5 * 4;
         assert!(4 * volume <= super::DEFAULT_COOK_BYTES, "{} > {}", 4 * volume, super::DEFAULT_COOK_BYTES);
         assert_eq!(super::CreateOpts::default().max_payload_bytes, super::DEFAULT_COOK_BYTES);
     }

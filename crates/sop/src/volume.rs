@@ -199,7 +199,8 @@ pub fn ptr_eq(a: &T, b: &T) -> bool {
 pub fn payload_components(v: &T) -> Vec<(i64, i64)> {
     match v.0.grids.get() {
         Some(grids) => grids.iter().map(|(_, g)| (g.data_id, g.values.len() as i64 * 8)).collect(),
-        None => v.0.device.iter().map(|(_, g)| (g.data_id, cells(v) * g.components as i64 * 8)).collect(),
+        // Device grids are float32 on the GPU; host materialisations keep f64.
+        None => v.0.device.iter().map(|(_, g)| (g.data_id, cells(v) * g.components as i64 * 4)).collect(),
     }
 }
 
@@ -341,7 +342,7 @@ mod device_tests {
         let density = device_grid(1, Arc::new(vec![0.0]), read).unwrap();
         let v = create_device([2, 2, 2], [0.0; 3], [1.0; 3], vec![("density".to_owned(), density)]).unwrap();
         let before = materialisations();
-        assert_eq!(payload_bytes(&v), 64);
+        assert_eq!(payload_bytes(&v), 32, "device grids account as f32");
         assert_eq!(grid_types(&v), vec![("density".to_owned(), 1)]);
         assert!(!on_host(&v) && device(&v).len() == 1);
         assert_eq!(reads.load(Ordering::Relaxed), 0);
@@ -349,7 +350,7 @@ mod device_tests {
         assert_eq!(find(&v, "density").unwrap().values[7], 7.0);
         assert_eq!(reads.load(Ordering::Relaxed), 1);
         assert!(on_host(&v) && materialisations() > before);
-        assert_eq!(payload_bytes(&v), 64);
+        assert_eq!(payload_bytes(&v), 64, "materialised host grids account as f64");
         assert!(create_device([2, 2, 2], [0.0; 3], [0.0, 1.0, 1.0], vec![]).is_err());
     }
 }
