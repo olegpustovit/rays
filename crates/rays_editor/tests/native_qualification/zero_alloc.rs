@@ -169,7 +169,8 @@ fn check(name: &str, rust: u64, native: u64, (max_rust, max_native): (u64, u64))
     eprintln!("{name}: {rust} rust/unit (ceil {max_rust}), {native} native/unit (ceil {max_native})");
     if rust > max_rust || (mem_sys::TRACE && native > max_native) {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if mem_sys::TRACE {
+        // Symbolication can outlast the test deadline and hide the failing counts.
+        if mem_sys::TRACE && std::env::var("RAYS_ALLOC_SITES").as_deref() == Ok("1") {
             let report = mem_sys::trace::report(15);
             eprint!("top sites:\n{}", mem_sys::trace::format_sites(&report.sites, 15));
         }
