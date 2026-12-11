@@ -1,0 +1,36 @@
+#version 450
+// Regenerate: glslangValidator --target-env vulkan1.1 -V -Os --source-entrypoint main -e strand_instances strand_instances.comp -o strand_instances.spv
+layout(local_size_x = 64) in;
+
+struct Edge { uint a; uint z; float radius; };
+struct Matrices { mat4 clip; mat4 world; mat4 normal; };
+layout(std430, binding = 0) readonly buffer Positions { float positions[]; };
+layout(std430, binding = 1) readonly buffer Edges { Edge edges[]; };
+layout(std430, binding = 2) writeonly buffer Instances { Matrices instances[]; };
+layout(std140, binding = 3) uniform Parent { Matrices parent; };
+
+vec3 position(uint index) {
+    uint start = 3u * index;
+    return vec3(positions[start], positions[start + 1u], positions[start + 2u]);
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= edges.length()) return;
+    Edge edge = edges[index];
+    vec3 a = position(edge.a);
+    vec3 d = position(edge.z) - a;
+    float l = length(d);
+    vec3 y = l > 0.0 ? d / l : vec3(0, 1, 0);
+    vec3 reference = abs(y.z) < 0.9 ? vec3(0, 0, 1) : vec3(1, 0, 0);
+    vec3 x = normalize(cross(y, reference));
+    vec3 z = cross(x, y);
+    float r = l > 0.0 ? edge.radius : 0.0;
+    mat4 local = mat4(vec4(r*x, 0), vec4(d, 0), vec4(r*z, 0), vec4(a + d*0.5, 1));
+    float ri = r > 0.0 ? 1.0/r : 0.0;
+    float li = l > 0.0 ? 1.0/l : 0.0;
+    mat4 normal = mat4(vec4(ri*x, 0), vec4(li*y, 0), vec4(ri*z, 0), vec4(0, 0, 0, 1));
+    instances[index] = Matrices(transpose(transpose(parent.clip) * local),
+                                transpose(transpose(parent.world) * local),
+                                transpose(transpose(parent.normal) * normal));
+}

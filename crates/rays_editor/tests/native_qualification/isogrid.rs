@@ -311,16 +311,26 @@ fn render_modes() {
     assert!(crate::common::gpu(), "native GPU required");
     let mut run = Run::new(shell::editor(&text()));
     let pointer = (0., 0.);
-    run.step(pointer, vec![input::Event::KeyPressed(input::Key::Space)]);
-    run.step(pointer, vec![]);
-    let (x, y, w, h) = run.panes().view;
+    let size = (1440, 640);
+    let frame_at = |count, buttons: &[input::MouseButton], pointer, events| {
+        let mut frame = shell::frame_full(buttons, &[], (0., 0.), pointer, events, count);
+        frame.input.size = size;
+        frame
+    };
+    let step = |run: &mut Run, buttons: &[input::MouseButton], pointer, events| {
+        run.count += 1;
+        rays_editor::editor_loop::update(&mut run.e, &frame_at(run.count, buttons, pointer, events));
+    };
+    step(&mut run, &[], pointer, vec![input::Event::KeyPressed(input::Key::Space)]);
+    step(&mut run, &[], pointer, vec![]);
+    let frame = frame_at(run.count, &[], pointer, vec![]);
+    let (x, y, w, h) = editor::panes(&run.e, &frame).view;
     assert!(w > 0 && h > 0, "IsoGrid viewport is absent");
-    let frame = shell::idle_frame(run.count);
     let (width, height) = frame.input.size;
     let output = canvas::create(width, height).unwrap();
     let shown = RefCell::new((Vec::new(), Vec::new()));
     let pixels = |run: &Run| {
-        let frame = shell::idle_frame(run.count);
+        let frame = frame_at(run.count, &[], pointer, vec![]);
         let nodes = editor::scene(&run.e, &frame);
         let mut shown = shown.borrow_mut();
         // The live window keeps the previous pixels when the scene compares equal.
@@ -346,7 +356,10 @@ fn render_modes() {
             let rect = ui.rect(&tab);
             (f64::from(rect.x + rect.w / 2.), f64::from(rect.y + rect.h / 2.))
         };
-        run.click(at);
+        let button = input::MouseButton::LeftButton;
+        step(run, &[], at, vec![input::Event::PointerMoved(at)]);
+        step(run, &[button], at, vec![input::Event::PointerPressed(button, at)]);
+        step(run, &[], at, vec![input::Event::PointerReleased(button, at)]);
         assert_eq!(editor::renderer(&run.e), mode, "{:?}", run.e.core.edit_error);
         assert_eq!(run.e.core.view_tools.map(|(_, active)| active), Some(index));
         pixels(run)
@@ -365,7 +378,7 @@ fn render_modes() {
             if samples(run) > previous {
                 break;
             }
-            run.step(pointer, vec![]);
+            step(run, &[], pointer, vec![]);
             pixels(run);
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -378,7 +391,7 @@ fn render_modes() {
     let next = advance(&mut run, first);
     assert!(next > first, "tracing stopped accumulating");
     // The viewport readout is painted on the next frame and must wake presentation.
-    run.step(pointer, vec![]);
+    step(&mut run, &[], pointer, vec![]);
     assert!(pixels(&run) != traced, "accumulation did not update the presented viewport pixels");
     assert!(run.e.core.traces.iter().any(|(k, trace)| k == &key && trace.samples >= next),
         "the viewport readout did not follow completed samples");

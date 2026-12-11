@@ -33,13 +33,16 @@ macro_rules! cases {
 
 cases! {
     run_ui_frames => part10::run_ui_frames;
+    run_ui_empty_frames => part10::run_ui_empty_frames;
     run_lowering => part1::run_lowering;
     run_editor => part1::run_editor;
     run_frame_key => part1::run_frame_key;
     run_panel_keys => part1::run_panel_keys;
     run_unbound_panels => part1::run_unbound_panels;
     run_wire_gestures => part1::run_wire_gestures;
-    run_values => part2::run_values;
+    run_values_bindings => part2::run_values_bindings;
+    run_values_arrays => part2::run_values_arrays;
+    run_values_drawing => part2::run_values_drawing;
     run_duplicate_and_view => part2::run_duplicate_and_view;
     run_view_selected_geometry_pixels => part2::run_view_selected_geometry_pixels;
     run_loop_view => part2::run_loop_view;

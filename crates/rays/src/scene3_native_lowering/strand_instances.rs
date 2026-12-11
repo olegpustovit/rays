@@ -96,13 +96,19 @@ impl Compute {
     fn new(gpu: runtime::Gpu) -> Result<Self, Error> {
         let result = (|| {
             let device = runtime::gpu_device(&gpu);
+            let backend = ogpu_core::impl_::backend()?;
+            let bytes = if backend == "metal" {
+                KERNEL.as_bytes()
+            } else {
+                include_bytes!("strand_instances.spv")
+            };
             let bindings: Vec<_> = (0..4).map(|binding| Binding {
                 group: 0, binding,
                 kind: if binding == 3 { BindingKind::UniformBuffer } else { BindingKind::StorageBuffer },
                 visibility: vec![Stage::Compute],
             }).collect();
             let shader = shader::create(shader::Descriptor {
-                backend: "metal".to_owned(), label: Some("Scene3 strand instances".to_owned()), bytes: KERNEL.as_bytes().to_vec(),
+                backend, label: Some("Scene3 strand instances".to_owned()), bytes: bytes.to_vec(),
                 entry_points: vec![EntryPoint { name: "strand_instances".to_owned(), stage: Stage::Compute }], bindings: bindings.clone(),
             })?;
             let library = b::create_library(&device, &shader)?;
@@ -182,7 +188,7 @@ pub(super) fn device_matrices(
     cache: &RefCell<Option<Compute>>, source: &mesh::Mesh, widths: &[f64], parent: &[u8],
 ) -> Result<Option<Rc<se::InstanceMatrices>>, Error> {
     let Some((key, _)) = mesh::view::device(source) else { return Ok(None) };
-    if !ogpu_core::impl_::backend().is_ok_and(|name| name == "metal") {
+    if !ogpu_core::impl_::backend().is_ok_and(|name| matches!(name.as_str(), "metal" | "vulkan")) {
         return Ok(None);
     }
     let mut compute = cache.borrow_mut();

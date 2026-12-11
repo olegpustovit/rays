@@ -187,10 +187,13 @@ run_studio
 run_studio_keywords
 run_studio_tail
 run_ui_frames
+run_ui_empty_frames
 run_unbound_panels
 run_undo_and_input
 run_undo_under_pane
-run_values
+run_values_bindings
+run_values_arrays
+run_values_drawing
 run_views
 run_wire_gestures
 scene_sync_add_by_key

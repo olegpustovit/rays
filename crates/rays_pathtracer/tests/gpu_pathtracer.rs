@@ -450,7 +450,12 @@ fn curve_tube_agreement(method: rays::material::StrandMethod) {
     scene.strands[0].strand_material.strand_method = Some(method);
     let mesh = get(p::mesh(None, Some(&scene.strands), &[]));
     get(p::replace_mesh(&mut tracer, &mesh));
+    p::private::set_wavefront_override(&mut tracer, None);
     let comparison = capture(&mut tracer, &camera, 2);
+    if tracer.gpu.shape.curve_method == flow_shader::trace::Curves::TriangleInstances {
+        let vulkan = ogpu_core::impl_::backend().as_deref() == Ok("vulkan");
+        assert_eq!(p::private::wavefront_active(&tracer), !vulkan);
+    }
     let mut error = 0;
     let mut coverage = 0;
     for (a, b) in tube.chunks_exact(4).zip(comparison.chunks_exact(4)) {

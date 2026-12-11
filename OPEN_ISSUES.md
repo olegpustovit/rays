@@ -248,3 +248,107 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   the cook still exceeded the deadline. The 6³ limited parity fixture still timed out when reusing one
   lowered graph for CPU and Metal execution. The focused Metal transport parity case passes, and the
   128³ Metal pressure gate reports mean absolute divergence 0.00334.
+
+## RTX 2080 Ti Vulkan follow-up (vol-rtx2)
+
+- Fixed in PXUI `971dfd1b`, pinned by Rays `2748c5541`: the Vulkan Rust validator accepts
+  premultiplied rendering. Before the fix, Vulkan rejected mode 6 and both raster and
+  path-traced PNG export failed with an invalid pipeline descriptor. The blend-pixel test and
+  path-traced image emission passed after the fix.
+- Qualified in `e2f6e9f29`: GPU-authored native triangle strands traced and refit on Vulkan
+  after a geometry change. The focused case passed in 1.687 s, including host/device pixel
+  parity and zero geometry readback. The standalone smoke-strand cook passed in 4.013 s.
+  Ribbon/tube parity and forced procedural instancing passed. The resident editor cook
+  parity case and the resident raster display case still time out at 5 s when run alone.
+- Qualified in `e2f6e9f29`: open-top projection at 192x512x192 executed 229 GPU dispatches
+  with 18,874,368 cells, mean absolute divergence 0.007582671 and top-layer mean
+  0.003151832 (both below 0.01). GPU time was 34.657 ms. The 512^3 uint32 index test passed
+  in 0.238 s and sampled across 2^24 and at the tail.
+- Open: the same pressure fixture at 192x464x192 and physical size [2.6, 6.2833, 2.6]
+  produced whole-grid mean absolute divergence 0.073553321 while its outlet layer stayed
+  below the bound at 0.003135970. The reason for the resolution sensitivity is unisolated.
+  Reproduce by adding that dimension and size to `open_pressure_projection_native` in
+  `solver_bench`. The real scene's outlet divergence remains open as well.
+- Open: a full 512^3 tier-A smoke probe using `workload("smoke", [512; 3], false)` with
+  `RAYS_BENCH=1` and `RAYS_BENCH_PROBE=1` timed out before it reported a completed step.
+  The command took 252.9 s including build, and the runner recorded 160.0 s for the
+  timed-out process. VRAM fit and finite solver output remain unverified.
+- Fixed in `5ff8fdef6`: on Vulkan, automatic mode uses fused tracing for isolated
+  native triangle strands. At 1080p and 64 spp, warm fused/wavefront mean times were
+  529/757 ms for native strands, 307/754 ms for smoke only, and 1914/949 ms for
+  native strands plus smoke. All nine benchmark PNG pairs matched byte for byte.
+  Auto-selection and wavefront determinism passed under the existing 5 s case limit.
+- Fixed in `e2f6e9f29`: the Windows `run_movers` test clicks the actual accessibility
+  button and passed in 0.265 s. Other Windows editor UI, inspector, and allocation
+  failures remain open. The unsharded `gpu_editor` and `flow_sop --lib` runs hit the
+  60 s cap. PXUI `a40c2fd1`, pinned by Rays `40ace9b12`, adds `cargo t --shard N/M`
+  to run the same cases across capped invocations. All 536 Flow SOP library cases were
+  reached in three shards. Two shards passed, and the smoke/ink direct-step cases
+  exceeded 5 s in the first shard. The editor covered 590 cases with shards 1/4, 3/4,
+  4/4, 2/8 and 6/8. The original 2/4 shard timed out at the whole-run cap. All editor
+  shards still had individual failures or case timeouts, including inspector gestures,
+  viewport rendering and allocation budgets. Full failure output is in the shard logs.
+- Fixed in `68bbaeb4b`: regenerated the flow manifest with the shipped
+  `sop/material` strand reference. `node_goldens_3` passed after regeneration.
+- Three consecutive frames per checked-in sketch (plume 22-24, ink_drop 60-62,
+  smoke_strands 30-32) completed at 1080p in raster and at 256 spp path traced.
+  The 18 verified JPEG copies, PNGs, per-frame measurements, and NVIDIA telemetry
+  are in `D:\rays-vol-out\final\vol-rtx2`.
+
+## RTX odd-grid and Windows follow-up (vol-rtx3)
+
+- Fixed in `785c84add`. Odd Y stops coarsening at 29 layers for 192x464x192, so
+  the coarsest grid is 3x29x3. The 192x512x192 control reaches 3x8x3. The fixed
+  16-sweep red-black SOR solve underconverged on the longer axis. The new
+  budget is max(16, coarsest Ny + 4). Whole-grid divergence fell from
+  0.073553321 to 0.007290353, outlet divergence from 0.003135970 to
+  0.003103925, and GPU time changed from 31.757 to 32.345 ms. The full case
+  passed in 3.044 s, and the 48x116x48 regression passed in 1.20 s with the
+  same 3x29x3 coarse shape. All six pressure probes passed.
+- The standalone release `solver_grid smoke 512 512 512` reached 10,904 MiB
+  device usage and 32.87 GB process private bytes. It spent more than 42
+  minutes paging and the machine restarted before a step completed. There is
+  no valid per-step timing from that run.
+- Windows `origin/dev` at `afe0b4b8c` reproduced the graph picker, nested
+  inspector and split-size test failures. They passed on this lane in 0.326,
+  0.261 and 0.881 s, respectively, after locating visible controls in
+  `509c73b96`, `a49f7cece` and `378f4a7e1`. The assertions are unchanged.
+- Windows `origin/dev` also timed out in the smoke direct-step test, and ink
+  timed out under contention then passed on retry. `275c46a1f` checks the
+  smoke reference and stateful node against the same bit patterns in separate
+  cases (4.139 and 2.654 s). Ink passed in 4.838 s. All four showcase checks
+  passed, the slowest in 4.262 s. The full Windows `cargo t -p flow_sop --lib`
+  run passed all 537 cases, with 65.461 s command wall including the build.
+  Windows origin/dev and the lane both reproduced
+  the run_ui_frames allocation failure (3,928 scrub allocations per frame
+  versus 3,915 for host edits), which remains open. `cf190b7d5` moved the empty
+  workspace assertions to their own case and selects the visible camera label.
+  The isolated case passed in 0.279 s. The run_values timeout was fixed
+  in `8a47a63cd` by splitting the same checks into three cases (1.071, 2.099
+  and 2.360 s).
+  The Vulkan viewport case passed in 3.434 s on this lane after `41c8ce0af`
+  sized the fixture to expose the mode controls. On Windows origin/dev it
+  failed during raster setup with an invalid Vulkan pipeline descriptor.
+  The strand raster-residency case timed out on Windows origin/dev (5.048 s)
+  and before the Vulkan fix (5.094 s). `38a31e80a` computes the strand instance
+  matrices on Vulkan. The original zero-readback and pixel-parity case now
+  passes in 1.510 s.
+- A guarded 512^3 retry initialized the fixture on the device. It reached
+  14.53 GB process private memory and 4,784 MiB NVIDIA device usage before
+  the guard stopped it at 8.482 s with 0% sampled GPU utilization. No full
+  step completed. The 32^3 control produced finite output and expected
+  density in 1.914 GPU ms and 204.255 ms step wall, then hit a Windows
+  access violation at teardown. The experimental fixture was reverted.
+  A follow-up backtrace identified `volume_kernel::resolve` materializing the
+  entire seed volume to read a grid. `e8e6cb22a` resolves device handles before
+  using the host reader and releases the benchmark's keepalive explicitly.
+  The new 8^3 case passed with zero payload readback in 3.946 s. A 32^3 release
+  control passed finite/density checks and teardown (3.602 GPU ms, 1,241.219 ms
+  step wall, 6,671,216 device bytes). A guarded 512^3 run with validation off
+  progressed to 9,945 MiB sampled VRAM usage and 31% utilization but stopped
+  at 11.611 s with 17.79 GB private and 6.41 GB working set. Its full-step
+  resource requirement and GPU timing remain open. The next retry was canceled
+  while another lane held the GPU and available physical RAM was below 3 GiB.
+- Rendered all 720 frames for the three checked-in sketches in both raster and
+  64-spp path-traced modes. The 1080p PNGs, six verified 30 fps H.264 MP4s,
+  and per-frame timings are under `D:\rays-vol-out\final\seq`.
