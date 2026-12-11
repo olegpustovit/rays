@@ -181,8 +181,6 @@ pub mod gpu {
     pub struct Config {
         pub backend: Option<Arc<dyn Backend>>,
         pub fast: bool,
-        /// Opt into sparse smoke/ink transport, using the previous step's resident fields.
-        pub volume_sparse_threshold: Option<f32>,
         pub policy: Policy,
         /// Seconds to move one float between device and host, measured on this device. `None`
         /// keeps the M1-fitted `Cost::table`, which unified memory matches.
@@ -193,7 +191,7 @@ pub mod gpu {
     }
 
     /// Exact CPU execution with no device backend.
-    pub fn default() -> Config { Config { backend: None, fast: false, volume_sparse_threshold: None, policy: Policy::Measured, readback_per_float: None, evidence: Arc::default() } }
+    pub fn default() -> Config { Config { backend: None, fast: false, policy: Policy::Measured, readback_per_float: None, evidence: Arc::default() } }
 
     /// The recent cooks of one whole-chain write site: seconds per output float with the output size
     /// they had, per route.

@@ -873,11 +873,7 @@ fn readback_rate(d: &Data) -> Option<f64> {
 /// The frame is the pump: cook workers queue device requests, served here between frames' work.
 pub fn config(t_: &WorkspaceGpu, fast: bool) -> G::Config {
     let d = &*t_.0;
-    static SPARSE_THRESHOLD: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| {
-        std::env::var("RAYS_SPARSE_VOLUME_THRESHOLD").ok()
-            .and_then(|value| value.parse::<f32>().ok()).filter(|value| value.is_finite() && *value >= 0.0)
-    });
-    G::Config { backend: Some(proxy(t_)), fast, policy: d.policy.get(), readback_per_float: readback_rate(d), evidence: d.evidence.clone(), volume_sparse_threshold: *SPARSE_THRESHOLD }
+    G::Config { backend: Some(proxy(t_)), fast, policy: d.policy.get(), readback_per_float: readback_rate(d), evidence: d.evidence.clone() }
 }
 
 struct PumpOnDrop<'a>(&'a WorkspaceGpu);

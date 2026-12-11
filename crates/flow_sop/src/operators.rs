@@ -1314,7 +1314,7 @@ fn volume_pack_op() -> Op {
     Op {
         doc: "".into(), example: "".into(),
         name: "sop/volume_pack".into(),
-        signature: sig(&[("record", Ty::Any)], &[]),
+        signature: sig(&[("record", Ty::Any)], &[("sparse_threshold", Ty::Float)]),
         out: constant(ty::volume()),
         out_args: Some(Arc::new(|args| {
             let Some((_, actual, _)) = find_named(args, "record") else {

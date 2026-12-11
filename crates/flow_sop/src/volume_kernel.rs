@@ -401,6 +401,12 @@ pub fn node(
     if let Some(el) = elems {
         parameters.push_str(&String::from_utf8_lossy(&V::key_of(&|r| r.0, &Value::Record(el.to_vec().into()))));
     }
+    let threshold = args.iter().find(|(name, _)| *name == "sparse_threshold").map(|(_, v)| v.clone());
+    let threshold_program = match &threshold {
+        Some(value) if !matches!(value, Value::Float(_) | Value::Int(_)) =>
+            Some(ak::prepare(None, strict, Some(approx.clone()), Some(Sink::SopInput), sources, inputs, value)?),
+        _ => None,
+    };
     let op_owned = operation.to_owned();
     let args_owned = args.to_vec();
     let sources_owned = sources.to_vec();
@@ -494,15 +500,28 @@ pub fn node(
                 None
             };
             // Classify the previous post-step grids before releasing the cached payload.
-            if let (Some(scope), Some(threshold), Some((_, payload::T::Volume(previous)))) =
-                (&scope, gpu.volume_sparse_threshold, &cooked.last)
-            {
-                let device_grid = |name| volume::device(previous).iter().find(|(key, _)| key == name)
-                    .map(|(_, grid)| Value::Floats(grid.components, grid.handle.clone()));
-                if let (Some(density), Some(velocity)) = (device_grid("dye").or_else(|| device_grid("density")), device_grid("velocity")) {
-                    if let Err(error) = scope.volume_tiles(volume::resolution(previous).map(|n| n as u32), &density, &velocity, threshold) {
-                        scope.executor().close();
-                        return Err(error);
+            if let (Some(scope), Some((_, payload::T::Volume(previous)))) = (&scope, &cooked.last) {
+                let evaluated = match &threshold_program {
+                    Some(program) => match executor::force(program, &options, context::input(ctx)) {
+                        Ok(value) => Some(value),
+                        Err(error) => { scope.executor().close(); return Err(error); }
+                    },
+                    None => threshold.clone(),
+                };
+                let threshold = match evaluated {
+                    Some(Value::Float(value)) => value,
+                    Some(Value::Int(value)) => value as f64,
+                    _ => -1.0,
+                };
+                if threshold.is_finite() && threshold >= 0.0 {
+                    let threshold = threshold.min(f64::from(f32::MAX)) as f32;
+                    let device_grid = |name| volume::device(previous).iter().find(|(key, _)| key == name)
+                        .map(|(_, grid)| Value::Floats(grid.components, grid.handle.clone()));
+                    if let (Some(density), Some(velocity)) = (device_grid("dye").or_else(|| device_grid("density")), device_grid("velocity")) {
+                        if let Err(error) = scope.volume_tiles(volume::resolution(previous).map(|n| n as u32), &density, &velocity, threshold) {
+                            scope.executor().close();
+                            return Err(error);
+                        }
                     }
                 }
             }

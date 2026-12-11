@@ -275,12 +275,20 @@ fn sparse_solver_case(solver: &str, halo: bool, all_active: bool) {
     })));
     let forces = if smoke && all_active { ":buoyancy 0.0 :confinement 1.0" }
         else if smoke { ":buoyancy 0.0" } else { ":weight 0.0" };
+    let threshold = if all_active { 0.0 } else { 0.02 };
     let source = format!(r#"(workspace sparse_check (graph simulation :context sop
-        (sop/{solver}_solve (sop/bench_seed) (sop/bench_source) :sweeps 1 :dt 0.1 {forces})))"#);
+        (sop/{solver}_solve (sop/bench_seed) (sop/bench_source) :sweeps 1 :dt 0.1 {forces}
+          :sparse_threshold {threshold:.2})))"#);
     let checked = check_solver(&source, &factories);
-    let root = lower_solver(&checked, factories, gpu::Config {
-        volume_sparse_threshold: Some(if all_active { 0.0 } else { 0.02 }), ..config
-    });
+    let options = lower::Options { gpu: config, record: false, defer: true, ..Default::default() };
+    let workspace = ok(lower::of_checked(Some(factories), options, &checked));
+    let graph = &workspace.graphs[0];
+    let port = flow_sop::port::Port { node: graph.root.unwrap(), path: "sparse_threshold".into() };
+    let parameter = ok(flow_sop::network::parameter(&graph.network, &port));
+    assert_eq!(parameter.fields[0].label, "Sparse threshold");
+    assert_eq!(parameter.fields[0].default, param::Value::Float(-1.0));
+    assert_eq!(parameter.fields[0].current, param::Value::Float(threshold));
+    let root = lisp_sop::root(&workspace, graph).unwrap();
     let frames = if all_active { 2 } else { 3 };
     let mut sparse_session = session::create(8, 32 << 20).unwrap();
     let sparse: Vec<_> = (0..frames).map(|frame| {
@@ -333,8 +341,7 @@ fn sparse_solver_case(solver: &str, halo: bool, all_active: bool) {
 
 fn sparse_plume_bench(sparse: bool) {
     if !enabled() { return; }
-    let (host, queue, mut config) = native();
-    config.volume_sparse_threshold = sparse.then_some(0.02);
+    let (host, queue, config) = native();
     let n = 256usize;
     let cells = n.pow(3);
     use flow_syntax::{ty::Ty, value::Value};
@@ -366,12 +373,17 @@ fn sparse_plume_bench(sparse: bool) {
     factories.push(solver_fixture::volume_factory("bench_plume_seed", [n as i64; 3], [n as f64; 3], vec![
         ("density".into(), density.clone()), ("temperature".into(), density), ("velocity".into(), velocity),
     ]));
-    let checked = check_solver("(workspace sparse_bench (graph simulation :context sop
+    let sparse_arg = if sparse { ":sparse_threshold 0.02" } else { "" };
+    let source = format!("(workspace sparse_bench (graph simulation :context sop
       (sop/smoke_solve (sop/bench_plume_seed) (sop/bench_plume_source)
-        :sweeps 1 :dt 0.1 :buoyancy 0.1)))", &factories);
+        :sweeps 1 :dt 0.1 :buoyancy 0.1 {sparse_arg})))");
+    let checked = check_solver(&source, &factories);
     let root = lower_solver(&checked, factories, config);
     let mut session = session::create(8, 2 << 30).unwrap();
-    for frame in [0, 1] {
+    let mut gpu_samples = Vec::new();
+    let mut wall_samples = Vec::new();
+    // Frame zero starts the solver, and frame one first compiles the sparse variants.
+    for frame in 0..12 {
         let start = Instant::now();
         let before = ogpu::gpu_timing(&queue);
         let sparse_before = host::sparse_volume_dispatches(&host);
@@ -383,10 +395,19 @@ fn sparse_plume_bench(sparse: bool) {
         }
         let gpu_ms = (ogpu::gpu_timing(&queue).gpu_seconds - before.gpu_seconds) * 1000.0;
         let dispatches = host::sparse_volume_dispatches(&host) - sparse_before;
-        sample_line(&format!("sparse={sparse} frame={frame} GPU={gpu_ms:.3} ms wall={:.3} ms indirect={dispatches}",
-            start.elapsed().as_secs_f64() * 1000.0));
+        let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+        sample_line(&format!("sparse={sparse} frame={frame} GPU={gpu_ms:.3} ms wall={wall_ms:.3} ms indirect={dispatches}"));
         if frame > 0 { assert_eq!(dispatches > 0, sparse); }
+        if frame >= 2 {
+            gpu_samples.push(gpu_ms);
+            wall_samples.push(wall_ms);
+        }
     }
+    gpu_samples.sort_by(f64::total_cmp);
+    wall_samples.sort_by(f64::total_cmp);
+    let median = |samples: &[f64]| (samples[4] + samples[5]) * 0.5;
+    sample_line(&format!("sparse={sparse} 10-step median GPU={:.3} ms wall={:.3} ms",
+        median(&gpu_samples), median(&wall_samples)));
     session::close(&mut session);
     host::close(&host);
 }

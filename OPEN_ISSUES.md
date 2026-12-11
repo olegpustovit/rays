@@ -172,8 +172,9 @@ integration box was WSL2 without a GPU. Open or unverified:
 - Fixed on vol-rtx: solver nodes keep state and output on the device (zero warm readback), and `scene/volume`
   consumes the device grids directly.
 - `161dc51a1` traces volumes in the moving-camera preview and resets accumulation on camera changes.
-- **Opt-in sparse smoke and ink transport.** Set `RAYS_SPARSE_VOLUME_THRESHOLD` to a nonnegative
-  threshold. Each warm step classifies the previous resident density or dye and velocity on the GPU,
+- **Opt-in sparse smoke and ink transport.** Set `:sparse_threshold` on `sop/smoke_solve` or
+  `sop/ink_solve`, or edit **Sparse threshold** in the inspector. The default `-1` keeps dense
+  stepping. A nonnegative cutoff classifies the previous resident density or dye and velocity on the GPU,
   expands active 8? tiles by one tile in every direction, and dispatches transport and confinement
   indirectly. Inactive outputs are cleared and pressure remains dense. The initial step is dense.
   The one-tile halo defines where sources contribute on a warm step. Refined ink still uses its
