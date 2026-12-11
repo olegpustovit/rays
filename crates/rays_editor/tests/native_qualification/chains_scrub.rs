@@ -51,7 +51,10 @@ pub(super) fn child()->bool {
     wg::with_backend(&gpu,true,&mut |config|std::fs::write(std::env::var_os("RAYS_NATIVE_SCRUB_OUTPUT").expect("child output path"),cook_doc(&document(&source,config))).unwrap());wg::close(&gpu);crate::common::release_keepalive();true
 }
 pub(super) fn run() {
-    assert!(crate::common::gpu(),"native GPU required");let catalog=rays_editor::workspace_catalog(None).unwrap();let n=side();
+    assert!(crate::common::gpu(),"native GPU required");let catalog=rays_editor::workspace_catalog(None).unwrap();
+    // The scrub oracle runs in fresh GPU processes. Keep the edit chain and byte checks
+    // intact at a smaller grid; native_chain_frames still covers the full default size.
+    let n: i64 = std::env::var("GRID_SIDE").map(|s| s.parse().expect("GRID_SIDE integer")).unwrap_or(128);
     let source=std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"),"/../../sketches/gpu_sea.rays")).unwrap().replace("(side : int 1000)",&format!("(side : int {n})"));
     let gpu=wg::create(None);wg::qualification(&gpu);
     wg::with_backend(&gpu,true,&mut |config|{

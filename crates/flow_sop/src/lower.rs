@@ -5248,9 +5248,17 @@ pub fn with_graphs(lowered: &T, old: &Workspace, checked: &Workspace, names: &[&
     let (values, records) = E::graphs_against(&workspace, &lowered.plan, names, record)?;
     let rooted = |path: &[Symbol]| path.first().is_some_and(|root| names.contains(&root.as_str()));
     let mut evaluated = (*lowered.evaluated).clone();
-    let mut kept: BTreeMap<_, _> = evaluated.records.drain(..).filter(|(path, _)| !rooted(path)).collect();
-    kept.extend(records);
-    evaluated.records = kept.into_iter().collect();
+    evaluated.records.retain(|(path, _)| !rooted(path));
+    evaluated.records.extend(records);
+    // Keep the new value when evaluation records a path that also survived the filter.
+    evaluated.records.sort_by(|a, b| a.0.cmp(&b.0));
+    evaluated.records.dedup_by(|new, old| {
+        if new.0 != old.0 {
+            return false;
+        }
+        std::mem::swap(new, old);
+        true
+    });
     let mut next = lowered.clone();
     for (index, value, inputs) in values {
         for plan in [&mut evaluated.plan, &mut next.plan] {
