@@ -422,6 +422,9 @@ struct StateSavepoint {
 
 impl StateData {
     fn record_change(&mut self, host: bool) {
+        if self.savepoints.len() < self.transaction_depth {
+            self.savepoints.resize_with(self.transaction_depth, StateSavepoint::default);
+        }
         for saved in &mut self.savepoints[..self.transaction_depth] {
             if !host {
                 saved.primary.record(&self.source, self.frame, self.epoch, &self.before, &self.next);
@@ -3277,9 +3280,6 @@ pub fn transaction<T>(state: &State, f: &mut dyn FnMut() -> Result<T, Diagnostic
         if data.transaction_owner.is_some_and(|active| active != owner) {
             return Err(error("E_STATE", "This state is already being evaluated on another thread."));
         }
-        if data.transaction_depth == data.savepoints.len() {
-            data.savepoints.push(StateSavepoint::default());
-        }
         data.transaction_depth += 1;
         data.transaction_owner = Some(owner);
     }
@@ -3302,7 +3302,7 @@ impl Drop for StateTransaction<'_> {
         if *transaction_depth == 0 {
             *transaction_owner = None;
         }
-        let saved = &mut savepoints[*transaction_depth];
+        let Some(saved) = savepoints.get_mut(*transaction_depth) else { return };
         if !self.committed {
             saved.primary.restore(source, frame, epoch, before, next);
             if saved.host_created {
@@ -4494,6 +4494,11 @@ fn text_clones_and_parameter_reads_share_binary_payloads() {
         let advance_allocations = mem_sys::local_alloc_count();
         assert_eq!(advance_allocations, 0, "an empty update must not copy the shared previous map");
         assert_eq!(retained.len(), 128);
+
+        let untouched = create_state();
+        mem_sys::local_reset();
+        transaction(&untouched, &mut || Ok(())).unwrap();
+        assert_eq!(mem_sys::local_alloc_count(), 0, "a read-only transaction allocated a savepoint");
 
         // A successful warm transaction does not share or copy the map tree.
         let advance = |frame| transaction(&state, &mut || {
