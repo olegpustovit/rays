@@ -301,38 +301,37 @@ fn membership() {
 }
 
 fn manifest_checks(exhaustive: bool) {
-    let factories = registered_factories();
-    let keys: Vec<String> = factories.iter().map(|f| edit::factory_key(f).to_owned()).collect();
     let native = sop::nodes::factories();
-    let flow_catalog = catalog::of_factories(1, &[], None, &native).unwrap_or_else(|d| panic!("{}", diag(&d)));
-    let (manifest_text, digest) = manifest::generate(&[], None, &native).unwrap_or_else(|d| panic!("{}", diag(&d)));
+    // Default path: native factories only (Some(&[])). Full library check_workspace is what blew the
+    // 5 s cap; keep it on the RAYS_SLOW exhaustive case together with registered_factories metadata.
+    let nodes: Option<&[flow_check::defnode::Defnode]> = if exhaustive {
+        None
+    } else {
+        Some(&[])
+    };
+    let (manifest_text, digest) = manifest::generate(&[], nodes, &native).unwrap_or_else(|d| panic!("{}", diag(&d)));
     let (from_manifest, read_digest) = flow_check::catalog::catalog_of_manifest(&manifest_text).unwrap_or_else(|d| panic!("{}", diag(&d)));
+    let flow_catalog = catalog::of_factories(manifest::VERSION, &[], nodes, &native)
+        .unwrap_or_else(|d| panic!("{}", diag(&d)));
     check(read_digest == digest && from_manifest.kinds == flow_catalog.kinds, "Flow manifest checker descriptor differs from the live catalog");
-    // Keep the mixed image/geometry and legacy slot checks on the manifest generated here.
-    let editor_catalog = editor_document::kinds::shared(None).unwrap();
-    let kind_of = |c: &flow_check::catalog::Catalog| c.kinds.iter().find(|k| k.qualified == "sop/attr_from_image").unwrap().clone();
-    assert!(kind_of(&from_manifest).slots == kind_of(&editor_catalog).slots);
-    assert!(kind_of(&from_manifest).slots[1].ty == Some(flow_syntax::ty::image()));
-    assert!(!from_manifest.kinds.iter().find(|k| k.qualified == "sop/copy_to_points").unwrap().slots.iter().any(|s| s.ty.is_some()));
-    let transform = from_manifest.kinds.iter().find(|k| k.qualified == "sop/transform").unwrap();
+    // Native path: at least one kind carries declared kernel facts (transform is Lisp; covered exhaustively).
     check(
-        transform.facts.as_ref().is_some_and(|f| {
-            f.elementwise == flow_check::catalog::KernelElements::Points
-                && f.reads == ["P", "N"]
-                && f.writes == ["P", "N"]
-                && f.preserves_topology
-                && !f.exact
-        }),
-        "Flow manifest omitted declared transform facts",
+        from_manifest.kinds.iter().any(|k| k.facts.is_some()),
+        "Flow manifest omitted all native kernel facts",
     );
-    let at = manifest_text.find('2').unwrap();
+    if let Some(copy) = from_manifest.kinds.iter().find(|k| k.qualified == "sop/copy_to_points") {
+        assert!(!copy.slots.iter().any(|s| s.ty.is_some()), "copy_to_points gained typed slots");
+    }
+    // Flip one digest hex digit (always present) so the reader must reject a stale payload.
+    let at = digest.char_indices().find(|(_, c)| c.is_ascii_hexdigit()).map(|(i, _)| i).expect("digest");
     let mut stale = manifest_text.clone();
-    stale.replace_range(at..at + 1, "3");
+    let dig_at = stale.find(&digest).expect("digest in manifest") + at;
+    let flip = if stale.as_bytes()[dig_at] == b'0' { "1" } else { "0" };
+    stale.replace_range(dig_at..dig_at + 1, flip);
     match flow_check::catalog::catalog_of_manifest(&stale) {
         Err(d) => check(d.code == "E_CATALOG" && d.message == "Flow manifest digest does not match its contents", "Flow manifest reader reported the wrong digest error"),
         Ok(_) => panic!("Flow manifest reader accepted changed contents"),
     }
-    check(manifest::generate(&[], None, &native) == Ok((manifest_text.clone(), digest.clone())), "Flow catalog manifest is not deterministic");
     let forms = syntax::parse(&manifest_text).unwrap();
     assert!(forms.len() == 1, "Flow manifest needs one top-level form");
     let owner = &forms[0];
@@ -352,6 +351,57 @@ fn manifest_checks(exhaustive: bool) {
         },
         _ => panic!("Malformed Flow manifest header"),
     }
+    // Instantiate one native factory; box itself is a Lisp catalog node (exhaustive covers it).
+    let sample_key = from_manifest.kinds.iter().map(|k| k.qualified.as_str())
+        .find(|q| q.starts_with("sop/")).map(|q| &q[4..]).expect("native kind");
+    let sample = native.iter().find(|f| edit::factory_key(f) == sample_key)
+        .unwrap_or_else(|| panic!("factory {sample_key}"));
+    let slots: Vec<Option<node::T>> = vec![None; edit::factory_arity(sample)];
+    let n = edit::instantiate_optional(sample, &slots).unwrap_or_else(|m| panic!("{sample_key}: {m}"));
+    check(edit::factory_facts(sample) == node::facts(&n), &format!("default factory facts differ from the instantiated node: {sample_key}"));
+    check(node::operation(&n) == edit::factory_operation(sample), &format!("{sample_key} operation mismatch"));
+    for want in ["sop/switch", "sop/triangulate", "sop/clip"] {
+        check(from_manifest.kinds.iter().any(|k| k.qualified == want), &format!("Flow manifest omitted {want}"));
+    }
+
+    if !exhaustive {
+        return;
+    }
+
+    // Qualification: full library manifest, mixed image/geometry slots, inventory, metadata.
+    let (full_text, full_digest) = manifest::generate(&[], None, &native).unwrap_or_else(|d| panic!("{}", diag(&d)));
+    check(manifest::generate(&[], None, &native) == Ok((full_text.clone(), full_digest.clone())), "Flow catalog manifest is not deterministic");
+    let (full_manifest, _) = flow_check::catalog::catalog_of_manifest(&full_text).unwrap_or_else(|d| panic!("{}", diag(&d)));
+    let editor_catalog = editor_document::kinds::shared(None).unwrap();
+    let kind_of = |c: &flow_check::catalog::Catalog| c.kinds.iter().find(|k| k.qualified == "sop/attr_from_image").unwrap().clone();
+    assert!(kind_of(&full_manifest).slots == kind_of(&editor_catalog).slots);
+    assert!(kind_of(&full_manifest).slots[1].ty == Some(flow_syntax::ty::image()));
+    let transform = full_manifest.kinds.iter().find(|k| k.qualified == "sop/transform").expect("sop/transform");
+    check(
+        transform.facts.as_ref().is_some_and(|f| {
+            f.elementwise == flow_check::catalog::KernelElements::Points
+                && f.reads == ["P", "N"]
+                && f.writes == ["P", "N"]
+                && f.preserves_topology
+                && !f.exact
+        }),
+        "Flow manifest omitted declared transform facts",
+    );
+    for want in ["sop/smoke_solve", "sop/ink_solve", "sop/attr_from_image", "sop/transform"] {
+        check(full_manifest.kinds.iter().any(|k| k.qualified == want), &format!("Flow manifest omitted {want}"));
+    }
+    let factories = registered_factories();
+    let keys: Vec<String> = factories.iter().map(|f| edit::factory_key(f).to_owned()).collect();
+    let forms = syntax::parse(&full_text).unwrap();
+    let owner = &forms[0];
+    let children = |name: &str, id: syntax::SyntaxId| {
+        let items = owner.arena().children(id);
+        match owner.arena().row(id).node {
+            Node::List(_) if items.first().is_some_and(|&id| matches!(owner.arena().row(id).node, Node::Sym(h) if owner.name(h) == name)) => &items[1..],
+            _ => panic!("Malformed Flow manifest {name}"),
+        }
+    };
+    let body = children("flow_manifest", owner.row_id());
     let names: Vec<Vec<u8>> = children("kinds", body[2])
         .iter()
         .map(|&kind| match children("kind", kind).first().map(|&id| owner.arena().row(id).node) {
@@ -359,30 +409,26 @@ fn manifest_checks(exhaustive: bool) {
             _ => panic!("Malformed Flow manifest kind"),
         })
         .collect();
-    // the manifest lists the native factories and the library's Lisp nodes: every registered kind
     check(names.len() == keys.len(), "Flow manifest omitted kinds");
     for key in &keys {
         let want = format!("sop/{key}");
         check(names.iter().any(|n| n.as_slice() == want.as_bytes()), &format!("Flow manifest omitted SOP {key}"));
     }
-    // The schema sweep reads the factory's fields; building all default nodes is the exhaustive run's.
     let mut vector_groups = 0;
     for factory in &factories {
         vector_groups += check_metadata(factory, edit::factory_fields(factory));
         let slots: Vec<Option<node::T>> = vec![None; edit::factory_arity(factory)];
         let key = edit::factory_key(factory);
-        if exhaustive || key == "box" {
-            match edit::instantiate_optional(factory, &slots) {
-                Ok(n) => {
-                    check(edit::factory_facts(factory) == node::facts(&n), &format!("default factory facts differ from the instantiated node: {key}"));
-                    if key == "box" {
-                        let primary: Vec<String> = node::parameter_fields(&n).into_iter().filter(|f| f.primary).map(|f| f.name).collect();
-                        check(primary == ["size_x", "size_y", "size_z"], "Box primary rows still expose topology instead of size");
-                    }
-                    check(node::operation(&n) == edit::factory_operation(factory), &format!("registered SOP {key} advertises operation {} but builds {}", edit::factory_operation(factory), node::operation(&n)));
+        match edit::instantiate_optional(factory, &slots) {
+            Ok(n) => {
+                check(edit::factory_facts(factory) == node::facts(&n), &format!("default factory facts differ from the instantiated node: {key}"));
+                if key == "box" {
+                    let primary: Vec<String> = node::parameter_fields(&n).into_iter().filter(|f| f.primary).map(|f| f.name).collect();
+                    check(primary == ["size_x", "size_y", "size_z"], "Box primary rows still expose topology instead of size");
                 }
-                Err(m) => panic!("registered SOP {key} could not be constructed: {m}"),
+                check(node::operation(&n) == edit::factory_operation(factory), &format!("registered SOP {key} advertises operation {} but builds {}", edit::factory_operation(factory), node::operation(&n)));
             }
+            Err(m) => panic!("registered SOP {key} could not be constructed: {m}"),
         }
     }
     check(vector_groups == 114, &format!("catalog vector inventory changed ({vector_groups})"));

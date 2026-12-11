@@ -153,6 +153,24 @@ fn ink_limited_parity() {
     solver_parity_source("ink_limited", true, &source);
 }
 
+/// Test-only probe. Set RAYS_TEST_FORCE_PARITY_FAIL=1 to panic after GPU close in
+/// solver_parity_source, verifying a mismatch cannot hang cargo-t on device Drop.
+fn force_parity_armed() -> bool {
+    std::env::var("RAYS_TEST_FORCE_PARITY_FAIL").as_deref() == Ok("1")
+}
+
+fn force_parity_probe_contract() {
+    let previous = std::env::var_os("RAYS_TEST_FORCE_PARITY_FAIL");
+    std::env::remove_var("RAYS_TEST_FORCE_PARITY_FAIL");
+    assert!(!force_parity_armed(), "probe must be off without the env");
+    std::env::set_var("RAYS_TEST_FORCE_PARITY_FAIL", "1");
+    assert!(force_parity_armed(), "probe must arm from RAYS_TEST_FORCE_PARITY_FAIL=1");
+    match previous {
+        Some(v) => std::env::set_var("RAYS_TEST_FORCE_PARITY_FAIL", v),
+        None => std::env::remove_var("RAYS_TEST_FORCE_PARITY_FAIL"),
+    }
+}
+
 fn solver_parity_source(solver: &str, tier_b: bool, source: &str) {
     let (host, _, config) = native();
     let cpu = root(source, "simulation", gpu::default());
@@ -175,7 +193,9 @@ fn solver_parity_source(solver: &str, tier_b: bool, source: &str) {
     session::close(&mut cpu_session);
     session::close(&mut device_session);
     host::close(&host);
-    if std::env::var("RAYS_TEST_FORCE_PARITY_FAIL").as_deref() == Ok("1") {
+    // Test-only probe: RAYS_TEST_FORCE_PARITY_FAIL=1 panics after GPU close so a mismatch
+    // cannot hang cargo-t on device Drop. See force_parity_probe_panics_when_armed.
+    if force_parity_armed() {
         panic!("forced parity mismatch");
     }
     for (frame, want, got, dispatches) in frames {
@@ -579,6 +599,7 @@ fn main() {
         ("gpu_open_smoke_a_step_native_parity", || smoke_outlet_parity(false)),
         ("gpu_open_smoke_b_step_native_parity", || smoke_outlet_parity(true)),
         ("gpu_ink_limited_step_native_parity", ink_limited_parity),
+        ("force_parity_probe_contract", force_parity_probe_contract),
         ("gpu_ink_a_step_native_parity", || solver_parity("ink", false)),
         ("gpu_ink_b_step_native_parity", || solver_parity("ink", true)),
         ("gpu_smoke_64_96_64_a", || workload("smoke", [64, 96, 64], false)),

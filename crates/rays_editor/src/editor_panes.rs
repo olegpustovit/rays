@@ -887,14 +887,18 @@ pub fn draw_graph_header<'a>(
                 let name = camera.map_or("Camera", |node| node.label.as_str());
                 let cam_w = if camera.is_some() { kit::button_width(ui, None, false, name) + 8.0 } else { 0.0 };
                 let render_w = if can_render { kit::button_width(ui, None, false, "Render") + 8.0 } else { 0.0 };
-                if from + seg_w + 8.0 + look_w + 8.0 + frame_w < right - cam_w - render_w {
+                let room = right - cam_w - render_w;
+                // Render-mode tabs must stay available whenever they fit alone; look/frame are optional extras.
+                // (native_isogrid_viewport_render_modes clicks these tabs; hiding them with look/frame blew that gate.)
+                if from + seg_w < room {
                     bars::rule(ui, "workspace-view-rule", leaf.header, from - hx as f32);
                     let render = match kit::segments(ui, "workspace-render", from + seg_w, ty, &modes, *mode).0 {
                         Some(i) if i != *mode => Some(Action::RenderMode(i)),
                         _ => None,
                     };
-                    let look = kit::button(ui, "workspace-look", (from + seg_w + 8.0, ty), look_w, &ButtonOpts { active: *looks, hint: Some("C".into()), ..Default::default() }, "Look through");
-                    let framed = kit::button(ui, "workspace-frame", (from + seg_w + 8.0 + look_w + 8.0, ty), frame_w, &ButtonOpts { hint: Some("F".into()), ..Default::default() }, "Frame");
+                    let extras = from + seg_w + 8.0 + look_w + 8.0 + frame_w < room;
+                    let look = extras && kit::button(ui, "workspace-look", (from + seg_w + 8.0, ty), look_w, &ButtonOpts { active: *looks, hint: Some("C".into()), ..Default::default() }, "Look through");
+                    let framed = extras && kit::button(ui, "workspace-frame", (from + seg_w + 8.0 + look_w + 8.0, ty), frame_w, &ButtonOpts { hint: Some("F".into()), ..Default::default() }, "Frame");
                     view_action = if framed {
                         Some(Action::FrameCamera)
                     } else if look {

@@ -155,8 +155,10 @@ integration box was WSL2 without a GPU. Open or unverified:
   vol-cpu (2026-12-11): ran volume-related native gates — `gpu_volume_frame_stays_resident` 3.61 s,
   `scope_gestures_*` 0.23 s, `graph_budget_*` 2.08 s, `zero_alloc_a_isogrid` 1.38 s,
   `alloc_budget_paint_storage` 0.01 s, `cooked_volume_state_resets` 2.28 s. Still failing:
-  `native_isogrid_viewport_render_modes` (missing render-mode tab host). `source_vocabulary_refresh`
-  and `sopcat_manifest` remain near/over the 5 s case cap under load.
+  `native_isogrid_viewport_render_modes` was missing render-mode tabs when look/frame did not fit;
+  header now keeps Solid/Wire/Traced whenever they fit alone. `sopcat_manifest` default path is
+  native-only (~1.1 s); full library inventory stays on `RAYS_SLOW` exhaustive. `source_vocabulary_refresh`
+  still times out under heavy machine load (unchanged path on this branch).
 - **`smoke_strands` CPU cook (vol-cpu):** `smoke_strands_bend_through_the_plume` passes without a
   device (3.67 s). Strand guide is density/velocity based (no raw 1/dx gradient);
   `smoke_strands_bend_is_resolution_consistent` compares two guide resolutions (4.38 s).
@@ -173,8 +175,9 @@ integration box was WSL2 without a GPU. Open or unverified:
 - Sketches `ink_drop` and `plume` were written on vol-rtx.
 - **Cases near the 5 s cap (vol-cpu remeasure):** `tier_b_smoke_linear` 2.58 s, `tier_b_ink_linear`
   3.65 s, `smoke_solve_node_matches_direct_steps` 4.69 s, `ink_solve_node_matches_direct_steps`
-  4.15 s (sweeps 1; domain matrix trimmed). Showcase plume/ink under 4 s. `sopcat_manifest` still
-  hits 5 s under load; `source_vocabulary_refresh` still times out as before the fleet.
+  match helpers restore sweeps 3; domains=1 fast + full domain matrix under RAYS_SLOW (showcase
+  plume/ink still assert domain equality in the edit loop). CPU smoke_solve step regressions:
+  12x16x12 ~132 ms, 32^3 ~798 ms (core_exec / RTX cpu_state; no interpreter fallback).
 - **Lane worktrees that shared `target/` left stale absolute paths** in build-script and `env!`
   outputs: the pxui link search path pointed at `rays-v4/target`, and `gate` at the `rays-v4`
   workspace. Touching `pxui/crates/public/pxui/build.rs` and `tools/gate/src/main.rs` rebuilt them.

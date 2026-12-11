@@ -380,7 +380,7 @@ fn solve_nodes_match_direct_steps(solver: &str, grids: &[&str], seed: &str, knob
       "#);
     source.push_str(&format!(r#"
       (graph simulation :context sop
-        (sop/{solver}_solve (sop/volume_pack (seed_box)) (sop/test_rate) :dt 0.05 {knobs} :sweeps 1))"#));
+        (sop/{solver}_solve (sop/volume_pack (seed_box)) (sop/test_rate) :dt 0.05 {knobs} :sweeps 3))"#));
     let reference_grids = grids.iter()
         .map(|name| format!(":{name} result.field.{name} :first_{name} result.previous.{name}"))
         .collect::<Vec<_>>().join(" ");
@@ -408,18 +408,28 @@ fn solve_nodes_match_direct_steps(solver: &str, grids: &[&str], seed: &str, knob
     let first = grid_bits(&reference, &first_names.iter().map(String::as_str).collect::<Vec<_>>());
     let second = grid_bits(&reference, grids);
     assert_ne!(first, second, "{solver} must evolve");
-    // Step, advance, and cache. Domain parity for solvers is covered by the showcase cooks.
-    let node = compile("simulation");
-    let mut session = new_session(64, 64 * 1024 * 1024);
-    for (frame, expected, steps) in [(0, &first, 1), (1, &second, 1), (1, &second, 0)] {
-        let context = sop::context::create(sop::context::Options { domains: Some(1), frame: Some(frame),
-            ..Default::default() }).unwrap();
-        let out = sop::session::cook(&mut session, None, &context, &node)
-            .unwrap_or_else(|d| panic!("{}", rays_diagnostic::error_to_string(&d)));
-        assert_eq!(crate::volume_kernel::take_state_steps(), steps, "{solver}, frame {frame}");
-        assert_eq!(&grid_bits(&payload::volume(&out.payload).unwrap(), grids), expected, "{solver}, frame {frame}");
+    // Fast case: domains=1 covers step/advance/cache. Full domain-parity matrix is RAYS_SLOW
+    // (same asserts as origin/dev); showcase plume/ink also lock domain equality within 5 s.
+    let pairs: &[(i64, i64)] = if std::env::var("RAYS_SLOW").as_deref() == Ok("1") {
+        &[(1, 0), (8, 2)]
+    } else {
+        &[(1, 0)]
+    };
+    for &(domains, generation) in pairs {
+        let node = compile("simulation");
+        let mut session = new_session(64, 64 * 1024 * 1024);
+        for (frame, epoch, expected, steps) in [(0, 0, &first, 1), (1, 0, &second, 1), (1, 0, &second, 0),
+            (2, 1, &first, 1), (0, 1, &first, 1)] {
+            let context = sop::context::create(sop::context::Options { domains: Some(domains), frame: Some(frame),
+                state_epoch: Some(generation + epoch), ..Default::default() }).unwrap();
+            let out = sop::session::cook(&mut session, None, &context, &node)
+                .unwrap_or_else(|d| panic!("{}", rays_diagnostic::error_to_string(&d)));
+            assert_eq!(crate::volume_kernel::take_state_steps(), steps, "{solver}, frame {frame}, epoch {epoch}, domains {domains}");
+            assert_eq!(&grid_bits(&payload::volume(&out.payload).unwrap(), grids), expected,
+                "{solver}, frame {frame}, epoch {epoch}, domains {domains}");
+        }
+        sop::session::close(&mut session);
     }
-    sop::session::close(&mut session);
 }
 
 #[test]
@@ -448,6 +458,48 @@ fn volume_pack_steps_the_full_state_when_publishing_a_field() {
         }
         sop::session::close(&mut session);
     }
+}
+
+fn cpu_smoke_step([nx, ny, nz]: [i64; 3], sweeps: i64) -> (f64, volume::T) {
+    flow_ir::fallback::reset();
+    let source = format!(r#"(workspace cpu_plume
+      (defn box :context value [(k : float)]
+        (let* [s (volume_shape [{nx} {ny} {nz}] [-1.3 -1.45 -1.3] [2.6 3.0 2.6])
+               puff (fn [(p : vec3)] (max 0.0 (- 1.0 (* 2.5 (length (- p [0.0 -1.0 0.0]))))))]
+          {{:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
+           :velocity (exact (grid_map s (fn [(p : vec3)] (* k [0.0 (puff p) 0.0]))))
+           :density (exact (grid_map s (fn [(p : vec3)] (* k (puff p)))))
+           :temperature (exact (grid_map s (fn [(p : vec3)] (* k (puff p)))))}}))
+      (graph simulation :context sop
+        (sop/smoke_solve (sop/volume_pack (box 1.0)) (sop/volume_pack (box 0.5))
+          :dt 0.04 :buoyancy 2.0 :confinement 0.0 :sweeps {sweeps} :tier_b false)))"#);
+    let node = lisp_sop::workspace_node(&[], &source);
+    let started = std::time::Instant::now();
+    let volume = cook_volume(1, &node);
+    let ms = started.elapsed().as_secs_f64() * 1e3;
+    let interpreted: Vec<_> = flow_ir::fallback::seen().into_iter()
+        .filter(|(site, _, _)| site.contains("_solve") || site.contains("smoke"))
+        .collect();
+    assert!(interpreted.is_empty(), "{nx}x{ny}x{nz} CPU smoke step fell back to the interpreter: {interpreted:?}");
+    assert!(volume::find(&volume, "density").is_some());
+    (ms, volume)
+}
+
+/// Sketch plume resolution must cook on the CPU through core_exec (RTX cpu_state), not the walker.
+#[test]
+fn smoke_solve_cpu_step_at_sketch_resolution_stays_under_budget() {
+    let (ms, _) = cpu_smoke_step([12, 16, 12], 2);
+    eprintln!("12x16x12 CPU smoke_solve step: {ms:.1} ms");
+    assert!(ms < 5000.0, "12x16x12 CPU step took {ms:.1} ms");
+}
+
+#[test]
+fn smoke_solve_cpu_step_at_32_cubed_reports_timing() {
+    // Lowering+cook wall can exceed 5 s under machine load; step itself is sub-second on a quiet host.
+    if std::env::var("RAYS_SLOW").as_deref() != Ok("1") { return; }
+    let (ms, _) = cpu_smoke_step([32, 32, 32], 2);
+    eprintln!("32^3 CPU smoke_solve step: {ms:.1} ms");
+    assert!(ms < 5000.0, "32^3 CPU step took {ms:.1} ms");
 }
 
 #[test]
