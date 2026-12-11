@@ -199,12 +199,17 @@ band-constant RGB. Neutral coefficients use the RGB tracker. Spectral tracking s
 chromatic scattering. RGB remains the default.
 
 `sop/volume_flow_map` samples the second volume's velocity at density-grid centres and stores
-cycle displacements in `flow_map`. In the path tracer, `:flow_strength` enables a bounded
-sample-time density modulation at `:flow_frequency` radians per local unit. The fractional
-part of `:flow_phase` advances two backtraced coordinates whose resets are half a cycle apart.
-The phase can be driven by the timeline.
-Each coordinate has zero blend weight when it resets. With stationary velocity the modulation
-is exactly one. Neither the solver grid nor its materialized density is changed.
+cycle displacements in `flow_map`. `:flow_strength` enables a bounded density modulation
+at `:flow_frequency` radians per local unit. The fractional part of `:flow_phase` advances
+two backtraced coordinates whose resets are half a cycle apart. Each coordinate has zero
+blend weight when it resets, and the phase can be driven by the timeline. Stationary
+velocity preserves the original density.
+
+Raster and path tracing bake the remapped extinction density on the device at the density
+grid resolution. Both renderers interpolate that grid throughout the frame. The bake
+leaves the solver grids and emission heat unchanged. `:flow_per_sample true` evaluates
+flow detail at path-traced ray samples and preserves frequencies finer than the baked
+grid can resolve. Raster always uses the baked grid.
 
 ## 7. Not built yet
 

@@ -1209,6 +1209,7 @@ fn packed_of_host(mode: scene3::RenderMode, m: &mesh::Mesh) -> Result<Rc<PackedM
 struct VolumeAssetKey {
     density_ptr: usize,
     temp_ptr: usize,
+    flow: Option<(usize, [u64; 7])>,
     resolution: [i64; 3],
     origin_bits: [u64; 3],
     size_bits: [u64; 3],
@@ -1230,7 +1231,7 @@ struct PackedVolumeAssets {
     box_mesh: se::Mesh,
 }
 
-fn volume_asset_key(v: &volume::Volume) -> VolumeAssetKey {
+fn volume_asset_key(v: &volume::Volume, flow: Option<&renderer::volume_flow_bake::Input>) -> VolumeAssetKey {
     let o = volume::origin(v);
     let s = volume::size(v);
     let (density_ptr, temp_ptr) = match volume::device(v) {
@@ -1240,6 +1241,7 @@ fn volume_asset_key(v: &volume::Volume) -> VolumeAssetKey {
     VolumeAssetKey {
         density_ptr,
         temp_ptr,
+        flow: flow.map(|bake| (Arc::as_ptr(volume::flow_map(v).unwrap()) as usize, bake.key())),
         resolution: volume::resolution(v),
         origin_bits: [o.x.to_bits(), o.y.to_bits(), o.z.to_bits()],
         size_bits: [s.x.to_bits(), s.y.to_bits(), s.z.to_bits()],
@@ -1284,8 +1286,9 @@ fn pack_volume_box(origin: vec3::T, size: vec3::T) -> se::Mesh {
     }
 }
 
-fn volume_assets_of(v: &volume::Volume) -> Result<Rc<PackedVolumeAssets>, Error> {
-    let key: Item = Rc::new(volume_asset_key(v));
+fn volume_assets_of(v: &volume::Volume, medium: volume::Medium) -> Result<Rc<PackedVolumeAssets>, Error> {
+    let flow = renderer::volume_flow_bake::Input::new(v, medium);
+    let key: Item = Rc::new(volume_asset_key(v, flow.as_ref()));
     let cache = current();
     if let Some(context) = &cache
         && let Some(found) = idlist::peek(&mut context.0.volume_assets.borrow_mut(), &key)
@@ -1296,10 +1299,12 @@ fn volume_assets_of(v: &volume::Volume) -> Result<Rc<PackedVolumeAssets>, Error>
     let res = volume::resolution(v);
     // A device volume (a resident solver step) stays where it is: the renderer packs its texture
     // and brick table from these buffers. Off its device thread it reads to the host instead.
-    let device = volume::device(v)
-        .and_then(|d| d.buffers())
-        .and_then(|b| b.downcast::<(ogpu_core::backend::Buffer, Option<ogpu_core::backend::Buffer>)>().ok())
-        .map(|b| se::DeviceVolumeSource { density: b.0, temperature: b.1 });
+    let device = flow.filter(|flow| !flow.stationary()).map(se::DeviceVolumeSource::Flow).or_else(|| {
+        volume::device(v)
+            .and_then(|d| d.buffers())
+            .and_then(|b| b.downcast::<(ogpu_core::backend::Buffer, Option<ogpu_core::backend::Buffer>)>().ok())
+            .map(|b| se::DeviceVolumeSource::Resident { density: b.0, temperature: b.1 })
+    });
     if let Some(device) = device {
         let id = fresh_resource_id();
         let assets = Rc::new(PackedVolumeAssets {
@@ -1811,7 +1816,7 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
             if failure.is_some() {
                 return;
             }
-            let assets = match volume_assets_of(&vd.volume) {
+            let assets = match volume_assets_of(&vd.volume, vd.medium) {
                 Ok(a) => a,
                 Err(e) => {
                     failure = Some(e);
@@ -1829,7 +1834,19 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
             // whether to clamp to them; temperature emission or a negative threshold can light
             // cells without density, so those march the whole box.
             let emission = &vd.medium.emission;
-            let lights_empty = emission.scale > 0.0 && (volume::has_temperature(&vd.volume) || emission.threshold < 0.0);
+            let has_temperature = match &assets.device {
+                Some(se::DeviceVolumeSource::Flow(flow)) => {
+                    // The grid already incorporates density scale and the extinction remap.
+                    put32(&mut trans_u, 67, 1.0);
+                    put32(&mut trans_u, 448, 0.0);
+                    put32(&mut trans_u, 449, 1.0);
+                    put32(&mut trans_u, 450, 0.0);
+                    put32(&mut trans_u, 95, if flow.has_temperature() { 1.0 } else { 0.0 });
+                    flow.has_temperature()
+                }
+                _ => volume::has_temperature(&vd.volume),
+            };
+            let lights_empty = emission.scale > 0.0 && (has_temperature || emission.threshold < 0.0);
             let (lo, hi) = assets.occupied.unwrap_or(([1, 1, 1], [0, 0, 0]));
             for axis in 0..3 {
                 put32(&mut trans_u, 115 + axis, lo[axis] as f64);

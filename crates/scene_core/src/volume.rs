@@ -146,6 +146,7 @@ pub struct Medium {
     pub flow_strength: f64,
     pub flow_frequency: f64,
     pub flow_phase: f64,
+    pub flow_per_sample: bool,
     pub phase_g: f64,
     pub emission: Emission,
     pub density_scale: f64,
@@ -238,6 +239,7 @@ pub fn default_medium() -> Medium {
         flow_strength: 0.,
         flow_frequency: 100.,
         flow_phase: 0.,
+        flow_per_sample: false,
         phase_g: 0.0,
         emission: no_emission(),
         density_scale: 1.0,
@@ -284,7 +286,7 @@ pub fn medium(
     if !(1..=MAX_LIGHT_STEPS).contains(&light_steps) {
         return Err(format!("Volume.medium: light_steps must be in 1..={MAX_LIGHT_STEPS}"));
     }
-    Ok(Medium { absorption, scattering, spectral: false, flow_strength: 0., flow_frequency: 100., flow_phase: 0., phase_g, emission: emission_, density_scale, steps, light_steps, look: Look::default() })
+    Ok(Medium { absorption, scattering, spectral: false, flow_strength: 0., flow_frequency: 100., flow_phase: 0., flow_per_sample: false, phase_g, emission: emission_, density_scale, steps, light_steps, look: Look::default() })
 }
 
 pub fn smoke(scattering: f64, absorption: f64, phase_g: f64) -> Result<Medium, String> {

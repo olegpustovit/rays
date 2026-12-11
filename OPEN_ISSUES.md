@@ -184,8 +184,10 @@ integration box was WSL2 without a GPU. Open or unverified:
   steps after frames zero and one warmed the pipelines. The sparse run issued three indirect passes
   per measured step. The initial plume and its halo occupy at most 10³ of 32³ tiles.
 - Wave 2 adds opt-in three-band spectral tracking and flow-map density detail to the path tracer.
-  The flow-map SOP materializes the extra displacement grid on the host. Raster flow-map detail and
-  a colorimetric spectral pipeline for emitters and surfaces remain open.
+  Raster and path tracing bake flow detail into a device grid at the solver resolution.
+  The path tracer can evaluate sub-voxel detail per sample. The flow-map SOP still materializes
+  the displacement grid on the host. A colorimetric spectral pipeline for emitters and surfaces
+  remains open.
 - Fast `sop/volume_from_points` bins resident positions and resident float or vec3 attributes on the
   device. The separate `ink_particles_step` Lisp helper still needs a device gather.
 - Sketches `ink_drop` and `plume` were written on vol-rtx.

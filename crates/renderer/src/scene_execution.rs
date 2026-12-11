@@ -1,4 +1,4 @@
-use crate::scene_attachment_pool;
+use crate::{scene_attachment_pool, volume_flow_bake};
 use crate::side_lru::{self, Item, TableKey};
 use ogpu_core::backend::{
     self, Argument, BatchDraw, Buffer, ColorAttachment, DepthAttachment, DepthState, Device, Icb,
@@ -327,9 +327,9 @@ pub struct AuxiliaryResource {
 
 /// Device storage of a volume's grids: one f32 per cell, x fastest.
 #[derive(Clone)]
-pub struct DeviceVolumeSource {
-    pub density: Buffer,
-    pub temperature: Option<Buffer>,
+pub enum DeviceVolumeSource {
+    Resident { density: Buffer, temperature: Option<Buffer> },
+    Flow(volume_flow_bake::Input),
 }
 
 /// A device volume's texture (Rg16Float: density, temperature) and brick table, reused by the
@@ -340,6 +340,7 @@ struct DeviceVolumeTexture {
     texture: Texture,
     bricks: Buffer,
     texels: Buffer,
+    baked: Option<volume_flow_bake::BakedGrid>,
 }
 
 const DEVICE_VOLUME_CAPACITY: usize = 4;
@@ -986,6 +987,7 @@ pub struct SceneExecution {
     volume_depth_passes: i64,
     volume_preview_factory: Option<VolumePreviewFactory>,
     volume_preview: Option<VolumePreview>,
+    volume_flow_bake: Option<volume_flow_bake::Bake>,
     volume_light_factory: Option<VolumeLightFactory>,
     volume_light: Option<VolumeLightCompute>,
     volume_light_passes: i64,
@@ -1468,6 +1470,7 @@ pub fn create(
                 volume_depth_passes: 0,
                 volume_preview_factory: volume_factories.as_ref().and_then(|(_, _, preview)| *preview),
                 volume_preview: None,
+                volume_flow_bake: None,
                 volume_light_factory: volume_factories.map(|(_, l, _)| l),
                 volume_light: None,
                 volume_light_passes: 0,
@@ -4174,9 +4177,8 @@ pub fn device_volume_fills(value: &SceneExecution) -> i64 {
 /// Maximum preview grid size for six face searches. Larger grids need a parallel reduction.
 pub const DEVICE_VOLUME_BOUNDS_MAX_CELLS: i64 = 4096;
 
-/// Packs each device-resident volume of the frame not packed yet into its Rgba32Float texture and
-/// brick table and small-grid bounds, on the device, then blits the packed texels. A texture of the
-/// same shape whose volume left the frame is reused, so a solver frame allocates nothing.
+/// Packs resident and flow-baked grids into Rg16Float textures and brick tables. A texture of the
+/// same shape whose volume left the frame is reused.
 fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
     let mut requests: Vec<(String, [i64; 3], Bytes, DeviceVolumeSource)> = Vec::new();
     for index in 0..value.prepared_scratch.length {
@@ -4193,13 +4195,26 @@ fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
     }
     let pipeline = volume_compute_pipeline(value)?;
     drop_plans(value);
+    let mut baked = Vec::new();
+    for (_, _, _, source) in &requests {
+        let grid = match source {
+            DeviceVolumeSource::Flow(input) => {
+                if value.volume_flow_bake.is_none() {
+                    value.volume_flow_bake = Some(volume_flow_bake::Bake::new(&value.device)?);
+                }
+                Some(value.volume_flow_bake.as_ref().unwrap().run(&value.device, &value.queue, input)?)
+            }
+            DeviceVolumeSource::Resident { .. } => None,
+        };
+        baked.push(grid);
+    }
     let live: Vec<String> = (0..value.prepared_scratch.length)
         .filter_map(|i| value.prepared_scratch.slots[i].auxiliary.as_ref().filter(|(a, ..)| a.device_volume.is_some()).map(|(a, ..)| a.key.clone()))
         .collect();
     let mut targets: Vec<usize> = Vec::new();
-    for (key, resolution, ..) in &requests {
+    for (_, resolution, ..) in &requests {
         let [nx, ny, nz] = *resolution;
-        let reusable = value.device_volumes.iter().position(|d| d.resolution == *resolution && !live.contains(&d.key) && !targets.iter().any(|t| value.device_volumes[*t].key == d.key));
+        let reusable = value.device_volumes.iter().enumerate().position(|(i, d)| d.resolution == *resolution && !live.contains(&d.key) && !targets.contains(&i));
         let at = match reusable {
             Some(at) => at,
             None => {
@@ -4234,31 +4249,40 @@ fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
                         return Err(e);
                     }
                 };
-                value.device_volumes.push(DeviceVolumeTexture { key: String::new(), resolution: *resolution, texture, bricks, texels });
+                value.device_volumes.push(DeviceVolumeTexture { key: String::new(), resolution: *resolution, texture, bricks, texels, baked: None });
                 value.device_volumes.len() - 1
             }
         };
-        value.device_volumes[at].key = key.clone();
         targets.push(at);
+    }
+    for &at in &targets {
+        value.device_volumes[at].key.clear();
     }
     let commands = backend::begin_commands(&value.queue)?;
     let encoded = (|| -> Result<(), Error> {
         let encoder = backend::compute_encoder(&commands)?;
         backend::set_pipeline(&encoder, &pipeline)?;
-        for ((_, resolution, params, device), at) in requests.iter().zip(&targets) {
+        for (((_, resolution, params, source), at), baked) in requests.iter().zip(&targets).zip(&baked) {
             let target = &value.device_volumes[*at];
+            let (density, temperature) = match source {
+                DeviceVolumeSource::Resident { density, temperature } => (density, temperature),
+                DeviceVolumeSource::Flow(_) => {
+                    let grid = baked.as_ref().unwrap();
+                    (&grid.density, &grid.temperature)
+                }
+            };
             let [nx, ny, nz] = *resolution;
             let pitch = device_volume_row_pitch(nx);
             let bricks = resolution.map(|n| (n + 7) / 8).iter().product::<i64>();
             // one Rg16Float texel a cell: density, and temperature when the volume has it
-            let has_temperature = device.temperature.is_some();
+            let has_temperature = temperature.is_some();
             backend::set_bytes(&encoder, 0, &fill_params(params, 1.0, if has_temperature { 1.0 } else { 0.0 }, pitch))?;
-            backend::set_buffer(&encoder, 1, &device.density)?;
+            backend::set_buffer(&encoder, 1, density)?;
             backend::set_buffer(&encoder, 2, &target.texels)?;
-            backend::set_buffer(&encoder, 3, device.temperature.as_ref().unwrap_or(&device.density))?;
+            backend::set_buffer(&encoder, 3, temperature.as_ref().unwrap_or(density))?;
             backend::dispatch_threads(&encoder, (nx * ny * nz, 1, 1), (256, 1, 1))?;
             // the brick table's two maxima; without temperature its maxima stay below any threshold
-            for (channel, source) in [(0.0, &device.density), (1.0, device.temperature.as_ref().unwrap_or(&device.density))] {
+            for (channel, source) in [(0.0, density), (1.0, temperature.as_ref().unwrap_or(density))] {
                 backend::set_bytes(&encoder, 0, &fill_params(params, 2.0, channel, pitch))?;
                 backend::set_buffer(&encoder, 1, source)?;
                 backend::set_buffer(&encoder, 2, &target.bricks)?;
@@ -4267,7 +4291,7 @@ fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
             }
             if nx * ny * nz <= DEVICE_VOLUME_BOUNDS_MAX_CELLS {
                 backend::set_bytes(&encoder, 0, &fill_params(params, 3.0, 0.0, pitch))?;
-                backend::set_buffer(&encoder, 1, &device.density)?;
+                backend::set_buffer(&encoder, 1, density)?;
                 backend::set_buffer(&encoder, 2, &target.bricks)?;
                 backend::dispatch_threads(&encoder, (6, 1, 1), (256, 1, 1))?;
             }
@@ -4285,13 +4309,15 @@ fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
     match encoded.and_then(|()| backend::commit(&commands)) {
         Err(e) => {
             let _ = backend::abandon(&commands);
-            for at in targets {
-                value.device_volumes[at].key = String::new();
-            }
             Err(e)
         }
         Ok(receipt) => {
             complete_raster_pass(&value.queue, receipt, "volume_pack_and_blit")?;
+            for (((key, ..), at), grid) in requests.iter().zip(targets).zip(baked) {
+                let target = &mut value.device_volumes[at];
+                target.key.clone_from(key);
+                target.baked = grid;
+            }
             value.device_volume_fills += requests.len() as i64;
             while value.device_volumes.len() > DEVICE_VOLUME_CAPACITY {
                 let Some(at) = value.device_volumes.iter().position(|d| !live.contains(&d.key)) else { break };
@@ -4325,7 +4351,12 @@ fn render_volume_lights(value: &mut SceneExecution) -> Result<(), Error> {
         if cached || requests.iter().any(|(s, ..)| s.key == spec.key) {
             continue;
         }
-        let density = aux.device_volume.as_ref().map_or_else(|| density_buf.borrow().buffer.clone(), |d| d.density.clone());
+        let density = match &aux.device_volume {
+            Some(DeviceVolumeSource::Resident { density, .. }) => density.clone(),
+            Some(DeviceVolumeSource::Flow(_)) => value.device_volumes.iter().find(|d| d.key == aux.key)
+                .and_then(|d| d.baked.as_ref()).expect("prepared flow grid").density.clone(),
+            None => density_buf.borrow().buffer.clone(),
+        };
         requests.push((spec.clone(), params_bytes.clone(), density));
     }
     if requests.is_empty() {
@@ -5644,6 +5675,7 @@ pub fn destroy(value: &mut SceneExecution) -> Result<(), Error> {
         record(backend::destroy_pipeline(&vl.pipeline), &mut first);
         record(backend::destroy_library(&vl.library), &mut first);
     }
+    value.volume_flow_bake = None;
     scene_attachment_pool::destroy(&mut value.attachments);
     record(backend::destroy_texture(&value.target), &mut first);
     for variant in &value.pipelines {

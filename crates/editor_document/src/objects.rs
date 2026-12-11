@@ -120,6 +120,7 @@ pub mod volume {
                 fl("flow_strength", "Flow detail strength", "Look", 0., 0., 1., Some(0.), Some(1.)),
                 fl("flow_frequency", "Flow detail frequency", "Look", 100., 1., 2000., Some(0.), None),
                 fl("flow_phase", "Flow detail phase", "Look", 0., 0., 1., None, None),
+                tog("flow_per_sample", "Trace flow detail per sample", "Look", false),
                 fl("density_floor", "Density floor", "Look", 0., 0., 2., Some(0.), None),
                 fl("density_gamma", "Density gamma", "Look", 1., 0.25, 4., Some(0.01), Some(16.)),
                 chc("emission_ramp", "Emission ramp", &RAMP_LABELS, "Constant"),
@@ -178,6 +179,7 @@ pub mod volume {
             flow_strength: r.f("flow_strength"),
             flow_frequency: r.f("flow_frequency"),
             flow_phase: r.f("flow_phase"),
+            flow_per_sample: r.b("flow_per_sample"),
             ..medium
         })
     }

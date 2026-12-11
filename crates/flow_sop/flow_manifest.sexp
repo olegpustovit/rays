@@ -4021,6 +4021,7 @@
         (field "flow_strength" "Flow detail strength" (folder "Look") (float (soft 0 1) (hard 0 1)) (float 0) (primary false) (vec3))
         (field "flow_frequency" "Flow detail frequency" (folder "Look") (float (soft 1 2000) (hard 0 nil)) (float 100) (primary false) (vec3))
         (field "flow_phase" "Flow detail phase" (folder "Look") (float (soft 0 1) (hard nil nil)) (float 0) (primary false) (vec3))
+        (field "flow_per_sample" "Trace flow detail per sample" (folder "Look") (bool) (bool false) (primary false) (vec3))
         (field "density_floor" "Density floor" (folder "Look") (float (soft 0 2) (hard 0 nil)) (float 0) (primary false) (vec3))
         (field "density_gamma" "Density gamma" (folder "Look") (float (soft 0.25 4) (hard 0.01 16)) (float 1) (primary false) (vec3))
         (field "emission_ramp" "Emission ramp" (folder) (choice "Constant" "Blackbody") (choice "Constant") (primary false) (vec3))

@@ -1,0 +1,47 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Density { float density[]; };
+layout(std430, binding = 1) readonly buffer Offsets { float offsets[]; };
+layout(std430, binding = 2) writeonly buffer Baked { float baked[]; };
+layout(std140, binding = 3) uniform Params {
+    uvec4 shape;
+    vec4 metric;
+    vec4 detail;
+    vec4 gamma;
+} params;
+
+// Matches medium-flow-detail in rays_pathtracer/volume_transport.rays.
+float flow_pattern(vec3 p) {
+    return sin(p.x + 0.41f * p.y) * sin(p.y + 0.63f * p.z) * sin(p.z + 0.57f * p.x);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    uvec3 shape = params.shape.xyz;
+    uint cell = gid.x + gid.y * params.shape.w;
+    if (cell >= shape.x * shape.y * shape.z) {
+        return;
+    }
+    float scaled = max(density[cell], 0.0f) * params.detail.z;
+    float rho = max(scaled - params.detail.w, 0.0f);
+    if (rho > 0.0f && params.gamma.x != 1.0f) {
+        rho = pow(rho, params.gamma.x);
+    }
+    if (rho > 0.0f) {
+        uvec3 ijk = uvec3(cell % shape.x, cell / shape.x % shape.y, cell / (shape.x * shape.y));
+        vec3 p = ((vec3(ijk) + 0.5f) / vec3(shape)) * params.metric.xyz * params.metric.w;
+        uint at = 3u * cell;
+        vec3 offset = vec3(offsets[at], offsets[at + 1u], offsets[at + 2u]) * params.metric.w;
+        float a = params.detail.x;
+        float b = fract(a + 0.5f);
+        float ramp = 1.0f - abs(2.0f * a - 1.0f);
+        float weight = ramp * ramp * (3.0f - 2.0f * ramp);
+        float base = flow_pattern(p);
+        float da = flow_pattern(p - a * offset) - base;
+        float db = flow_pattern(p - b * offset) - base;
+        float factor = 1.0f + 0.5f * params.detail.y * (weight * da + (1.0f - weight) * db);
+        rho *= max(factor, 0.0f);
+    }
+    baked[cell] = rho;
+}

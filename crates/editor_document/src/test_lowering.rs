@@ -363,11 +363,14 @@ fn volume_flow_map_and_spectral_controls_are_editable() {
     assert_eq!(card.rows.iter().filter(|row| row.ty == Some(flow_syntax::ty::volume())).count(), 2);
     let scope = flow_graph::projection::of_graph(&cat, &ws.checked, "scene").unwrap();
     let card = scope.nodes.iter().find(|node| node.head == "scene/volume").unwrap();
-    assert!(card.rows.iter().any(|row| row.key == ArgKey::Kw("spectral".into()) && row.ty == Some(flow_syntax::ty::Ty::Bool)));
+    for field in ["spectral", "flow_per_sample"] {
+        assert!(card.rows.iter().any(|row| row.key == ArgKey::Kw(field.into()) && row.ty == Some(flow_syntax::ty::Ty::Bool)));
+    }
     let ops = [
         Op::Connect { node: names(&["smoke", "mapped"]), key: ArgKey::Pos(1), src: "f".into(), iter: false },
         Op::SetArg { node: names(&["smoke", "mapped"]), key: ArgKey::Kw("cycle".into()), sub: vec![], value: parse1("0.5") },
         Op::SetArg { node: names(&["scene", "fog"]), key: ArgKey::Kw("spectral".into()), sub: vec![], value: parse1("true") },
+        Op::SetArg { node: names(&["scene", "fog"]), key: ArgKey::Kw("flow_per_sample".into()), sub: vec![], value: parse1("true") },
     ];
     let mut doc = lower(None, &ws);
     for op in ops {
@@ -378,7 +381,8 @@ fn volume_flow_map_and_spectral_controls_are_editable() {
     assert!(text.contains("sop/volume_flow_map d f :cycle 0.5"), "{text}");
     let scene = document::scene_graph(&doc);
     let id = crate::objects::ids("volume", &scene).next().unwrap();
-    assert!(crate::objects::volume::to_medium(kg::find(&scene, id).unwrap()).unwrap().spectral);
+    let medium = crate::objects::volume::to_medium(kg::find(&scene, id).unwrap()).unwrap();
+    assert!(medium.spectral && medium.flow_per_sample);
     let (animated, errors) = lowering::resolve_scene(None, None, None, &doc, 0.25);
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(crate::objects::volume::to_medium(kg::find(&animated, id).unwrap()).unwrap().flow_phase, 0.75);
