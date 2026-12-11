@@ -328,14 +328,16 @@ pub struct TermBuilder {
     syntax: SyntaxBuilder,
     paths: FastMap<Vec<Symbol>, PathId>,
     imports: FastMap<(u64, u32), TermId>,
+    imported_paths: FastMap<(u64, PathId), PathId>,
     source_forms: FastMap<SyntaxId, Syntax>,
     scratch: Vec<TermId>,
+    copied_rows: Vec<TermId>,
 }
 impl Default for TermBuilder {
     fn default() -> Self {
         Self { tables: Tables { ranges: vec![Range { start: 0, len: 0 }], ..Tables::default() },
             names: NamesBuilder::default(), syntax: SyntaxBuilder::new(), paths: FastMap::default(),
-            imports: FastMap::default(), source_forms: FastMap::default(), scratch: Vec::new() }
+            imports: FastMap::default(), imported_paths: FastMap::default(), source_forms: FastMap::default(), scratch: Vec::new(), copied_rows: Vec::new() }
     }
 }
 impl TermBuilder {
@@ -421,17 +423,20 @@ impl TermBuilder {
             ranges.push(Range { start: index(at), len });
             RangeId(index(ranges.len() - 1))
         }
-        let mut map: FastMap<u32, TermId> = FastMap::default();
+        // Fresh rows are appended, so older mappings fall below this copy's first ID.
+        let first_copy = index(self.tables.rows.len());
+        let mut map = std::mem::take(&mut self.copied_rows);
+        map.resize(first_copy as usize, TermId(0));
         let mut pending = vec![(root, false)];
         while let Some((id, ready)) = pending.pop() {
-            if map.contains_key(&id.0) { continue; }
+            if map[id.0 as usize].0 >= first_copy { continue; }
             if !ready {
                 pending.push((id, true));
                 pending.extend(self.children(id).iter().rev().map(|child| (*child, false)));
                 continue;
             }
             let mut row = *self.row(id);
-            let m = |term: TermId| map[&term.0];
+            let m = |term: TermId| map[term.0 as usize];
             let t = &mut self.tables;
             let terms = |t: &mut Tables, range| remap(&mut t.ranges, &mut t.terms, range, m);
             let fields = |t: &mut Tables, range| remap(&mut t.ranges, &mut t.fields, range, |f: Field| Field { term: m(f.term), ..f });
@@ -484,9 +489,11 @@ impl TermBuilder {
             };
             row.children = match own { Some(range) => range, None => terms(t, row.children) };
             let copy = self.push_row(row);
-            map.insert(id.0, copy);
+            map[id.0 as usize] = copy;
         }
-        map[&root.0]
+        let copy = map[root.0 as usize];
+        self.copied_rows = map;
+        copy
     }
     fn push_row(&mut self, row: TermRow) -> TermId {
         let id = TermId(index(self.tables.rows.len()));
@@ -714,6 +721,10 @@ impl TermBuilder {
     }
     /// Import reachable rows once into this graph; frozen storage never keeps an old owner alive.
     pub fn import(&mut self, term: &Term) -> TermId {
+        self.import_rows(term, true)
+    }
+
+    fn import_rows(&mut self, term: &Term, remember_source: bool) -> TermId {
         if let Some(id) = self.imported(term) { return id; }
         let source = &term.arena;
         let mut pending = vec![(term.row, false)];
@@ -727,9 +738,17 @@ impl TermBuilder {
             }
             let row = source.row(id);
             let draft = self.import_node(source, row.node, None);
-            let path = row.path.map(|id| source.path(id).iter().map(|&name| source.symbol(name)).collect::<Vec<_>>());
-            let form = self.import_form(&source.syntax.handle(row.form));
-            let imported = self.push(path.as_deref(), source.ty(row.ty), form, draft);
+            let syntax = source.syntax.handle(row.form);
+            let form = if remember_source { self.import_form(&syntax) } else { self.syntax.import(&syntax) };
+            let imported = self.push(None, source.ty(row.ty), form, draft);
+            self.tables.rows[imported.0 as usize].path = row.path.map(|id| {
+                let key = (source.owner, id);
+                if let Some(&known) = self.imported_paths.get(&key) { return known; }
+                let names: Vec<_> = source.path(id).iter().map(|&name| source.symbol(name)).collect();
+                let path = self.path(&names);
+                self.imported_paths.insert(key, path);
+                path
+            });
             self.imports.insert(key, imported);
         }
         self.imports[&term.identity()]
@@ -842,8 +861,8 @@ impl TermBuilder {
         drop(freeze_phase);
         let import_phase = flow_syntax::phase_timer::measure("check.seal_import");
         let mut builder = TermBuilder::new();
-        let forms = forms.iter().map(|&id| builder.import_form(&source.syntax.handle(id))).collect();
-        let roots = roots.iter().map(|&id| builder.import(&source.handle(id))).collect();
+        let forms = forms.iter().map(|&id| builder.syntax.import(&source.syntax.handle(id))).collect();
+        let roots = roots.iter().map(|&id| builder.import_rows(&source.handle(id), false)).collect();
         let extra: Vec<Option<TermId>> = extra.iter().map(|&id| builder.imported(&source.handle(id))).collect();
         drop(import_phase);
         let freeze_phase = flow_syntax::phase_timer::measure("check.seal_output");
@@ -1193,6 +1212,25 @@ mod tests {
         assert_eq!(runs, 3);
     }
 
+    #[test]
+    fn copying_a_shared_body_twice_keeps_fresh_rows() {
+        let mut builder = TermBuilder::new();
+        let form = form(&mut builder);
+        let atom = builder.push(None, &Ty::Int, form, Draft::Lit(param::Value::Int(2)));
+        let body = builder.push(None, &Ty::Any, form, Draft::Vec(vec![atom, atom]));
+        let first = builder.copy_tree(body);
+        let second = builder.copy_tree(body);
+        let arena = builder.freeze();
+        assert_eq!(arena.handle(first), arena.handle(body));
+        assert_eq!(arena.handle(second), arena.handle(body));
+        assert_ne!(first, second);
+        let a = arena.children(first);
+        let b = arena.children(second);
+        assert_eq!(a[0], a[1]);
+        assert_eq!(b[0], b[1]);
+        assert_ne!(a[0], b[0]);
+        assert_ne!(a[0], atom);
+    }
     #[test]
     fn all_payloads_import_once_without_retaining_historical_graphs() {
         let mut builder = TermBuilder::new();

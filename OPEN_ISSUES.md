@@ -163,16 +163,17 @@ integration box was WSL2 without a GPU. Open or unverified:
 - **`smoke_strands` CPU cook (vol-cpu):** `smoke_strands_bend_through_the_plume` passes without a
   device (3.67 s). Strand guide is density/velocity based (no raw 1/dx gradient);
   `smoke_strands_bend_is_resolution_consistent` compares two guide resolutions (4.38 s).
-- **Explicit one-slice Texture3d creation is missing in OGPU**; a one-slice volume is duplicated. (R16Float /
+- **One-slice volumes use Texture3d.** PXUI `9901c1ae` adds explicit volume texture creation.
+  The editor and path-tracer tests compare resident one-slice rendering with a host upload. (R16Float /
   Rg16Float landed on vol-rtx, pxui 060eae80; Metal mapping not exercised.)
 - **512^3 solver qualification is open.** Dense and refined solver shape checks now allow up to
   1,431,655,765 cells for uint32 packed vec3 addressing, subject to device memory and buffer limits.
   See "Smoke looks pass" below for the previous 2^24 limit.
 - Fixed on vol-rtx: solver nodes keep state and output on the device (zero warm readback), and `scene/volume`
   consumes the device grids directly.
-- **Not implemented:** spectral volume scattering (RGB ratio tracking only), a moving-camera volume
-  preview (accumulation resets), flow maps, sparse stepping (needs an active-neighbour expansion),
-  device particle binning, and the V8 `ink_refined_solve` node.
+- `161dc51a1` traces volumes in the moving-camera preview and resets accumulation on camera changes.
+- **Not implemented:** spectral volume scattering (RGB ratio tracking only), flow maps, sparse
+  stepping (needs an active-neighbour expansion), and device particle binning.
 - Sketches `ink_drop` and `plume` were written on vol-rtx.
 - **Cases near the 5 s cap (vol-cpu remeasure):** `tier_b_smoke_linear` 2.58 s, `tier_b_ink_linear`
   3.65 s, `smoke_solve_node_matches_direct_steps` 4.69 s, `ink_solve_node_matches_direct_steps`
@@ -200,9 +201,34 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   counts already known to the host. On M1 the median host gap fell from 67.7 to 48.8 ms for donor and
   from 161.2 to 71.2 ms for limited ink on the animated 192×336×192 fixture. Warm ink still needs two
   submissions. The host chooses the transport substep count from the projected flux's maximum Courant number.
-- **The path tracer reads the device volume back per written frame** (`traced_scene`) and re-uploads it.
+- **Resident path-tracer volumes.** `eb017fd37` prepares supported device grids and builds
+  their majorants on the GPU. Host-backed scenes use the CPU preparation path.
 - **Session accounting (vol-cpu):** device grids charge as float32; editor cook ceiling 2 GiB (was 4 GiB ponytail).
-- **Solver lowering 3.3 s (smoke) / 4.6 s (ink)** in release; render startup ~4 s.
+- **Solver lowering is 2.73 s for smoke and 3.36 s for ink**, above the 1.5 s target.
+  Measured on Windows with `cargo t -p flow_native --test solver_bench gpu_lowering_profile`
+  at `b7607c841` (debug-optimized test profile, 32^3 smoke and 16^3 ink).
+
+  | Phase (seconds) | Smoke | Ink |
+  |---|---:|---:|
+  | Total | 2.732 | 3.362 |
+  | Evaluate (3 calls) | 0.673 | 1.106 |
+  | Check functions | 0.526 | 0.758 |
+  | Qualification index | 0.242 | 0.450 |
+  | Seal terms (source, import, output) | 0.336 | 0.371 |
+  | Packed compile | 0.143 | 0.035 |
+
+  The table lists selected phases. The three evaluations cover the authored graph, the solver header
+  predicates, and the generated SOP call with explicit parameter and cooked-slot bindings. Header
+  validation rounded to zero. Smoke and ink MSL, SPIR-V, and WGSL dumps matched byte for byte before
+  and after the checking changes. The merged `gpu_lowering_shader_hash_{smoke,ink}` values include
+  the earlier pressure and transport fixes. Substituting the original PTDEV solver files on Metal
+  reproduced both original fingerprints.
+
+  **Upgrade path.** A persistent cache for checked lowering inputs needs a sealed-term codec.
+  It must rebuild process-local symbols and arena IDs, validate references before use, and rebind
+  operator implementations in the loading process. This can skip checking and sealing. The authored
+  and generated graph evaluations would still cost about 0.67 s for smoke and 1.07 s for ink combined
+  in the instrumented run, so reaching a warm target under 0.2 s also requires reusing their results.
 - **Ink centre-line streak at 192×272×192.** `71c17ac0d` removes the red-black phase bias in the
   closed tier-B pressure solve. Isolated projection of the compact seed then had 1.07e-6 reflected speed
   error. The remaining bias came from the MacCormack clamp. On a cell plane it included a neighbour

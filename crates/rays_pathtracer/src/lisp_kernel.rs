@@ -251,7 +251,7 @@ pub fn text(f: &Facts, preview_set: bool) -> String {
 
 fn text_set(f: &Facts, preview_set: bool, wave: bool) -> Result<String, String> {
     let (metallic, emissive, round) = f.classes;
-    let with_volume = f.volume && !preview_set;
+    let with_volume = f.volume;
     let medium = if with_volume {
         let (temperature, emission, threshold, direct) = if f.volume_emission { ("voltemperature", "volemission", "volthreshold", "(int/eq volemitdirect 1)") } else { ("voldensity", "[0. 0. 0.]", "0.", "false") };
         let (floor, gamma) = if f.volume_remap { ("volfloor", "volgamma") } else { ("0.", "1.") };
@@ -294,9 +294,11 @@ fn text_set(f: &Facts, preview_set: bool, wave: bool) -> Result<String, String> 
     let args = "lights mats ids inst nrm cols uvs texels pan wmap cdf";
     let clear = f.world && f.background == 2;
     // the records are built inside each kernel, whose captures are then the placeholders themselves
+    // Surface depth cannot reproject a ray's integrated volume radiance.
+    let history_valid = if preview_set && with_volume { "0" } else { "pvalid" };
     let kernel = |params: &str, name: &str, body: String| {
         format!(
-            "{name} (fn [{params}] (let* [u {} v {} pc {{:eye peye :fwd pfwd :rgt prgt :up pup :tan-half ptan :aspect paspect :valid pvalid :from-accum pacc}}] {body}))",
+            "{name} (fn [{params}] (let* [u {} v {} pc {{:eye peye :fwd pfwd :rgt prgt :up pup :tan-half ptan :aspect paspect :valid {history_valid} :from-accum pacc}}] {body}))",
             u(false),
             u(true)
         )

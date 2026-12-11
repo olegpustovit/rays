@@ -299,6 +299,25 @@ impl Default for CompileOptions {
     }
 }
 
+thread_local! {
+    static SNAPSHOT: std::cell::RefCell<Option<Vec<T>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Observe the register programs compiled in this thread while running a qualification fixture.
+pub fn collect_compiled(run: &mut dyn FnMut()) -> Vec<T> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { SNAPSHOT.with(|slot| { slot.take(); }); }
+    }
+    SNAPSHOT.with(|slot| {
+        assert!(slot.borrow().is_none(), "packed compilation capture cannot nest");
+        slot.replace(Some(Vec::new()));
+    });
+    let _reset = Reset;
+    run();
+    SNAPSHOT.with(|slot| slot.take().unwrap())
+}
+
 pub(crate) fn compile_impl(
     through_exact: bool,
     fusion: bool,
@@ -308,8 +327,16 @@ pub(crate) fn compile_impl(
     term: &Term,
 ) -> Result<T, Vec<Diagnostic>> {
     let _phase = flow_syntax::phase_timer::measure("packed.compile");
-    core_region::lower(fusion, dynamic, count_source, residual, term)
-        .map(|region| if fusion { core_fuse::fuse(through_exact, region) } else { region })
+    let result = core_region::lower(fusion, dynamic, count_source, residual, term)
+        .map(|region| if fusion { core_fuse::fuse(through_exact, region) } else { region });
+    if let Ok(program) = &result {
+        SNAPSHOT.with(|slot| {
+            if let Some(programs) = slot.borrow_mut().as_mut() {
+                programs.push(program.clone());
+            }
+        });
+    }
+    result
 }
 
 fn none_source() -> CountSource {

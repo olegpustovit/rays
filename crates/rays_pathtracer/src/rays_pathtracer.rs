@@ -153,20 +153,22 @@ pub enum Queued {
     Move(Mesh),
 }
 
-pub use crate::volume::{Temperature, Volume};
+pub use crate::volume::{SceneVolume, Temperature, Volume};
 
 struct VolumeTables {
     description: Volume,
     density: Buffer,
     majorants: Buffer,
     temperature: Option<Buffer>,
+    // Keeps a borrowed solver temperature buffer alive through the last trace.
+    source: Option<rays::volume::Volume>,
 }
 
 impl VolumeTables {
     fn destroy(&self) {
         let _ = b::destroy_buffer(&self.density);
         let _ = b::destroy_buffer(&self.majorants);
-        if let Some(t) = &self.temperature { let _ = b::destroy_buffer(t); }
+        if self.source.is_none() && let Some(t) = &self.temperature { let _ = b::destroy_buffer(t); }
     }
 }
 
@@ -228,6 +230,7 @@ pub struct PathTracer {
     pub scene_lights: Vec<Light>,
     pub world: Option<rays::world::Baked>,
     volume: Option<VolumeTables>,
+    volume_prepare: Option<crate::volume_prepare::Prepare>,
     pub world_buffer: Buffer,
     /// the World's CDF alone, for the Lisp kernel
     pub cdf_buffer: Buffer,
@@ -706,6 +709,7 @@ fn create_tracer(o: &CreateOptions, width: i64, height: i64, scene_: &Scene) -> 
             scene_lights: scene_.lights.clone(),
             world: None,
             volume: None,
+            volume_prepare: None,
             world_buffer,
             cdf_buffer,
             bsdf_only: o.bsdf_only.unwrap_or(false),
@@ -1949,16 +1953,56 @@ pub fn set_volume(t: &mut PathTracer, volume: Option<&Volume>) -> Result<(), Str
                 return Err(error);
             }
         };
-        Some(VolumeTables { description: v.clone(), density, majorants, temperature })
+        Some(VolumeTables { description: v.clone(), density, majorants, temperature, source: None })
     } else if t.volume.is_some() {
         None
     } else {
         return Ok(());
     };
+    install_volume(t, next);
+    Ok(())
+}
+
+fn install_volume(t: &mut PathTracer, next: Option<VolumeTables>) {
     if let Some(old) = std::mem::replace(&mut t.volume, next) {
         retire(t, Box::new(move || old.destroy()));
     }
     edited(t);
+}
+
+/// Install a scene medium, using its resident scalar buffers when available.
+pub fn set_scene_volume(t: &mut PathTracer, volume: Option<&SceneVolume>) -> Result<(), String> {
+    let Some(volume) = volume else { return set_volume(t, None) };
+    let buffers = rays::volume::device(&volume.source)
+        .and_then(|source| source.buffers())
+        .and_then(|buffers| buffers.downcast::<(Buffer, Option<Buffer>)>().ok());
+    let Some(buffers) = buffers else {
+        return set_volume(t, Some(&volume.materialize()));
+    };
+    let (source_density, source_temperature) = *buffers;
+    if let Some(source_temperature) = &source_temperature
+        && b::buffer_size(source_temperature) < volume.description.resolution.into_iter().try_fold(4i64, |bytes, n| bytes.checked_mul(n as i64)).ok_or("invalid path tracer temperature resolution")?
+    {
+        return Err("path tracer resident temperature is smaller than the volume".into());
+    }
+    if t.volume_prepare.is_none() {
+        t.volume_prepare = Some(crate::volume_prepare::Prepare::new(&t.device)?);
+    }
+    // Make a command slot available when the prior frame filled the queue.
+    if t.pending.len() + usize::from(t.building.is_some()) >= 3
+        && let Some(pending) = t.pending.last()
+    {
+        b::complete_through(&t.queue, pending.receipt.epoch).map_err(gpu_err)?;
+    }
+    let (density, majorants) = t.volume_prepare.as_ref().unwrap().prepare(&t.device, &t.queue, volume, &source_density)?;
+    let temperature = volume.description.temperature.as_ref().map(|_| source_temperature.unwrap_or_else(|| density.clone()));
+    install_volume(t, Some(VolumeTables {
+        description: volume.description.clone(),
+        density,
+        majorants,
+        temperature,
+        source: Some(volume.source.clone()),
+    }));
     Ok(())
 }
 
@@ -2025,6 +2069,7 @@ pub fn destroy(t: &mut PathTracer) {
     trace("sink");
     destroy_gpu(&t.gpu);
     if let Some(v) = t.volume.take() { v.destroy(); }
+    t.volume_prepare = None;
     trace("geometry");
     for value in [&t.panels, &t.lights, &t.world_buffer, &t.cdf_buffer, &t.cell] {
         if let Err(e) = b::destroy_buffer(value)

@@ -804,7 +804,7 @@ pub mod workspace {
             }
             let tracer = tracer_slot.as_mut().expect("tracer");
             let result = (|| {
-                trace::set_volume(tracer, volume.as_ref())?;
+                trace::set_scene_volume(tracer, volume.as_ref())?;
                 trace::replace_mesh(tracer, &mesh)?;
                 trace::set_lights(tracer, &scene_input.lights)?;
                 trace::set_world(tracer, walk::world(scene).as_ref())?;

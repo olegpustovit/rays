@@ -216,12 +216,12 @@ pub fn device_drawing(scene: &d3::Scene3) -> Option<walk::Drawing> {
 }
 
 
-type Traced = (MeshCache, p::Mesh, (mesh::Mesh, p::Material), Option<p::Volume>);
+type Traced = (MeshCache, p::Mesh, (mesh::Mesh, p::Material), Option<p::SceneVolume>);
 
 /// Placement remains in the tracer's instance structure, so an orbit does not convert geometry.
 /// The scene's first mesh and material are the bootstrap for a new tracer.
 pub fn traced_scene(meshes: &MeshCache, scene: &d3::Scene3) -> Result<Traced, String> {
-    let volume = rays_pathtracer::volume::from_scene(scene).map_err(|e| e.to_string())?;
+    let volume = rays_pathtracer::volume::scene_volume(scene).map_err(|e| e.to_string())?;
     let empty = || -> Result<_, String> {
         // Acceleration creation expects a triangle. A zero-area primitive cannot be hit.
         let empty = mesh::view::create_owned(Some(mesh::Mode::Triangles), None, &[rays_math::vec3::zero(); 3])?;
@@ -564,7 +564,7 @@ fn settle(state: &State, plan: &Plan, is_chosen: bool, meshes: &mut MeshCache) -
                     }
                 };
                 if let Some((mesh_, _, volume)) = &mesh_ {
-                    p::set_volume(&mut tracer.borrow_mut(), volume.as_ref())?;
+                    p::set_scene_volume(&mut tracer.borrow_mut(), volume.as_ref())?;
                     p::queue_mesh(&mut tracer.borrow_mut(), mesh_)?;
                 }
                 if prior.tracer.is_none() || walk::lights(&prior.scene) != walk::lights(scene) {
@@ -679,9 +679,10 @@ mod traced_scene_tests {
         let volume = rays::volume::homogeneous_box([2, 1, 1], rays_math::vec3::zero(), rays_math::vec3::create(1., 2., 3.), 0.5).unwrap();
         let scene = d3::create(None, None, None, None, vec![d3::volume(None, volume)]).unwrap();
         assert!(!no_batches(&scene));
-        let (_, mesh, _, volume) = traced_scene(&empty_meshes(), &scene).unwrap();
+        let (_, mesh, _, medium) = traced_scene(&empty_meshes(), &scene).unwrap();
         assert_eq!(mesh.triangles, 1);
-        let volume = volume.unwrap();
+        assert!(medium.is_some());
+        let volume = rays_pathtracer::volume::from_scene(&scene).unwrap().unwrap();
         assert_eq!(volume.resolution, [2, 1, 1]);
         assert_eq!(volume.size, [1., 2., 3.]);
         assert_eq!(*volume.density, [0.5, 0.5]);

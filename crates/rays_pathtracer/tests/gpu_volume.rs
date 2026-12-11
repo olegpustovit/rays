@@ -385,7 +385,49 @@ fn strand_order() {
     assert!(bad.is_empty(), "the far strand shows through the near one at {bad:?}");
 }
 
+fn moving_camera_volume_preview() {
+    if !common::gpu() {
+        return;
+    }
+    let scene = scene(vec![hidden()], vec![], environment([0.; 3], [0.; 3]), vec![]);
+    let mut volume = uniform([8; 3], [-1.; 3], [2.; 3], [0.; 3], 0.);
+    volume.temperature = Some(p::Temperature {
+        grid: Arc::new(vec![2.; 512]),
+        emission: [2., 0., 0.],
+        threshold: Some(0.5),
+    });
+    let outside = looking([0., 0., 4.], [4., 0., 4.], 0.6);
+    let inside = looking([0., 0., 4.], [0.; 3], 0.6);
+    let mut tracer = get(p::create(&p::CreateOptions { spp: Some(1), bounces: Some(1), ..Default::default() }, 64, 48, &scene));
+    let measured = (|| {
+        p::set_volume(&mut tracer, Some(&volume))?;
+        let mut frame = |camera| -> Result<_, String> {
+            let start = std::time::Instant::now();
+            p::render(&mut tracer, camera)?;
+            p::flush(&mut tracer)?;
+            let elapsed = start.elapsed();
+            let film = pt::pixels(&tracer);
+            let red = film.chunks_exact(4).filter(|pixel| pixel[0] > 50).count();
+            Ok((p::samples(&tracer), red, elapsed))
+        };
+        let _ = frame(&outside)?;
+        let _ = frame(&inside)?;
+        let leaving = frame(&outside)?;
+        let arriving = frame(&inside)?;
+        let settled = frame(&inside)?;
+        Ok::<_, String>((leaving, arriving, settled))
+    })();
+    p::destroy(&mut tracer);
+    let (leaving, arriving, settled) = get(measured);
+    println!("volume preview GPU completion wall, leaving {:?}, arriving {:?}", leaving.2, arriving.2);
+    assert_eq!((leaving.0, arriving.0), (0, 0));
+    assert_eq!(leaving.1, 0, "the preview kept the volume after the camera turned away");
+    assert!(arriving.1 > 200, "the preview did not show the volume after the camera turned back");
+    assert_eq!(settled.0, 1, "the stopped camera did not resume accumulation");
+}
+
 pub const CASES: &[(&str, fn())] = &[
+    ("moving_camera_volume_preview", moving_camera_volume_preview),
     ("medium_transmission", transmission),
     ("medium_furnace", furnace),
     ("medium_shadow", shadow),
