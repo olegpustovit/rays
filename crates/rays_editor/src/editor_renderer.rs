@@ -163,6 +163,7 @@ fn linear(c: &color::T) -> p::LinearColor {
 pub fn traced_material(m: &material::Material) -> p::Material {
     let mut traced = p::material(Some((2.0 / (m.shininess.max(0.0) + 2.0)).sqrt()), None, Some(linear(&m.emissive)), Some(m.round), linear(&m.diffuse));
     traced.strand_method = m.strand_method;
+    traced.strand_sides = m.strand_sides;
     traced
 }
 
@@ -202,7 +203,7 @@ pub fn device_drawing(scene: &d3::Scene3) -> Option<walk::Drawing> {
                 && mesh::view::device(&drawing.mesh).is_some()
                 && match mesh::mode(&drawing.mesh) {
                     mesh::Mode::Triangles => !mesh::view::derived_normals(&drawing.mesh),
-                    mesh::Mode::Lines => p::device_strands_supported()
+                    mesh::Mode::Lines => p::device_strand_method_supported(drawing.material.strand_method)
                         && mesh::view::strand_widths(&drawing.mesh).is_some_and(|widths| widths.iter().any(|&width| width > 0.0)),
                     _ => false,
                 }

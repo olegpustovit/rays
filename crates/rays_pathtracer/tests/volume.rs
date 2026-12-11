@@ -724,6 +724,18 @@ fn mixed_scene_strand_shaders() {
     validate_spirv(&kernel, "strands_without_triangles", "vulkan1.1spv1.4");
 }
 
+fn triangle_strand_shaders() {
+    let mut scene = facts();
+    scene.curves = Some(emit::Curves::TriangleInstances);
+    scene.skip_triangles = true;
+    let t = lisp_kernel::compile(&scene).unwrap();
+    let (kernel, _, _) = lisp_kernel::print_kernel(&t, "trace").unwrap();
+    assert!(kernel.source.contains("instance_acceleration_structure scene_curves"));
+    assert!(kernel.source.contains("scene_strands[2u*h.instance_id+1u].w"));
+    assert!(!kernel.source.contains("rays_curve_intersect"));
+    validate_spirv(&kernel, "triangle_strand_instances", "vulkan1.1spv1.4");
+}
+
 fn ribbon_aabb_volume() {
     use rays_math::vec3;
     use rays_pathtracer::mesh_build::strand_bounds;
@@ -868,6 +880,7 @@ fn main() {
             ("volume_look_shader", volume_look_shader),
             ("look_transport", look_transport),
             ("mixed_scene_strand_shaders", mixed_scene_strand_shaders),
+            ("triangle_strand_shaders", triangle_strand_shaders),
             ("ribbon_aabb_volume", ribbon_aabb_volume),
             ("strand_instance_frame", strand_instance_frame),
         ],

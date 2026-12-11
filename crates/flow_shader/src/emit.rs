@@ -461,6 +461,7 @@ struct Gen {
     instancing: bool,
     moving: bool,
     native: bool,
+    triangle_strands: bool,
     tiled: bool,
     input_uint32: Vec<bool>,
     index_inputs: Vec<bool>,
@@ -716,6 +717,7 @@ impl Gen {
         let curve = matches!(stage, Stage::TraceCurves(_) | Stage::TraceCurvesAny);
         let any = matches!(stage, Stage::TraceAny | Stage::TraceCurvesAny);
         let (instancing, moving, native) = (self.instancing, self.moving, self.native);
+        let triangles = self.triangle_strands && curve;
         let key = (self.current().id, guards.to_vec(), curve, any, r.to_vec());
         let name = match self.hits.get(&key) {
             Some(name) => name.clone(),
@@ -776,7 +778,9 @@ impl Gen {
                     }
                     let tags: Vec<&str> = if !moving { vec![] } else { vec![if instancing { "instance_motion" } else { "primitive_motion" }] };
                     let mut data: Vec<&str> = Vec::new();
-                    if curve {
+                    if triangles {
+                        data.push("instancing");
+                    } else if curve {
                         data.push("curve_data");
                     } else if !any {
                         data.push("triangle_data");
@@ -797,7 +801,7 @@ impl Gen {
                         "scene".to_owned()
                     };
                     let call = format!("q.intersect(ray(float3({},{},{}),float3({},{},{}),{},{}),{})", a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], target);
-                    let kind = if curve { "curve" } else { "triangle" };
+                    let kind = if curve && !triangles { "curve" } else { "triangle" };
                     let scope = self.current();
                     let store = if any {
                         declare(scope, &name, "bool", "", "false");
@@ -815,19 +819,23 @@ impl Gen {
                         if instancing && !curve {
                             declare(scope, &name, "uint", "_i", "0u");
                         }
-                        format!(
-                            "auto h={call};{name}_h=h.type==intersection_type::{kind};{name}_t=h.distance;{name}_p=h.primitive_id;{}",
-                            if curve {
-                                format!("{name}_u=h.curve_parameter;")
-                            } else {
-                                format!("{name}_uv=h.triangle_barycentric_coord;{}", if instancing { format!("{name}_i=h.instance_id;") } else { String::new() })
-                            }
-                        )
+                        if triangles {
+                            format!("auto h={call};if(h.type==intersection_type::triangle){{{name}_h=true;{name}_t=h.distance;{name}_p=h.instance_id;uint sides=uint(scene_strands[2u*h.instance_id+1u].w);{name}_u=h.primitive_id<2u*sides?0.5f:float(h.primitive_id&1u);}}")
+                        } else {
+                            format!(
+                                "auto h={call};{name}_h=h.type==intersection_type::{kind};{name}_t=h.distance;{name}_p=h.primitive_id;{}",
+                                if curve {
+                                    format!("{name}_u=h.curve_parameter;")
+                                } else {
+                                    format!("{name}_uv=h.triangle_barycentric_coord;{}", if instancing { format!("{name}_i=h.instance_id;") } else { String::new() })
+                                }
+                            )
+                        }
                     };
                     let indentation = scope::indent(scope);
                     scope.code.push_str(&format!(
                         "{indentation}{{{query_count}intersector<{data}> q;q.assume_geometry_type(geometry_type::{kind});q.force_opacity(forced_opacity::opaque);{}{}{}}}\n",
-                        if curve {
+                        if curve && !triangles {
                             "q.assume_curve_type(curve_type::round);q.assume_curve_basis(curve_basis::linear);q.assume_curve_control_point_count(2);"
                         } else {
                             ""
@@ -1438,7 +1446,8 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
             &program,
         ),
     );
-    let native = o.curves == Some(Curves::Native) && layout.scene_strands.is_some();
+    let triangle_strands = o.curves == Some(Curves::TriangleInstances);
+    let native = matches!(o.curves, Some(Curves::Native | Curves::TriangleInstances)) && layout.scene_strands.is_some();
     let view = layout.view.clone();
     if let Some(steps) = o.unfold {
         if steps <= 0
@@ -1521,6 +1530,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
         instancing: layout.scene_instances.is_some(),
         moving: layout.scene_motion,
         native,
+        triangle_strands,
         tiled: o.tiled,
         input_uint32: input_uint32.clone(),
         index_inputs: index_inputs.clone(),
@@ -1593,7 +1603,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
             }
             if let Some(s) = layout.scene_strands {
                 all.push((false, "device const float4* scene_strands".to_owned(), s, "scene_strands["));
-                all.push((true, "primitive_acceleration_structure scene_curves".to_owned(), s + 1, "scene_curves"));
+                all.push((true, format!("{} scene_curves", structure_type(triangle_strands, false)), s + 1, "scene_curves"));
             }
             all.into_iter().filter(|(_, _, binding, name)| !(o.skip_triangles && *binding == b) && body.contains(name)).map(|(accel, declaration, binding, _)| (accel, declaration, binding)).collect()
         }

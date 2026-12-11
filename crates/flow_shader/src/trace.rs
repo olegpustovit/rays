@@ -21,6 +21,7 @@ pub enum Curves {
     Ribbon,
     Mixed,
     Cylinder,
+    TriangleInstances,
 }
 
 /// Each new register's original slot (-1 for a helper's); the identity when nothing was spliced.
@@ -211,6 +212,7 @@ pub fn expand(instanced: bool, motion: bool, curves: Option<Curves>, spheres: bo
         Some(Curves::Ribbon) => 3,
         Some(Curves::Mixed) => 4,
         Some(Curves::Cylinder) => 5,
+        Some(Curves::TriangleInstances) => 6,
     };
     // the innermost loop around each slot
     let mut scope = vec![-1i64; n];

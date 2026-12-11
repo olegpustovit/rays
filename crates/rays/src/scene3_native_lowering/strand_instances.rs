@@ -7,40 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-thread_local! {
-    static CYLINDERS: RefCell<Vec<(usize, mesh::Mesh)>> = const { RefCell::new(Vec::new()) };
-}
-
-pub(super) fn cylinder(sides: usize) -> mesh::Mesh {
-    CYLINDERS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some((_, mesh)) = cache.iter().find(|(n, _)| *n == sides) {
-            return mesh.clone();
-        }
-        let mut positions = Vec::new();
-        let mut normals = Vec::new();
-        for (height, cap) in [(-0.5, false), (0.5, false), (-0.5, true), (0.5, true)] {
-            for i in 0..sides {
-                let a = std::f64::consts::TAU * i as f64 / sides as f64;
-                let (z, x) = a.sin_cos();
-                positions.push(vec3::create(x, height, z));
-                normals.push(if cap { vec3::create(0., 2. * height, 0.) } else { vec3::create(x, 0., z) });
-            }
-        }
-        let n = sides as i64;
-        let mut indices = Vec::with_capacity(sides * 12);
-        for i in 0..n {
-            let j = (i + 1) % n;
-            indices.extend([i, i + n, j, j, i + n, j + n]);
-        }
-        for i in 1..n - 1 {
-            indices.extend([2 * n, 2 * n + i, 2 * n + i + 1, 3 * n, 3 * n + i + 1, 3 * n + i]);
-        }
-        let cylinder = mesh::create_owned_full(None, Some(indices), Some(normals), None, None, &positions).expect("unit cylinder");
-        cache.push((sides, cylinder.clone()));
-        cylinder
-    })
-}
+pub(super) use mesh::view::strand_cylinder as cylinder;
 
 fn frame(a: vec3::T, z: vec3::T, radius: f64) -> mat4::T {
     let delta = vec3::sub(z, a);

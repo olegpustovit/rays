@@ -1388,6 +1388,33 @@ fn capsule_intersection(e: &mut Emitter, ray: &[i64], a: [i64; 3], b: [i64; 3], 
     (hit, distance, parameter)
 }
 
+fn triangle_strands_query(e: &mut Emitter, scene: &Scene, query: i64, ray: &[i64], any: bool) -> Vec<i64> {
+    ray_query_init(e, scene, query, scene.curve_accel.expect("strand instances"), if any { 5 } else { 1 }, sub3(ray, 0), ray[6], sub3(ray, 3), ray[7]);
+    let (boolean, uint, float) = (e.boolean, e.uint, e.float);
+    e.result(boolean, 4477, &[query]);
+    let one = e.u(1);
+    let committed = e.result(uint, 4479, &[query, one]);
+    let hit = e.compare(170, committed, one);
+    if any { return vec![hit]; }
+    let t = e.result(float, 6018, &[query, one]);
+    let instance = e.conditional(uint, hit, &mut |e| e.result(uint, 6020, &[query, one]), &mut |e| e.u(0));
+    let parameter = e.conditional(float, hit, &mut |e| {
+        let raw_primitive = e.result(uint, 6023, &[query, one]);
+        let (eight, seven, two) = (e.u(8), e.u(7), e.u(2));
+        let base = e.result(uint, 132, &[instance, eight]);
+        let word = e.result(uint, 128, &[base, seven]);
+        let sides = e.load(e.strands.expect("strand segments"), word);
+        let sides = e.result(uint, 109, &[sides]);
+        let first_cap = e.result(uint, 132, &[sides, two]);
+        let side = e.compare(176, raw_primitive, first_cap);
+        let half = e.f(0.5);
+        let cap = e.result(uint, 199, &[raw_primitive, one]);
+        let cap = e.result(float, 112, &[cap]);
+        e.select_f(side, half, cap)
+    }, &mut |e| e.f(0.));
+    vec![t, instance, parameter, hit]
+}
+
 fn curves_query(e: &mut Emitter, ray: &[i64], any: bool) -> Vec<i64> {
     let mut key = vec![if any { -4 } else { -3 }];
     key.extend_from_slice(ray);
@@ -1397,6 +1424,11 @@ fn curves_query(e: &mut Emitter, ray: &[i64], any: bool) -> Vec<i64> {
     }
     let scene = e.scene.clone().expect("a scene");
     let query = scene.curve_query.expect("a curve query");
+    if e.strand_variant == Some(trace::Curves::TriangleInstances) {
+        let values = triangle_strands_query(e, &scene, query, ray, any);
+        e.trace_cache.push((key, e.block, values.clone()));
+        return values;
+    }
     ray_query_init(e, &scene, query, scene.curve_accel.expect("a curve structure"), if any { 4 } else { 0 }, sub3(ray, 0), ray[6], sub3(ray, 3), ray[7]);
     ray_query_loop(e, query, &mut |e: &mut Emitter| {
         let uint = e.uint;

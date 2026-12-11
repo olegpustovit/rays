@@ -50,7 +50,7 @@
 (defn strand-hit :context value [(o : vec3) (dn : vec3) (at : float) (k : int) (u : float) (kind : int)]
   (let* [sa (gpu/scene_strand k 0) sb (gpu/scene_strand k 1)
          a (txyz sa) b (txyz sb)
-         cylinder (or (int/eq kind 5) (and (int/eq kind 4) (= sb.w 0.)))
+         cylinder (or (or (int/eq kind 5) (int/eq kind 6)) (and (int/eq kind 4) (= sb.w 0.)))
          tangent (if cylinder b (- b a))
          off (- (+ o (* dn at)) (if cylinder a (tmix a b u)))
          n (cond
@@ -62,7 +62,9 @@
                     front (tunit (tcross side tangent))]
                (+ (* side s) (* front (sqrt (max 0. (- 1. (* s s)))))))
              :else (tunit (- off (* tangent (/ (tdot off tangent) (max (tdot tangent tangent) 1e-8))))))]
-    {:t at :prim (float k) :u u :v 0. :n n :hit true :inst -2.}))
+    {:t at :prim (float k)
+     :u (if (and (int/eq kind 6) (and (> u 0.) (< u 1.))) (min 1. (max 0. (+ 0.5 (tdot off b)))) u)
+     :v 0. :n n :hit true :inst -2.}))
 ; A strand query uses its native curve or swept-AABB candidate structure.
 (defn strands :context value [(h : {:t float :prim float :u float :v float :n vec3 :hit bool :inst float})
                               (o : vec3) (dn : vec3) (tmin : float) (tmax : float) (kind : int)]

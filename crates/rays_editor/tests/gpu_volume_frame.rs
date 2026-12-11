@@ -454,7 +454,7 @@ fn gpu_strand_display_stays_resident() {
         canvas::render(None, &canvas, &[scene::view3d(None, &camera, device.clone())]).unwrap();
         assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
         if trace::device_strands_supported() {
-            let trace_scene = |scene, moved: Option<&rays::scene3::Scene3>| {
+            let trace_scene = |scene: &rays::scene3::Scene3, moved: Option<&rays::scene3::Scene3>| {
                 let (_, mesh, first, _) = editor_renderer::traced_scene(&editor_renderer::empty_meshes(), scene).unwrap();
                 let input = trace::Scene {
                     objects: vec![first], spheres: vec![], strands: vec![], lights: vec![],
@@ -495,6 +495,8 @@ fn gpu_strand_display_stays_resident() {
             };
             let gpu_pixels = raster(instanced(&device));
             assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
+            let native = trace_scene(&instanced(&device), Some(&instanced(&moved)));
+            assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
             let host = surface::scene3_result(None, None, &surface).unwrap();
             let host_pixels = raster(instanced(&host));
             assert!(gpu_pixels.iter().any(|pixel| pixel.r > 128), "the strand should be visible");
@@ -502,6 +504,10 @@ fn gpu_strand_display_stays_resident() {
                 "the GPU instance should match the ordinary draw of the transformed cylinder");
             let expected = trace_scene(&host, None);
             assert_eq!(actual, expected);
+            let expected_native = trace_scene(&instanced(&host), None);
+            assert!(native.chunks_exact(4).any(|p| p[0] > 128), "the instanced strand should be visible");
+            assert!(native.iter().zip(&expected_native).all(|(&a, &b)| a.abs_diff(b) <= 1),
+                "native Metal instances from device and host positions should match");
         }
         canvas::destroy(&canvas).unwrap();
         session::close(&mut session);

@@ -434,6 +434,42 @@ static DEVICE_CHECKED: Mutex<Option<(Arc<Vec<u32>>, i64)>> = Mutex::new(None);
 pub mod view {
     use super::*;
 
+    thread_local! {
+        static CYLINDERS: RefCell<Vec<(usize, Mesh)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn strand_cylinder(sides: usize) -> Mesh {
+        let sides = sides.clamp(3, 32);
+        CYLINDERS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some((_, mesh)) = cache.iter().find(|(n, _)| *n == sides) {
+                return mesh.clone();
+            }
+            let mut positions = Vec::new();
+            let mut normals = Vec::new();
+            for (height, cap) in [(-0.5, false), (0.5, false), (-0.5, true), (0.5, true)] {
+                for i in 0..sides {
+                    let a = std::f64::consts::TAU * i as f64 / sides as f64;
+                    let (z, x) = a.sin_cos();
+                    positions.push(vec3::create(x, height, z));
+                    normals.push(if cap { vec3::create(0., 2. * height, 0.) } else { vec3::create(x, 0., z) });
+                }
+            }
+            let n = sides as i64;
+            let mut indices = Vec::with_capacity(sides * 12);
+            for i in 0..n {
+                let j = (i + 1) % n;
+                indices.extend([i, i + n, j, j, i + n, j + n]);
+            }
+            for i in 1..n - 1 {
+                indices.extend([2 * n, 2 * n + i, 2 * n + i + 1, 3 * n, 3 * n + i + 1, 3 * n + i]);
+            }
+            let cylinder = create_owned_full(None, Some(indices), Some(normals), None, None, &positions).expect("unit cylinder");
+            cache.push((sides, cylinder.clone()));
+            cylinder
+        })
+    }
+
     pub struct View {
         pub mode: Mode,
         pub vertices: Vec<vec3::T>,

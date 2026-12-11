@@ -29,6 +29,7 @@ pub struct Material {
     /// onto adjacent faces within this distance of an edge, without changing geometry.
     pub round: f64,
     pub strand_method: Option<StrandMethod>,
+    pub strand_sides: u8,
 }
 
 pub fn material(roughness: Option<f64>, metallic: Option<f64>, emission: Option<LinearColor>, round: Option<f64>, albedo: LinearColor) -> Material {
@@ -40,6 +41,7 @@ pub fn material(roughness: Option<f64>, metallic: Option<f64>, emission: Option<
         texture: None,
         round: round.unwrap_or(0.),
         strand_method: None,
+        strand_sides: 5,
     }
 }
 
@@ -408,10 +410,17 @@ pub fn device_strands_supported() -> bool {
     ogpu_core::impl_::backend().is_ok_and(|backend| backend == "metal")
 }
 
-/// Attach one untransformed line drawing. The tracer packs its registered positions and static
-/// edges directly into the analytic segment records and acceleration-structure input.
+pub fn device_strand_method_supported(method: Option<StrandMethod>) -> bool {
+    device_strands_supported() || (method == Some(StrandMethod::Instanced) && crate::mesh_build::triangle_strands_enabled())
+}
+
+/// Attach one untransformed line drawing. The tracer maps its registered positions and static
+/// edges directly into the strand shading table and acceleration input on the device.
 pub fn with_device_strands(mut mesh: Mesh, source: &rays::mesh::Mesh, material: Material) -> Result<Mesh, String> {
     use rays::mesh::{self, view};
+    if !device_strand_method_supported(material.strand_method) {
+        return Err("path tracer device strand method is unavailable on this backend".to_owned());
+    }
     let widths = view::strand_widths(source).ok_or("path tracer device strands require widths")?;
     if widths.len() > (i32::MAX as usize / 2) {
         return Err("path tracer device strands exceed the index range".to_owned());
@@ -849,7 +858,8 @@ fn move_async(t: &PathTracer, moved: &Mesh) -> Result<MeshBuild, String> {
                 owned.push(instance_buffer.clone());
                 let scratch = frame_data::buffer(Memory::DeviceLocal, vec![BufferUsage::Storage], &t.device, "pathtracer-scratch", 1024)?;
                 owned.push(scratch.clone());
-                let tables = upload_tables(&material_bytes(&moved.materials), &t.device, moved, None)?;
+                let triangles = t.gpu.shape.curve_method == flow_shader::trace::Curves::TriangleInstances;
+                let tables = upload_tables(&material_bytes(&moved.materials), &t.device, moved, None, triangles)?;
                 owned.extend(table_buffers(&tables));
                 let mut build = MeshBuild {
                     gpu: GpuMesh { instance_buffer: Some(instance_buffer), owns_prototype: false, tables, ..t.gpu.clone() },
@@ -1046,7 +1056,7 @@ fn device_build(t: &PathTracer, o: &mut DeviceOwned, m: &Mesh, d: &mesh_data::De
     let soup_colors = local(t, o, "pathtracer-colors", if d.colored { 12 * corners } else { 12 })?;
     let materials = shared(&t.device, "pathtracer-materials", material_key)?;
     o.owned.push(materials.clone());
-    let tables = upload_tables(material_key, &t.device, &mesh_data::MeshData { ids: vec![0; 4], ..m.clone() }, None)?;
+    let tables = upload_tables(material_key, &t.device, &mesh_data::MeshData { ids: vec![0; 4], ..m.clone() }, None, false)?;
     o.owned.extend(table_buffers(&tables));
     let blas = b::create_accel(&t.device, corner_triangles(&soup_positions, corners), true).map_err(gpu_err)?;
     o.structure = Some(blas.clone());
@@ -1081,6 +1091,7 @@ fn device_build(t: &PathTracer, o: &mut DeviceOwned, m: &Mesh, d: &mesh_data::De
             curves: None,
             device_strand_refit: None,
             native_curves: false,
+            strand_blas: vec![],
             prototypes: None,
             structure: blas,
             primitive: None,
@@ -1630,7 +1641,7 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
             name,
         ));
         if let Some(stats) = stats {
-            let result = result.and_then(|()| lisp_kernel::report_strand_stats(&stats, n, t.spp, t.bounces, t.frame, t.gpu.native_curves));
+            let result = result.and_then(|()| lisp_kernel::report_strand_stats(&stats, n, t.spp, t.bounces, t.frame, t.gpu.native_curves || t.gpu.shape.curve_method == flow_shader::trace::Curves::TriangleInstances));
             let _ = b::destroy_buffer(&stats);
             result
         } else {
