@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "a7e7e6e6a310a4d7b8659114fc3b059f")
+  (digest "e56ffa18c54bf18fb38693a0fd034c27")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -884,6 +884,32 @@
         (field "grid" "Grid name" (folder) (text) (text "density") (primary false) (vec3)))
       (outputs (output "vol" volume))
       (facts (cook-mode generator) (elementwise none) (reads "*") (writes "*") (topology changed) (exact true)))
+    (kind "sop/curve_smooth"
+      (key "curve_smooth")
+      (operation "curve_smooth")
+      (label "Curve Smooth")
+      (description "Laplacian or Taubin smooth along polyline curves, optionally pinning open ends.")
+      (category "Deform" "Curve")
+      (slots (slot "geometry" required))
+      (fields
+        (field "iterations" "Iterations" (folder) (int (soft 0 200) (hard 0 nil)) (int 8) (primary true) (vec3))
+        (field "mode" "Mode" (folder) (choice "Laplacian" "Taubin") (choice "Taubin") (primary false) (vec3))
+        (field "step" "Step" (folder) (float (soft 0 1) (hard 0 1)) (float 0.5) (primary false) (vec3))
+        (field "pin_ends" "Pin ends" (folder) (bool) (bool true) (primary false) (vec3)))
+      (outputs (output "geo" geometry))
+      (facts (cook-mode duplicate-input 0) (elementwise none) (reads "*") (writes "*") (topology changed) (exact true)))
+    (kind "sop/curve_resample"
+      (key "curve_resample")
+      (operation "curve_resample")
+      (label "Curve Resample")
+      (description "Resample polylines to a fixed segment count with linear or Catmull-Rom interpolation.")
+      (category "Topology" "Curve")
+      (slots (slot "geometry" required))
+      (fields
+        (field "segments" "Segments" (folder) (int (soft 1 4096) (hard 1 nil)) (int 32) (primary true) (vec3))
+        (field "method_" "Method" (folder) (choice "Linear" "Catmull-Rom") (choice "Catmull-Rom") (primary true) (vec3)))
+      (outputs (output "geo" geometry))
+      (facts (cook-mode duplicate-input 0) (elementwise none) (reads "*") (writes "*") (topology changed) (exact true)))
     (kind "sop/attr_from_image"
       (key "attr_from_image")
       (operation "attr_from_image")

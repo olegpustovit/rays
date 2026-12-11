@@ -7,6 +7,8 @@ pub mod payload;
 pub mod volume;
 pub mod volume_pool;
 pub mod volume_raster_nodes;
+pub mod curve_ops;
+pub mod curve_nodes;
 pub mod node;
 pub mod support;
 pub mod groups;

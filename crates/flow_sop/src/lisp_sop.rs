@@ -220,6 +220,8 @@ mod test_keyword_ports;
 mod test_volume;
 #[cfg(test)]
 mod test_volume_nodes;
+#[cfg(test)]
+mod test_curve_nodes;
 
 #[cfg(test)]
 mod tests {
