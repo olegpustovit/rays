@@ -6,6 +6,7 @@ mod gpu_pathtracer;
 mod gpu_scene;
 mod gpu_world;
 mod gpu_volume;
+mod gpu_volume_device;
 
 fn main() {
     let groups: &[(&str, &[(&str, fn())])] = &[
@@ -16,6 +17,7 @@ fn main() {
         ("gpu_scene", gpu_scene::CASES),
         ("gpu_world", gpu_world::CASES),
         ("gpu_volume", gpu_volume::CASES),
+        ("gpu_volume_device", gpu_volume_device::CASES),
     ];
     common::window::run_groups(groups);
 }
