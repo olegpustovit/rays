@@ -51,6 +51,13 @@ pub struct Memory {
 }
 
 impl Memory {
+    pub fn with_capacity((syntax, checked): (usize, usize)) -> Self {
+        Self {
+            syntax: syntax::Memory::with_capacity(syntax),
+            checked: syntax::Memory::with_capacity(checked),
+        }
+    }
+
     pub fn checked_bytes(&self) -> usize { self.checked.bytes() }
     pub fn into_allocations(self) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
         (self.syntax.into_allocations(), self.checked.into_allocations())

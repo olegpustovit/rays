@@ -39,6 +39,14 @@ pub fn memory_bytes(forms: &[Syntax]) -> usize {
 #[derive(Default)]
 pub struct Memory { seen: std::collections::HashSet<usize>, bytes: usize, allocations: Vec<(usize, usize)> }
 impl Memory {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            seen: std::collections::HashSet::with_capacity(capacity),
+            bytes: 0,
+            allocations: Vec::with_capacity(capacity),
+        }
+    }
+
     pub fn bytes(&self) -> usize { self.bytes }
     pub fn into_allocations(self) -> Vec<(usize, usize)> { self.allocations }
     pub fn allocation<T>(&mut self, pointer: *const T, bytes: usize) -> bool {

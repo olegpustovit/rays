@@ -52,15 +52,24 @@ use crate::world_map::*;
 
 type Nodes = Vec<scene_node>;
 
+type MemoryDocument = (std::sync::Weak<editor_document::document::T>, (usize, usize));
+
 thread_local! {
-    static MEMORY_DOCUMENT: RefCell<std::sync::Weak<editor_document::document::T>> = RefCell::new(std::sync::Weak::new());
+    static MEMORY_DOCUMENT: RefCell<MemoryDocument> = const { RefCell::new((std::sync::Weak::new(), (0, 0))) };
 }
 
 fn document_memory(value: &Arc<editor_document::document::T>) {
     MEMORY_DOCUMENT.with(|last| {
         let mut last = last.borrow_mut();
-        if last.upgrade().is_some_and(|old| Arc::ptr_eq(&old, value)) { return; }
-        let (syntax, terms) = workspace_doc::memory_allocations(&value.workspace.ws);
+        let previous = last.0.upgrade();
+        if previous.as_ref().is_some_and(|old| Arc::ptr_eq(old, value)) { return; }
+        // Edits in the same workspace usually visit mostly the same allocations. Use the
+        // previous counts to size the traversal buffers and still walk each new root.
+        let capacity = previous.filter(|old| {
+            Arc::ptr_eq(&old.workspace.ws.checked.defs, &value.workspace.ws.checked.defs)
+        }).map_or((0, 0), |_| last.1);
+        let (syntax, terms) = workspace_doc::memory_allocations(&value.workspace.ws, capacity);
+        let counts = (syntax.len(), terms.len());
         // Each callback owns the immutable root whose allocations its cached identities describe.
         let syntax_document = value.clone();
         mem::root(&mem::document("editor.document.syntax"), Arc::new(move |visitor| {
@@ -72,7 +81,7 @@ fn document_memory(value: &Arc<editor_document::document::T>) {
             std::hint::black_box(&term_document);
             for &(address, bytes) in &terms { visitor.allocation(address, bytes); }
         }));
-        *last = Arc::downgrade(value);
+        *last = (Arc::downgrade(value), counts);
     });
 }
 
@@ -1329,7 +1338,7 @@ pub fn close(value: &LoopModel) {
     for name in ["editor.document.syntax", "editor.document.terms"] {
         mem::root(&mem::document(name), Arc::new(|_| {}));
     }
-    MEMORY_DOCUMENT.with(|last| *last.borrow_mut() = std::sync::Weak::new());
+    MEMORY_DOCUMENT.with(|last| *last.borrow_mut() = (std::sync::Weak::new(), (0, 0)));
     let mut value = value.clone();
     let checked = value.state_checked;
     autosave(&mut value, true, checked);

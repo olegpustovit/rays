@@ -1247,6 +1247,7 @@ fn gestures(t: &mut Pane, ui: &mut Ui, frame: &rframe::Frame, canvas: &pxui::Han
                         emit.push(Change::Moved(mv));
                         dropped(t, ui, dx, dy);
                     }
+                    t.moving.clear();
                 }
             }
         }
