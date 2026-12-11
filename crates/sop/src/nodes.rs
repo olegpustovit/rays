@@ -46,6 +46,8 @@ fn build_all() -> Vec<Factory> {
         shapes::exploded_view::factory(),
         crate::volume_raster_nodes::volume_from_geometry(),
         crate::volume_raster_nodes::volume_from_points(),
+        crate::curve_nodes::curve_smooth(),
+        crate::curve_nodes::curve_resample(),
     ]
 }
 
