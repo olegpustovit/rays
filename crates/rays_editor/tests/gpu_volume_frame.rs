@@ -327,9 +327,9 @@ fn gpu_strand_cook_stays_resident() {
     let sketch = include_str!("../../../sketches/smoke_strands.rays");
     let (_, strands) = sketch.split_once("  (graph strands :context sop").unwrap();
     let strands = strands.split_once("  (graph scene").unwrap().0
-        .replace("(count : int 160)", "(count : int 5)")
-        .replace("(segments : int 160)", "(segments : int 7)")
-        .replace("(smooth_iters : int 22)", "(smooth_iters : int 4)");
+        .replace("(count : int 180)", "(count : int 5)")
+        .replace("(segments : int 140)", "(segments : int 7)")
+        .replace("(smooth_iters : int 18)", "(smooth_iters : int 4)");
     let (_, helpers) = sketch.split_once("  ; Soft world-space deflection").unwrap();
     let (helpers, _) = helpers.split_once("  ; Buoyant plume solved").unwrap();
     let helpers = format!("(workspace strand_cook\n  ; Soft world-space deflection{helpers}");
@@ -345,26 +345,27 @@ fn gpu_strand_cook_stays_resident() {
     let device_volume = "(graph smoke :context sop (sop/smoke_solve (ref seed) (ref seed) :dt 0.0 :sweeps 1))";
     let host_volume = "(graph smoke :context sop (ref seed))";
     let reference = strands.split_once("           ; The second map gathers").unwrap().0;
-    let reference = format!(r#"{reference}]
+    let reference = reference.replace("strand_guide_step", "reference_guide_step");
+    let reference_guide = helpers[helpers.find("  (defn strand_guide_step").unwrap()..]
+        .split_once("  ; Compose all Taubin sweeps").unwrap().0
+        .replace("strand_guide_step", "reference_guide_step")
+        .replace("fluid_sample_float", "volume_sample")
+        .replace("fluid_sample_vec3", "volume_sample_vec3");
+    let reference = format!(r#"(graph reference :context sop{reference}]
         (sop/curve_resample (sop/curve_smooth bent :iterations smooth_iters :mode "Taubin" :step 0.5 :pin_ends true)
                             :segments segments :method_ "Catmull-Rom")))"#);
-    let lower = |body: &str, volume: &str, gpu| {
-        let source = format!("{helpers}{seed}{volume} (graph strands :context sop{body})");
-        let forms = syntax::parse(&source).unwrap();
+    let lower = |source: &str, gpu| {
+        let forms = syntax::parse(source).unwrap();
         ok(lower::workspace(None, vec![], lower::Options { gpu, ..Default::default() }, &forms))
     };
-    let device = lower(&strands, device_volume, gpu);
-    let cpu = lower(&strands, host_volume, gpu::default());
-    let before_sampling = helpers.replace("fluid_sample_float", "volume_sample")
-        .replace("fluid_sample_vec3", "volume_sample_vec3");
-    let source = format!("{before_sampling}{seed}{host_volume} (graph strands :context sop{reference})");
-    let reference = ok(lower::workspace(None, vec![], Default::default(), &syntax::parse(&source).unwrap()));
+    let device = lower(&format!("{helpers}{seed}{device_volume} (graph strands :context sop{strands})"), gpu);
+    let cpu = lower(&format!("{helpers}{reference_guide}{seed}{host_volume} (graph strands :context sop{strands}{reference})"), gpu::default());
     let root = |graph: &lower::T, name| lisp_sop::root(graph, graph.graphs.iter().find(|g| g.name == name).unwrap()).unwrap();
     let profile = device.profile.clone();
     let vol = root(&device, "smoke");
     let strands = root(&device, "strands");
+    let reference = root(&cpu, "reference");
     let cpu = root(&cpu, "strands");
-    let reference = root(&reference, "strands");
     let mut device_cook = session::create(32, 64 << 20).unwrap();
     let context = |domains, frame| context::create(context::Options { domains: Some(domains), frame: Some(frame), ..Default::default() }).unwrap();
     let positions = |output: &session::Output| {

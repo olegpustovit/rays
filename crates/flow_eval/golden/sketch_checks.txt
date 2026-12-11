@@ -2515,6 +2515,13 @@ D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
 D E_UNKNOWN_KIND: Unknown operator “sop/volume_shape”.
 D E_UNKNOWN_KIND: Unknown operator “sop/volume_grid”.
 D E_UNKNOWN_KIND: Unknown operator “sop/volume_grid”.
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “grid_count”.
+D E_UNKNOWN_KIND: Unknown operator “grid_count”.
+D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
+D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
+D E_UNKNOWN_KIND: Unknown operator “sop/attr”.
+D E_UNKNOWN_KIND: Unknown operator “sop/attr”.
 D E_UNKNOWN_KIND: Unknown operator “sop/attr”.
 D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
 D E_UNKNOWN_KIND: Unknown operator “sop/attr”.

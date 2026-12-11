@@ -1,16 +1,23 @@
 ; Dense ink dropped into a closed water tank; sop/ink_solve steps once per frame; absorption-dominated path trace.
-; Dye shares the velocity grid (sop/ink_refined_solve is not a catalog node yet; finest practical single grid).
+; Limited dye transport with an asymmetric noisy seed; no AgX tonemap so the bright white studio stays clean.
+; Hero render resolution: nx 208, ny 368, nz 208 (raise in the ink graph before hero renders).
 (workspace ink_drop
 
-  ; Resting closed tank (the domain is the tank): dye blob near the lid, zero velocity.
+  ; Closed tank (the domain is the tank): noisy dye blob near the lid with asymmetric downward seed velocity.
   (defn ink_seed :context value [(res : vec3) (origin : vec3) (size : vec3)]
     (let* [s (volume_shape res origin size)
            drop (fn [(p : vec3)]
-                  (let* [r (length (- p [0.0 0.5 0.0]))
-                         u (max 0.0 (min 1.0 (/ (- 0.7 r) 0.7)))]
-                    (* u (* u (- 3.0 (* 2.0 u))))))
+                  (let* [r (length (- p [0.0 0.72 0.0]))
+                         u (max 0.0 (min 1.0 (/ (- 0.17 r) 0.05)))
+                         n (noise3 (* p 18.0) :seed 3 :octaves 3)]
+                    (* (* u (* u (- 3.0 (* 2.0 u)))) (+ 0.6 (* 0.8 n)))))
            dye (exact (grid_map s (fn [(p : vec3)] (* (drop p) [0.15 0.55 0.95]))))
-           vel (exact (grid_map s (fn [(p : vec3)] [0.0 0.0 0.0])))
+           vel (exact (grid_map s
+                                (fn [(p : vec3)]
+                                  (let* [w (drop p)
+                                         a (noise3 (* p 9.0) :seed 7 :octaves 2)
+                                         b (noise3 (* p 9.0) :seed 13 :octaves 2)]
+                                    [(* w (* 1.2 (- a 0.5))) (* w -1.6) (* w (* 1.2 (- b 0.5)))]))))
            density (exact (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) dye))]
       {:nx s.nx
        :ny s.ny
@@ -37,28 +44,46 @@
        :velocity zero_v
        :dye zero_d}))
 
-  ; Positive weight accelerates dye along -Y (sinks). Resolution is exposed so CPU regressions can shrink it.
-  (graph ink :context sop [(nx : float 32.0) (ny : float 48.0) (nz : float 32.0) (weight : float 2.4) (sweeps : int 8) (dt : float 0.05)]
+  ; Positive weight accelerates dye along -Y (sinks); default 32x56x32 (hero: 208x368x208).
+  (graph ink :context sop [(nx : float 32.0) (ny : float 56.0) (nz : float 32.0) (weight : float 4.0) (sweeps : int 8) (dt : float 0.05)]
     (let* [res [nx ny nz]
-           origin [-0.7 -1.0 -0.7]
-           size [1.4 2.0 1.4]
+           origin [-0.8 -1.8 -0.8]
+           size [1.6 2.8 1.6]
            seed (sop/volume_pack (ink_seed res origin size))
            src (sop/volume_pack (ink_source res origin size))]
-      (sop/ink_solve seed src :dt dt :weight weight :sweeps sweeps :tier_b true)))
+      (sop/ink_solve seed
+                     src
+                     :dt dt
+                     :weight weight
+                     :sweeps sweeps
+                     :tier_b true
+                     :dye_advection "limited")))
 
   (graph scene :context scene
+    ; Optical depth matches density_scale 26 / floor 0.15 / absorption [2.1 6.0 0.4] / scattering 0.05,
+    ; rescaled by 1.3^1.3 so density_scale stays inside the 0-20 slider range.
     (let* [tank (scene/volume (ref ink)
                               :name "ink"
-                              :absorption [2.1 6.0 0.4]
-                              :scattering [0.05 0.05 0.05]
-                              :phase 0.0
-                              :density_scale 1.4
-                              :steps 96
-                              :light_steps 48)
+                              :absorption [2.9537 8.4391 0.5626]
+                              :scattering [0.0703 0.0703 0.0703]
+                              :phase 0.5
+                              :phase_back -0.2
+                              :phase_mix 0.25
+                              :density_scale 20.0
+                              :density_floor 0.1154
+                              :density_gamma 1.3
+                              :scatter_octaves 3
+                              :light_resolution 128
+                              :steps 160
+                              :light_steps 96)
            camera (scene/camera :name "main"
-                                :eye [1.55 0.15 2.85]
-                                :target [0.0 0.0 0.0]
+                                :eye [1.9 0.35 3.9]
+                                :target [0.0 -0.45 0.0]
                                 :fov 0.55)
+           close (scene/camera :name "close"
+                               :eye [1.3 -0.2 2.4]
+                               :target [0.0 -0.95 0.0]
+                               :fov 0.5)
            key (scene/light :name "key"
                             :shape "Area"
                             :translate [-2.8 2.4 2.2]
@@ -69,14 +94,14 @@
                             :height 3.2)
            back (scene/light :name "back"
                              :shape "Area"
-                             :translate [0.2 0.4 -3.4]
+                             :translate [0.0 4.2 -2.6]
                              :target [0.0 0.0 0.0]
                              :color "#e8f2ff"
                              :intensity 110.0
                              :width 3.6
                              :height 3.6)
-           sky (scene/world (ref world) :name "studio" :exposure 0.15)]
-      (scene/root (scene/merge tank camera key back sky)
+           sky (scene/world (ref world) :name "studio" :exposure 0.55)]
+      (scene/root (scene/merge tank camera close key back sky)
                   :camera camera
                   :renderer "Path traced"
                   :bounces 4

@@ -1,12 +1,14 @@
 ; Hot buoyant smoke plume from a base emitter; sop/smoke_solve steps once per frame; temperature drives emission.
+; Wide 2.6 x 6.07 x 2.6 domain with open top, cooling, dissipation, and curl turbulence.
+; Hero render resolution: nx 192, ny 448, nz 192 (raise in the smoke graph before hero renders).
 (workspace plume
 
   ; Warm seed puff near the floor ready to rise.
   (defn plume_seed :context value [(res : vec3) (origin : vec3) (size : vec3)]
     (let* [s (volume_shape res origin size)
            puff (fn [(p : vec3)]
-                  (let* [r (length [(- p.x 0.0) (* (- p.y -0.65) 0.8) (- p.z 0.0)])
-                         u (max 0.0 (min 1.0 (/ (- 1.1 r) 1.1)))]
+                  (let* [r (length [(- p.x 0.0) (* (- p.y -1.55) 1.0) (- p.z 0.0)])
+                         u (max 0.0 (min 1.0 (/ (- 0.3 r) 0.3)))]
                     (* u (* u (- 3.0 (* 2.0 u))))))
            d (exact (grid_map s (fn [(p : vec3)] (puff p))))
            temp (exact (grid_map s (fn [(p : vec3)] (* 2.2 (puff p)))))
@@ -20,16 +22,22 @@
        :density d
        :temperature temp}))
 
-  ; Continuous hot emitter with a little swirl so the column folds.
+  ; Continuous hot emitter with noisy swirl so the column folds.
   (defn plume_source :context value [(res : vec3) (origin : vec3) (size : vec3)]
     (let* [s (volume_shape res origin size)
            jet (fn [(p : vec3)]
-                 (let* [r (length [(- p.x 0.0) (* (- p.y -0.65) 0.8) (- p.z 0.0)])
-                        u (max 0.0 (min 1.0 (/ (- 1.0 r) 1.0)))]
-                   (* u (* u (- 3.0 (* 2.0 u))))))
-           d (exact (grid_map s (fn [(p : vec3)] (* 3.6 (jet p)))))
-           temp (exact (grid_map s (fn [(p : vec3)] (* 4.5 (jet p)))))
-           vel (exact (grid_map s (fn [(p : vec3)] [0.0 (* (jet p) 2.1) 0.0])))]
+                 (let* [r (length [(- p.x 0.0) (* (- p.y -1.62) 1.6) (- p.z 0.0)])
+                        u (max 0.0 (min 1.0 (/ (- 0.26 r) 0.26)))
+                        n (noise3 (* p 7.0) :seed 11 :octaves 3)]
+                   (* (* u (* u (- 3.0 (* 2.0 u)))) (max 0.0 (+ 0.35 (* 1.3 n))))))
+           d (exact (grid_map s (fn [(p : vec3)] (* 6.0 (jet p)))))
+           temp (exact (grid_map s (fn [(p : vec3)] (* 8.0 (jet p)))))
+           vel (exact (grid_map s
+                                (fn [(p : vec3)]
+                                  (let* [w (jet p)
+                                         q (noise3 (* p 4.0) :seed 5 :octaves 2)
+                                         q2 (noise3 (* p 4.0) :seed 9 :octaves 2)]
+                                    [(* w (* 3.0 (- q 0.5))) (* w 6.0) (* w (* 3.0 (- q2 0.5)))]))))]
       {:nx s.nx
        :ny s.ny
        :nz s.nz
@@ -39,11 +47,11 @@
        :density d
        :temperature temp}))
 
-  ; Strong buoyancy + vorticity confinement; resolution exposed for CPU regressions.
-  (graph smoke :context sop [(nx : float 32.0) (ny : float 48.0) (nz : float 32.0) (buoyancy : float 3.6) (confinement : float 28.8) (sweeps : int 8) (dt : float 0.06)]
+  ; Strong buoyancy + vorticity confinement + open top; default 36x84x36 (hero: 192x448x192).
+  (graph smoke :context sop [(nx : float 36.0) (ny : float 84.0) (nz : float 36.0) (buoyancy : float 4.0) (confinement : float 16.0) (sweeps : int 8) (dt : float 0.04)]
     (let* [res [nx ny nz]
-           origin [-1.0 -1.4 -1.0]
-           size [2.0 3.0 2.0]
+           origin [-1.3 -1.8 -1.3]
+           size [2.6 6.0667 2.6]
            seed (sop/volume_pack (plume_seed res origin size))
            src (sop/volume_pack (plume_source res origin size))]
       (sop/smoke_solve seed
@@ -52,35 +60,48 @@
                        :buoyancy buoyancy
                        :confinement confinement
                        :sweeps sweeps
+                       :open_top true
+                       :cooling 0.8
+                       :dissipation 0.35
+                       :turbulence 9.0
+                       :turbulence_scale 0.28
                        :tier_b true)))
 
   (graph scene :context scene
     (let* [cloud (scene/volume (ref smoke)
                                :name "plume"
-                               :absorption [0.04 0.045 0.05]
-                               :scattering [0.8 0.8 0.8]
-                               :phase 0.3
-                               :emission [1.0 0.45 0.12]
-                               :emission_scale 2.8
-                               :emission_threshold 0.08
-                               :density_scale 0.85
-                               :steps 96
-                               :light_steps 40)
+                               :absorption [0.3 0.3 0.32]
+                               :scattering [2.6 2.6 2.6]
+                               :phase 0.55
+                               :phase_back -0.3
+                               :phase_mix 0.25
+                               :emission [1.0 1.0 1.0]
+                               :emission_ramp "Blackbody"
+                               :emission_kelvin 850
+                               :emission_scale 0.6
+                               :emission_threshold 0.6
+                               :density_scale 2.4
+                               :density_floor 0.06
+                               :density_gamma 1.3
+                               :scatter_octaves 4
+                               :light_resolution 128
+                               :steps 160
+                               :light_steps 96)
            camera (scene/camera :name "main"
-                                :eye [0.85 0.2 4.4]
-                                :target [0.0 0.15 0.0]
+                                :eye [1.2 0.0 6.0]
+                                :target [0.0 0.1 0.0]
                                 :fov 0.58)
            key (scene/light :name "key"
                             :shape "Area"
                             :translate [-3.4 3.6 2.8]
                             :target [0.0 0.2 0.0]
                             :color "#fff1df"
-                            :intensity 95.0
+                            :intensity 160.0
                             :width 2.4
                             :height 3.6)
            rim (scene/light :name "rim"
                             :shape "Area"
-                            :translate [3.8 1.4 -2.4]
+                            :translate [6.5 1.4 -1.0]
                             :target [0.0 0.1 0.0]
                             :color "#9ec4ff"
                             :intensity 42.0
@@ -89,6 +110,7 @@
            sky (scene/world (ref world) :name "studio" :exposure 0.0)]
       (scene/root (scene/merge cloud camera key rim sky)
                   :camera camera
+                  :film (ref grade)
                   :renderer "Path traced"
                   :bounces 4
                   :width 1080
@@ -108,6 +130,9 @@
                  :height 1.2
                  :softness 0.35
                  :intensity 0.1))
+
+  (graph grade :context material
+    (material/film :tonemap "AgX"))
 
   (graph settings :context settings
     (settings/config :title "Plume" :width 1080 :height 1350)))

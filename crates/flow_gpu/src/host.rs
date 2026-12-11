@@ -555,7 +555,7 @@ impl HostKernel {
         }
         let typed_msl;
         let msl = if typed {
-            typed_msl = emit::kernel(&emit::Options { spirv: is_vulkan(), fast, uint32_inputs, uint32_tables, ..emit::Options::default() }, &self.packed)?;
+            typed_msl = emit::kernel(&emit::Options { tiled: fast, spirv: is_vulkan(), fast, uint32_inputs, uint32_tables, ..emit::Options::default() }, &self.packed)?;
             &typed_msl
         } else { &self.msl };
         let runner = Rc::new(Runner {
@@ -580,8 +580,10 @@ impl G::Kernel for HostKernel {
         if self.fast {
             admit(&t)?;
         }
-        let t2 = t.clone();
-        let index = &self.index; let count = inputs.count; let bound = move |i: i64| if index[i as usize] { iota(&t2, count) } else { None };
+        let bound = |i: i64| {
+            let i = i as usize;
+            if self.index[i] && !self.msl.index_inputs[i] { iota(&t, inputs.count) } else { None }
+        };
         let output = run::dispatch(&runner.run, &Options { wait: Some(!self.fast), ..Options::default() }, Some(&bound), None, inputs)?;
         if self.fast {
             record(&t, run::epoch(&output));
@@ -1153,7 +1155,7 @@ impl Scope {
 
     /// a region's kernel; `unfold` n runs it n passes in each lane (`Emit.kernel ~unfold`)
     fn emit(&self, unfold: Option<i64>, packed: &Packed) -> Result<Kernel, Diagnostic> {
-        let base = emit::Options { spirv: is_vulkan(), fast: true, unfold, ..emit::Options::default() };
+        let base = emit::Options { tiled: true, spirv: is_vulkan(), fast: true, unfold, ..emit::Options::default() };
         if !self.uint32 {
             return emit::kernel(&base, packed);
         }
@@ -1329,7 +1331,7 @@ impl Scope {
 
     /// A region's inputs, through its site's plan (from the arguments, nothing bound or
     /// evaluated).
-    fn planned(&self, site: &Site, plan: &phost::Plan, args: &[Value], live_: &Frame) -> Result<Level, String> {
+    fn planned(&self, site: &Site, plan: &phost::Plan, args: &[Value], live_: &Frame, index_inputs: &[bool]) -> Result<Level, String> {
         let mut device: Option<(Buffer, i64, i64)> = None;
         let mut agree = true;
         let mut n = i64::MAX;
@@ -1374,6 +1376,7 @@ impl Scope {
         for s in 0..plan.plan_sources.len() {
             bound_arrays.push(match &plan.plan_sources[s] {
                 phost::Argument::Argument(i) => self.bound(&args[*i as usize]),
+                phost::Argument::ArgumentRange(..) if index_inputs.get(s) == Some(&true) => None,
                 phost::Argument::ArgumentRange(..) => self.iota(Some(self.integer_source(&code, s as i64)), n),
             });
         }
@@ -1427,11 +1430,11 @@ impl Scope {
 
     /// Bound and prepared: a region's device count, its count, whether it reads a placeholder, and
     /// its device inputs with the buffers bound in place of placeholders and ranges.
-    fn prepared(&self, packed: &Packed, live_: &Frame) -> Result<Level, String> {
+    fn prepared(&self, packed: &Packed, live_: &Frame, index_inputs: &[bool]) -> Result<Level, String> {
         let count = self.device_count(packed)?;
         let shapes = phost::source_shapes(packed);
         let indices = phost::index_sources(packed);
-        // a range source is the device's index buffer: its length is known, it is not built
+        // A range source has a known length and uses the lane ID or a shared device index buffer.
         let lengths: Arc<dyn Fn(usize) -> Option<usize> + Send + Sync> = {
             let (g, shapes) = (self.id, shapes.clone());
             Arc::new(move |i| match &shapes[i] {
@@ -1451,7 +1454,7 @@ impl Scope {
             Arc::new(move |v| scope_by(g).and_then(|s| s.capacity(v)).map(|c| c as usize))
         };
         let options = phost::PrepareOptions {
-            index: self.uint32, lengths: Some(lengths), capacity: Some(capacity),
+            index: true, lengths: Some(lengths), capacity: Some(capacity),
             resolve: self.resolve.clone(), ..Default::default()
         };
         let values = phost::prepare_values(packed, &options, live_).map_err(|d| d.message)?;
@@ -1460,10 +1463,14 @@ impl Scope {
         // a bound input is not uploaded: it needs no float copy, only its length
         let mut bound_inputs: Vec<Option<Buffer>> = vec![];
         for i in 0..values.arrays.len() {
+            if index_inputs.get(i) == Some(&true) {
+                bound_inputs.push(None);
+                continue;
+            }
             bound_inputs.push(match (self.bound(&values.arrays[i]), &shapes[i]) {
                 (Some(b_), _) => Some(b_),
                 (None, phost::Shape::Range(..)) => self.iota(Some(self.integer_source(&packed.code, i as i64)), values.count),
-                (None, _) if self.uint32 && indices[i] => self.iota(Some(self.integer_source(&packed.code, i as i64)), values.count),
+                (None, _) if indices[i] => self.iota(Some(self.integer_source(&packed.code, i as i64)), values.count),
                 (None, _) => None,
             });
         }
@@ -1529,11 +1536,12 @@ impl Scope {
             };
             return Ok(self.off(packed, &reason).map(|v| vec![v]));
         };
+        let index_inputs = run::index_inputs(&run_);
         let plan = site.plan.borrow().clone();
         let level = match plan {
-            Some(Some(plan)) if self.resolve.is_none() || !args.iter().any(Value::is_data_source) => self.planned(&site, &plan, args, live_),
+            Some(Some(plan)) if self.resolve.is_none() || !args.iter().any(Value::is_data_source) => self.planned(&site, &plan, args, live_, index_inputs),
             _ => match phost::bind_arguments(packed, args, Some(false)) {
-                Ok(bound) => self.prepared(&bound, live_),
+                Ok(bound) => self.prepared(&bound, live_, index_inputs),
                 Err(d) => Err(d.message),
             },
         };
@@ -2272,7 +2280,7 @@ impl Scope {
                 Arc::new(move |v| scope_by(g).and_then(|s| s.capacity(v)).map(|c| c as usize))
             };
             let indices = phost::index_sources(packed);
-            let values = phost::prepare_values(packed, &phost::PrepareOptions { index: self.uint32, lengths: Some(lengths), capacity: Some(capacity), ..Default::default() }, live_).ok()?;
+            let values = phost::prepare_values(packed, &phost::PrepareOptions { index: true, lengths: Some(lengths), capacity: Some(capacity), ..Default::default() }, live_).ok()?;
             if values.count == 0 {
                 return None;
             }
@@ -2294,13 +2302,18 @@ impl Scope {
                         Some(runner)
                     }
                 }
-            };
+            }?;
+            let index_inputs = run::index_inputs(&runner.run);
             let mut bound_inputs: Vec<Option<Buffer>> = vec![];
             for i in 0..values.arrays.len() {
+                if index_inputs.get(i) == Some(&true) {
+                    bound_inputs.push(None);
+                    continue;
+                }
                 bound_inputs.push(match (self.bound(&values.arrays[i]), &sources[i]) {
                     (Some(b_), _) => Some(b_),
                     (None, phost::Shape::Range(..)) => self.iota(Some(self.integer_source(&packed.code, i as i64)), values.count),
-                    (None, _) if self.uint32 && indices[i] => self.iota(Some(self.integer_source(&packed.code, i as i64)), values.count),
+                    (None, _) if indices[i] => self.iota(Some(self.integer_source(&packed.code, i as i64)), values.count),
                     (None, _) => None,
                 });
             }
@@ -2312,7 +2325,6 @@ impl Scope {
                 count: values.count,
             };
             let inputs = phost::device_inputs(&device_values).ok()?;
-            let runner = runner?;
             self.flush().ok()?;
             admit(t).ok()?;
             *runner.output.borrow_mut() = None;
@@ -3159,9 +3171,9 @@ impl G::Backend for HostBackend {
         let Some(t) = host_of(id).filter(live) else {
             return error("GPU host is closed or called from another domain.");
         };
-        // a range source (`index_sources`) is the host's index buffer, never uploaded
+        // A range source uses the lane ID or a shared device index buffer.
         let index = phost::index_sources(packed);
-        let msl = emit::kernel(&emit::Options { spirv: is_vulkan(), fast, ..emit::Options::default() }, packed)?;
+        let msl = emit::kernel(&emit::Options { tiled: fast, spirv: is_vulkan(), fast, ..emit::Options::default() }, packed)?;
         pipelines::get(&t.0.pipelines, &msl)?;
         // Each prepared producer owns an output generation. Sharing only its shader source
         // would overwrite an earlier drawing's borrowed output.

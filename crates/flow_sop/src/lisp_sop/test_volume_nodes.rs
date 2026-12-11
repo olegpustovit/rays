@@ -24,10 +24,10 @@ fn cook_image(domains: i64, n: &sop::node::T) -> sop::image::T {
         .unwrap_or_else(|d| panic!("{}", rays_diagnostic::error_to_string(&d)))
 }
 
-fn assert_dense_solver_rejects_oversized_float_index_grid(solver: &str) {
+fn assert_dense_solver_rejects_oversized_index_grid(solver: &str) {
     let source = format!(
         "(workspace index_limit
-           (defn oversized_volume :context value [] (volume_shape [256 384 256] [0 0 0] [1 1 1]))
+           (defn oversized_volume :context value [] (volume_shape [2048 2048 1024] [0 0 0] [1 1 1]))
            (graph g :context sop
              (let* [v (sop/volume_pack (oversized_volume))]
                (sop/{solver}_solve v v))))"
@@ -39,17 +39,17 @@ fn assert_dense_solver_rejects_oversized_float_index_grid(solver: &str) {
         Ok(_) => panic!("{solver} accepted an oversized grid"),
     };
     sop::session::close(&mut session);
-    assert_eq!(error.code, "E_GPU_FLOAT_RANGE", "{solver}: {error:?}");
+    assert_eq!(error.code, "E_GPU_INDEX_RANGE", "{solver}: {error:?}");
 }
 
 #[test]
-fn smoke_rejects_oversized_float_index_grid_before_reading_grids() {
-    assert_dense_solver_rejects_oversized_float_index_grid("smoke");
+fn smoke_rejects_oversized_index_grid_before_reading_grids() {
+    assert_dense_solver_rejects_oversized_index_grid("smoke");
 }
 
 #[test]
-fn ink_rejects_oversized_float_index_grid_before_reading_grids() {
-    assert_dense_solver_rejects_oversized_float_index_grid("ink");
+fn ink_rejects_oversized_index_grid_before_reading_grids() {
+    assert_dense_solver_rejects_oversized_index_grid("ink");
 }
 
 #[test]

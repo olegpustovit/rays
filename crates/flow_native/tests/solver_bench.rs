@@ -124,10 +124,18 @@ fn solver_parity(solver: &str, tier_b: bool) {
 }
 
 fn smoke_outlet_parity(tier_b: bool) {
-    let source = confined_smoke_source([8; 3], tier_b).replace(
-        ":confinement 12.0",
-        ":confinement 12.0 :open_top true :cooling 0.8 :dissipation 0.35 :turbulence 9.0 :turbulence_scale 0.28",
-    );
+    let source = if tier_b {
+        confined_smoke_source([8; 3], true).replace(
+            ":confinement 12.0",
+            ":confinement 12.0 :open_top true :cooling 0.8 :dissipation 0.35 :turbulence 9.0 :turbulence_scale 0.28",
+        )
+    } else {
+        // Put a density gradient directly under the open top of the rising box.
+        solver_source("smoke", [8; 3], 3, false)
+            .replace(" :solid (array/float n 0.0)", "")
+            .replace(":density (array/float n k)", ":density (exact (grid_map s (fn [(p : vec3)] (* k p.y))))")
+            .replace(":dt 0.04", ":dt 0.04 :open_top true :cooling 0.8 :dissipation 0.35")
+    };
     solver_parity_source("smoke_outlet", tier_b, &source);
 }
 
@@ -177,13 +185,17 @@ fn solver_parity_source(solver: &str, tier_b: bool, source: &str) {
 // with RAYS_SLOW. A warm step makes no region site: a multigrid step uses more sites than a
 // first-in-first-out list of 32 held, which re-made (re-emitted) every site each step.
 fn step_keeps_state_resident(solver: &str, n: i64, tier_b: bool, submissions: i64) {
+    step_keeps_state_resident_extra(solver, n, tier_b, submissions, "");
+}
+
+fn step_keeps_state_resident_extra(solver: &str, n: i64, tier_b: bool, submissions: i64, extra: &str) {
     if (solver == "ink" || tier_b) && !enabled() { return; }
     let (host, queue, config) = native();
     // a multigrid smoke step with vorticity confinement, as the plume scene's, uses more than 32 sites
-    let confined = if tier_b && solver == "smoke" { " :confinement 1.0)" } else { ")" };
+    let confined = if tier_b && solver == "smoke" { " :confinement 1.0" } else { "" };
     let source = solver_source(solver, [n; 3], 3, tier_b)
         .replace(" :solid (array/float n 0.0)", "")
-        .replacen(&format!(":tier_b {tier_b})"), &format!(":tier_b {tier_b}{confined}"), 1);
+        .replacen(&format!(":tier_b {tier_b})"), &format!(":tier_b {tier_b}{confined}{extra})"), 1);
     let started = Instant::now();
     let root = root(&source, "simulation", config);
     sample_line(&format!("{solver} lowered in {:?}", started.elapsed()));
@@ -428,6 +440,82 @@ fn pressure_probe_source(resolution: u32) -> String {
         .replace("(manufactured_rhs 64)", &format!("(manufactured_rhs {resolution})"))
 }
 
+fn open_pressure_probe_source([nx, ny, nz]: [u32; 3], [sx, sy, sz]: [f64; 3]) -> String {
+    format!(r#"(workspace open_pressure_probe
+  (defn manufactured_rhs :context value []
+    (let* [shape (volume_shape [{nx}.0 {ny}.0 {nz}.0] [0 0 0] [{sx} {sy} {sz}])
+           wave (fn [(n : float) (k : float) (u : float)]
+                  (* (* n (sin (/ (* k 3.141592653589793) n))) (cos (* (* k 3.141592653589793) u))))
+           rhs (exact (grid_map shape (fn [(p : vec3)]
+                        (let* [ux (/ p.x {sx}) uy (/ p.y {sy}) uz (/ p.z {sz})]
+                          (+ (+ (wave {nx}.0 1.0 ux) (* 0.4 (wave {ny}.0 0.5 uy))) (* 0.2 (wave {nz}.0 3.0 uz)))))))]
+      (assoc shape :density rhs)))
+  (defnode sop/open_pressure_probe :output volume [(source : volume)]
+    (let* [s0 (sop/volume_shape source)
+           s {{:nx s0.nx :ny s0.ny :nz s0.nz :origin s0.origin :size s0.size}}
+           rhs (sop/volume_grid source "density" :type "float")
+           faces (fluid_faces_boundary s (array/float (grid_count s) 0.0) true)]
+      (sop/volume_pack (state [previous (assoc s :density rhs)]
+        (let* [p (fluid_box_project_pressure_boundary s faces rhs true)]
+          (assoc s :density (fluid_map_cells s (fn [(c : int)]
+            (fluid_residual_cell_boundary s faces rhs p c true)))))))))
+  (graph simulation :context sop
+    (sop/open_pressure_probe (sop/volume_pack (manufactured_rhs)))))"#)
+}
+
+fn open_pressure_projection_native([nx, ny, nz]: [u32; 3], size: [f64; 3]) {
+    if !enabled() { return; }
+    flow_ir::fallback::reset();
+    let (host, queue, config) = native();
+    let root = root(&open_pressure_probe_source([nx, ny, nz], size), "simulation", config);
+    let mut session = session::create(8, 4 << 30).unwrap();
+    let before = host::stats(&host);
+    let timing = ogpu::gpu_timing(&queue);
+    let started = Instant::now();
+    let output = cook(&mut session, &root, 0);
+    let submitted = ogpu::gpu_timing(&queue).submitted_epoch;
+    if submitted > ogpu::completed_epoch(&queue) {
+        ogpu::complete_through(&queue, submitted).unwrap();
+    }
+    let gpu_ms = (ogpu::gpu_timing(&queue).gpu_seconds - timing.gpu_seconds) * 1_000.0;
+    let wall_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    let launches = host::stats(&host).resident_dispatches - before.resident_dispatches;
+    let volume = payload::volume(&output.payload).unwrap();
+    let residual = &volume::find(&volume, "density").unwrap().values;
+    let count = (nx as usize) * (ny as usize) * (nz as usize);
+    assert_eq!(residual.len(), count);
+    let mean = residual.iter().map(|v| v.abs()).sum::<f64>() / count as f64;
+    let top_layers = 4.min(ny as usize);
+    let mut top_sum = 0.0;
+    let mut top_count = 0usize;
+    let mut outlet_sum = 0.0;
+    let mut outlet_count = 0usize;
+    for z in 0..nz as usize {
+        for y in (ny as usize - top_layers)..ny as usize {
+            let base = (nx as usize) * (y + (ny as usize) * z);
+            for x in 0..nx as usize {
+                let a = residual[base + x].abs();
+                top_sum += a;
+                top_count += 1;
+                if y + 1 == ny as usize {
+                    outlet_sum += a;
+                    outlet_count += 1;
+                }
+            }
+        }
+    }
+    let top_mean = top_sum / top_count as f64;
+    let outlet_mean = outlet_sum / outlet_count as f64;
+    sample_line(&format!("{nx}x{ny}x{nz} open-top native pressure: mean |div| {mean:.9}, top1 |div| {outlet_mean:.9}, top4 |div| {top_mean:.9}, GPU {gpu_ms:.3} ms, wall {wall_ms:.3} ms, {launches} resident dispatches"));
+    let fallbacks = flow_ir::fallback::seen();
+    assert!(launches > 0 && gpu_ms > 0.0, "pressure must run on the GPU");
+    assert!(!fallbacks.iter().any(|(site, _, _)| site.contains("fluid_relax_color") || site.contains("fluid_restrict_residual")), "{fallbacks:?}");
+    assert!(mean < 0.01, "{nx}x{ny}x{nz} open-top mean absolute divergence {mean}");
+    assert!(outlet_mean < 0.01, "{nx}x{ny}x{nz} open-top outlet-layer divergence {outlet_mean}");
+    session::close(&mut session);
+    host::close(&host);
+}
+
 fn pressure_projection_native(resolution: u32) {
     if !enabled() { return; }
     flow_ir::fallback::reset();
@@ -462,10 +550,14 @@ fn main() {
     common::window::run(&[
         ("gpu_pressure_128_divergence", || pressure_projection_native(128)),
         ("gpu_pressure_256_divergence", || pressure_projection_native(256)),
+        ("gpu_open_pressure_64_divergence", || open_pressure_projection_native([64, 64, 64], [1.0, 1.0, 1.0])),
+        ("gpu_open_pressure_128_divergence", || open_pressure_projection_native([128, 128, 128], [1.0, 1.0, 1.0])),
+        ("gpu_open_pressure_192x448x192_divergence", || open_pressure_projection_native([192, 448, 192], [2.6, 6.0667, 2.6])),
         ("gpu_smoke_strands_native", smoke_strands_native),
         ("gpu_scene_workload", scene_workload),
         ("gpu_smoke_step_keeps_state_resident", || step_keeps_state_resident("smoke", 32, false, 1)),
         ("gpu_smoke_b_step_keeps_state_resident", || step_keeps_state_resident("smoke", 64, true, 1)),
+        ("gpu_open_smoke_b_step_keeps_state_resident", || step_keeps_state_resident_extra("smoke", 64, true, 1, " :open_top true")),
         ("gpu_ink_step_keeps_state_resident", || step_keeps_state_resident("ink", 16, false, 2)),
         ("gpu_smoke_a_step_native_parity", || solver_parity("smoke", false)),
         ("gpu_smoke_b_step_native_parity", || solver_parity("smoke", true)),

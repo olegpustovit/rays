@@ -163,9 +163,9 @@ integration box was WSL2 without a GPU. Open or unverified:
   regression `tier_b_solver_steps_lower_to_kernels`).
 - **Explicit one-slice Texture3d creation is missing in OGPU**; a one-slice volume is duplicated. (R16Float /
   Rg16Float landed on vol-rtx, pxui 060eae80; Metal mapping not exercised.)
-- **512^3 needs integer index sources.** Cell indices travel between kernels as floats, which are exact
-  only to 2^24 cells (256^3). Refined grids above that return `E_GPU_FLOAT_RANGE`; since vol-smoke (a7f961b66)
-  the dense smoke/ink solver nodes refuse them too. See "Smoke looks pass" below.
+- **512^3 solver qualification is open.** Dense and refined solver shape checks now allow up to
+  1,431,655,765 cells for uint32 packed vec3 addressing, subject to device memory and buffer limits.
+  See "Smoke looks pass" below for the previous 2^24 limit.
 - Fixed on vol-rtx: solver nodes keep state and output on the device (zero warm readback), and `scene/volume`
   consumes the device grids directly.
 - **Not implemented:** spectral volume scattering (RGB ratio tracking only), a moving-camera volume
@@ -209,12 +209,11 @@ Vulkan ICB re-encoding rebinds its slot. Open:
 
 - **Dense solvers past 2^24 cells.** Before the guard these grids corrupted silently or crashed:
   ink 256x448x256 rendered half garbage (chevron artifacts), smoke 224x464x224 and 240x464x240 exited -1.
-  `sop/smoke_solve` and `sop/ink_solve` now return `E_GPU_FLOAT_RANGE` before reading a grid (regressions
-  for both nodes). Earlier "256x384x256" solver timings were dispatch time on invalid data. Real fix, needed
-  for the large showcase grids: carry cell indices through the existing integer (uint32) index transport
-  per kernel (the generic range path still has a float32 iota fallback in `flow_gpu/src/host.rs`), and
-  qualify dispatch limits: the Vulkan backend dispatches 1D, so 256 lanes at 256x384x256 need 98,304 X
-  groups, over the 65,535 limit. Both are needed.
+  `a7f961b66` added the `E_GPU_FLOAT_RANGE` guard before either solver read a grid. Earlier
+  256x384x256 solver timings measured dispatch on invalid data. The GPU range now uses uint32
+  indices and splits large dispatches across X and Y. On M1 Metal, a full step passed at 256³
+  and 320³ for smoke and at 256×448×256 for limited ink, with finite output and conserved density
+  after sources. Large showcase sequences and 512³ steps remain open.
 - **Open-top outlet divergence**: scene-scale mean |div| ~0.077 at the outlet vs the 0.01 bound (the manufactured
   rising-puff test meets it). Looks right; numerically open.
 - **Ink centre-line streak root cause** (tier B, symmetric seed) not found; see the RTX list above.

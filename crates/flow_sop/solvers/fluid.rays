@@ -4,10 +4,10 @@
   `(let* [shape# ~s]
      (map ~f (array/range (grid_count shape#) :type int))))
 
-; Divide before multiplying so an oversized shape cannot wrap.
-(defn fluid_float_index_grid_fits :context value
+; A packed vec3 grid must fit in uint32 words. Divide first to avoid overflow.
+(defn fluid_index_grid_fits :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})]
-  (<= s.nx (int/div (int/div 16777216 s.ny) s.nz)))
+  (int/le s.nx (int/div (int/div 1431655765 s.ny) s.nz)))
 
 (defn fluid_spacing :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})]
   (/ s.size [(float s.nx) (float s.ny) (float s.nz)]))
@@ -22,18 +22,18 @@
 
 (defn fluid_faces_boundary :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (solid : (array float)) (open_top : bool)]
   (fluid_map_cells s (fn [(c : int)]
-    (let* [open (fn [(n : int)] (if (and (not (= n c)) (< (array/nth solid n) 0.5)) 1.0 0.0))]
+    (let* [open (fn [(n : int)] (if (and (not (int/eq n c)) (< (array/nth solid n) 0.5)) 1.0 0.0))]
       (if (< (array/nth solid c) 0.5)
         (let* [up (fluid_neighbour s c 0 1 0)]
           [(open (fluid_neighbour s c 1 0 0))
-           (if (and open_top (= up c)) 1.0 (open up))
+           (if (and open_top (int/eq up c)) 1.0 (open up))
            (open (fluid_neighbour s c 0 0 1))])
         [0.0 0.0 0.0])))))
 
 (defn fluid_face_lower :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array vec3)) (c : int)]
   (let* [i (fluid_neighbour s c -1 0 0) j (fluid_neighbour s c 0 -1 0) k (fluid_neighbour s c 0 0 -1)
          x (array/nth g i) y (array/nth g j) z (array/nth g k)]
-    [(if (= c i) 0.0 x.x) (if (= c j) 0.0 y.y) (if (= c k) 0.0 z.z)]))
+    [(if (int/eq c i) 0.0 x.x) (if (int/eq c j) 0.0 y.y) (if (int/eq c k) 0.0 z.z)]))
 
 (defn fluid_at_faces :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (velocity : (array vec3)) (faces : (array vec3))]
   (fluid_map_cells s (fn [(c : int)]
@@ -60,12 +60,22 @@
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (p : (array float)) (c : int) (open_top : bool)]
   (let* [up (fluid_neighbour s c 0 1 0)]
     [(array/nth p (fluid_neighbour s c 1 0 0))
-     (if (and open_top (= up c)) 0.0 (array/nth p up))
+     (if (and open_top (int/eq up c)) 0.0 (array/nth p up))
      (array/nth p (fluid_neighbour s c 0 0 1))]))
 
 (defn fluid_pressure_weights :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (c : int)]
   (let* [h (fluid_spacing s) h2 (* h h)]
     {:lo (/ (fluid_face_lower s faces c) h2) :hi (/ (array/nth faces c) h2)}))
+
+; An open +Y boundary enforces p = 0 on the top domain face (half a cell above the top cell centre),
+; so the Dirichlet face has weight 2 / hy^2 (equivalently ghost p = -p_c) on every grid level.
+(defn fluid_pressure_weights_boundary :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (c : int) (open_top : bool)]
+  (let* [h (fluid_spacing s) h2 (* h h)
+         f (array/nth faces c)
+         top (and open_top (int/eq (fluid_neighbour s c 0 1 0) c))]
+    {:lo (/ (fluid_face_lower s faces c) h2)
+     :hi (/ [f.x (if top (* 2.0 f.y) f.y) f.z] h2)}))
 
 (defn fluid_jacobi :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float))
                                     (initial : (array float)) (sweeps : int)]
@@ -81,29 +91,45 @@
 (defn fluid_box_weights :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (x : int) (y : int) (z : int) (open_top : bool)]
   (let* [h (fluid_spacing s) h2 (* h h)
-         low [(if (> x 0) 1.0 0.0) (if (> y 0) 1.0 0.0) (if (> z 0) 1.0 0.0)]
-         high [(if (< x (int/sub s.nx 1)) 1.0 0.0)
-               (if (or open_top (< y (int/sub s.ny 1))) 1.0 0.0)
-               (if (< z (int/sub s.nz 1)) 1.0 0.0)]]
+         low [(if (int/gt x 0) 1.0 0.0) (if (int/gt y 0) 1.0 0.0) (if (int/gt z 0) 1.0 0.0)]
+         high [(if (int/lt x (int/sub s.nx 1)) 1.0 0.0)
+               (if (int/lt y (int/sub s.ny 1)) 1.0 (if open_top 2.0 0.0))
+               (if (int/lt z (int/sub s.nz 1)) 1.0 0.0)]]
     {:lo (/ low h2) :hi (/ high h2)}))
 
 ; With an axis-aligned seven-point stencil, each colour reads only the other colour.
-(defn fluid_relax_color_boundary :context value
+(defn fluid_relax_color_sor :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float))
-   (p : (array float)) (color : int) (empty_box : bool) (open_top : bool)]
+   (p : (array float)) (color : int) (empty_box : bool) (open_top : bool) (omega : float)]
   (fluid_map_cells s (fn [(c : int)]
     (let* [x (int/mod c s.nx) row (int/div c s.nx)
            y (int/mod row s.ny) z (int/div row s.ny)
            parity (int/mod (int/add x (int/add y z)) 2)]
-      (if (= parity color)
+      (if (int/eq parity color)
         (let* [w (if empty_box
                    (fluid_box_weights s x y z open_top)
-                   (fluid_pressure_weights s faces c))
-               diagonal (dot (+ w.lo w.hi) [1.0 1.0 1.0])
-               around (+ (dot w.lo (fluid_pressure_side s p c -1))
-                         (dot w.hi (fluid_pressure_upper s p c open_top)))]
-          (if (> diagonal 0.0) (/ (- around (array/nth rhs c)) diagonal) 0.0))
+                   (fluid_pressure_weights_boundary s faces c open_top))
+               diagonal (dot (+ w.lo w.hi) [1.0 1.0 1.0])]
+          (if (> diagonal 0.0)
+            (let* [pc (array/nth p c) centre [pc pc pc]
+                   lap (+ (dot w.lo (- (fluid_pressure_side s p c -1) centre))
+                          (dot w.hi (- (fluid_pressure_upper s p c open_top) centre)))
+                   delta (/ (- lap (array/nth rhs c)) diagonal)]
+              (+ pc (if (= omega 1.0) delta (* omega delta))))
+            0.0))
         (array/nth p c))))))
+
+(defn fluid_relax_color_boundary :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float))
+   (p : (array float)) (color : int) (empty_box : bool) (open_top : bool)]
+  (fluid_relax_color_sor s faces rhs p color empty_box open_top 1.0))
+
+(defn fluid_relax_sor :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float))
+   (initial : (array float)) (sweeps : int) (first : int) (empty_box : bool) (open_top : bool) (omega : float)]
+  (iterate sweeps initial (fn [(p : (array float))]
+    (fluid_relax_color_sor s faces rhs (fluid_relax_color_sor s faces rhs p first empty_box open_top omega)
+      (int/sub 1 first) empty_box open_top omega))))
 
 (defn fluid_relax :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float))
@@ -113,9 +139,7 @@
 (defn fluid_relax_boundary :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float))
    (initial : (array float)) (sweeps : int) (first : int) (empty_box : bool) (open_top : bool)]
-  (iterate sweeps initial (fn [(p : (array float))]
-    (fluid_relax_color_boundary s faces rhs (fluid_relax_color_boundary s faces rhs p first empty_box open_top)
-      (int/sub 1 first) empty_box open_top))))
+  (fluid_relax_sor s faces rhs initial sweeps first empty_box open_top 1.0))
 
 (defn fluid_subtract_pressure :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (flux : (array vec3))
                                                (p : (array float))]
@@ -125,8 +149,10 @@
                                                (p : (array float)) (open_top : bool)]
   (let* [h (fluid_spacing s)]
     (fluid_map_cells s (fn [(c : int)]
-      (let* [pc (array/nth p c)]
-        (- (array/nth flux c) (/ (* (array/nth faces c) (- (fluid_pressure_upper s p c open_top) [pc pc pc])) h)))))))
+      (let* [pc (array/nth p c) f (array/nth faces c)
+             top (and open_top (int/eq (fluid_neighbour s c 0 1 0) c))
+             w [f.x (if top (* 2.0 f.y) f.y) f.z]]
+        (- (array/nth flux c) (/ (* w (- (fluid_pressure_upper s p c open_top) [pc pc pc])) h)))))))
 
 (defn fluid_project :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (flux : (array vec3)) (sweeps : int)]
   (let* [rhs (fluid_divergence s flux)
@@ -151,8 +177,8 @@
                        i (int/add q.i (step x d.x)) j (int/add q.j (step y d.y)) k (int/add q.k (step z d.z))]
                   (if (> crossing 1.0)
                     (assoc q :done true)
-                    (if (or (or (< i 0) (>= i nx))
-                            (or (or (< j 0) (>= j ny)) (or (< k 0) (>= k nz))))
+                    (if (or (or (int/lt i 0) (int/ge i nx))
+                            (or (or (int/lt j 0) (int/ge j ny)) (or (int/lt k 0) (int/ge k nz))))
                       (assoc (assoc q :done true) :hit true)
                       (if (>= (grid_cell s solid i j k) 0.5)
                         (assoc (assoc q :done true) :hit true)
@@ -177,9 +203,9 @@
                        i (int/add q.i (step x d.x)) j (int/add q.j (step y d.y)) k (int/add q.k (step z d.z))]
                   (if (> crossing 1.0)
                     (assoc q :done true)
-                    (if (or (or (< i 0) (>= i nx))
-                            (or (or (< j 0) (>= j ny)) (or (< k 0) (>= k nz))))
-                      (assoc (assoc (assoc q :done true) :hit true) :exit_top (>= j ny))
+                    (if (or (or (int/lt i 0) (int/ge i nx))
+                            (or (or (int/lt j 0) (int/ge j ny)) (or (int/lt k 0) (int/ge k nz))))
+                      (assoc (assoc (assoc q :done true) :hit true) :exit_top (int/ge j ny))
                       (if (>= (grid_cell s solid i j k) 0.5)
                         (assoc (assoc q :done true) :hit true)
                         {:i i :j j :k k :done false :hit false :exit_top false
@@ -235,8 +261,8 @@
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (c : int)]
   (let* [h (fluid_spacing s)
          taps (fn [(i : int) (j : int) (k : int)]
-                (+ (if (= (fluid_neighbour s c i j k) c) 0.0 1.0)
-                   (if (= (fluid_neighbour s c (int/sub 0 i) (int/sub 0 j) (int/sub 0 k)) c) 0.0 1.0)))]
+                (+ (if (int/eq (fluid_neighbour s c i j k) c) 0.0 1.0)
+                   (if (int/eq (fluid_neighbour s c (int/sub 0 i) (int/sub 0 j) (int/sub 0 k)) c) 0.0 1.0)))]
     (* h [(max (taps 1 0 0) 1.0) (max (taps 0 1 0) 1.0) (max (taps 0 0 1) 1.0)])))
 
 (defn fluid_curl :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (velocity : (array vec3))]
@@ -477,7 +503,7 @@
 
 (defn fluid_residual_cell_boundary :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float)) (p : (array float)) (c : int) (open_top : bool)]
-  (let* [w (fluid_pressure_weights s faces c) pc (array/nth p c) centre [pc pc pc]]
+  (let* [w (fluid_pressure_weights_boundary s faces c open_top) pc (array/nth p c) centre [pc pc pc]]
     (- (array/nth rhs c)
        (+ (dot w.lo (- (fluid_pressure_side s p c -1) centre))
           (dot w.hi (- (fluid_pressure_upper s p c open_top) centre))))))
@@ -533,17 +559,18 @@
   (let* [initial_shape {:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size}
          fine {:shape initial_shape :faces faces :rhs rhs :pressure initial}
          history {:a fine :b fine :c fine :d fine :e fine :f fine}
+         coarse_sweeps (if open_top 3 2)
          down (iterate 6 {:level fine :history history :depth 0} (fn [st]
                 (let* [level st.level shape level.shape coarse (fluid_coarsen shape) h st.history]
                   (if (or (<= (max shape.nx (max shape.ny shape.nz)) 4)
-                          (= (grid_count coarse) (grid_count shape)))
+                          (int/eq (grid_count coarse) (grid_count shape)))
                     st
                     (let* [finest (= st.depth 0)
                            ; The first cycle ends with red. Its neighbours and RHS have not changed,
                            ; so resume at black instead of repeating an identical red pass.
                            pre (if (and finest restart_from_red)
                                  (fluid_relax_color_boundary shape level.faces level.rhs level.pressure 1 true open_top)
-                                 (fluid_relax_boundary shape level.faces level.rhs level.pressure (if finest finest_sweeps 2) 0 true open_top))
+                                 (fluid_relax_boundary shape level.faces level.rhs level.pressure (if finest finest_sweeps coarse_sweeps) 0 true open_top))
                            coarse_zero (array/float (grid_count coarse) 0.0)]
                       {:depth (int/add st.depth 1)
                        :level {:shape coarse :faces (fluid_faces_boundary coarse coarse_zero open_top)
@@ -551,20 +578,38 @@
                        :history {:a {:shape shape :faces level.faces :rhs level.rhs :pressure pre} :b h.a :c h.b :d h.c :e h.d :f h.e}}))))
                 :until (fn [prev next] (= prev.depth next.depth)))
          coarsest down.level
-         p (fluid_relax_boundary coarsest.shape coarsest.faces coarsest.rhs coarsest.pressure
-             (if open_top 16 6) 0 true open_top)
+         ; The pure-Y open-top mode has a much longer wavelength than closed-box modes; optimal
+         ; red-black SOR solves the coarsest grid cleanly in the same 16 sweeps.
+         ch (fluid_spacing coarsest.shape)
+         cinv (/ [1.0 1.0 1.0] (* ch ch))
+         cwx (if (int/gt coarsest.shape.nx 1) (* 2.0 cinv.x) 0.0)
+         cwy (* 2.0 cinv.y)
+         cwz (if (int/gt coarsest.shape.nz 1) (* 2.0 cinv.z) 0.0)
+         cmu (/ (+ (+ cwx cwz) (* cwy (cos (/ 1.5707963267948966 (float coarsest.shape.ny))))) (+ (+ cwx cwz) cwy))
+         coarsest_omega (if open_top (min 1.9 (/ 2.0 (+ 1.0 (sqrt (max 1e-6 (- 1.0 (* cmu cmu))))))) 1.0)
+         p (fluid_relax_sor coarsest.shape coarsest.faces coarsest.rhs coarsest.pressure
+             (if open_top 16 6) 0 true open_top coarsest_omega)
+         level_scale (if open_top
+                       (* correction_scale (if (int/ge down.depth 6) 1.02 (if (int/ge down.depth 5) 1.024 1.03)))
+                       correction_scale)
          up (iterate down.depth {:shape coarsest.shape :pressure p :history down.history} (fn [st]
               (let* [h st.history level h.a shape level.shape
+                     coarse_h (fluid_spacing st.shape)
+                     top_y (+ st.shape.origin.y st.shape.size.y)
+                     half_hy (* 0.5 coarse_h.y)
                      ; ponytail: mild coarse overcorrection offsets rediscretization error.
                      ; Replace this factor when using an adjoint transfer and Galerkin operator.
+                     ; With open_top, prolongate linearly to p = 0 on the top face (0.5 at the top fine cell).
                      corrected (fluid_map_cells shape (fn [(i : int)]
                                  (let* [pos (grid_position shape i)
-                                        q (fluid_sample_float st.shape st.pressure pos)]
-                                   (+ (array/nth level.pressure i)
-                                      (* correction_scale (if open_top (* q (fluid_top_weight st.shape pos)) q))))))]
+                                        q (fluid_sample_float st.shape st.pressure pos)
+                                        w (if open_top (min 1.0 (max 0.0 (/ (- top_y pos.y) half_hy))) 1.0)]
+                                   (+ (array/nth level.pressure i) (* level_scale (* q w))))))]
                 {:shape shape
                  :pressure (fluid_relax_boundary shape level.faces level.rhs corrected
-                             (if (= (grid_count shape) (grid_count initial_shape)) finest_sweeps 2) 1 true open_top)
+                             (if (int/eq (grid_count shape) (grid_count initial_shape))
+                               (if (and restart_from_red open_top) (int/add finest_sweeps 1) finest_sweeps)
+                               coarse_sweeps) 1 true open_top)
                  :history {:a h.b :b h.c :c h.d :d h.e :e h.f :f h.f}})))]
     up.pressure))
 
@@ -583,12 +628,11 @@
          n (min s.nx (min s.ny s.nz))
          large (>= n 64)
          sweeps (if large 1 2)
-         ; The closed-box overcorrection is unstable on large outlet grids.
          closed_scale (if (>= n 256) 1.035 (if (>= n 128) 1.042 1.0525))
-         scale (if large (if open_top 0.75 closed_scale) 1.04)
+         scale (if open_top 1.0 (if large closed_scale 1.04))
          first (fluid_vcycle_from_boundary s faces rhs zero sweeps scale false open_top)]
     (if (or large open_top)
-      (fluid_vcycle_from_boundary s faces rhs first sweeps scale (and large (not open_top)) open_top)
+      (fluid_vcycle_from_boundary s faces rhs first sweeps scale large open_top)
       first)))
 
 ; ponytail: keep obstacle projection on the fine-grid stencil until coarse aggregates
@@ -624,12 +668,12 @@
          i (fluid_neighbour s c -1 0 0) j (fluid_neighbour s c 0 -1 0) k (fluid_neighbour s c 0 0 -1)
          l (array/nth velocity i) m (array/nth velocity j) n (array/nth velocity k)
          upper_mask (if masked (array/nth faces c)
-                      [(if (= c a) 0.0 1.0) (if (and (not open_top) (= c b)) 0.0 1.0) (if (= c d) 0.0 1.0)])
+                      [(if (int/eq c a) 0.0 1.0) (if (and (not open_top) (int/eq c b)) 0.0 1.0) (if (int/eq c d) 0.0 1.0)])
          lower_mask (if masked (fluid_face_lower s faces c)
-                      [(if (= c i) 0.0 1.0) (if (= c j) 0.0 1.0) (if (= c k) 0.0 1.0)])
+                      [(if (int/eq c i) 0.0 1.0) (if (int/eq c j) 0.0 1.0) (if (int/eq c k) 0.0 1.0)])
          low (* lower_mask (* 0.5 (+ [l.x m.y n.z] v)))]
     {:hi (* upper_mask (* 0.5 (+ v [x.x y.y z.z])))
-     :lo [(if (= c i) 0.0 low.x) (if (= c j) 0.0 low.y) (if (= c k) 0.0 low.z)]
+     :lo [(if (int/eq c i) 0.0 low.x) (if (int/eq c j) 0.0 low.y) (if (int/eq c k) 0.0 low.z)]
      :upper_mask upper_mask :lower_mask lower_mask}))
 
 (defn fluid_velocity_divergence_with_mask :context value
@@ -656,8 +700,10 @@
   (let* [h (fluid_spacing s)]
     (fluid_map_cells s (fn [(c : int)]
       (let* [p (array/nth pressure c) pc [p p p] flux (fluid_velocity_faces_boundary s velocity faces c masked open_top)
+             top (and open_top (int/eq (fluid_neighbour s c 0 1 0) c))
+             w [flux.upper_mask.x (if top (* 2.0 flux.upper_mask.y) flux.upper_mask.y) flux.upper_mask.z]
              high (- flux.hi
-                     (/ (* flux.upper_mask (- (fluid_pressure_upper s pressure c open_top) pc)) h))
+                     (/ (* w (- (fluid_pressure_upper s pressure c open_top) pc)) h))
              low (- flux.lo
                     (/ (* flux.lower_mask (- pc (fluid_pressure_side s pressure c -1))) h))]
         (* 0.5 (+ high low)))))))

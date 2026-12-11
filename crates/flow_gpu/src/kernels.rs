@@ -44,6 +44,7 @@ pub fn compaction() -> &'static Kernel {
     KERNEL.get_or_init(|| {
         let (source, bytes) = shader!("compact");
         Kernel {
+            tiled: false,
             source: source.to_owned(),
             spirv: spirv(bytes, &range(6)),
             entry: "compact_mask".to_owned(),
@@ -56,6 +57,7 @@ pub fn compaction() -> &'static Kernel {
             output_uint32: vec![false],
             input_widths: vec![1],
             input_uint32: vec![false],
+            index_inputs: vec![],
             gathers: vec![],
             gather_uint32: vec![],
             counts: None,
@@ -70,6 +72,7 @@ pub fn compaction_uint32() -> &'static Kernel {
     KERNEL.get_or_init(|| {
         let (source, bytes) = shader!("compact_uint32");
         Kernel {
+            tiled: false,
             source: source.to_owned(),
             spirv: spirv(bytes, &range(6)),
             entry: "compact_mask_uint32".to_owned(),
@@ -182,7 +185,7 @@ pub fn fill_vectors() -> &'static Kernel {
 }
 
 /// A resident dispatch's threadgroup counts from a count cell, one thread. Buffers: the cell,
-/// {capacity, mul, div, group}, the three counts.
+/// {capacity, mul, div, group, row_groups}, the three counts.
 pub fn dispatch_arguments() -> &'static Kernel {
     static KERNEL: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
     KERNEL.get_or_init(|| {
@@ -191,7 +194,7 @@ pub fn dispatch_arguments() -> &'static Kernel {
             source: source.to_owned(),
             spirv: spirv(bytes, &range(3)),
             entry: "dispatch_arguments".to_owned(),
-            uniform_bytes: 16,
+            uniform_bytes: 20,
             interface: interface(3, 1),
             ..compaction().clone()
         }
@@ -245,6 +248,7 @@ pub fn normals() -> &'static Kernel {
     KERNEL.get_or_init(|| {
         let (source, bytes) = shader!("normals");
         Kernel {
+            tiled: false,
             source: source.to_owned(),
             spirv: spirv(bytes, &range(6)),
             entry: "point_normal".to_owned(),

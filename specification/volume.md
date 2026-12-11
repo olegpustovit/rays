@@ -95,10 +95,10 @@ x, then y, then z. So:
 | Approximate, f32 | Fast-precision device kernels running the same `volume.rays` gathers in float32 | `|device - cpu| <= 1e-5 * max(1, max |g|)` per sample |
 | Approximate, filtered | Half-float storage, 3D textures with hardware trilinear filtering (V5), fixed-point filter weights | `|device - cpu| <= 4e-3 * max(1, max |g|)` per sample |
 
-Kernels can compute cell indices in integer registers, but resident `array/range` sources currently
-carry indices through a float32 buffer. Above 2^24 cells, some indices in that buffer round before
-the kernel can load them. `sop/smoke_solve` and `sop/ink_solve` refuse simulation grids above
-16,777,216 cells with `E_GPU_FLOAT_RANGE`, as does the refined ink solver for either grid.
+Integer solver ranges and stencil addresses stay exact through device kernels. Large dispatches
+use two dimensions and reconstruct the linear, x-fastest lane in the shader. Dense smoke and ink,
+including refined ink, require three packed words per cell. They refuse grids greater than
+floor((2^32 - 1) / 3) cells with `E_GPU_INDEX_RANGE`. Device buffer and memory limits may be lower.
 ponytail: the f32 bound above is a target V4 must measure; tighten it to the
 measured worst case plus a margin when V4 lands.
 
@@ -140,9 +140,10 @@ centre curl, `N` the normalised gradient of `|omega|` (faded to zero where `|ome
 per cell) and `dx` the cell size, so one `confinement` value gives the same look at every resolution. Derivatives at
 the box walls are one-sided over one cell. A step writes zero for any non-finite velocity, density or temperature.
 
-With `:open_top true`, the +Y face of each fluid cell at the top opens to a zero-pressure
-ghost cell. The pressure stencil, residual and projected face gradient use the same boundary
-at every level. On large outlet grids the multigrid cycles damp the coarse correction.
+With `:open_top true`, the +Y face of each fluid cell at the top enforces a zero-pressure
+boundary on the top domain face (`p = 0` half a cell above the top cell centre, weight `2 / hy^2`).
+The pressure stencil, residual, prolongation and projected face gradient use the same boundary
+at every multigrid level, and the coarsest level solves with red-black SOR.
 The other walls and solid cells stay closed. The outlet permits flow in either direction. Density and temperature sample an empty ghost layer on inflow, and the scalar
 advection skips its MacCormack correction for round trips crossing that layer.
 

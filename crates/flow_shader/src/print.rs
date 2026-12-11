@@ -85,8 +85,9 @@ pub fn print_some(owner: &str, source: &dyn Fn(&str) -> String, wanted: &dyn Fn(
             continue;
         }
         let declarations = source(source_name);
-        files.push((format!("{name}.metal"), ok(name, raster::compute_msl(grid, metal, &declarations, entry))?.into_bytes()));
-        files.push((format!("{name}.comp.spv"), ok(name, raster::compute_spirv(grid, vulkan, &declarations, entry))?));
+        let tiled = owner == "flow_gpu" && matches!(name, "indices" | "float_indices" | "fill_vectors" | "copy" | "planes");
+        files.push((format!("{name}.metal"), ok(name, raster::compute_msl_grid(grid, tiled, metal, &declarations, entry))?.into_bytes()));
+        files.push((format!("{name}.comp.spv"), ok(name, raster::compute_spirv_grid(grid, tiled, vulkan, &declarations, entry))?));
     }
     if owner == "web" {
         return Err("the web owner (WGSL over flow_web) is not ported".to_owned());

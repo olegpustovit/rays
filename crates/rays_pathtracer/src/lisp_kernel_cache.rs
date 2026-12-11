@@ -236,6 +236,8 @@ fn decode(data: &[u8]) -> Option<FrontResult> {
     let counts = r.option()?;
     let scene = r.option()?;
     let kernel = emit::Kernel {
+        tiled: false,
+        index_inputs: vec![],
         source,
         entry,
         spirv: emit::SpirvLazy::from_val(spirv),

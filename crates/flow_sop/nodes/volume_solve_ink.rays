@@ -15,9 +15,9 @@
    (confinement : float 0.0 :label "Confinement" :min 0 :max 100 :hard_min 0)
    (dye_advection : text "donor" :label "Dye advection" :choices ["donor" "limited"])]
   (let* [shape (sop/volume_shape volume)
-         s (if (fluid_float_index_grid_fits shape)
+         s (if (fluid_index_grid_fits shape)
              shape
-             (error "E_GPU_FLOAT_RANGE" "sop/ink_solve requires at most 16777216 cells with float32 index transport."))
+             (error "E_GPU_INDEX_RANGE" "sop/ink_solve requires at most 1431655765 cells for 32-bit packed vec3 addressing."))
          solid (if (sop/volume_has_grid volume "solid")
                  (sop/volume_grid volume "solid" :type "float")
                  (exact (map (fn [(i : int)] 0.0) (array/range (grid_count s) :type int))))

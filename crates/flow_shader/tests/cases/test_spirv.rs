@@ -299,7 +299,18 @@ fn packed_half_grid_reads_both_lanes() {
     validate_spirv_bytes(&bytes);
 }
 
+fn tiled_integer_range_uses_invocation_id() {
+    let program = tp::compile("(map (fn [(i : int)] (float (int/mod (int/add i (frame/index)) 4093))) (array/range 16777473 :type int))");
+    let kernel = tp::ok(emit::kernel(&emit::Options { fast: true, tiled: true, ..Default::default() }, &program));
+    assert_eq!(kernel.index_inputs, [true]);
+    assert!(kernel.source.contains("gid.x+gid.y*") && !kernel.source.contains("input0["));
+    let (bytes, _, interface) = tp::ok(kernel.spirv.force());
+    assert_eq!(interface, kernel.interface);
+    validate_spirv_bytes(&bytes);
+}
+
 pub const CASES: &[(&str, fn())] = &[
+    ("tiled_integer_range_uses_invocation_id", tiled_integer_range_uses_invocation_id),
     ("printed_state_stencil", printed_state_stencil),
     ("packed_half_grid_reads_both_lanes", packed_half_grid_reads_both_lanes),
     ("exact_kernels_match_the_digest_goldens", exact_kernels_match_the_digest_goldens),

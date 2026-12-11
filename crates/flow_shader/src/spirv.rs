@@ -1565,7 +1565,7 @@ impl StageState {
                 let v3 = self.typ(e, 23, &[uint, 3]);
                 let b = self.builtin_variable(e, v3, 28);
                 let loaded = e.result(v3, 61, &[b]);
-                e.result(uint, 81, &[loaded, 0])
+                grid_index(e, loaded, self.spec.tiled)
             }
             None => {
                 let b = self.builtin_variable(e, uint, 29);
@@ -1719,6 +1719,7 @@ struct EP {
     raster: Option<StageState>,
     carried: Option<Vec<i64>>,
     input_uint32: Vec<bool>,
+    index_inputs: Vec<bool>,
     gather_uint32: Vec<bool>,
     uint32_words: Vec<i64>,
     output_uint32: Vec<bool>,
@@ -2256,6 +2257,10 @@ impl EP {
                 self.registers[at]
             }
             Instruction::IntConst(value) => self.e.l(*value),
+            Instruction::IntInput(input) if self.index_inputs.get(*input as usize) == Some(&true) => {
+                let long = self.e.long.expect("integer input type");
+                self.e.result(long, if self.e.int32 { 124 } else { 113 }, &[self.index])
+            }
             Instruction::IntInput(input) if self.input_uint32[*input as usize] => {
                 let l = self.e.load_uint(self.inputs[*input as usize], self.index);
                 self.widen_word(l)
@@ -2648,6 +2653,7 @@ impl Visit for EP {
 pub struct ProgramOptions {
     carried: Option<Vec<i64>>,
     input_uint32: Vec<bool>,
+    index_inputs: Vec<bool>,
     gather_uint32: Vec<bool>,
     uint32_words: Vec<i64>,
     output_uint32: Vec<bool>,
@@ -2673,6 +2679,7 @@ fn emit_program(
         raster: raster.take(),
         carried: options.carried.clone(),
         input_uint32: options.input_uint32.clone(),
+        index_inputs: options.index_inputs.clone(),
         gather_uint32: options.gather_uint32.clone(),
         uint32_words: options.uint32_words.clone(),
         output_uint32: options.output_uint32.clone(),
@@ -2755,6 +2762,7 @@ fn resident_count(e: &mut Emitter, layout: &kernel_layout::T, index: i64, buffer
 /// The optional arguments of [`kernel`]; `curves` selects the in-loop capsule test of linear curves.
 #[derive(Clone, Debug)]
 pub struct Options {
+    pub tiled: bool,
     pub fast: bool,
     pub instanced: bool,
     pub motion: bool,
@@ -2772,6 +2780,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Options {
         Options {
+            tiled: false,
             fast: false,
             instanced: false,
             motion: false,
@@ -2785,6 +2794,16 @@ impl Default for Options {
             unfold: None,
         }
     }
+}
+
+fn grid_index(e: &mut Emitter, gid: i64, tiled: bool) -> i64 {
+    let uint = e.uint;
+    let x = e.result(uint, 81, &[gid, 0]);
+    if !tiled { return x; }
+    let y = e.result(uint, 81, &[gid, 1]);
+    let width = e.u(crate::emit::NATIVE_ROW_THREADS);
+    let row = e.result(uint, 132, &[y, width]);
+    e.result(uint, 128, &[x, row])
 }
 
 struct Module {
@@ -2823,6 +2842,7 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
         ),
     );
     // the exact uint32 buffers and scalars, validated as Emit does
+    let index_inputs = if options.tiled && fast && options.unfold.is_none() { packed::host::integer_index_sources(&program) } else { vec![false; layout.view.widths.len()] };
     let mut input_uint32 = vec![false; layout.view.widths.len()];
     for i in &options.uint32_inputs {
         if !fast || *i < 0 || *i >= layout.view.widths.len() as i64 || layout.view.widths[*i as usize] != 1 {
@@ -2898,7 +2918,7 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
     let invocation_pointer = m.words.declare(32, &[1, vector3]);
     let mut inputs = Vec::new();
     for (index, used) in layout.input_used.iter().enumerate() {
-        inputs.push(if *used { m.bind(if input_uint32[index] { uint_storage } else { storage }, 12, index as i64, BindingKind::StorageBuffer) } else { 0 });
+        inputs.push(if *used && !index_inputs[index] { m.bind(if input_uint32[index] { uint_storage } else { storage }, 12, index as i64, BindingKind::StorageBuffer) } else { 0 });
     }
     let mut outputs = Vec::new();
     for index in 0..layout.output_count {
@@ -3035,7 +3055,7 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
         (vars, pass)
     });
     let gid = e.result(vector3, 61, &[invocation]);
-    let index = e.result(uint, 81, &[gid, 0]);
+    let index = grid_index(&mut e, gid, options.tiled);
     let body = e.words.id();
     let finish = e.words.id();
     let count = resident_count(&mut e, &layout, index, counts);
@@ -3047,6 +3067,7 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
     let program_options = |carried: Option<Vec<i64>>| ProgramOptions {
         carried,
         input_uint32: input_uint32.clone(),
+        index_inputs: index_inputs.clone(),
         gather_uint32: gather_uint32.clone(),
         uint32_words: uint32_words.clone(),
         output_uint32: output_uint32.clone(),
@@ -3175,6 +3196,7 @@ pub struct StageSpec {
     pub buffers: Vec<(i64, i64, bool)>,
     pub workgroup: Option<i64>,
     pub grid: bool,
+    pub tiled: bool,
 }
 
 /// A raster stage as a Vulkan vertex or fragment module, entry `main` (Raster's placement of
@@ -3266,7 +3288,7 @@ pub fn stage(s: &StageSpec, program: &packed::T) -> Result<Vec<u8>, Diagnostic> 
     e.status_bits = e.result(e.uint_function_pointer, 59, &[7, z]);
     let index = e.u(0);
     let mut raster = Some(st);
-    let options = ProgramOptions { carried: None, input_uint32: vec![], gather_uint32: vec![], uint32_words: vec![], output_uint32: vec![], signed_words: false };
+    let options = ProgramOptions { carried: None, input_uint32: vec![], index_inputs: vec![], gather_uint32: vec![], uint32_words: vec![], output_uint32: vec![], signed_words: false };
     emit_program(&mut e, &layout, &mut raster, &options, &[], &[], &[], index);
     if let Some(d) = e.failure.take() {
         return Err(d);

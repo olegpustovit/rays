@@ -1,4 +1,6 @@
 ; Parallel vertical strands displaced by a buoyant smoke plume from sop/smoke_solve, path traced over a dark studio.
+; Open-top plume resampled to a 16x24x16 guide field and Taubin/Catmull-Rom smoothed strands.
+; Hero render resolution: nx 64, ny 96, nz 64 (raise in the smoke graph before hero renders).
 (workspace smoke_strands
 
   ; Initial resting domain for sop/smoke_solve: warm puff near the base ready to rise and curl.
@@ -117,11 +119,10 @@
                                               (* (array/nth weights acc.tap) extended))})))]
             result.sum))))
 
-  ; Buoyant plume solved with V3's clamped MacCormack + 3-level multigrid V-cycle (tier_b = true on multiples of 4).
+  ; Buoyant plume solved with an open top; default 12x16x12 keeps CPU regressions fast (hero: 64x96x64).
   ; sop/smoke_solve advances one step per cooked frame from the seed; play the timeline to evolve the plume.
-  ; Open-top plume (vol-smoke solver): smoke leaves +Y so f60 does not form a lid shelf under the strands.
-  (graph smoke :context sop [(buoyancy : float 3.6) (confinement : float 16.0) (sweeps : int 6)]
-    (let* [res [12.0 16.0 12.0]
+  (graph smoke :context sop [(nx : float 12.0) (ny : float 16.0) (nz : float 12.0) (buoyancy : float 3.6) (confinement : float 16.0) (sweeps : int 6)]
+    (let* [res [nx ny nz]
            origin [-1.0 -1.4 -1.0]
            size [2.0 3.0 2.0]
            seed (sop/volume_pack (smoke_seed res origin size))
@@ -141,7 +142,7 @@
 
   ; Vertical curtain of strands softly parted by smoke density and plume velocity, then curve-smoothed.
   ; Open polylines with a point float `width` (world-space diameter) are traced as strands.
-  (graph strands :context sop [(count : int 160) (segments : int 160) (push : float 0.72) (spread : float 0.28) (drift : float 0.2) (width : float 0.007) (smooth_iters : int 22)]
+  (graph strands :context sop [(count : int 180) (segments : int 140) (push : float 0.72) (spread : float 0.28) (drift : float 0.2) (width : float 0.0065) (smooth_iters : int 18)]
     (let* [anchors (sop/line :kind "Points"
                              :origin [-1.55 -1.45 0.0]
                              :direction [1.0 0.0 0.0]
@@ -163,9 +164,32 @@
                                 :color [0.85 0.87 0.9]
                                 :roughness 0.38)
            plume (ref smoke)
-           shape (sop/volume_shape plume)
-           density (sop/volume_grid plume "density" :type "float")
-           velocity (sop/volume_grid plume "velocity" :type "vec3")
+           src_shape (sop/volume_shape plume)
+           src_density (sop/volume_grid plume "density" :type "float")
+           src_velocity (sop/volume_grid plume "velocity" :type "vec3")
+           ; Give the resampled grids their own packed device table before gathering at strand points.
+           shape (volume_shape [16.0 24.0 16.0] src_shape.origin src_shape.size)
+           indices (array/range (grid_count shape) :type int)
+           cells (sop/line :kind "Points" :points (grid_count shape) :length 0.0)
+           guide_d (sop/with_attr cells
+                                  "density"
+                                  (exact (map (fn [(i : int)]
+                                                (fluid_sample_float src_shape
+                                                    src_density
+                                                    (grid_position shape i)))
+                                              indices))
+                                  :type float)
+           guide_v (sop/with_attr guide_d
+                                  "velocity"
+                                  (exact (map (fn [(i : int)]
+                                                (fluid_sample_vec3 src_shape
+                                                    src_velocity
+                                                    (grid_position shape i)))
+                                              indices))
+                                  :type vec3)
+           guide (sop/null guide_v)
+           density (sop/attr guide "density" :type float)
+           velocity (sop/attr guide "velocity" :type vec3)
            guided (exact (map (fn [(p : vec3)]
                                 (strand_guide_step shape
                                     density

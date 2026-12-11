@@ -1,8 +1,8 @@
 exit 1
 File "crates/flow_sop/solvers/fluid.rays", line 3, characters 0-31:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_map_cells.
-File "crates/flow_sop/solvers/fluid.rays", line 8, characters 0-48:
-Error [E_NAME]: Invalid, reserved or duplicate name: fluid_float_index_grid_fits.
+File "crates/flow_sop/solvers/fluid.rays", line 8, characters 0-42:
+Error [E_NAME]: Invalid, reserved or duplicate name: fluid_index_grid_fits.
 File "crates/flow_sop/solvers/fluid.rays", line 12, characters 0-92:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_spacing.
 File "crates/flow_sop/solvers/fluid.rays", line 15, characters 0-137:
@@ -25,119 +25,125 @@ File "crates/flow_sop/solvers/fluid.rays", line 59, characters 0-41:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_pressure_upper.
 File "crates/flow_sop/solvers/fluid.rays", line 66, characters 0-134:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_pressure_weights.
-File "crates/flow_sop/solvers/fluid.rays", line 70, characters 0-135:
+File "crates/flow_sop/solvers/fluid.rays", line 72, characters 0-52:
+Error [E_NAME]: Invalid, reserved or duplicate name: fluid_pressure_weights_boundary.
+File "crates/flow_sop/solvers/fluid.rays", line 80, characters 0-135:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_jacobi.
-File "crates/flow_sop/solvers/fluid.rays", line 81, characters 0-38:
+File "crates/flow_sop/solvers/fluid.rays", line 91, characters 0-38:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_box_weights.
-File "crates/flow_sop/solvers/fluid.rays", line 91, characters 0-47:
+File "crates/flow_sop/solvers/fluid.rays", line 101, characters 0-42:
+Error [E_NAME]: Invalid, reserved or duplicate name: fluid_relax_color_sor.
+File "crates/flow_sop/solvers/fluid.rays", line 122, characters 0-47:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_relax_color_boundary.
-File "crates/flow_sop/solvers/fluid.rays", line 108, characters 0-32:
+File "crates/flow_sop/solvers/fluid.rays", line 127, characters 0-36:
+Error [E_NAME]: Invalid, reserved or duplicate name: fluid_relax_sor.
+File "crates/flow_sop/solvers/fluid.rays", line 134, characters 0-32:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_relax.
-File "crates/flow_sop/solvers/fluid.rays", line 113, characters 0-41:
+File "crates/flow_sop/solvers/fluid.rays", line 139, characters 0-41:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_relax_boundary.
-File "crates/flow_sop/solvers/fluid.rays", line 120, characters 0-146:
+File "crates/flow_sop/solvers/fluid.rays", line 144, characters 0-146:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_subtract_pressure.
-File "crates/flow_sop/solvers/fluid.rays", line 124, characters 0-155:
+File "crates/flow_sop/solvers/fluid.rays", line 148, characters 0-155:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_subtract_pressure_boundary.
-File "crates/flow_sop/solvers/fluid.rays", line 131, characters 0-152:
+File "crates/flow_sop/solvers/fluid.rays", line 157, characters 0-152:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_project.
-File "crates/flow_sop/solvers/fluid.rays", line 138, characters 0-32:
+File "crates/flow_sop/solvers/fluid.rays", line 164, characters 0-32:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_trace.
-File "crates/flow_sop/solvers/fluid.rays", line 164, characters 0-41:
+File "crates/flow_sop/solvers/fluid.rays", line 190, characters 0-41:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_trace_boundary.
-File "crates/flow_sop/solvers/fluid.rays", line 190, characters 0-63:
+File "crates/flow_sop/solvers/fluid.rays", line 216, characters 0-63:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_has_solids.
-File "crates/flow_sop/solvers/fluid.rays", line 194, characters 0-102:
+File "crates/flow_sop/solvers/fluid.rays", line 220, characters 0-102:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_donors.
-File "crates/flow_sop/solvers/fluid.rays", line 201, characters 0-36:
+File "crates/flow_sop/solvers/fluid.rays", line 227, characters 0-36:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_departure.
-File "crates/flow_sop/solvers/fluid.rays", line 214, characters 0-45:
+File "crates/flow_sop/solvers/fluid.rays", line 240, characters 0-45:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_departure_boundary.
-File "crates/flow_sop/solvers/fluid.rays", line 229, characters 0-75:
+File "crates/flow_sop/solvers/fluid.rays", line 255, characters 0-75:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_finite.
-File "crates/flow_sop/solvers/fluid.rays", line 231, characters 0-107:
+File "crates/flow_sop/solvers/fluid.rays", line 257, characters 0-107:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_finite3.
-File "crates/flow_sop/solvers/fluid.rays", line 234, characters 0-39:
+File "crates/flow_sop/solvers/fluid.rays", line 260, characters 0-39:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_central_span.
-File "crates/flow_sop/solvers/fluid.rays", line 242, characters 0-115:
+File "crates/flow_sop/solvers/fluid.rays", line 268, characters 0-115:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_curl.
-File "crates/flow_sop/solvers/fluid.rays", line 259, characters 0-140:
+File "crates/flow_sop/solvers/fluid.rays", line 285, characters 0-140:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_confine.
-File "crates/flow_sop/solvers/fluid.rays", line 275, characters 0-131:
+File "crates/flow_sop/solvers/fluid.rays", line 301, characters 0-131:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_emit.
-File "crates/flow_sop/solvers/fluid.rays", line 281, characters 0-43:
+File "crates/flow_sop/solvers/fluid.rays", line 307, characters 0-43:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_linear_sampler.
-File "crates/flow_sop/solvers/fluid.rays", line 295, characters 0-39:
+File "crates/flow_sop/solvers/fluid.rays", line 321, characters 0-39:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_sample_float.
-File "crates/flow_sop/solvers/fluid.rays", line 299, characters 0-38:
+File "crates/flow_sop/solvers/fluid.rays", line 325, characters 0-38:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_sample_vec2.
-File "crates/flow_sop/solvers/fluid.rays", line 303, characters 0-38:
+File "crates/flow_sop/solvers/fluid.rays", line 329, characters 0-38:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_sample_vec3.
-File "crates/flow_sop/solvers/fluid.rays", line 308, characters 0-44:
+File "crates/flow_sop/solvers/fluid.rays", line 334, characters 0-44:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_cubic_sampler.
-File "crates/flow_sop/solvers/fluid.rays", line 327, characters 0-42:
+File "crates/flow_sop/solvers/fluid.rays", line 353, characters 0-42:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_limit.
-File "crates/flow_sop/solvers/fluid.rays", line 339, characters 0-37:
+File "crates/flow_sop/solvers/fluid.rays", line 365, characters 0-37:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_top_weight.
-File "crates/flow_sop/solvers/fluid.rays", line 346, characters 0-67:
+File "crates/flow_sop/solvers/fluid.rays", line 372, characters 0-67:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_linear_correct.
-File "crates/flow_sop/solvers/fluid.rays", line 360, characters 0-100:
+File "crates/flow_sop/solvers/fluid.rays", line 386, characters 0-100:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_transport_staged.
-File "crates/flow_sop/solvers/fluid.rays", line 390, characters 0-100:
+File "crates/flow_sop/solvers/fluid.rays", line 416, characters 0-100:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_transport_finish.
-File "crates/flow_sop/solvers/fluid.rays", line 397, characters 0-85:
+File "crates/flow_sop/solvers/fluid.rays", line 423, characters 0-85:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_linear_correct_boundary.
-File "crates/flow_sop/solvers/fluid.rays", line 419, characters 0-118:
+File "crates/flow_sop/solvers/fluid.rays", line 445, characters 0-118:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_transport_staged_boundary.
-File "crates/flow_sop/solvers/fluid.rays", line 455, characters 0-118:
+File "crates/flow_sop/solvers/fluid.rays", line 481, characters 0-118:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_transport_finish_boundary.
-File "crates/flow_sop/solvers/fluid.rays", line 460, characters 0-86:
+File "crates/flow_sop/solvers/fluid.rays", line 486, characters 0-86:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_transport.
-File "crates/flow_sop/solvers/fluid.rays", line 464, characters 0-33:
+File "crates/flow_sop/solvers/fluid.rays", line 490, characters 0-33:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_advect.
-File "crates/flow_sop/solvers/fluid.rays", line 469, characters 0-38:
+File "crates/flow_sop/solvers/fluid.rays", line 495, characters 0-38:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_advect_vec3.
-File "crates/flow_sop/solvers/fluid.rays", line 474, characters 0-40:
+File "crates/flow_sop/solvers/fluid.rays", line 500, characters 0-40:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_residual_cell.
-File "crates/flow_sop/solvers/fluid.rays", line 478, characters 0-49:
+File "crates/flow_sop/solvers/fluid.rays", line 504, characters 0-49:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_residual_cell_boundary.
-File "crates/flow_sop/solvers/fluid.rays", line 485, characters 0-35:
+File "crates/flow_sop/solvers/fluid.rays", line 511, characters 0-35:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_residual.
-File "crates/flow_sop/solvers/fluid.rays", line 490, characters 0-53:
+File "crates/flow_sop/solvers/fluid.rays", line 516, characters 0-53:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_restrict_residual_boundary.
-File "crates/flow_sop/solvers/fluid.rays", line 510, characters 0-51:
+File "crates/flow_sop/solvers/fluid.rays", line 536, characters 0-51:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_coarsen_axis.
-File "crates/flow_sop/solvers/fluid.rays", line 513, characters 0-92:
+File "crates/flow_sop/solvers/fluid.rays", line 539, characters 0-92:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_coarsen.
-File "crates/flow_sop/solvers/fluid.rays", line 519, characters 0-173:
+File "crates/flow_sop/solvers/fluid.rays", line 545, characters 0-173:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_transfer.
-File "crates/flow_sop/solvers/fluid.rays", line 525, characters 0-38:
+File "crates/flow_sop/solvers/fluid.rays", line 551, characters 0-38:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_vcycle_from.
-File "crates/flow_sop/solvers/fluid.rays", line 530, characters 0-47:
+File "crates/flow_sop/solvers/fluid.rays", line 556, characters 0-47:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_vcycle_from_boundary.
-File "crates/flow_sop/solvers/fluid.rays", line 571, characters 0-33:
+File "crates/flow_sop/solvers/fluid.rays", line 616, characters 0-33:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_vcycle.
-File "crates/flow_sop/solvers/fluid.rays", line 575, characters 0-47:
+File "crates/flow_sop/solvers/fluid.rays", line 620, characters 0-47:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_box_project_pressure.
-File "crates/flow_sop/solvers/fluid.rays", line 579, characters 0-56:
+File "crates/flow_sop/solvers/fluid.rays", line 624, characters 0-56:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_box_project_pressure_boundary.
-File "crates/flow_sop/solvers/fluid.rays", line 596, characters 0-40:
+File "crates/flow_sop/solvers/fluid.rays", line 640, characters 0-40:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_step_pressure.
-File "crates/flow_sop/solvers/fluid.rays", line 601, characters 0-49:
+File "crates/flow_sop/solvers/fluid.rays", line 645, characters 0-49:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_step_pressure_boundary.
-File "crates/flow_sop/solvers/fluid.rays", line 609, characters 0-39:
+File "crates/flow_sop/solvers/fluid.rays", line 653, characters 0-39:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_project_step.
-File "crates/flow_sop/solvers/fluid.rays", line 618, characters 0-50:
+File "crates/flow_sop/solvers/fluid.rays", line 662, characters 0-50:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_velocity_faces_boundary.
-File "crates/flow_sop/solvers/fluid.rays", line 635, characters 0-56:
+File "crates/flow_sop/solvers/fluid.rays", line 679, characters 0-56:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_velocity_divergence_with_mask.
-File "crates/flow_sop/solvers/fluid.rays", line 639, characters 0-65:
+File "crates/flow_sop/solvers/fluid.rays", line 683, characters 0-65:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_velocity_divergence_with_mask_boundary.
-File "crates/flow_sop/solvers/fluid.rays", line 648, characters 0-52:
+File "crates/flow_sop/solvers/fluid.rays", line 692, characters 0-52:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_project_centres_with_mask.
-File "crates/flow_sop/solvers/fluid.rays", line 653, characters 0-61:
+File "crates/flow_sop/solvers/fluid.rays", line 697, characters 0-61:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_project_centres_with_mask_boundary.
-File "crates/flow_sop/solvers/fluid.rays", line 665, characters 0-46:
+File "crates/flow_sop/solvers/fluid.rays", line 711, characters 0-46:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_velocity_divergence.
-File "crates/flow_sop/solvers/fluid.rays", line 669, characters 0-42:
+File "crates/flow_sop/solvers/fluid.rays", line 715, characters 0-42:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_project_centres.
