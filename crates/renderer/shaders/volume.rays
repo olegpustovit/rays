@@ -153,6 +153,15 @@
 (defn brick-axis :context value [(u : float) (count : float)]
   (min (max (floor (* u 0.125)) 0.) (- count 1.)))
 
+; Lattice index at the next brick face. Leave the rounded boundary sample for the next probe.
+(defn brick-exit :context value
+  [(b : vec3) (ou : vec3) (du : vec3) (inv-du : vec3) (t-near : float) (dt-local : float) (jitter : float)]
+  (let* [lo (* b 8.)
+         exit (min (axis-exit ou.x du.x inv-du.x lo.x)
+                   (min (axis-exit ou.y du.y inv-du.y lo.y)
+                        (axis-exit ou.z du.z inv-du.z lo.z)))]
+    (ceil (- (/ (- exit t-near) dt-local) (+ jitter 0.001)))))
+
 (defn clamp-unit :context value [(u : float) (half : float)]
   (min (max u half) (- 1. half)))
 
@@ -309,32 +318,31 @@
                           (min steps-f (+ (floor (+ (- (/ (- tb t-near) dt-local) jitter) 0.001)) 1.))]
                          [0. 0.]))
                      [0. steps-f])
-             marched (iterate steps {:k range.x :l [0. 0. 0.] :t [1. 1. 1.] :done (>= range.x range.y)}
-                       (fn [acc]
-                         (let* [tm (+ t-near (* (+ acc.k jitter) dt-local))
-                                u (fma3 [tm tm tm] du ou)
-                                b [(brick-axis u.x counts.x) (brick-axis u.y counts.y) (brick-axis u.z counts.z)]
-                                at (int/mul (int (fma (fma b.z counts.y b.y) counts.x b.x)) 2)
-                                ; The first pass runs even for an empty range: sample only inside it.
-                                occupied (and (< acc.k range.y)
-                                              (or (> (array/nth bricks at) 0.)
-                                                  (and (> emit-scale 0.)
-                                                       (> (if has-temp (array/nth bricks (int/add at 1)) 0.) emit-thresh))))
-                                next (if occupied
-                                       (let* [wt (* tm world-per-local)]
-                                         (march-sample params m acc.l acc.t u (fma3 [wt wt wt] ray-dir-w near-w) dt-world))
-                                       {:l acc.l :t acc.t})
-                                k-next (if occupied
-                                         (+ acc.k 1.)
-                                         (let* [lo (* b 8.)
-                                                exit (min (axis-exit ou.x du.x inv-du.x lo.x)
-                                                          (min (axis-exit ou.y du.y inv-du.y lo.y)
-                                                               (axis-exit ou.z du.z inv-du.z lo.z)))]
-                                           (max (+ acc.k 1.) (ceil (- (/ (- exit t-near) dt-local) (+ jitter 0.001))))))]
-                           {:k k-next :l next.l :t next.t
-                            :done (or (>= k-next range.y)
-                                      (and (< next.t.x 0.01) (and (< next.t.y 0.01) (< next.t.z 0.01))))}))
-                       :until (fn [prev next] next.done))
+             start {:k range.x :end range.x :l [0. 0. 0.] :t [1. 1. 1.] :done false}
+             marched (if (< range.x range.y)
+                       (iterate steps start
+                         (fn [acc]
+                           (let* [tm (+ t-near (* (+ acc.k jitter) dt-local))
+                                  u (fma3 [tm tm tm] du ou)
+                                  brick (if (< acc.k acc.end)
+                                          {:occupied true :end acc.end}
+                                          (let* [b [(brick-axis u.x counts.x) (brick-axis u.y counts.y) (brick-axis u.z counts.z)]
+                                                 at (int/mul (int (fma (fma b.z counts.y b.y) counts.x b.x)) 2)]
+                                            {:occupied (or (> (array/nth bricks at) 0.)
+                                                           (and (> emit-scale 0.)
+                                                                (> (if has-temp (array/nth bricks (int/add at 1)) 0.) emit-thresh)))
+                                             :end (brick-exit b ou du inv-du t-near dt-local jitter)}))
+                                  advance (+ acc.k 1.)
+                                  next (if brick.occupied
+                                         (let* [wt (* tm world-per-local)]
+                                           (march-sample params m acc.l acc.t u (fma3 [wt wt wt] ray-dir-w near-w) dt-world))
+                                         {:l acc.l :t acc.t})
+                                  k-next (if brick.occupied advance (max advance brick.end))]
+                             {:k k-next :end (if brick.occupied brick.end k-next) :l next.l :t next.t
+                              :done (or (>= k-next range.y)
+                                        (and (< next.t.x 0.01) (and (< next.t.y 0.01) (< next.t.z 0.01))))}))
+                         :until (fn [prev next] next.done))
+                       start)
              t-avg (/ (+ (+ marched.t.x marched.t.y) marched.t.z) 3.)
              alpha (min (max (- 1. t-avg) 0.) 1.)
              curve (array/nth params 109)
