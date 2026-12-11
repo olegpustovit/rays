@@ -1,6 +1,7 @@
 //! Path-traced volume throughput at 1920x1080 on the native device.
 //! cargo run [--release] -p rays_pathtracer --example volume_bench -- [scene] [frames]
-//! Scenes: sphere (the V0 fixture sphere, 64^3), smoke (a 128^3 smoke plume), none (no medium).
+//! Scenes: sphere (the V0 fixture sphere, 64^3), smoke (a 128^3 smoke plume), smoke-look (smoke with a
+//! density remap and dual-lobe phase), smoke-fire (smoke-look with blackbody emission), none (no medium).
 //! Prints the warm median and p90 of the device time per frame (queue timestamps when the backend has them)
 //! and of the host's submit+wait wall time, samples/s, and Mrays/s from the CPU walker's rays per sample.
 use flow_check::ray_host::{self, Hit};
@@ -77,10 +78,29 @@ fn smoke(n: usize) -> Vec<f64> {
 fn volume(scene: &str) -> Option<p::Volume> {
     let (n, density, absorption, scattering, g) = match scene {
         "sphere" => (64, sphere(64), [0.4, 0.8, 1.6], 3., 0.3),
-        "smoke" => (128, smoke(128), [0.3, 0.3, 0.35], 6., 0.4),
+        "smoke" | "smoke-look" | "smoke-fire" => (128, smoke(128), [0.3, 0.3, 0.35], 6., 0.4),
         _ => return None,
     };
-    Some(p::Volume { look: Default::default(), resolution: [n; 3], origin: [-1., 0.05, -1.], size: [2.; 3], density: Arc::new(density), absorption, scattering, anisotropy: g, temperature: None })
+    // smoke-look: the density remap and a dual-lobe phase; smoke-fire: also blackbody emission
+    // from a temperature of twice the density above 0.3
+    let look = match scene {
+        "smoke-look" | "smoke-fire" => rays::volume::Look {
+            density_floor: 0.05,
+            density_gamma: 1.4,
+            ramp: if scene == "smoke-fire" { rays::volume::Ramp::Blackbody } else { rays::volume::Ramp::Constant },
+            kelvin: 1500.,
+            phase_back: -0.3,
+            phase_mix: 0.25,
+            ..Default::default()
+        },
+        _ => Default::default(),
+    };
+    let temperature = (scene == "smoke-fire").then(|| p::Temperature {
+        grid: Arc::new(density.iter().map(|d| 2. * d).collect()),
+        emission: [0.05; 3],
+        threshold: Some(0.3),
+    });
+    Some(p::Volume { look, resolution: [n; 3], origin: [-1., 0.05, -1.], size: [2.; 3], density: Arc::new(density), absorption, scattering, anisotropy: g, temperature })
 }
 
 fn box_mesh(center: vec3::T, size: vec3::T) -> rays::mesh::Mesh {
