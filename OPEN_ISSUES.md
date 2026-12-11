@@ -292,5 +292,23 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   timed out under contention then passed on retry. Smoke workspace lowering
   alone took about 4.8 s. Smaller grids, uniform sources, a single pressure
   sweep and splitting domains into separate cases did not consistently fit
-  the same 5 s cap. Those fixture experiments were reverted. Allocation and
-  resident-raster failures remain open.
+  the same 5 s cap. Those fixture experiments were reverted. Windows origin/dev also
+  reproduced the run_ui_frames allocation failure (3,928 scrub allocations
+  per frame versus 3,915 for host edits). The run_values timeout was fixed
+  in `8a47a63cd` by splitting the same checks into three cases (1.071, 2.099
+  and 2.360 s).
+  The Vulkan viewport case passed in 3.434 s on this lane after `41c8ce0af`
+  sized the fixture to expose the mode controls. On Windows origin/dev it
+  failed during raster setup with an invalid Vulkan pipeline descriptor.
+  The strand raster-residency case still exceeds 5 s on both Windows
+  origin/dev (5.048 s) and this lane (5.094 s).
+- A guarded 512^3 retry initialized the fixture on the device. It reached
+  14.53 GB process private memory and 4,784 MiB NVIDIA device usage before
+  the guard stopped it at 8.482 s with 0% sampled GPU utilization. No full
+  step completed. The 32^3 control produced finite output and expected
+  density in 1.914 GPU ms and 204.255 ms step wall, then hit a Windows
+  access violation at teardown. The experimental fixture was reverted.
+  The full-step host allocation spike remains open.
+- Rendered all 720 frames for the three checked-in sketches in both raster and
+  64-spp path-traced modes. The 1080p PNGs and per-frame timings are under
+  `D:\rays-vol-out\final\seq`. FFmpeg was unavailable.
