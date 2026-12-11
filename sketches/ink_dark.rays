@@ -53,7 +53,7 @@
                             :weight weight
                             :viscosity viscosity
                             :density_threshold 0.095
-                            :density_transition 0.05
+                            :density_transition 0.10
                             :sweeps sweeps
                             :tier_b true
                             :dye_advection "limited")))
@@ -64,29 +64,29 @@
                               :absorption [3.13 1.28 0.095]
                               :scattering [9.4 9.4 9.4]
                               :phase 0.23
-                              :density_scale 20.0
+                              :density_scale 16.0
                               :scatter_octaves 3
                               :light_resolution 128
                               :steps 160
                               :light_steps 96)
            camera (scene/camera :name "main"
-                                :eye [0.17 -0.43 0.95]
-                                :target [0.015 -0.54 0.03]
-                                :fov 0.25
-                                :focus_distance 0.86
+                                :eye [0.35 -0.31 2.45]
+                                :target [-0.03 -0.40 0.0]
+                                :fov 0.205
+                                :focus_distance 2.42
                                 :aperture 0.0015)
            portrait (scene/camera :name "portrait"
-                                  :eye [0.17 -0.43 0.95]
-                                  :target [0.015 -0.54 0.03]
-                                  :fov 0.51
-                                  :focus_distance 0.86
+                                  :eye [0.35 -0.31 2.45]
+                                  :target [-0.03 -0.40 0.0]
+                                  :fov 0.52
+                                  :focus_distance 2.42
                                   :aperture 0.0015)
            key (scene/light :name "key"
                             :shape "Area"
                             :translate [-0.83 0.46 1.15]
                             :target [0.0 -0.66 0.0]
-                            :color "#c6daff"
-                            :intensity 2.45
+                            :color "#b3d5ff"
+                            :intensity 2.0
                             :width 1.25
                             :height 1.65)
            sky (scene/world (ref world) :name "studio"
@@ -108,7 +108,7 @@
                     :sharpness 1))
 
   (graph grade :context material
-    (material/film :saturation 0.93))
+    (material/film :saturation 1.08))
 
   (graph settings :context settings
     (settings/config :title "Ink dark" :width 1920 :height 1080)))

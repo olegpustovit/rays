@@ -314,3 +314,17 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   1920×1080 landscape traced in 687 s. The portrait fills the frame. The landscape
   retains some background along the left edge, and the folds remain softer than
   the reference photograph. The white plume scene stays unchanged.
+
+## Dark ink close-up, viscous rolled sheets
+
+- Two steady offset slit jets feed counter-rotating currents in the existing tank.
+  The refined limited solve uses 160×280×160 velocity, 320×560×320 dye,
+  kinematic viscosity 0.0015, and zero vorticity confinement. The projected
+  smoothstep maps display density from 0.095 to 0.195 on the device while preserving
+  the carried dye. The viscosity, graph projection, and scene source checks passed.
+- At frame 270, the long-lens portrait separates overlapping opaque sheets. A single
+  cool soft key and chromatic albedo give the folds their blue shadows. Widening the
+  density transition and reducing extinction suppressed the most visible stair
+  bands in the 540×960, 256 spp preview. Its blue foreground luma percentiles 15,
+  50 and 95 are `#223247`, `#33547C`, and `#5687B2`. The trace took 226 s.
+  The preview and comparison are under `D:/rays-vol-out/hero/round4`.
