@@ -252,12 +252,12 @@ fn find_node(p: &mut P) -> ((f64, f64), (f64, f64)) {
                 && y > graph.y as f64 + 30. && y < (graph.y + graph.height) as f64 - 12.
         };
         let node = graph.geo.items.iter().filter_map(|(card, x, y)| {
-            if !matches!(&card.item, Item::Item(node) if node.zone.is_none()) {
+            if !matches!(&card.item, Item::Input(input) if input.name == "resolution") {
                 return None;
             }
             let at = (sx(graph, x + card.w / 2.), sy(graph, y + card.h.min(20.) / 2.));
             in_view(at).then_some(at)
-        }).next().expect("no visible card");
+        }).next().expect("no visible isogrid resolution input");
         let empty = (0..graph.height).step_by(24).flat_map(|y| {
             (0..graph.width).step_by(24).map(move |x| ((graph.x + x) as f64, (graph.y + y) as f64))
         }).find(|&(x, y)| {

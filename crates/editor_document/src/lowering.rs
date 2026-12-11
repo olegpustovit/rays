@@ -968,19 +968,20 @@ pub(crate) fn lower_workspace(options: &Options, factories: Option<&[Factory]>, 
         Some(doc) => doc.homes.clone(),
         None => document::no_homes(),
     };
-    let previous_literal: Option<R<lower_mod::T>> = previous.and_then(|doc| {
+    let previous_literal: Option<R<Arc<lower_mod::T>>> = previous.and_then(|doc| {
         let old = &doc.workspace.ws;
         let lowered = &doc.workspace.lowered;
         let changes = if same_gpu(&gpu, &lowered.gpu) && lowered.defer == defer { workspace_doc::literal_changes(old, workspace) } else { None }?;
-        let mut result: Option<R<lower_mod::T>> = Some(Ok((**lowered).clone()));
-        for change in &changes {
+        let Some((first, rest)) = changes.split_first() else { return Some(Ok(lowered.clone())) };
+        let mut result = literal_edit::lower(lowered, first);
+        for change in rest {
             result = match result {
                 None => None,
                 Some(Err(e)) => Some(Err(e)),
                 Some(Ok(l)) => literal_edit::lower(&l, change),
             };
         }
-        result
+        result.map(|lowered| lowered.map(Arc::new))
     });
     // a layout edit changes the editor graph alone (and the graphs written after it get fresh syntax):
     // those are evaluated again over the previous plan when nothing else can see them
@@ -998,7 +999,7 @@ pub(crate) fn lower_workspace(options: &Options, factories: Option<&[Factory]>, 
     let layout_only = previous_graphs.as_ref().is_some_and(|(_, editors)| *editors);
     let lowered = match (previous_literal, previous_graphs) {
         (Some(result), _) => result?,
-        (None, Some((lowered, _))) => lowered,
+        (None, Some((lowered, _))) => Arc::new(lowered),
         (None, None) => {
             let lower = |gpu: &gpu::Config| -> R<lower_mod::T> {
                 let o = lower_mod::Options {
@@ -1013,10 +1014,10 @@ pub(crate) fn lower_workspace(options: &Options, factories: Option<&[Factory]>, 
                 lower_mod::of_checked(factories.map(<[Factory]>::to_vec), o, &workspace.checked)
             };
             let lowered = lower(&gpu)?;
-            match (gpu.backend.is_some(), plan_window(workspace, &lowered.plan)) {
+            Arc::new(match (gpu.backend.is_some(), plan_window(workspace, &lowered.plan)) {
                 (true, Ok(window)) if window.fast != gpu.fast => lower(&gpu::Config { fast: window.fast, ..gpu })?,
                 _ => lowered,
-            }
+            })
         }
     };
     let workspace: workspace_doc::T = if workspace.checked.approx == lowered.approx && workspace.checked.approx_reasons == lowered.approx_reasons {
@@ -1040,7 +1041,7 @@ pub(crate) fn lower_workspace(options: &Options, factories: Option<&[Factory]>, 
             let ws = if has_settings(workspace) { workspace.clone() } else { workspace_doc::T { settings: doc.settings.clone(), ..workspace.clone() } };
             return Ok(document::T {
                 shell: editor.map(|e| shell_of(e, Vec::new(), previous)),
-                workspace: document::Workspace { ws, lowered: Arc::new(lowered), fast: doc.workspace.fast.clone() },
+                workspace: document::Workspace { ws, lowered, fast: doc.workspace.fast.clone() },
                 ..doc.clone()
             });
         }
@@ -1291,7 +1292,7 @@ pub(crate) fn lower_workspace(options: &Options, factories: Option<&[Factory]>, 
         strand_methods,
         workspace: document::Workspace {
             ws: workspace,
-            lowered: Arc::new(lowered),
+            lowered,
             fast,
         },
     })
