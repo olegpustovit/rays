@@ -50,11 +50,9 @@ pub(super) fn child()->bool {
     assert!(crate::common::gpu(),"native GPU required");let source=std::fs::read_to_string(path).unwrap();let gpu=wg::create(None);wg::qualification(&gpu);
     wg::with_backend(&gpu,true,&mut |config|std::fs::write(std::env::var_os("RAYS_NATIVE_SCRUB_OUTPUT").expect("child output path"),cook_doc(&document(&source,config))).unwrap());wg::close(&gpu);crate::common::release_keepalive();true
 }
-pub(super) fn run() {
+pub(super) fn run(start: usize, end: usize) {
     assert!(crate::common::gpu(),"native GPU required");let catalog=rays_editor::workspace_catalog(None).unwrap();
-    // The scrub oracle runs in fresh GPU processes. Keep the edit chain and byte checks
-    // intact at a smaller grid; native_chain_frames still covers the full default size.
-    let n: i64 = std::env::var("GRID_SIDE").map(|s| s.parse().expect("GRID_SIDE integer")).unwrap_or(128);
+    let n = side();
     let source=std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"),"/../../sketches/gpu_sea.rays")).unwrap().replace("(side : int 1000)",&format!("(side : int {n})"));
     let gpu=wg::create(None);wg::qualification(&gpu);
     wg::with_backend(&gpu,true,&mut |config|{
@@ -64,21 +62,23 @@ pub(super) fn run() {
         let dir=std::env::temp_dir().join(format!("rays-native-scrub-{}",std::process::id()));std::fs::create_dir_all(&dir).unwrap();
         // Fresh processes run concurrently, one per distinct text (step 7 repeats step 5's text), and are checked after the scrub.
         let mut fresh:Vec<(String,std::path::PathBuf,std::process::Child)>=Vec::new();let mut checks=Vec::new();
-        for (i,(node,key,sub,value)) in steps.into_iter().enumerate() {
+        for (i,(node,key,sub,value)) in steps.into_iter().take(end).enumerate() {
             let op=Op::SetArg {node:vec!["sea".into(),node.into()],key:ArgKey::Kw(key.into()),sub,value:ok(flow_syntax::syntax::parse(value)).remove(0)};
             let ws=ok(wd::edit(&catalog,&doc.workspace.ws,&op));
-            let text=wd::to_text(&ws).unwrap();
-            let index=fresh.iter().position(|(t,_,_)|*t==text).unwrap_or_else(|| {
+            let index = (i >= start).then(|| {
+                let text=wd::to_text(&ws).unwrap();
+                fresh.iter().position(|(t,_,_)|*t==text).unwrap_or_else(|| {
                 let (input,output)=(dir.join(format!("source{i}.rays")),dir.join(format!("geometry{i}.bin")));std::fs::write(&input,&text).unwrap();
                 let child=std::process::Command::new(std::env::current_exe().unwrap()).env("RAYS_NATIVE_SCRUB_INPUT",&input).env("RAYS_NATIVE_SCRUB_OUTPUT",&output)
                     .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap();
                 fresh.push((text,output,child));fresh.len()-1
+                })
             });
             let before=wg::image_stats(&gpu).0;
             doc=ok(lowering::of_workspace(&lowering::Options {previous:Some(doc.clone()),..Default::default()},&ws));let scrubbed=cook_doc(&doc);let after=wg::image_stats(&gpu).0;
             let compiled=after.pipeline_compilations-before.pipeline_compilations;println!("scrub {key} {value}: {compiled} pipelines, {} runners",after.runners_created-before.runners_created);
             if i==7 {assert_eq!(compiled,0,"scrub back compiled pipeline");}
-            checks.push((key,value,scrubbed,index));
+            if let Some(index) = index { checks.push((key,value,scrubbed,index)); }
         }
         let fresh:Vec<Vec<u8>>=fresh.into_iter().map(|(_,output,child)| {
             let result=child.wait_with_output().unwrap();assert!(result.status.success(),"fresh cook failed: {}",String::from_utf8_lossy(&result.stderr));std::fs::read(output).unwrap()
