@@ -145,6 +145,53 @@ fn sparse_brick_crossing() {
     assert!(actual.chunks_exact(4).all(|p| p[3] == 1.));
 }
 
+/// The look in the medium walk: a remapped density (1 -> (1 - 0.5)^2) attenuates by Beer-Lambert,
+/// blackbody emission integrates scene_core's ramp, and the dual lobe samples its mean cosine.
+const LOOK: &str = r#"
+        (let* [look {:remap true :floor 0.5 :gamma 2. :blackbody true :kelvin 3000. :dual true :g2 -0.4 :mix 0.3}
+               tr (medium-track-look s density majorants [0.25 0.6 1.2] 0. false density [0. 0. 0.] 0. false look
+                    [-1. 0.5 0.5] [1. 0. 0.] 3. rng)
+               glow (medium-track-look s density majorants [0. 0. 0.] 0. true density [1. 1. 1.] 0.5 true look
+                      [-1. 0.5 0.5] [1. 0. 0.] 3. tr.rng)
+               u (draw glow.rng) v (draw u.next)
+               w (medium-look-sample [1. 0. 0.] 0.6 look u.v v.v)]
+          [tr.tr.x glow.light.x glow.light.y w.x])
+        "#;
+
+fn look_transport() {
+    let n = 8192;
+    let program = template(LOOK, [17, 1, 1], vec![1.; 17], n);
+    let actual = cpu(&program);
+    let avg = |c: usize| actual.chunks_exact(4).map(|p| p[c]).sum::<f64>() / n as f64;
+    let expected = (-0.25_f64 * 0.25 * 2.).exp();
+    assert!((avg(0) - expected).abs() < 0.015, "remapped transmittance {} vs {expected}", avg(0));
+    // heat 1 - 0.5 at 3000 K per unit: blackbody(1500 K) per unit length over 2 units
+    let bb = rays::volume::blackbody(1500.);
+    for (c, want) in [(1, 2. * bb.x), (2, 2. * bb.y)] {
+        assert!((avg(c) / want - 1.).abs() < 0.03, "channel {c}: {} vs {want}", avg(c));
+    }
+    let mean_cos = 0.7 * 0.6 + 0.3 * -0.4;
+    assert!((avg(3) - mean_cos).abs() < 0.03, "dual-lobe mean cosine {} vs {mean_cos}", avg(3));
+    // remapped majorants bound the remapped density
+    let mut volume = rays_pathtracer::volume::Volume {
+        look: rays::volume::Look { density_floor: 0.5, density_gamma: 2., ..Default::default() },
+        resolution: [17, 1, 1],
+        origin: [0.; 3],
+        size: [2., 1., 1.],
+        density: Arc::new((0..17).map(|i| i as f64 * 0.25).collect()),
+        absorption: [0.2; 3],
+        scattering: 0.1,
+        anisotropy: 0.,
+        temperature: None,
+    };
+    let remapped = volume.majorants().unwrap();
+    volume.look = Default::default();
+    let raw = volume.majorants().unwrap();
+    for (r, m) in raw.iter().zip(&remapped) {
+        assert!(*m >= (r - 0.5).max(0.).powi(2) && *m <= (r - 0.5).max(0.).powi(2) * 1.0001, "{r} -> {m}");
+    }
+}
+
 fn majorant_includes_halo() {
     let mut density = vec![0.; 17];
     density[8] = 2.;
@@ -242,6 +289,9 @@ fn facts() -> lisp_kernel::Facts {
         spheres: false,
         volume: false,
         volume_emission: false,
+        volume_remap: false,
+        volume_blackbody: false,
+        volume_dual: false,
     }
 }
 
@@ -282,6 +332,7 @@ fn volume_binding_inputs() {
     let source = lisp_kernel::text(&scene, false);
     assert!(source.contains("voldensity (pt/voldensity) volmajorants (pt/volmajorants)"));
     let mut volume = rays_pathtracer::volume::Volume {
+        look: Default::default(),
         resolution: [9, 1, 1],
         origin: [0.; 3],
         size: [1.; 3],
@@ -415,6 +466,7 @@ fn traced_medium() {
     scene.lights = 0;
     scene.bounces = 24;
     let mut volume = rays_pathtracer::volume::Volume {
+        look: Default::default(),
         resolution: [17, 1, 1],
         origin: [0.; 3],
         size: [2., 1., 1.],
@@ -468,6 +520,7 @@ fn traced_absorbing_scatter() {
     scene.lights = 0;
     scene.bounces = 32;
     let volume = rays_pathtracer::volume::Volume {
+        look: Default::default(),
         resolution: [17, 1, 1],
         origin: [0.; 3],
         size: [2., 1., 1.],
@@ -515,6 +568,7 @@ fn traced_medium_shadow() {
     scene.volume = true;
     scene.bounces = 1;
     let mut volume = rays_pathtracer::volume::Volume {
+        look: Default::default(),
         resolution: [9, 1, 1],
         origin: [-2., 0., 0.],
         size: [1., 1., 1.],
@@ -562,6 +616,7 @@ fn traced_crossing_matches_nee() {
     scene.volume = true;
     scene.bounces = 2;
     let volume = rays_pathtracer::volume::Volume {
+        look: Default::default(),
         resolution: [9, 1, 1],
         origin: [-2., -50., -50.],
         size: [1., 100., 100.],
@@ -596,6 +651,7 @@ fn traced_temperature_emission() {
     scene.bounces = 1;
     let tint = [1., 0.5, 0.25];
     let mut volume = rays_pathtracer::volume::Volume {
+        look: Default::default(),
         resolution: [9, 1, 1],
         origin: [0.; 3],
         size: [2., 1., 1.],
@@ -656,6 +712,22 @@ fn mixed_scene_strand_shaders() {
     let (kernel, _, _) = lisp_kernel::print_kernel(&t, "trace").unwrap();
     assert!(kernel.source.contains("instance_acceleration_structure"));
     assert!(kernel.source.contains("assume_curve_type(curve_type::round)"));
+}
+
+/// A medium with every look fact prints and validates; its kernel reads the look's uniforms.
+fn volume_look_shader() {
+    let mut scene = facts();
+    scene.volume = true;
+    scene.volume_emission = true;
+    scene.volume_remap = true;
+    scene.volume_blackbody = true;
+    scene.volume_dual = true;
+    let t = lisp_kernel::compile(&scene).unwrap();
+    let (kernel, _, slots) = lisp_kernel::print_kernel(&t, "trace").unwrap();
+    for expected in ["voldensity", "volmajorants", "voltemperature"] {
+        assert!(slots.iter().flatten().any(|(name, _)| name == expected));
+    }
+    validate_spirv(&kernel, "trace_look", "vulkan1.1spv1.4");
 }
 
 fn volume_trace_shader() {
@@ -749,6 +821,8 @@ fn main() {
             ("traced_medium_shadow", traced_medium_shadow),
             ("traced_temperature_emission", traced_temperature_emission),
             ("volume_trace_shader", volume_trace_shader),
+            ("volume_look_shader", volume_look_shader),
+            ("look_transport", look_transport),
             ("mixed_scene_strand_shaders", mixed_scene_strand_shaders),
         ],
     )]);

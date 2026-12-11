@@ -90,6 +90,7 @@ fn assert_parity(r: &Run, fraction: f64) {
 
 fn uniform(resolution: [usize; 3], origin: [f64; 3], size: [f64; 3], absorption: [f64; 3], scattering: f64) -> p::Volume {
     p::Volume {
+        look: Default::default(),
         resolution,
         origin,
         size,
@@ -114,6 +115,7 @@ pub fn smoke_sphere(n: usize, origin: [f64; 3]) -> p::Volume {
         }
     }
     p::Volume {
+        look: Default::default(),
         resolution: [n; 3],
         origin,
         size: [2.; 3],

@@ -740,7 +740,11 @@ pub mod workspace {
                         made
                     }
                 };
-                let view = rays::scene::view3d(Some((0, 0, width, height)), &camera, scene.clone());
+                // the root film's curve and exposure reach raster volumes only when they differ from
+                // the default film, whose output stays the volume pass's original one
+                let film = core.doc.root.film;
+                let scene = if film.tonemap != 0 || film.exposure != 0. { rays::scene3::with_film(film.tonemap, film.exposure, scene) } else { scene.clone() };
+                let view = rays::scene::view3d(Some((0, 0, width, height)), &camera, scene);
                 rays::canvas::render(Some(1), &canvas, &[view]).and_then(|()| rays::canvas::save_png(&canvas, path)).map_err(fail)?;
                 continue;
             }

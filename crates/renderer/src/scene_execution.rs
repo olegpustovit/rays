@@ -270,8 +270,9 @@ pub struct SampledTexture {
     pub gpu: Option<Texture>,
 }
 
-/// Uniform block size for `Scene3Volume` (448 floats: 128 header + 16 x 20 light words).
-pub const VOLUME_UNIFORM_BYTES: usize = 448 * 4;
+/// Uniform block size for `Scene3Volume` (456 floats: 128 header + 16 x 20 light words + 8 look
+/// words, `scene_core::volume::Look`).
+pub const VOLUME_UNIFORM_BYTES: usize = 456 * 4;
 
 /// Light-volume compute specification attached to a `Scene3Volume` draw's `AuxiliaryResource`.
 #[derive(Clone, Debug, PartialEq, Eq)]

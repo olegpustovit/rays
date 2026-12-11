@@ -134,6 +134,9 @@ fn inputs(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
         ("volscattering", Ty::Float),
         ("volg", Ty::Float),
     ]).into_iter().flatten()).chain((f.volume && f.volume_emission).then_some([("volemission", Ty::Vec3), ("volthreshold", Ty::Float), ("volemitdirect", Ty::Int)]).into_iter().flatten())
+    .chain((f.volume && f.volume_remap).then_some([("volfloor", Ty::Float), ("volgamma", Ty::Float)]).into_iter().flatten())
+    .chain((f.volume && f.volume_emission && f.volume_blackbody).then_some(("volkelvin", Ty::Float)))
+    .chain((f.volume && f.volume_dual).then_some([("volgback", Ty::Float), ("volmix", Ty::Float)]).into_iter().flatten())
 }
 
 fn scene_ops(f: &Facts) -> Vec<Op> {
@@ -204,6 +207,10 @@ pub struct Facts {
     pub spheres: bool,
     pub volume: bool,
     pub volume_emission: bool,
+    /// the medium's look (`rays::volume::Look`): density remap, blackbody emission, dual-lobe phase
+    pub volume_remap: bool,
+    pub volume_blackbody: bool,
+    pub volume_dual: bool,
 }
 
 /// The kernels, in two sets checked apart: an accumulation frame's, and a preview's (when the camera moves).
@@ -214,7 +221,12 @@ pub fn text(f: &Facts, preview_set: bool) -> String {
     let with_volume = f.volume && !preview_set;
     let medium = if with_volume {
         let (temperature, emission, threshold, direct) = if f.volume_emission { ("voltemperature", "volemission", "volthreshold", "(int/eq volemitdirect 1)") } else { ("voldensity", "[0. 0. 0.]", "0.", "false") };
-        format!(" :medium {{:shape (volume_shape volres volorigin volsize) :density voldensity :majorants volmajorants :absorption volabsorption :scattering volscattering :g volg :emits {} :temperature {temperature} :emission {emission} :threshold {threshold} :emit-direct {direct}}}", f.volume_emission)
+        let (floor, gamma) = if f.volume_remap { ("volfloor", "volgamma") } else { ("0.", "1.") };
+        let blackbody = f.volume_emission && f.volume_blackbody;
+        let kelvin = if blackbody { "volkelvin" } else { "0." };
+        let (gback, mix) = if f.volume_dual { ("volgback", "volmix") } else { ("0.", "0.") };
+        let look = format!("{{:remap {} :floor {floor} :gamma {gamma} :blackbody {blackbody} :kelvin {kelvin} :dual {} :g2 {gback} :mix {mix}}}", f.volume_remap, f.volume_dual);
+        format!(" :medium {{:shape (volume_shape volres volorigin volsize) :density voldensity :majorants volmajorants :absorption volabsorption :scattering volscattering :g volg :emits {} :temperature {temperature} :emission {emission} :threshold {threshold} :emit-direct {direct} :look {look}}}", f.volume_emission)
     } else {
         String::new()
     };
@@ -432,6 +444,9 @@ fn check_sketch_here() -> Result<(), String> {
         spheres: false,
         volume: false,
         volume_emission: false,
+        volume_remap: false,
+        volume_blackbody: false,
+        volume_dual: false,
     };
     let forms = syntax::parse(&text(&f, false)).map_err(|d| rays_diagnostic::to_string(&d))?;
     match w::check(&ops(), false, true, None, &catalog(), &forms) {

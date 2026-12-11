@@ -1296,6 +1296,9 @@ fn lisp_facts(t: &PathTracer) -> lisp_kernel::Facts {
         spheres: t.gpu.tables.sphere_count > 0,
         volume: t.volume.is_some(),
         volume_emission: t.volume.as_ref().is_some_and(|v| v.temperature.is_some()),
+        volume_remap: t.volume.as_ref().is_some_and(|v| v.description.look.remaps()),
+        volume_blackbody: t.volume.as_ref().is_some_and(|v| v.description.look.ramp == rays::volume::Ramp::Blackbody),
+        volume_dual: t.volume.as_ref().is_some_and(|v| v.description.look.phase_mix > 0.),
     }
 }
 
@@ -1417,6 +1420,15 @@ fn lisp_words(t: &PathTracer, camera: &Camera, fov: f64, lo: i64, hi: i64) -> Ve
                 ("volthreshold", vec![t.threshold.unwrap_or(0.)]),
                 ("volemitdirect", vec![if t.threshold.is_some() { 1. } else { 0. }]),
             ]);
+            if v.look.ramp == rays::volume::Ramp::Blackbody {
+                result.push(("volkelvin", vec![v.look.kelvin]));
+            }
+        }
+        if v.look.remaps() {
+            result.extend([("volfloor", vec![v.look.density_floor]), ("volgamma", vec![v.look.density_gamma])]);
+        }
+        if v.look.phase_mix > 0. {
+            result.extend([("volgback", vec![v.look.phase_back]), ("volmix", vec![v.look.phase_mix])]);
         }
     }
     result
