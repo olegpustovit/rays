@@ -84,6 +84,8 @@ pub struct Options {
     pub curves: Option<Curves>,
     pub spheres: bool,
     pub skip_triangles: bool,
+    /// Metal strand queries write five per-thread counters after the status word.
+    pub strand_stats: bool,
     pub uint32_scalars: bool,
     /// uint32 words hold a signed 32-bit Int: an output below zero is exact, not a range error
     pub signed_words: bool,
@@ -104,6 +106,7 @@ impl Default for Options {
             curves: None,
             spheres: true,
             skip_triangles: false,
+            strand_stats: false,
             uint32_scalars: false,
             signed_words: false,
             uint32_outputs: vec![],
@@ -407,7 +410,7 @@ pub fn settled(vulkan: bool, msl: &Kernel) -> Kernel {
 /// `options.spirv` (default true) also keeps the means to print the SPIR-V form, which holds the
 /// program until it is printed: a host that will never ask, Metal's, passes false.
 pub fn kernel(options: &Options, program: &packed::T) -> Result<Kernel, Diagnostic> {
-    let spirv = if !options.spirv {
+    let spirv = if !options.spirv || options.strand_stats {
         no_spirv()
     } else {
         let (o, p) = (options.clone(), program.clone());
@@ -448,6 +451,7 @@ fn u(x: i64) -> usize {
 type Guards = Vec<(i64, bool)>;
 
 struct Gen {
+    strand_stats: bool,
     layout: Arc<kernel_layout::T>,
     fast: bool,
     /// Int registers are 32-bit (`integer32`): a fast compute kernel, never a raster stage.
@@ -720,6 +724,17 @@ impl Gen {
                 fn declare(scope: &mut scope::T, name: &str, ty: &str, field: &str, zero: &str) {
                     scope.decls.push_str(&format!("  {ty} {name}{field}={zero};\n"));
                 }
+                let query_count = match (self.strand_stats && curve, any) {
+                    (true, false) => "path_counts[0]++;",
+                    (true, true) => "path_counts[1]++;",
+                    _ => "",
+                };
+                let candidate_count = match (self.strand_stats && curve, any) {
+                    (true, false) => "path_counts[2]++;",
+                    (true, true) => "path_counts[3]++;",
+                    _ => "",
+                };
+                let any_hit = if self.strand_stats && curve && any { "path_counts[4]++;" } else { "" };
                 if curve && !native {
                     // a0..a7 and a6, a7 again: every operand print counts a read
                     let mut a: Vec<String> = Vec::new();
@@ -735,12 +750,12 @@ impl Gen {
                         format!("{name}_h={committed};{name}_t=q.get_committed_distance();{name}_p=q.get_committed_primitive_id();{name}_u=best_parameter;")
                     };
                     let accept = if any {
-                        format!("{name}=true;break;")
+                        format!("{name}=true;{any_hit}break;")
                     } else {
                         "q.commit_bounding_box_intersection(t);if(t<best){best=t;best_parameter=u;}".to_owned()
                     };
                     let body = format!(
-                        "{{ray r(float3({},{},{}),float3({},{},{}),{},{});intersection_params params;intersection_query<> q(r,scene_curves,params);float best=INFINITY;float best_parameter=0.0f;while(q.next()){{if(q.get_candidate_intersection_type()==intersection_type::bounding_box){{uint k=q.get_candidate_primitive_id();float t,u;if(rays_curve_intersect(r.origin,r.direction,{},min({},best),scene_strands[2u*k],scene_strands[2u*k+1u],t,u)){{{accept}}}}}}}{}}}",
+                        "{{{query_count}ray r(float3({},{},{}),float3({},{},{}),{},{});intersection_params params;intersection_query<> q(r,scene_curves,params);float best=INFINITY;float best_parameter=0.0f;while(q.next()){{if(q.get_candidate_intersection_type()==intersection_type::bounding_box){{{candidate_count}uint k=q.get_candidate_primitive_id();float t,u;if(rays_curve_intersect(r.origin,r.direction,{},min({},best),scene_strands[2u*k],scene_strands[2u*k+1u],t,u)){{{accept}}}}}}}{}}}",
                         a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a6, a7, tail
                     );
                     let scope = self.current();
@@ -786,7 +801,8 @@ impl Gen {
                     let scope = self.current();
                     let store = if any {
                         declare(scope, &name, "bool", "", "false");
-                        format!("{name}={call}.type==intersection_type::{kind};")
+                        let count_hit = if any_hit.is_empty() { String::new() } else { format!("if({name}){{{any_hit}}}") };
+                        format!("{name}={call}.type==intersection_type::{kind};{count_hit}")
                     } else {
                         declare(scope, &name, "bool", "_h", "false");
                         declare(scope, &name, "float", "_t", "0.0f");
@@ -810,7 +826,7 @@ impl Gen {
                     };
                     let indentation = scope::indent(scope);
                     scope.code.push_str(&format!(
-                        "{indentation}{{intersector<{data}> q;q.assume_geometry_type(geometry_type::{kind});q.force_opacity(forced_opacity::opaque);{}{}{}}}\n",
+                        "{indentation}{{{query_count}intersector<{data}> q;q.assume_geometry_type(geometry_type::{kind});q.force_opacity(forced_opacity::opaque);{}{}{}}}\n",
                         if curve {
                             "q.assume_curve_type(curve_type::round);q.assume_curve_basis(curve_basis::linear);q.assume_curve_control_point_count(2);"
                         } else {
@@ -1497,6 +1513,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     }
     let is_raster = raster.is_some();
     let mut g = Gen {
+        strand_stats: o.strand_stats,
         fast,
         int32: fast && raster.is_none(),
         raster,
@@ -1530,7 +1547,11 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     };
     g.print()?;
     g.counting = false;
-    let body = g.print()?;
+    let mut body = g.print()?;
+    if o.strand_stats {
+        body.insert_str(0, "  uint path_counts[5]={};\n");
+        body.push_str("  for(uint c=0u;c<5u;c++) atomic_store_explicit(&status[1u+5u*i+c],path_counts[c],memory_order_relaxed);\n");
+    }
     let layout = g.layout.clone();
     if is_raster {
         return Ok(Kernel {

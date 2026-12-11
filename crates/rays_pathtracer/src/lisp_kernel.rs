@@ -10,7 +10,8 @@ use flow_shader::emit::{self, Curves};
 use flow_syntax::ty::{FnSignature, Ty};
 use flow_syntax::value::{FnId, Value, source_value};
 use flow_syntax::{context, syntax};
-use ogpu_core::backend::{Accel, Buffer, Commands};
+use ogpu_core::backend::{self as b, Accel, Buffer, Commands, Device};
+use ogpu_core::types::{BufferUsage, Memory};
 use rays_diagnostic::Diagnostic;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -476,8 +477,12 @@ fn deferred(name: &str, bound: FnId, inputs: &[Value], result: Ty) -> Result<flo
     }
 }
 
+pub const STRAND_STATS_KERNEL: &str = "trace-strand-stats";
+
 fn front(job: &mut FrontJob, name: &str) -> Result<FrontResult, String> {
     let started = std::time::Instant::now();
+    let strand_stats = name == STRAND_STATS_KERNEL;
+    let name = if strand_stats { "trace" } else { name };
     let f = fn_in(job, name)?;
     let check_done = started.elapsed();
     let bound = e::bind_captures(f, &*replace_sources(job.values.clone()));
@@ -493,6 +498,7 @@ fn front(job: &mut FrontJob, name: &str) -> Result<FrontResult, String> {
         curves: job.facts.curves,
         spheres: job.facts.spheres,
         skip_triangles: job.facts.skip_triangles,
+        strand_stats,
         ..Default::default()
     };
     let msl = emit::kernel(&options, &template).map_err(|d| format!("{name}: {}", rays_diagnostic::to_string(&d)))?;
@@ -580,6 +586,7 @@ pub fn dispatch(
     scene: Option<run::Scene>,
     extras: Option<run::Extras>,
     resident: Vec<Accel>,
+    status: Option<Buffer>,
     words: &dyn Fn(&str) -> Vec<f64>,
     table: &dyn Fn(&str) -> (Buffer, i64),
     name: &str,
@@ -600,6 +607,7 @@ pub fn dispatch(
         uint32_cpu: true,
         commands: Some(commands.clone()),
         reset_status: Some(false),
+        status,
         into: Some((into.clone(), cell.clone())),
         scene,
         extras,
@@ -617,6 +625,51 @@ pub fn dispatch(
         _ => None,
     };
     run::dispatch(&k.runner, &options, Some(&bound), Some(&bound_table), &inputs).map(|_| ()).map_err(|d| rays_diagnostic::to_string(&d))
+}
+
+const STRAND_STATS_WORDS: usize = 5;
+
+fn strand_stats_bytes(pixels: i64) -> i64 {
+    4 * (1 + STRAND_STATS_WORDS as i64 * pixels)
+}
+
+pub fn strand_stats_buffer(device: &Device, pixels: i64) -> Result<Buffer, String> {
+    use crate::frame_data::{buffer, gpu_err};
+    let stats = buffer(Memory::Shared, vec![BufferUsage::Storage], device, "pathtracer-strand-stats", strand_stats_bytes(pixels))?;
+    // The usual kernel status word precedes the rows the diagnostic shader overwrites.
+    if let Err(e) = b::write_buffer(&stats, 0, &[0; 4]) {
+        let _ = b::destroy_buffer(&stats);
+        return Err(gpu_err(e));
+    }
+    Ok(stats)
+}
+
+fn strand_stats_totals(bytes: &[u8]) -> [u64; STRAND_STATS_WORDS] {
+    let mut totals = [0; STRAND_STATS_WORDS];
+    for row in bytes[4..].chunks_exact(4 * STRAND_STATS_WORDS) {
+        for (total, word) in totals.iter_mut().zip(row.chunks_exact(4)) {
+            *total += u64::from(u32::from_le_bytes(word.try_into().expect("strand counter word")));
+        }
+    }
+    totals
+}
+
+pub fn report_strand_stats(buffer: &Buffer, pixels: i64, spp: i64, bounces: i64, batch: i64, native: bool) -> Result<(), String> {
+    let bytes = b::read_buffer(buffer, 0, strand_stats_bytes(pixels)).map_err(crate::frame_data::gpu_err)?;
+    let [nearest, shadows, nearest_candidates, shadow_candidates, any_hits] = strand_stats_totals(&bytes);
+    let camera = pixels as u64 * spp as u64;
+    if nearest < camera || nearest > camera.saturating_mul(bounces as u64) || any_hits > shadows {
+        return Err(format!("Path strand counters are inconsistent: camera={camera} nearest={nearest} shadows={shadows} any_hits={any_hits}."));
+    }
+    let bounce = nearest - camera;
+    let mean = nearest as f64 / camera as f64;
+    let candidates = if native {
+        "nearest_candidates=unavailable shadow_candidates=unavailable".to_owned()
+    } else {
+        format!("nearest_candidates={nearest_candidates} shadow_candidates={shadow_candidates}")
+    };
+    eprintln!("pathtracer strand_stats batch={batch} camera_rays={camera} bounce_rays={bounce} shadow_rays={shadows} mean_path_rays={mean:.6} any_hits={any_hits} {candidates}");
+    Ok(())
 }
 
 pub fn max_total_threads(t: &T, lease: &renderer::renderer::Gpu, pipes: &pipelines::T, name: &str) -> Result<i64, String> {

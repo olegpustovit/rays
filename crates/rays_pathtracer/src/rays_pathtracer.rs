@@ -1560,8 +1560,8 @@ fn encode_rgba(t: &PathTracer, commands: &Commands, slot: usize) -> Result<(), S
     flow_gpu::image_sink::encode(&t.convert, commands, &f.resolved, t.width, t.height, &f.outputs[slot]).map_err(|d| rays_diagnostic::to_string(&d))
 }
 
-fn encode_profiled(t: &PathTracer, commands: &Commands, name: &str, encode: impl FnOnce(&Commands) -> Result<(), String>) -> Result<(), String> {
-    if !t.profile {
+fn encode_profiled(t: &PathTracer, commands: &Commands, name: &str, profile: bool, encode: impl FnOnce(&Commands) -> Result<(), String>) -> Result<(), String> {
+    if !profile {
         return encode(commands);
     }
     // Metal reports submission timestamps. Put each diagnostic pass in its own submission.
@@ -1583,7 +1583,7 @@ fn encode_profiled(t: &PathTracer, commands: &Commands, name: &str, encode: impl
 /// The Lisp kernels' frame (pathtrace.rays): a preview traces its primary hits, then one centre sample
 /// reprojected onto the history, then the 3x3 resolve; an accumulation band adds its pixels' samples to the
 /// film (the first band of frame zero also records the primary hits), and the last band resolves it.
-fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, camera: &Camera, fov: f64, row_offset: i64, rows: i64, last: bool, slot: usize, previous: usize, next: usize) -> Result<(), String> {
+fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, camera: &Camera, fov: f64, row_offset: i64, rows: i64, last: bool, slot: usize, previous: usize, next: usize, strand_stats: bool) -> Result<(), String> {
     let tables = &t.gpu.tables;
     let scene_ = flow_gpu::run::Scene {
         accel: t.gpu.structure.clone(),
@@ -1610,7 +1610,8 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
         let table = |name: &str| lisp_table(t, tables, &geo, &pgeo, pcol, name);
         let mut resident: Vec<Accel> = t.gpu.primitive.iter().cloned().collect();
         resident.extend(t.gpu.scene_blas.iter().cloned());
-        encode_profiled(t, commands, name, |commands| lisp_kernel::dispatch(
+        let stats = (name == lisp_kernel::STRAND_STATS_KERNEL).then(|| lisp_kernel::strand_stats_buffer(&t.device, n)).transpose()?;
+        let result = encode_profiled(t, commands, name, t.profile || strand_stats, |commands| lisp_kernel::dispatch(
             kernels,
             &t.lease,
             &t.flow_pipelines,
@@ -1623,10 +1624,18 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
             if traced { Some(scene_.clone()) } else { None },
             Some(extras.clone()),
             resident,
+            stats.clone(),
             &words,
             &table,
             name,
-        ))
+        ));
+        if let Some(stats) = stats {
+            let result = result.and_then(|()| lisp_kernel::report_strand_stats(&stats, n, t.spp, t.bounces, t.frame, t.gpu.native_curves));
+            let _ = b::destroy_buffer(&stats);
+            result
+        } else {
+            result
+        }
     };
     if t.moving {
         run(true, &history, "preview-geometry", &geo)?;
@@ -1635,6 +1644,11 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
     } else {
         if row_offset == 0 && t.frame == 0 {
             run(true, &history, "geometry", &geo)?;
+        }
+        if strand_stats {
+            // Counter instructions affect Metal's code generation. Replay into the resolve scratch
+            // while the ordinary accumulation kernel still has the same inputs.
+            run(true, &history, lisp_kernel::STRAND_STATS_KERNEL, &f.resolved)?;
         }
         run(true, &history, "trace", &f.accum)?;
         if last {
@@ -1682,7 +1696,10 @@ pub fn render(t: &mut PathTracer, camera: &Camera) -> Result<(), String> {
         _ => 0,
     };
     let free_slots = 3 - if t.building.is_none() { 0 } else { 1 } - refitting;
-    let bands = if t.moving || t.profile { 1 } else { 1.max(t.bands.min(t.height.min(free_slots))) };
+    let strand_stats = !t.moving && t.gpu.shape.curves_only && t.gpu.curves.is_some() && t.volume.is_none()
+        && t.gpu.tables.sphere_count == 0 && std::env::var_os("RAYS_RENDER_PATH_STATS").is_some()
+        && ogpu_core::impl_::backend().as_deref() == Ok("metal");
+    let bands = if t.moving || t.profile || strand_stats { 1 } else { 1.max(t.bands.min(t.height.min(free_slots))) };
     let rows_per_band = (t.height + bands - 1) / bands;
     let slot = t.next_output_slot;
     let previous = t.history_slot;
@@ -1694,7 +1711,7 @@ pub fn render(t: &mut PathTracer, camera: &Camera) -> Result<(), String> {
         let rows = 1.max(rows_per_band.min(t.height - row_offset));
         let last = index == bands - 1;
         let commands = b::begin_commands(&t.queue).map_err(gpu_err)?;
-        let encoded = encode_lisp(t, &kernels, &commands, camera, fov, row_offset, rows, last, slot, previous, next).and_then(|()| b::commit(&commands).map_err(gpu_err));
+        let encoded = encode_lisp(t, &kernels, &commands, camera, fov, row_offset, rows, last, slot, previous, next, strand_stats).and_then(|()| b::commit(&commands).map_err(gpu_err));
         match encoded {
             Err(e) => {
                 let _ = b::abandon(&commands);
