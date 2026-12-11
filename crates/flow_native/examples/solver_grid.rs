@@ -1,6 +1,7 @@
-//! Measure one closed-box multigrid step on the native GPU.
+//! Measure cold and warm closed-box multigrid steps on the native GPU.
 //! cargo run -p flow_native --example solver_grid -- smoke 256 256 256
 //! Solver names: smoke, ink (donor cell), or ink-limited.
+//! For a showcase, use solver_grid scene <file.rays> <sop-graph> <frames>.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -40,15 +41,33 @@ fn fixture(name: &str, resolution: [i64; 3], smoke: bool, k: f64) -> edit_graph:
 
 fn main() {
     let [case, x, y, z]: [String; 4] = std::env::args().skip(1).collect::<Vec<_>>().try_into()
-        .expect("usage: solver_grid <smoke|ink|ink-limited> <nx> <ny> <nz>");
-    let resolution = [x, y, z].map(|arg| arg.parse::<i64>().expect("integer resolution"));
-    let [nx, ny, nz] = resolution;
-    let (solver, extra, expected) = match case.as_str() {
-        "smoke" => ("smoke", ":confinement 1.0", 1.02),
-        "ink" => ("ink", "", 1.53),
-        "ink-limited" => ("ink", r#":dye_advection "limited""#, 1.53),
-        _ => panic!("unknown solver {case}"),
+        .expect("usage: solver_grid <smoke|ink|ink-limited> <nx> <ny> <nz> or scene <file.rays> <sop-graph> <frames>");
+    let mut factories = lisp_sop::factories();
+    let (source, graph, frames, uniform) = if case == "scene" {
+        let text = std::fs::read_to_string(&x).expect("read showcase");
+        let source = match text.split_once("\n  (graph scene") {
+            Some((sop, _)) => format!("{sop})"),
+            None => text,
+        };
+        (source, y.as_str(), z.parse::<i64>().expect("integer frame count"), None)
+    } else {
+        let resolution = [x.as_str(), y.as_str(), z.as_str()].map(|arg| arg.parse::<i64>().expect("integer resolution"));
+        let (solver, extra, initial, added) = match case.as_str() {
+            "smoke" => ("smoke", ":confinement 1.0", 1.0, 0.02),
+            "ink" => ("ink", "", 1.5, 0.03),
+            "ink-limited" => ("ink", r#":dye_advection "limited""#, 1.5, 0.03),
+            _ => panic!("unknown solver {case}"),
+        };
+        factories.push(fixture("bench_seed", resolution, solver == "smoke", 1.0));
+        factories.push(fixture("bench_source", resolution, solver == "smoke", 0.5));
+        let frames = 9;
+        let source = format!(r#"(workspace grid_bench
+          (graph simulation :context sop
+            (sop/{solver}_solve (sop/bench_seed) (sop/bench_source)
+              :dt 0.04 :sweeps 40 :tier_b true {extra})))"#);
+        (source, "simulation", frames, Some((resolution, initial + added * frames as f64)))
     };
+    assert!(frames > 0);
     assert!(common::gpu(), "the benchmark needs a native GPU");
     let lease = common::lease();
     let device = renderer::gpu_device(&lease);
@@ -58,39 +77,44 @@ fn main() {
         backend: Some(Arc::from(host::backend(&host))), fast: true,
         policy: gpu::Policy::Qualification, ..gpu::default()
     };
-    println!("{case} {nx}x{ny}x{nz}, building workload");
-    let mut factories = lisp_sop::factories();
-    factories.push(fixture("bench_seed", resolution, solver == "smoke", 1.0));
-    factories.push(fixture("bench_source", resolution, solver == "smoke", 0.5));
-    let source = format!(r#"(workspace grid_bench
-      (graph simulation :context sop
-        (sop/{solver}_solve (sop/bench_seed) (sop/bench_source)
-          :dt 0.04 :sweeps 40 :tier_b true {extra})))"#);
+    println!("{case} {x} {y} {z}, building workload");
     let forms = flow_syntax::syntax::parse(&source).unwrap();
     let workspace = ok(lower::workspace(Some(factories), vec![], lower::Options { gpu: config, ..Default::default() }, &forms));
     println!("workload ready");
-    let root = lisp_sop::root(&workspace, &workspace.graphs[0]).unwrap();
+    let graph = workspace.graphs.iter().find(|g| g.name == graph).expect("solver graph");
+    let root = lisp_sop::root(&workspace, graph).unwrap();
     let mut session = session::create(8, 4_i64 << 30).unwrap();
-    let context = context::create(context::Options { frame: Some(0), ..Default::default() }).unwrap();
-    let before = ogpu::gpu_timing(&queue);
-    let started = Instant::now();
-    let output = ok(session::cook(&mut session, None, &context, &root));
-    let epoch = ogpu::gpu_timing(&queue).submitted_epoch;
-    if epoch > ogpu::completed_epoch(&queue) {
-        ogpu::complete_through(&queue, epoch).unwrap();
+    let mut output = None;
+    for frame in 0..frames {
+        drop(output.take());
+        let context = context::create(context::Options { frame: Some(frame), ..Default::default() }).unwrap();
+        let before = ogpu::gpu_timing(&queue);
+        let stats = host::stats(&host);
+        let started = Instant::now();
+        let cooked = ok(session::cook(&mut session, None, &context, &root));
+        let epoch = ogpu::gpu_timing(&queue).submitted_epoch;
+        if epoch > ogpu::completed_epoch(&queue) {
+            ogpu::complete_through(&queue, epoch).unwrap();
+        }
+        let wall = started.elapsed().as_secs_f64() * 1000.0;
+        let gpu_ms = (ogpu::gpu_timing(&queue).gpu_seconds - before.gpu_seconds) * 1000.0;
+        let after = host::stats(&host);
+        let dispatches = after.resident_dispatches - stats.resident_dispatches;
+        println!("frame {frame}: GPU {gpu_ms:.3} ms, wall {wall:.3} ms, {dispatches} resident dispatches, {} submissions, {} new buffers",
+            epoch - before.submitted_epoch, after.buffer_creations - stats.buffer_creations);
+        assert!(gpu_ms > 0.0 && dispatches > 0);
+        output = Some(cooked);
     }
-    let gpu_ms = (ogpu::gpu_timing(&queue).gpu_seconds - before.gpu_seconds) * 1000.0;
     let memory = ogpu::allocated_size(&device);
     let footprint = mem_sys::phys_footprint().unwrap_or(0);
-    let dispatches = host::stats(&host).resident_dispatches;
-    println!("step: GPU {gpu_ms:.3} ms, wall {:.3} ms, {dispatches} resident dispatches, device {memory} bytes, footprint {footprint} bytes", started.elapsed().as_secs_f64() * 1000.0);
+    println!("device {memory} bytes, footprint {footprint} bytes");
     for (site, reason, count) in flow_ir::fallback::seen() {
         eprintln!("{site}: {reason} ({count})");
     }
-    assert!(gpu_ms > 0.0 && dispatches > 0);
+    let output = output.unwrap();
     let volume = ok(payload::volume(&output.payload));
-    assert_eq!(volume::resolution(&volume), resolution);
-    assert_eq!(volume::device(&volume).len(), 3);
+    let resolution = volume::resolution(&volume);
+    assert!(!volume::device(&volume).is_empty());
     for (name, grid) in ok(volume::materialise(&volume)) {
         assert!(grid.values.iter().all(|v| v.is_finite()), "nonfinite {name}");
     }
@@ -98,7 +122,22 @@ fn main() {
     let (lo, hi, sum) = density.iter().fold((f64::INFINITY, f64::NEG_INFINITY, 0.0), |(lo, hi, sum), &v| (lo.min(v), hi.max(v), sum + v));
     let mean = sum / density.len() as f64;
     println!("all grids finite, density mean {mean:.6}, range [{lo:.6}, {hi:.6}]");
-    assert!(lo >= 0.0 && hi < 2.0 && (mean - expected).abs() <= 1e-4);
+    if let Some((expected_resolution, expected_mean)) = uniform {
+        assert_eq!(resolution, expected_resolution);
+        assert_eq!(volume::device(&volume).len(), 3);
+        assert!(lo >= 0.0 && hi < 2.0 && (mean - expected_mean).abs() <= 1e-4);
+    } else {
+        let [nx, ny, nz] = resolution.map(|n| n as usize);
+        let mut mirror_error = 0.0f64;
+        for (i, &v) in density.iter().enumerate() {
+            let x = i % nx;
+            let z = i / (nx * ny);
+            let reflected_x = i - x + (nx - 1 - x);
+            let reflected_z = i % (nx * ny) + (nz - 1 - z) * nx * ny;
+            mirror_error = mirror_error.max((v - density[reflected_x]).abs()).max((v - density[reflected_z]).abs());
+        }
+        println!("frame {} peak reflected density error {mirror_error:e}", frames - 1);
+    }
     session::close(&mut session);
     host::close(&host);
 }

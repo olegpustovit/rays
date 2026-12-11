@@ -97,7 +97,8 @@
                (if (int/lt z (int/sub s.nz 1)) 1.0 0.0)]]
     {:lo (/ low h2) :hi (/ high h2)}))
 
-; With an axis-aligned seven-point stencil, each colour reads only the other colour.
+; With the seven-point stencil, each checkerboard colour reads the other.
+; Colour 2 updates the whole grid from the previous pass (Jacobi).
 (defn fluid_relax_color_sor :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float))
    (p : (array float)) (color : int) (empty_box : bool) (open_top : bool) (omega : float)]
@@ -105,7 +106,7 @@
     (let* [x (int/mod c s.nx) row (int/div c s.nx)
            y (int/mod row s.ny) z (int/div row s.ny)
            parity (int/mod (int/add x (int/add y z)) 2)]
-      (if (int/eq parity color)
+      (if (or (int/eq color 2) (int/eq parity color))
         (let* [w (if empty_box
                    (fluid_box_weights s x y z open_top)
                    (fluid_pressure_weights_boundary s faces c open_top))
@@ -127,9 +128,12 @@
 (defn fluid_relax_sor :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float))
    (initial : (array float)) (sweeps : int) (first : int) (empty_box : bool) (open_top : bool) (omega : float)]
-  (iterate sweeps initial (fn [(p : (array float))]
-    (fluid_relax_color_sor s faces rhs (fluid_relax_color_sor s faces rhs p first empty_box open_top omega)
-      (int/sub 1 first) empty_box open_top omega))))
+  (let* [jacobi (int/eq first 2)
+         other (if jacobi 2 (int/sub 1 first))
+         first_weight (if jacobi 1.6 omega) second_weight (if jacobi 0.6 omega)]
+    (iterate sweeps initial (fn [(p : (array float))]
+      (fluid_relax_color_sor s faces rhs (fluid_relax_color_sor s faces rhs p first empty_box open_top first_weight)
+        other empty_box open_top second_weight)))))
 
 (defn fluid_relax :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float))
@@ -216,20 +220,28 @@
 (defn fluid_has_solids :context value [(solid : (array float))]
   (>= (reduce (fn [(a : float) (b : float)] (max a b)) 0.0 (exact solid)) 0.5))
 
-; Eight donor indices, in x-fastest order.
-(defn fluid_donors :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (p : vec3)]
-  (let* [c (volume_corners s p)]
-    {:a (grid_index s c.i c.j c.k) :b (grid_index s c.i1 c.j c.k)
-     :c (grid_index s c.i c.j1 c.k) :d (grid_index s c.i1 c.j1 c.k)
-     :e (grid_index s c.i c.j c.k1) :f (grid_index s c.i1 c.j c.k1)
-     :g (grid_index s c.i c.j1 c.k1) :h (grid_index s c.i1 c.j1 c.k1)}))
+; Ignore zero-weight neighbours in the unmasked limiter. At a cell centre,
+; taking the cell on the + side biases the correction under reflection.
+; Allow for f32 roundoff in the world-to-grid position on a cell plane.
+(defn fluid_donors :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (p : vec3) (unmasked : bool)]
+  (let* [c (volume_corners s p)
+         low (fn [(a : int) (b : int) (fraction : float)] (if (and unmasked (> fraction 0.9999)) b a))
+         high (fn [(a : int) (b : int) (fraction : float)] (if (and unmasked (< fraction 0.0001)) a b))
+         i (low c.i c.i1 c.tx) i1 (high c.i c.i1 c.tx)
+         j (low c.j c.j1 c.ty) j1 (high c.j c.j1 c.ty)
+         k (low c.k c.k1 c.tz) k1 (high c.k c.k1 c.tz)]
+    {:a (grid_index s i j k) :b (grid_index s i1 j k)
+     :c (grid_index s i j1 k) :d (grid_index s i1 j1 k)
+     :e (grid_index s i j k1) :f (grid_index s i1 j k1)
+     :g (grid_index s i j1 k1) :h (grid_index s i1 j1 k1)}))
 
 (defn fluid_departure :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (velocity : vec3) (solid : (array float))
    (masked : bool) (cell : int) (dt : float)]
   (let* [p (grid_position s cell) delta (* (- 0.0 dt) velocity) target (+ p delta)
          traced (if masked (fluid_trace s solid cell delta) {:cell cell :hit false})
-         d (fluid_donors s target)
+         d (fluid_donors s target (not masked))
          is_solid (fn [(i : int)] (>= (array/nth solid i) 0.5))
          blocked (if masked
                    (or traced.hit (or (or (or (is_solid d.a) (is_solid d.b)) (or (is_solid d.c) (is_solid d.d)))
@@ -242,7 +254,7 @@
    (masked : bool) (cell : int) (dt : float) (open_top : bool)]
   (let* [p (grid_position s cell) delta (* (- 0.0 dt) velocity) target (+ p delta)
          traced (if masked (fluid_trace_boundary s solid cell delta open_top) {:cell cell :hit false})
-         d (fluid_donors s target)
+         d (fluid_donors s target (not masked))
          is_solid (fn [(i : int)] (>= (array/nth solid i) 0.5))
          blocked (if masked
                    (or traced.hit (or (or (or (is_solid d.a) (is_solid d.b)) (or (is_solid d.c) (is_solid d.d)))
@@ -376,7 +388,7 @@
                        (~linear shape# grid# (+ pos# (* (- 0.0 step#) vel#))))))]
      (fluid_map_cells shape# (fn [(i# : int)]
        (let* [pos# (grid_position shape# i#) vel# (array/nth flow# i#)
-              donors# (fluid_donors shape# (+ pos# (* (- 0.0 step#) vel#)))
+              donors# (fluid_donors shape# (+ pos# (* (- 0.0 step#) vel#)) true)
               back# (~linear shape# forward# (+ pos# (* (- 0.0 (- 0.0 step#)) vel#)))
               corrected# (+ (array/nth forward# i#) (* 0.5 (- (array/nth grid# i#) back#)))]
          (finish# i# (fluid_limit grid# donors# corrected#)))))))
@@ -435,7 +447,7 @@
            (if (and open_top# (or (< (fluid_top_weight shape# departure#) 1.0)
                                   (< (fluid_top_weight shape# arrival#) 1.0)))
              advected#
-             (let* [donors# (fluid_donors shape# departure#)
+             (let* [donors# (fluid_donors shape# departure# true)
                     back# (~linear shape# forward# arrival#)
                     corrected# (+ advected# (* 0.5 (- (array/nth grid# i#) back#)))]
                (fluid_limit grid# donors# corrected#)))))))))
@@ -559,6 +571,11 @@
   (let* [initial_shape {:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size}
          fine {:shape initial_shape :faces faces :rhs rhs :pressure initial}
          history {:a fine :b fine :c fine :d fine :e fine :f fine}
+         ; Across an even-length axis, reflection swaps red and black. The two
+         ; full-grid weighted Jacobi passes commute with reflection and damp
+         ; high frequencies without imprinting a checkerboard phase on the ink.
+         first_color (if open_top 0 2)
+         last_color (if open_top 1 2)
          coarse_sweeps (if open_top 3 2)
          down (iterate 6 {:level fine :history history :depth 0} (fn [st]
                 (let* [level st.level shape level.shape coarse (fluid_coarsen shape) h st.history]
@@ -568,9 +585,9 @@
                     (let* [finest (= st.depth 0)
                            ; The first cycle ends with red. Its neighbours and RHS have not changed,
                            ; so resume at black instead of repeating an identical red pass.
-                           pre (if (and finest restart_from_red)
+                           pre (if (and open_top (and finest restart_from_red))
                                  (fluid_relax_color_boundary shape level.faces level.rhs level.pressure 1 true open_top)
-                                 (fluid_relax_boundary shape level.faces level.rhs level.pressure (if finest finest_sweeps coarse_sweeps) 0 true open_top))
+                                 (fluid_relax_boundary shape level.faces level.rhs level.pressure (if finest finest_sweeps coarse_sweeps) first_color true open_top))
                            coarse_zero (array/float (grid_count coarse) 0.0)]
                       {:depth (int/add st.depth 1)
                        :level {:shape coarse :faces (fluid_faces_boundary coarse coarse_zero open_top)
@@ -588,7 +605,7 @@
          cmu (/ (+ (+ cwx cwz) (* cwy (cos (/ 1.5707963267948966 (float coarsest.shape.ny))))) (+ (+ cwx cwz) cwy))
          coarsest_omega (if open_top (min 1.9 (/ 2.0 (+ 1.0 (sqrt (max 1e-6 (- 1.0 (* cmu cmu))))))) 1.0)
          p (fluid_relax_sor coarsest.shape coarsest.faces coarsest.rhs coarsest.pressure
-             (if open_top 16 6) 0 true open_top coarsest_omega)
+             (if open_top 16 6) first_color true open_top coarsest_omega)
          level_scale (if open_top
                        (* correction_scale (if (int/ge down.depth 6) 1.02 (if (int/ge down.depth 5) 1.024 1.03)))
                        correction_scale)
@@ -609,7 +626,7 @@
                  :pressure (fluid_relax_boundary shape level.faces level.rhs corrected
                              (if (int/eq (grid_count shape) (grid_count initial_shape))
                                (if (and restart_from_red open_top) (int/add finest_sweeps 1) finest_sweeps)
-                               coarse_sweeps) 1 true open_top)
+                               coarse_sweeps) last_color true open_top)
                  :history {:a h.b :b h.c :c h.d :d h.e :e h.f :f h.f}})))]
     up.pressure))
 
@@ -628,7 +645,7 @@
          n (min s.nx (min s.ny s.nz))
          large (>= n 64)
          sweeps (if large 1 2)
-         closed_scale (if (>= n 256) 1.035 (if (>= n 128) 1.042 1.0525))
+         closed_scale (if (>= n 256) 1.025 (if (>= n 128) 1.03 1.035))
          scale (if open_top 1.0 (if large closed_scale 1.04))
          first (fluid_vcycle_from_boundary s faces rhs zero sweeps scale false open_top)]
     (if (or large open_top)

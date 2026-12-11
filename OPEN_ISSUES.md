@@ -194,16 +194,27 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   / `ink_solve_node_matches_direct_steps` (6.5 / 7.4 s); all pass with RAYS_SLOW=1. Needs cheaper fixtures.
 - **Run caps on Windows:** `flow_sop --lib` and `rays_editor` exceed the 60 s run. `rays_editor` also fails ~20 grouped
   UI/inspector cases (run_ui_frames, run_movers, inspector/spreadsheet/text cases) at base 41e69474a on Windows.
-- **Solver host gap 9-25 ms per step** (dispatch-count bound encoding, validation layer 3-13 ms); ink needs 2
-  submissions (data-dependent transport substeps).
+- **Solver host gap and two ink submissions.** `d7fb693ea` reuses fixed-size count cells and skips reading
+  counts already known to the host. On M1 the median host gap fell from 67.7 to 48.8 ms for donor and
+  from 161.2 to 71.2 ms for limited ink on the animated 192×336×192 fixture. Warm ink still needs two
+  submissions. The host chooses the transport substep count from the projected flux's maximum Courant number.
 - **The path tracer reads the device volume back per written frame** (`traced_scene`) and re-uploads it.
 - **Session accounting charges device grids as host f64**; the 4 GiB editor ceiling is a ponytail (editor_setup.rs).
 - **Solver lowering 3.3 s (smoke) / 4.6 s (ink)** in release; render startup ~4 s.
-- **Ink at 192x272x192 shows faint centre-line streaks** in the wake from about frame 26. (vol-smoke: still open in the solver;
-  it is a symmetric-seed artifact and the showcase ink breaks symmetry with a noisy asymmetric seed. See below.)
+- **Ink centre-line streak at 192×272×192.** `71c17ac0d` removes the red-black phase bias in the
+  closed tier-B pressure solve. Isolated projection of the compact seed then had 1.07e-6 reflected speed
+  error. The remaining bias came from the MacCormack clamp. On a cell plane it included a neighbour
+  on the positive side whose interpolation weight was zero. `71246fb66` excludes these neighbours
+  from the unmasked limiter. The four-step regression checks dye and reflected velocity within 1e-5.
+  In the 24×34×24 advection probe, reflected speed error fell from 0.0809 to 2.98e-7.
+  The compact Metal render at frame 32 shows no visible wake streak at 640×360 and 96 samples.
+  Peak reflected density error was 1.69e-5 after one step and 8.05e-6 after four steps. At frame 32 it
+  fell from 0.04319 to 7.80e-4. The remaining long-run numerical error and Vulkan qualification are open.
 - **A failing GPU parity assert hangs to the 60 s cap; one solver .rays parse error silently drops the node library.**
 - **smoke_strands' strand bend uses the density gradient (scales with 1/dx)**; at 192^3 `spread` needs x dx ratio.
-- **Warm solver steps allocate 4-7 device buffers** (alternating state outputs).
+- **Warm solver device allocations** fixed on M1 by `d7fb693ea`. The animated 192×336×192 ink case
+  went from 13–15 new buffers per warm frame to 0 from frame 4 onward, including as the substep count changed.
+  The smoke and ink residency regressions also enforce zero warm allocations.
 
 ## Smoke looks pass (vol-smoke, 2026-12-11; record in rays-vol-out/smoke/smoke-report.md)
 
@@ -216,10 +227,24 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   after sources. Large showcase sequences and 512³ steps remain open.
 - **Open-top outlet divergence**: scene-scale mean |div| ~0.077 at the outlet vs the 0.01 bound (the manufactured
   rising-puff test meets it). Looks right; numerically open.
-- **Ink centre-line streak root cause** (tier B, symmetric seed) not found; see the RTX list above.
-- **Limited ink costs ~2.5x donor-cell** (91.4 vs 36.1 ms GPU at 192x336x192). A one-stage predictor reached 53 ms
-  but omits transverse coupling.
+- **Limited ink GPU cost** fixed on M1 in `d7fb693ea`. The donor cap is computed during reconstruction and
+  exactly empty stencils skip it. The two unsplit RK2 stages retain transverse coupling, checked by the
+  mixed-gradient and native transport parity regressions. Requalify the original 91.4/36.1 ms ratio on Vulkan.
 - **Strand look sequences are slow**: 8.6 s per 1080p 64 spp frame (120 frames in 17 min).
 - **sketches/ still carry the old look.** The vol-smoke final scenes live in rays-vol-out/smoke/scenes; porting them to
   sketches/plume.rays, ink_drop.rays, smoke_strands.rays needs the fmt fixtures and showcase tests updated with them.
-- **Debug-profile ink step timings** not taken (GPU held for final renders).
+- **Debug-profile ink timings** recorded by `d7fb693ea`. Mac mini M1, Metal, animated 192×336×192 drop,
+  three warm-up frames and 20 samples. `solver_grid scene FILE ink 23` records GPU and wall ms, submissions,
+  and allocations. The same donor and limited scenes differ only in `:dye_advection`.
+
+  | Transport | Before GPU median/p90 | After GPU median/p90 | Before wall median/p90 | After wall median/p90 |
+  |---|---:|---:|---:|---:|
+  | Donor | 244.1 / 276.3 | 253.4 / 276.0 | 307.5 / 349.3 | 300.5 / 354.0 |
+  | Limited | 561.1 / 787.4 | 336.4 / 405.9 | 734.1 / 1005.8 | 411.1 / 475.9 |
+
+  Limited/donor moved from 2.30× to 1.33× by GPU median (1.47× at p90). The full limited-ink solver
+  parity and 256³ pressure cases still hit the 5 s timeout before they report an assertion result. On M1,
+  prepacking the 256³ RHS and deferring its graph setup got the pressure case to its cook at 1.71 s, but
+  the cook still exceeded the deadline. The 6³ limited parity fixture still timed out when reusing one
+  lowered graph for CPU and Metal execution. The focused Metal transport parity case passes, and the
+  128³ Metal pressure gate reports mean absolute divergence 0.00334.

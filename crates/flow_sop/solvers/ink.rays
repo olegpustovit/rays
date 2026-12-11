@@ -33,43 +33,49 @@
              (+ (- (transfer lo.y (at 0 -1 0) dc) (transfer hi.y dc (at 0 1 0)))
                 (- (transfer lo.z (at 0 0 -1) dc) (transfer hi.z dc (at 0 0 1))))))))))))
 
-(defn ink_minmod :context value [(a : vec3) (b : vec3)]
-  (+ (max [0 0 0] (min a b)) (min [0 0 0] (max a b))))
-
 ; Monotonized-central slope, limited independently for each dye channel.
 (defn ink_slope :context value [(left : vec3) (q : vec3) (right : vec3)]
-  (ink_minmod (* 0.5 (- right left)) (ink_minmod (* 2.0 (- q left)) (* 2.0 (- right q)))))
+  (let* [a (* 2.0 (- q left)) b (* 2.0 (- right q)) c (* 0.5 (- right left))]
+    (+ (max [0 0 0] (min c (min a b))) (min [0 0 0] (max c (max a b))))))
 
-; Reuse the centre slope for both faces. Each of the two cells sharing a
-; face selects the same upwind reconstruction and the same donor cap.
-(defn ink_limited_axis :context value
-  [(lo : float) (hi : float) (q : vec3) (far_left : vec3) (left : vec3)
-   (right : vec3) (far_right : vec3) (cap : float) (left_cap : float) (right_cap : float)]
-  (let* [slope (* 0.5 (ink_slope left q right))
-         a (if (> lo 0.0)
-             (min (* left_cap left) (+ left (* 0.5 (ink_slope far_left left q))))
-             (min (* cap q) (- q slope)))
-         b (if (> hi 0.0)
-             (min (* cap q) (+ q slope))
-             (min (* right_cap right) (- right (* 0.5 (ink_slope q right far_right)))))]
-    (- (* lo a) (* hi b))))
+; Both cells of a face choose the same donor before reconstructing its slope.
+; Fuse the cap with reconstruction and reuse the Courant reduction's rate grid.
+(defn ink_limited_face :context value
+  [(flux : float) (g : (array vec3)) (rates : (array float)) (step : float)
+   (far_left : int) (left : int) (right : int) (far_right : int)]
+  (let* [positive (> flux 0.0)
+         donor (if positive left right)
+         a (array/nth g (if positive far_left left))
+         q (array/nth g donor)
+         b (array/nth g (if positive right far_right))
+         cap (/ 1.0 (max 0.5 (* (array/nth rates donor) step)))
+         side (if positive 0.5 -0.5)]
+    (* flux (min (* cap q) (+ q (* side (ink_slope a q b)))))))
 
 (defn ink_limited_euler :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})
-   (g : (array vec3)) (flux : (array vec3)) (ratio : vec3) (caps : (array float))
+   (g : (array vec3)) (flux : (array vec3)) (ratio : vec3) (rates : (array float)) (step : float)
    (original : (array vec3)) (correct : bool)]
   (fluid_map_cells s (fn [(c : int)]
-    (let* [q (array/nth g c) cap (array/nth caps c)
-           hi (* ratio (array/nth flux c)) lo (* ratio (fluid_face_lower s flux c))
+    (let* [q (array/nth g c)
+           zero (fn [(d : vec3)] (= (+ (abs d.x) (+ (abs d.y) (abs d.z))) 0.0))
+           at (fn [(i : int) (j : int) (k : int)] (fluid_neighbour s c i j k))
+           blank (fn [(i : int) (j : int) (k : int)] (zero (array/nth g (at i j k))))
+           ; When both cells on every face have zero dye, the MC slope toward
+           ; that face is zero too. Skip reconstruction outside the ink.
+           empty (and (zero q)
+                      (and (and (blank -1 0 0) (blank 1 0 0))
+                           (and (and (blank 0 -1 0) (blank 0 1 0))
+                                (and (blank 0 0 -1) (blank 0 0 1)))))
            axis (fn [(f : float) (u : float) (i : int) (j : int) (k : int)]
-                  (let* [at (fn [(d : int)]
-                              (fluid_neighbour s c (int/mul i d) (int/mul j d) (int/mul k d)))
-                         left (at -1) right (at 1)]
-                    (ink_limited_axis f u q (array/nth g (at -2)) (array/nth g left)
-                      (array/nth g right) (array/nth g (at 2)) cap
-                      (array/nth caps left) (array/nth caps right))))
-           x (axis lo.x hi.x 1 0 0) y (axis lo.y hi.y 0 1 0) z (axis lo.z hi.z 0 0 1)
-           next (+ q (+ x (+ y z)))]
+                  (let* [offset (fn [(d : int)] (at (int/mul i d) (int/mul j d) (int/mul k d)))
+                         left (offset -1) right (offset 1)]
+                    (- (ink_limited_face f g rates step (offset -2) left c right)
+                       (ink_limited_face u g rates step left c right (offset 2)))))
+           next (if empty q
+                  (let* [hi (* ratio (array/nth flux c)) lo (* ratio (fluid_face_lower s flux c))
+                         x (axis lo.x hi.x 1 0 0) y (axis lo.y hi.y 0 1 0) z (axis lo.z hi.z 0 0 1)]
+                    (+ q (+ x (+ y z)))))]
       (if correct (* 0.5 (+ (array/nth original c) next)) next)))))
 
 ; Cap each outward reconstruction at q / outgoing CFL, so the sum of all
@@ -85,11 +91,10 @@
          minimum (if (> courant 0.5) 2 1)
          steps (max minimum (ceil (/ courant 0.95)))
          step (/ dt (float steps))
-         ratio (/ step (fluid_spacing s))
-         caps (map (fn [(r : float)] (/ 1.0 (max 0.5 (* r step)))) rates)]
+         ratio (/ step (fluid_spacing s))]
     (iterate steps dye (fn [(g : (array vec3))]
-      (let* [predicted (ink_limited_euler s g flux ratio caps g false)]
-        (ink_limited_euler s predicted flux ratio caps g true))))))
+      (let* [predicted (ink_limited_euler s g flux ratio rates step g false)]
+        (ink_limited_euler s predicted flux ratio rates step g true))))))
 
 (defn ink_project_flux_step :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})

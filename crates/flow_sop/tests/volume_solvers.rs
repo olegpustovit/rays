@@ -294,6 +294,23 @@ fn limited_ink_flux_keeps_each_channel_positive_and_conservative() {
 }
 
 #[test]
+fn limited_ink_rk2_transports_a_mixed_xy_gradient() {
+    let rows = probe(
+        "(let* [s (volume_shape [10 10 1] [0 0 0] [10 10 1]) n (grid_count s)
+                seed (grid_map s (fn [(p : vec3)] (* (* scale (* p.x p.y)) [1 2 3])))
+                faces (fluid_faces s (array/float n 0.0))
+                velocity (array/vec3 n [0.2 -0.3 0.0])
+                flux (fluid_at_faces s velocity faces)
+                dye (ink_transport_limited s seed flux 1.0)]
+          (array/vec3 1 (array/nth dye (grid_index s 5 5 0))))",
+    );
+    let (a, b, c) = rows[0];
+    let expected = (5.5 - 0.2) * (5.5 + 0.3);
+    assert!((a - expected).abs() < 1e-12 && (b - 2.0 * expected).abs() < 1e-12
+        && (c - 3.0 * expected).abs() < 1e-12, "dye {rows:?}");
+}
+
+#[test]
 fn ink_donor_caps_preserve_mass_at_a_courant_number_above_one_half() {
     // At a total Courant number of 1.8 this takes two 0.9 substeps. The dye
     // ramp permits a reconstructed face value beyond the donor's cap.
@@ -332,7 +349,7 @@ fn one_vcycle_beats_forty_jacobi_sweeps_on_a_low_frequency_mode() {
 }
 
 #[test]
-fn adaptive_red_black_cycle_improves_on_the_fixed_jacobi_cycle() {
+fn adaptive_multigrid_cycle_improves_on_the_fixed_jacobi_cycle() {
     let rows = probe(
         "(let* [s (volume_shape [32 4 4] [0 0 0] [32 4 4])
                 m (volume_shape [16 2 2] s.origin s.size)
@@ -421,6 +438,32 @@ fn multigrid_reduces_closed_box_face_divergence_below_the_bound() {
     let before = before / rows.len() as f64;
     let after = after / rows.len() as f64;
     assert!(before > 0.05 && after < 0.01, "mean absolute divergence {before} -> {after}");
+}
+
+#[test]
+fn closed_box_projection_preserves_ink_reflections() {
+    let rows = probe(
+        "(let* [s (volume_shape [12 8 8] [-6 -4 -4] [12 8 8])
+                solid (array/float (grid_count s) 0.0)
+                faces (fluid_faces s solid)
+                velocity (grid_map s (fn [(p : vec3)]
+                           [0.0 (* scale (max 0.0 (- 1.0 (* 0.2 (length (- p [0 1 0])))))) 0.0]))
+                flux (fluid_at_faces s velocity faces)
+                projected (fluid_project_step s false faces flux 8 true)
+                centres (fluid_at_centres s projected)]
+          (fluid_map_cells s (fn [(i : int)]
+            (let* [x (int/mod i s.nx) row (int/div i s.nx)
+                   y (int/mod row s.ny) z (int/div row s.ny)
+                   a (array/nth centres i)
+                   b (array/nth centres (grid_index s (int/sub 11 x) y z))
+                   c (array/nth centres (grid_index s x y (int/sub 7 z)))]
+              [(length (- a (* b [-1 1 1]))) (length (- a (* c [1 1 -1]))) (length a)]))))",
+    );
+    let (error, speed) = rows.iter().fold((0.0f64, 0.0f64), |(error, speed), &(x, z, v)| {
+        (error.max(x).max(z), speed.max(v))
+    });
+    println!("peak reflected velocity error {error:e}, peak speed {speed:e}");
+    assert!(speed > 0.1 && error < 1e-10, "peak reflected velocity error {error:e}, peak speed {speed:e}");
 }
 
 #[test]
@@ -664,6 +707,34 @@ fn sparse_ink_matches_dense_across_an_inactive_and_partial_edge_brick() {
     assert_eq!(dense.len(), 80);
 }
 
+
+#[test]
+fn symmetric_ink_drop_stays_symmetric_over_four_steps() {
+    let rows = probe_at(8, "(let* [s (volume_shape [8 12 8] [0 0 0] [1 1.5 1])
+         n (grid_count s) zero (array/float n 0.0) empty (array/vec3 n [0 0 0])
+         drop (fn [(p : vec3)] (max 0.0 (- 1.0 (* 3.0 (length (- p [0.5 1.0 0.5]))))))
+         dye (grid_map s (fn [(p : vec3)] (* (drop p) [0.2 0.5 0.9])))
+         velocity (grid_map s (fn [(p : vec3)] [0.0 (* -1.6 (drop p)) 0.0]))
+         seed (assoc (assoc s :velocity velocity) :dye dye)
+         source {:velocity empty :dye empty}
+         result (iterate 4 {:volume seed :error 0.0} (fn [st]
+           (let* [v (ink_solve_step st.volume source zero 0.06 2.4 8 true false 0.0 true)
+                  errors (fluid_map_cells s (fn [(c : int)]
+                    (let* [x (int/mod c s.nx) row (int/div c s.nx)
+                           y (int/mod row s.ny) z (int/div row s.ny)
+                           mx (grid_index s (int/sub 7 x) y z)
+                           mz (grid_index s x y (int/sub 7 z))
+                           q (array/nth v.dye c) w (array/nth v.velocity c)
+                           dx (length (- q (array/nth v.dye mx)))
+                           dz (length (- q (array/nth v.dye mz)))
+                           vx (length (- w (* [-1 1 1] (array/nth v.velocity mx))))
+                           vz (length (- w (* [1 1 -1] (array/nth v.velocity mz))))]
+                      (max (max dx dz) (max vx vz)))))]
+             {:volume v :error (reduce (fn [(a : float) (b : float)] (max a b)) st.error (exact errors))})))]
+       (array/vec3 1 [result.error 0.0 0.0]))");
+    let peak = rows[0].0;
+    assert!(peak <= 1e-5, "peak reflected dye or velocity error over four steps: {peak}");
+}
 
 #[test]
 fn smoke_cpu_step_timing() {
