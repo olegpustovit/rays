@@ -138,6 +138,26 @@ centre curl, `N` the normalised gradient of `|omega|` (faded to zero where `|ome
 per cell) and `dx` the cell size, so one `confinement` value gives the same look at every resolution. Derivatives at
 the box walls are one-sided over one cell. A step writes zero for any non-finite velocity, density or temperature.
 
+With `:open_top true`, the +Y face of each fluid cell at the top opens to a zero-pressure
+ghost cell. The pressure stencil, residual and projected face gradient use the same boundary
+at every level. On large outlet grids the multigrid cycles damp the coarse correction.
+The other walls and solid cells stay closed. The outlet permits flow in either direction. Density and temperature sample an empty ghost layer on inflow, and the scalar
+advection skips its MacCormack correction for round trips crossing that layer.
+
+`:cooling` and `:dissipation` are nonnegative rates per second for temperature and density,
+respectively. After transport, the solver multiplies the carried concentration by
+`exp(-rate * dt)` before adding the step's source. `:turbulence` scales a deterministic two-band
+curl field weighted by local density and animated at the cooked frame times the step duration.
+`:turbulence_scale` sets its primary wavelength in world units. The outlet is closed by default,
+and the two decay rates and the turbulence amplitude default to zero.
+
+`sop/ink_solve` accepts the same confinement force through `:confinement`, which defaults to zero.
+The default donor-cell dye transport and `:dye_advection "limited"` both move dye through shared
+face fluxes, conserving each channel in a closed domain. The limited transport reconstructs
+each channel with a monotonized-central slope and advances it with SSP RK2. It subdivides the
+step until the sum of outgoing Courant numbers at every cell is at most 1/2, preserving
+nonnegative dye.
+
 Graph projection of these nodes (the volume port type and colour, the slice preview, function zones with a typed
 `p` rail, inspector rows listing grids, resolution, bounds, value range and memory) is V2's.
 

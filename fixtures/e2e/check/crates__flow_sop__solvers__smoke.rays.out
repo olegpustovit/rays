@@ -1,5 +1,11 @@
 exit 1
-File "crates/flow_sop/solvers/smoke.rays", line 3, characters 0-47:
+File "crates/flow_sop/solvers/smoke.rays", line 3, characters 0-66:
+Error [E_NAME]: Invalid, reserved or duplicate name: smoke_curl_waves.
+File "crates/flow_sop/solvers/smoke.rays", line 9, characters 0-37:
+Error [E_NAME]: Invalid, reserved or duplicate name: smoke_turbulence.
+File "crates/flow_sop/solvers/smoke.rays", line 19, characters 0-37:
+Error [E_NAME]: Invalid, reserved or duplicate name: smoke_solve_step.
+File "crates/flow_sop/solvers/smoke.rays", line 59, characters 0-47:
 Error [E_NAME]: Invalid, reserved or duplicate name: smoke_solve_with_advection.
-File "crates/flow_sop/solvers/smoke.rays", line 30, characters 0-32:
+File "crates/flow_sop/solvers/smoke.rays", line 68, characters 0-32:
 Error [E_NAME]: Invalid, reserved or duplicate name: smoke_solve.

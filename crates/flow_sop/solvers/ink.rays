@@ -1,13 +1,16 @@
-; A donor-cell update uses the same transport at both cells sharing a face.
-; ponytail: first-order transport keeps each dye channel conservative and positive. Upgrade to
-; a flux-limited higher-order update when coarse-grid diffusion obscures the ink filaments.
-(defn ink_transport :context value
-  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (dye : (array vec3)) (flux : (array vec3)) (dt : float)]
+; Set one substep count from the maximum total outward Courant number.
+(defn ink_transport_rate :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (flux : (array vec3))]
   (let* [h (fluid_spacing s)
          outgoing (fluid_map_cells s (fn [(c : int)]
                     (let* [hi (/ (array/nth flux c) h) lo (/ (fluid_face_lower s flux c) h)]
-                      (dot (- (max hi [0 0 0]) (min lo [0 0 0])) [1 1 1]))))
-         rate (reduce (fn [(a : float) (b : float)] (max a b)) 0.0 (exact outgoing))
+                      (dot (- (max hi [0 0 0]) (min lo [0 0 0])) [1 1 1]))))]
+    (reduce (fn [(a : float) (b : float)] (max a b)) 0.0 (exact outgoing))))
+
+; A donor-cell update uses the same transport at both cells sharing a face.
+(defn ink_transport :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (dye : (array vec3)) (flux : (array vec3)) (dt : float)]
+  (let* [h (fluid_spacing s) rate (ink_transport_rate s flux)
          steps (max 1 (ceil (* dt rate)))
          ratio (/ (/ dt (float steps)) h)]
     (iterate steps dye (fn [(g : (array vec3))]
@@ -19,33 +22,77 @@
              (+ (- (transfer lo.y (at 0 -1 0) dc) (transfer hi.y dc (at 0 1 0)))
                 (- (transfer lo.z (at 0 0 -1) dc) (transfer hi.z dc (at 0 0 1))))))))))))
 
-(defn ink_project_flux_with_advection :context value
+(defn ink_minmod :context value [(a : vec3) (b : vec3)]
+  (+ (max [0 0 0] (min a b)) (min [0 0 0] (max a b))))
+
+; Monotonized-central slope, limited independently for each dye channel.
+(defn ink_slope :context value [(left : vec3) (q : vec3) (right : vec3)]
+  (ink_minmod (* 0.5 (- right left)) (ink_minmod (* 2.0 (- q left)) (* 2.0 (- right q)))))
+
+(defn ink_limited_face :context value
+  [(f : float) (far_left : vec3) (left : vec3) (right : vec3) (far_right : vec3)]
+  (* f (if (> f 0.0)
+         (+ left (* 0.5 (ink_slope far_left left right)))
+         (- right (* 0.5 (ink_slope left right far_right))))))
+
+(defn ink_limited_euler :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (g : (array vec3)) (flux : (array vec3)) (ratio : vec3)]
+  (fluid_map_cells s (fn [(c : int)]
+    (let* [q (array/nth g c)
+           hi (* ratio (array/nth flux c)) lo (* ratio (fluid_face_lower s flux c))
+           at (fn [(i : int) (j : int) (k : int)] (array/nth g (fluid_neighbour s c i j k)))
+           left (at -1 0 0) right (at 1 0 0) below (at 0 -1 0) above (at 0 1 0)
+           back (at 0 0 -1) front (at 0 0 1)
+           x (- (ink_limited_face lo.x (at -2 0 0) left q right)
+                (ink_limited_face hi.x left q right (at 2 0 0)))
+           y (- (ink_limited_face lo.y (at 0 -2 0) below q above)
+                (ink_limited_face hi.y below q above (at 0 2 0)))
+           z (- (ink_limited_face lo.z (at 0 0 -2) back q front)
+                (ink_limited_face hi.z back q front (at 0 0 2)))]
+      (+ q (+ x (+ y z)))))))
+
+; The reconstructed outgoing face value is at most twice its donor's dye
+; concentration. A total outgoing CFL of 1/2 therefore keeps each Euler step
+; positive. SSP RK2 averages the original and the twice-Euler result.
+(defn ink_transport_limited :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (dye : (array vec3)) (flux : (array vec3)) (dt : float)]
+  (let* [rate (ink_transport_rate s flux)
+         steps (max 1 (ceil (* 2.0 (* dt rate))))
+         ratio (/ (/ dt (float steps)) (fluid_spacing s))]
+    (iterate steps dye (fn [(g : (array vec3))]
+      (let* [predict (ink_limited_euler s g flux ratio)
+             correct (ink_limited_euler s predict flux ratio)]
+        (map (fn [(a : vec3) (b : vec3)] (* 0.5 (+ a b))) g correct))))))
+
+(defn ink_project_flux_step :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
    (force : (array vec3)) (dye : (array vec3))
-   (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (cubic : bool)]
+   (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (cubic : bool) (confinement : float)]
   (let* [faces (fluid_faces v solid) masked (fluid_has_solids solid)
          forced (fluid_transport_finish vec3 fluid_sample_vec3 [0.0 0.0 0.0]
                   v v.velocity v.velocity solid masked dt tier_b cubic
                   (fn [(c : int) (adv : vec3)]
                     (+ adv (* dt (+ (array/nth force c)
-                      [0.0 (* (- 0.0 weight) (dot (array/nth dye c) [1.0 1.0 1.0])) 0.0])))))]
-    (fluid_project_step v masked faces (fluid_at_faces v forced faces) sweeps tier_b)))
+                      [0.0 (* (- 0.0 weight) (dot (array/nth dye c) [1.0 1.0 1.0])) 0.0])))))
+         confined (if (= confinement 0.0) forced (fluid_confine v forced (* dt confinement)))]
+    (fluid_project_step v masked faces (fluid_at_faces v confined faces) sweeps tier_b)))
 
 (defn ink_project_flux :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
    (force : (array vec3)) (dye : (array vec3))
    (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
-  (ink_project_flux_with_advection v force dye solid dt weight sweeps tier_b tier_b))
+  (ink_project_flux_step v force dye solid dt weight sweeps tier_b tier_b 0.0))
 
 ; One step on a shared velocity/dye shape. Three independently transported concentrations are
 ; packed in :dye. :density is their sum, for consumers of a scalar extinction field.
 ; Use nonnegative dt and dye rates. Positive weight makes the dye sink along -Y.
-(defn ink_solve_with_advection :context value
+(defn ink_solve_step :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3) :dye (array vec3)})
    (source : {:velocity (array vec3) :dye (array vec3)})
-   (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (cubic : bool)]
-  (let* [flux (ink_project_flux_with_advection v source.velocity v.dye solid dt weight sweeps tier_b cubic)
-         transported (ink_transport v v.dye flux dt)
+   (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (cubic : bool) (confinement : float) (limited : bool)]
+  (let* [flux (ink_project_flux_step v source.velocity v.dye solid dt weight sweeps tier_b cubic confinement)
+         transported (if limited (ink_transport_limited v v.dye flux dt) (ink_transport v v.dye flux dt))
          dye (fluid_map_cells v (fn [(c : int)]
                (if (< (array/nth solid c) 0.5)
                  (+ (array/nth transported c) (* dt (array/nth source.dye c))) [0.0 0.0 0.0])))]
@@ -57,7 +104,7 @@
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3) :dye (array vec3)})
    (source : {:velocity (array vec3) :dye (array vec3)})
    (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
-  (ink_solve_with_advection v source solid dt weight sweeps tier_b tier_b))
+  (ink_solve_step v source solid dt weight sweeps tier_b tier_b 0.0 false))
 
 ; Aligned block average. A buoyancy cell sees the mass per unit volume of all its fine cells.
 (defn ink_restrict_dye :context value
