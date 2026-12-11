@@ -164,7 +164,8 @@ integration box was WSL2 without a GPU. Open or unverified:
 - **Explicit one-slice Texture3d creation is missing in OGPU**; a one-slice volume is duplicated. (R16Float /
   Rg16Float landed on vol-rtx, pxui 060eae80; Metal mapping not exercised.)
 - **512^3 needs integer index sources.** Cell indices travel between kernels as floats, which are exact
-  only to 2^24 cells (256^3). Refined grids above that return `E_GPU_FLOAT_RANGE`.
+  only to 2^24 cells (256^3). Refined grids above that return `E_GPU_FLOAT_RANGE`; since vol-smoke (a7f961b66)
+  the dense smoke/ink solver nodes refuse them too. See "Smoke looks pass" below.
 - Fixed on vol-rtx: solver nodes keep state and output on the device (zero warm readback), and `scene/volume`
   consumes the device grids directly.
 - **Not implemented:** spectral volume scattering (RGB ratio tracking only), a moving-camera volume
@@ -198,7 +199,28 @@ Vulkan ICB re-encoding rebinds its slot. Open:
 - **The path tracer reads the device volume back per written frame** (`traced_scene`) and re-uploads it.
 - **Session accounting charges device grids as host f64**; the 4 GiB editor ceiling is a ponytail (editor_setup.rs).
 - **Solver lowering 3.3 s (smoke) / 4.6 s (ink)** in release; render startup ~4 s.
-- **Ink at 192x272x192 shows faint centre-line streaks** in the wake from about frame 26.
+- **Ink at 192x272x192 shows faint centre-line streaks** in the wake from about frame 26. (vol-smoke: still open in the solver;
+  it is a symmetric-seed artifact and the showcase ink breaks symmetry with a noisy asymmetric seed. See below.)
 - **A failing GPU parity assert hangs to the 60 s cap; one solver .rays parse error silently drops the node library.**
 - **smoke_strands' strand bend uses the density gradient (scales with 1/dx)**; at 192^3 `spread` needs x dx ratio.
 - **Warm solver steps allocate 4-7 device buffers** (alternating state outputs).
+
+## Smoke looks pass (vol-smoke, 2026-12-11; record in rays-vol-out/smoke/smoke-report.md)
+
+- **Dense solvers past 2^24 cells.** Before the guard these grids corrupted silently or crashed:
+  ink 256x448x256 rendered half garbage (chevron artifacts), smoke 224x464x224 and 240x464x240 exited -1.
+  `sop/smoke_solve` and `sop/ink_solve` now return `E_GPU_FLOAT_RANGE` before reading a grid (regressions
+  for both nodes). Earlier "256x384x256" solver timings were dispatch time on invalid data. Real fix, needed
+  for the large showcase grids: carry cell indices through the existing integer (uint32) index transport
+  per kernel (the generic range path still has a float32 iota fallback in `flow_gpu/src/host.rs`), and
+  qualify dispatch limits: the Vulkan backend dispatches 1D, so 256 lanes at 256x384x256 need 98,304 X
+  groups, over the 65,535 limit. Both are needed.
+- **Open-top outlet divergence**: scene-scale mean |div| ~0.077 at the outlet vs the 0.01 bound (the manufactured
+  rising-puff test meets it). Looks right; numerically open.
+- **Ink centre-line streak root cause** (tier B, symmetric seed) not found; see the RTX list above.
+- **Limited ink costs ~2.5x donor-cell** (91.4 vs 36.1 ms GPU at 192x336x192). A one-stage predictor reached 53 ms
+  but omits transverse coupling.
+- **Strand look sequences are slow**: 8.6 s per 1080p 64 spp frame (120 frames in 17 min).
+- **sketches/ still carry the old look.** The vol-smoke final scenes live in rays-vol-out/smoke/scenes; porting them to
+  sketches/plume.rays, ink_drop.rays, smoke_strands.rays needs the fmt fixtures and showcase tests updated with them.
+- **Debug-profile ink step timings** not taken (GPU held for final renders).
