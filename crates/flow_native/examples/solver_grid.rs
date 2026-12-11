@@ -1,6 +1,7 @@
 //! Measure one closed-box multigrid step on the native GPU.
 //! cargo run -p flow_native --example solver_grid -- smoke 256 256 256
-//! Solver names: smoke, smoke-half, ink (donor cell), or ink-limited.
+//! Solver names: smoke, smoke-half, smoke-half-box, ink (donor cell), or ink-limited.
+//! smoke-half-box uses default confinement and Tier A.
 //! RAYS_BENCH_TIMING_ONLY=1 omits the untimed dense readback for large grids.
 //! RAYS_BENCH_FRAMES measures successive cold and warm solver steps.
 //! RAYS_BENCH_BUFFER_LEDGER includes startup memory and queue counters.
@@ -29,15 +30,17 @@ fn ok<T>(result: Result<T, rays_diagnostic::Diagnostic>) -> T {
 
 fn main() -> ExitCode {
     let [case, x, y, z]: [String; 4] = std::env::args().skip(1).collect::<Vec<_>>().try_into()
-        .expect("usage: solver_grid <smoke|smoke-half|ink|ink-limited> <nx> <ny> <nz>");
+        .expect("usage: solver_grid <smoke|smoke-half|smoke-half-box|ink|ink-limited> <nx> <ny> <nz>");
     let resolution = [x, y, z].map(|arg| arg.parse::<i64>().expect("integer resolution"));
     let frames: i64 = std::env::var("RAYS_BENCH_FRAMES").map_or(1, |arg| arg.parse().expect("integer frame count"));
     assert!(frames > 0);
     let [nx, ny, nz] = resolution;
-    let half = case == "smoke-half";
+    let half = matches!(case.as_str(), "smoke-half" | "smoke-half-box");
+    let tier_b = case != "smoke-half-box";
     let (solver, extra, expected) = match case.as_str() {
         "smoke" => ("smoke", ":confinement 1.0", 1.02),
-        "smoke-half" => ("smoke", r#":confinement 1.0 :storage "half""#, 1.02),
+        "smoke-half" => ("smoke", ":confinement 1.0 :storage :half", 1.02),
+        "smoke-half-box" => ("smoke", ":storage :half", 1.02),
         "ink" => ("ink", "", 1.53),
         "ink-limited" => ("ink", r#":dye_advection "limited""#, 1.53),
         _ => panic!("unknown solver {case}"),
@@ -85,7 +88,7 @@ fn main() -> ExitCode {
     let source = format!(r#"(workspace grid_bench
       (graph simulation :context sop
         (sop/{solver}_solve (sop/bench_seed) (sop/bench_source)
-          :dt 0.04 :sweeps 40 :tier_b true {extra})))"#);
+          :dt 0.04 :sweeps 40 :tier_b {tier_b} {extra})))"#);
     let forms = flow_syntax::syntax::parse(&source).unwrap();
     let workspace = ok(lower::workspace(Some(factories), vec![], lower::Options { gpu: config, ..Default::default() }, &forms));
     resources("workspace lowered");

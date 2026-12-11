@@ -3095,7 +3095,7 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
     let half_enabled = !half_inputs.is_empty() || !half_tables.is_empty() || !half_outputs.is_empty();
     if half_enabled && (!fast || options.unfold.is_some()
         || half_inputs.iter().any(|&i| i < 0 || i as usize >= input_uint32.len() || input_uint32[i as usize] || index_inputs[i as usize])
-        || half_tables.iter().any(|i| options.uint32_tables.contains(i) || !layout.gathers.iter().any(|(_, (table, _))| table == i))
+        || half_tables.iter().any(|i| options.uint32_tables.contains(i))
         || half_outputs.iter().any(|&i| i < 0 || i >= layout.output_count || output_uint32[i as usize]))
     {
         return Err(fail_d("Binary16 storage requires fast floating-point buffers."));

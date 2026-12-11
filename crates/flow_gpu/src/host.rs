@@ -1086,19 +1086,20 @@ impl Scope {
 
     /// a slot's buffer sizes repeat the last draw's; close hands them back
     fn alloc(&self, slot: &HSlot, bytes: i64) -> Result<(Buffer, i64), Diagnostic> {
-        self.alloc_with_trim(slot, bytes, false)
+        self.alloc_with_trim(slot, bytes, false, false)
     }
 
-    fn alloc_with_trim(&self, slot: &HSlot, bytes: i64, trim: bool) -> Result<(Buffer, i64), Diagnostic> {
+    fn alloc_with_trim(&self, slot: &HSlot, bytes: i64, trim: bool, narrow: bool) -> Result<(Buffer, i64), Diagnostic> {
+        let permitted = |buffer: &Buffer| !narrow || b::buffer_size(buffer) <= run::size_class(bytes);
         {
             let mut spare = slot.spare.borrow_mut();
-            if let Some(at) = spare.iter().rposition(|(_, n)| *n == bytes) {
+            if let Some(at) = spare.iter().rposition(|(b, n)| *n == bytes && permitted(b)) {
                 return Ok(spare.remove(at));
             }
         }
         if let Some(bs) = slot.free.borrow_mut().get_mut(&bytes) {
-            if !bs.is_empty() {
-                return Ok((bs.pop().unwrap(), bytes));
+            if let Some(at) = bs.iter().rposition(permitted) {
+                return Ok((bs.swap_remove(at), bytes));
             }
         }
         // a large buffer comes from what retained outputs gave back; sizes by class, so a mesh
@@ -1108,7 +1109,7 @@ impl Scope {
         let device = device_of(t);
         let share = bytes >= 1 << 16 && self.s.borrow().reuse_scratch;
         if share {
-            if let Some(buffer) = self.reuse_scratch(bytes, 2 * bytes) {
+            if let Some(buffer) = self.reuse_scratch(bytes, if narrow { run::size_class(bytes) } else { 2 * bytes }) {
                 return Ok((buffer, bytes));
             }
         }
@@ -1123,10 +1124,12 @@ impl Scope {
             if let Err(refusal) = run::admit(size) {
                 if share {
                     if trim && self.drop_idle_scratch(size)? {
-                        return self.alloc_with_trim(slot, bytes, false);
+                        return self.alloc_with_trim(slot, bytes, false, narrow);
                     }
-                    if let Some(buffer) = self.reuse_scratch(bytes, 3 * bytes) {
-                        return Ok((buffer, bytes));
+                    if !narrow {
+                        if let Some(buffer) = self.reuse_scratch(bytes, 3 * bytes) {
+                            return Ok((buffer, bytes));
+                        }
                     }
                 }
                 if self.s.borrow().ledger {
@@ -1686,6 +1689,7 @@ impl Scope {
             Ok(level) => level,
         };
         let Level { mut count, n, held: held_, inputs, bound_arrays, bound_tables } = level;
+
         let run_ = if self.s.borrow().table.iter().any(|p| p.half.get() && !p.dead.get()) {
             let state = self.s.borrow();
             let narrow = |b: &Buffer| state.table.iter().rev().find(|p| !p.dead.get() && same_buffer(b, &p.buffer.0)).is_some_and(|p| p.half.get());
@@ -1790,7 +1794,7 @@ impl Scope {
         // an output and a count cell for each type, all or none
         let mut made: Vec<((Buffer, i64), (Buffer, i64))> = vec![];
         for ty in tys {
-            match (self.alloc_with_trim(&slot, 4.max(length * width(ty) * 4 * 1.max(steps)), true), self.alloc(&slot, 24)) {
+            match (self.alloc_with_trim(&slot, 4.max(length * width(ty) * 4 * 1.max(steps)), true, false), self.alloc(&slot, 24)) {
                 (Ok(o), Ok(c)) => made.push((o, c)),
                 (a, b_) => {
                     let failure = a.as_ref().err().or_else(|| b_.as_ref().err()).unwrap().clone();
@@ -2405,7 +2409,7 @@ impl Scope {
         if !is_vulkan() || !self.live_ok() || count <= 0 || count > u32::MAX as i64 { return Ok(None); }
         let words = (count + 1) / 2;
         let slot = self.half_slot();
-        let buffer = self.alloc_with_trim(&slot, words * 4, true)?;
+        let buffer = self.alloc_with_trim(&slot, words * 4, true, true)?;
         let bits = ogpu_core::types::half_of_float(v.clamp(-65504.0, 65504.0));
         let result = self.commands().and_then(|(_, encoder)| {
             run::encode_fill(&encoder, &self.t.0.pipelines, Some(bits | (bits << 16)), &buffer.0, words)
@@ -2428,7 +2432,7 @@ impl Scope {
         if count < 0 || count > u32::MAX as i64 { return Ok(None); }
         let bytes = (count * 2 + 3) & !3;
         let slot = self.half_slot();
-        let buffer = self.alloc_with_trim(&slot, bytes, true)?;
+        let buffer = self.alloc_with_trim(&slot, bytes, true, true)?;
         let result = if let Some(p) = resident {
             self.commands().and_then(|(_, encoder)| {
                 run::encode_binary16(&encoder, &self.t.0.pipelines, &p.buffer.0, &buffer.0, count)
@@ -2739,7 +2743,7 @@ impl Scope {
         let held = |keys: &Vec<usize>| keys.contains(&p.key);
         // a held array is settled and complete: its words are read with no wait on this scope's work
         let durable = held(&self.s.borrow().durables);
-        if p.half.get() || (durable && !p.uint32) || held(&self.s.borrow().adopted) || (p.kind == 0 && !p.uint32) {
+        if (durable && !p.uint32 && !p.half.get()) || held(&self.s.borrow().adopted) || (p.kind == 0 && !p.uint32) {
             return Ok(None);
         }
         if !durable {
@@ -2752,6 +2756,13 @@ impl Scope {
         let epoch = self.s.borrow().epoch;
         if !durable && epoch > b::completed_epoch(&self.queue) {
             gpu_r(b::complete_through(&self.queue, epoch))?;
+        }
+        if p.half.get() {
+            let bytes = gpu_r(b::read_buffer(&p.buffer.0, (i / 2) * 4, 4))?;
+            let lane = (i % 2) as usize * 2;
+            let bits = u16::from_le_bytes(bytes[lane..lane + 2].try_into().unwrap());
+            self.t.0.resident_payload_bytes.set(self.t.0.resident_payload_bytes.get() + 4);
+            return Ok(Some(Value::Float(value::binary16_to_float(bits))));
         }
         let bytes = gpu_r(b::read_buffer(&p.buffer.0, i * width * 4, width * 4))?;
         let word = |k: usize| u32::from_le_bytes(bytes[4 * k..4 * k + 4].try_into().unwrap());

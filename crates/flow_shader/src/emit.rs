@@ -1688,7 +1688,12 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
             text
         }
     };
-    let digest = format!("{:032x}", digest(format!("{prefix}{signature}{body}").as_bytes()));
+    let storage = if o.half_inputs.is_empty() && o.half_tables.is_empty() && o.half_outputs.is_empty() {
+        String::new()
+    } else {
+        format!("binary16{:?}{:?}{:?}", o.half_inputs, o.half_tables, o.half_outputs)
+    };
+    let digest = format!("{:032x}", digest(format!("{prefix}{signature}{body}{storage}").as_bytes()));
     let entry = format!("kernel_{digest}");
     let source = format!("{prefix}kernel void {entry}(\n  {signature}) {{\n{body}}}\n");
     let mut interface: Vec<Binding> = (0..(layout.count_base + if layout.counts.is_none() { 0 } else { 2 }))

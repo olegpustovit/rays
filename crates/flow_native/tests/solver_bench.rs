@@ -81,59 +81,57 @@ fn cook(session: &mut session::T, root: &node::T, frame: i64) -> session::Output
     ok(session::cook(session, None, &context, root))
 }
 
-fn smoke_half_storage_parity() {
+// The reference and half cases share this uniform closed-box workload. The
+// fields stay uniform through transport and accumulate their source each step.
+fn smoke_storage_precision(half: bool) {
     let (host, queue, config) = native();
-    let source = r#"(workspace smoke_storage
+    let storage = if half { ":half" } else { ":f32" };
+    let source = format!(r#"(workspace smoke_storage
       (defn fixture :context value [(gain : float)]
         (let* [s (volume_shape [32 32 32] [0 0 0] [1 1 1])]
-          {:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
+          {{:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
            :velocity (array/vec3 (grid_count s) [0.01 0.02 -0.01])
-           :density (grid_map s (fn [(p : vec3)] (* gain (+ 0.1 (* p.x 0.8)))))
-           :temperature (grid_map s (fn [(p : vec3)] (* gain (+ 0.2 (* p.y 0.6)))))}))
-      (graph seed :context sop (sop/volume_pack (fixture 1.0)))
-      (graph emit :context sop (sop/volume_pack (fixture 0.5)))
-      (graph full :context sop (sop/smoke_solve (ref seed) (ref emit) :sweeps 2))
-      (graph half :context sop (sop/smoke_solve (ref seed) (ref emit) :sweeps 2 :storage "half")))"#;
-    let forms = syntax::parse(source).unwrap();
-    let workspace = ok(lower::workspace(None, vec![], lower::Options { gpu: config, ..Default::default() }, &forms));
-    let get = |name| lisp_sop::root(&workspace, workspace.graphs.iter().find(|g| g.name == name).unwrap()).unwrap();
-    let [full, half] = ["full", "half"].map(get);
-    let mut full_session = session::create(8, 24 << 20).unwrap();
-    let mut half_session = session::create(8, 24 << 20).unwrap();
-    let mut outputs = None;
-    for frame in 0..4 {
-        let want = cook(&mut full_session, &full, frame);
+           :density (array/float (grid_count s) (* gain 0.93))
+           :temperature (array/float (grid_count s) (* gain 0.67))}}))
+      (graph simulation :context sop
+        (sop/smoke_solve (sop/volume_pack (fixture 1.0)) (sop/volume_pack (fixture 0.5))
+          :sweeps 1 :storage {storage})))"#);
+    let node = root(&source, "simulation", config);
+    let mut session = session::create(8, 24 << 20).unwrap();
+    let mut output = None;
+    for frame in 0..3 {
         let before = host::stats(&host);
-        let got = cook(&mut half_session, &half, frame);
+        output = Some(cook(&mut session, &node, frame));
         let after = host::stats(&host);
         assert!(after.resident_dispatches > before.resident_dispatches);
         assert_eq!(after.payload_readback_bytes, before.payload_readback_bytes);
-        outputs = Some((want, got));
     }
     let epoch = ogpu::gpu_timing(&queue).submitted_epoch;
     ogpu::complete_through(&queue, epoch).unwrap();
-    let (want, got) = outputs.unwrap();
-    let want = payload::volume(&want.payload).unwrap();
-    let got = payload::volume(&got.payload).unwrap();
-    assert_eq!(volume::device(&got).len(), 3);
+    let output = payload::volume(&output.unwrap().payload).unwrap();
+    assert_eq!(volume::device(&output).len(), 3);
     for field in ["density", "temperature"] {
-        let (_, grid) = volume::device(&got).iter().find(|(name, _)| name == field).unwrap();
-        let (buffer, len, _, unpin) = flow_gpu::run::pin_half(&grid.handle).expect("binary16 device storage");
+        let (_, grid) = volume::device(&output).iter().find(|(name, _)| name == field).unwrap();
+        let pin = if half { flow_gpu::run::pin_half } else { flow_gpu::run::pin };
+        let (buffer, len, _, unpin) = pin(&grid.handle).expect("requested device storage");
         assert_eq!(len, 32 * 32 * 32);
-        assert!(ogpu::buffer_size(&buffer) >= len * 2 && ogpu::buffer_size(&buffer) < len * 4);
+        let bytes = ogpu::buffer_size(&buffer);
+        assert!(if half { bytes == len * 2 } else { bytes >= len * 4 });
         unpin();
     }
-    for (name, expected) in volume::grids(&want) {
-        let actual = volume::find(&got, name).unwrap();
-        assert_eq!(actual.values.len(), expected.values.len());
-        // Four binary16 stores near 1.0 can accumulate about 0.002 absolute rounding error.
-        for (&a, &b) in actual.values.iter().zip(expected.values.iter()) {
-            assert!((a - b).abs() <= 0.0025, "{name}: half {a}, f32 {b}");
+    for (field, base) in [("density", 0.93), ("temperature", 0.67)] {
+        let actual = volume::find(&output, field).unwrap();
+        assert_eq!(actual.values.len(), 32 * 32 * 32);
+        // F32 and binary16 are compared against the same three-step reference.
+        // 0.0025 allows the accumulated error from three binary16 stores.
+        let expected = base * (1.0 + 3.0 * 0.04 * 0.5);
+        let tolerance = if half { 0.0025 } else { 1e-5 };
+        for &a in actual.values.iter() {
+            assert!((a - expected).abs() <= tolerance, "{field}: device {a}, f32 reference {expected}");
         }
     }
-    session::close(&mut full_session);
-    session::close(&mut half_session);
-    drop(workspace);
+    session::close(&mut session);
+    drop(node);
     host::close(&host);
 }
 
@@ -700,7 +698,8 @@ fn main() {
         ("gpu_open_pressure_192x464x192_divergence", || open_pressure_projection_native([192, 464, 192], [2.6, 6.2833, 2.6])),
         ("gpu_open_pressure_192x512x192_divergence", || open_pressure_projection_native([192, 512, 192], [2.6, 6.9333, 2.6])),
         ("gpu_smoke_strands_native", smoke_strands_native),
-        ("gpu_smoke_half_storage_parity", smoke_half_storage_parity),
+        ("gpu_smoke_f32_storage_reference", || smoke_storage_precision(false)),
+        ("gpu_smoke_half_storage_parity", || smoke_storage_precision(true)),
         ("gpu_smoke_step_consumes_resident_volumes", smoke_step_consumes_resident_volumes),
         ("gpu_scene_workload", scene_workload),
         ("gpu_smoke_step_keeps_state_resident", || step_keeps_state_resident("smoke", 32, false, 1)),

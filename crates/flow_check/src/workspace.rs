@@ -2010,7 +2010,8 @@ impl Checker {
                          parameter.name == key && matches!(parameter.ty, Some(port_type::PortType::Fn(_)))
                      }))
              };
-             let args = self.args_of(cx, form, forms, None, &fn_slot);
+             let normalize = (kind.qualified == "sop/smoke_solve").then_some(kind.qualified.as_str());
+             let args = self.args_of(cx, form, forms, normalize, &fn_slot);
              self.apply_kind(cx, form, &kind, &args)
          }
          Err((mut code, message)) => {

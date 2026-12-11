@@ -1833,10 +1833,19 @@ pub(crate) fn retained_interleaved(placeholder: &Arc<Vec<f64>>) -> Option<Arc<dy
             values
         } else {
             let readback = fate.readback.lock().unwrap();
-            let bytes = (readback.as_ref().ok_or_else(|| e_gpu("Run.materialise: storage was released"))?)(0, length * 4)
+            let stride = if fate.half { 2 } else { 4 };
+            let size = (length * stride + 3) & !3;
+            let bytes = (readback.as_ref().ok_or_else(|| e_gpu("Run.materialise: storage was released"))?)(0, size)
                 .map_err(|error| diagnostic(&error))?;
-            let (values, _) = unpack_array(&bytes, length)?;
-            fate.materialised_bytes.fetch_add(length as i64 * 4, Ordering::SeqCst);
+            let values = if fate.half {
+                let mut values = value::array_buffer(length)?;
+                values.extend(bytes.chunks_exact(2).take(length)
+                    .map(|word| value::binary16_to_float(u16::from_le_bytes(word.try_into().unwrap()))));
+                values
+            } else {
+                unpack_array(&bytes, length)?.0
+            };
+            fate.materialised_bytes.fetch_add((length * stride) as i64, Ordering::SeqCst);
             fate.materialised.fetch_add(1, Ordering::SeqCst);
             values
         };

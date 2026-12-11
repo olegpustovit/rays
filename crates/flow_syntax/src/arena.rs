@@ -267,8 +267,9 @@ impl SyntaxBuilder {
         }
         let mut index = 0;
         while index + 1 < normalized.len() {
-            if let (Node::Kw(kind), Node::Sym(name)) = (self.row(normalized[index]).node, self.row(normalized[index + 1]).node) {
-                if rules.enum_value(self.name(kind), self.name(name)) {
+            let value = self.row(normalized[index + 1]).node;
+            if let (Node::Kw(kind), Node::Sym(name) | Node::Kw(name)) = (self.row(normalized[index]).node, value) {
+                if rules.enum_value(self.name(kind), self.name(name), matches!(value, Node::Kw(_))) {
                     normalized[index + 1] = self.stringify(normalized[index + 1], name);
                     index += 2;
                     continue;
@@ -518,7 +519,7 @@ pub fn renumber(first: Id, form: &Syntax) -> (Syntax, Id) {
 
 struct AttributeArgs {
     positional: bool, attribute: bool, group: bool, attribute_metadata: bool, group_metadata: bool,
-    group_head: bool, swap_head: bool, type_names: &'static [&'static str],
+    group_head: bool, swap_head: bool, smoke_storage: bool, type_names: &'static [&'static str],
 }
 impl AttributeArgs {
     fn new(head: &str) -> Self {
@@ -527,13 +528,15 @@ impl AttributeArgs {
             group: ["sop/group", "sop/group_names", "sop/group_order", "sop/with_group"].contains(&head),
             attribute_metadata: ["sop/rename_attr", "sop/swap_attr"].contains(&head),
             group_metadata: ["sop/rename_group", "sop/delete_group"].contains(&head),
-            group_head: head == "sop/group", swap_head: head == "sop/swap_attr",
+            group_head: head == "sop/group", swap_head: head == "sop/swap_attr", smoke_storage: head == "sop/smoke_solve",
             type_names: if attribute { &["float", "int", "vec2", "vec3", "vec4", "text", "float_array", "int_array"] }
                 else if head == "array/max_length" { &["float", "int", "text", "vec2", "vec3", "vec4"] }
                 else if head == "array/range" { &["float", "int"] } else { &[] } }
     }
     fn named(kind: &str) -> bool { ["owner", "type", "selection", "default"].contains(&kind) }
-    fn enum_value(&self, kind: &str, name: &str) -> bool {
+    fn enum_value(&self, kind: &str, name: &str, keyword: bool) -> bool {
+        let smoke_storage = self.smoke_storage && kind == "storage" && ["f32", "half"].contains(&name);
+        if keyword || smoke_storage { return smoke_storage; }
         (self.attribute && kind == "owner" && ["point", "vertex", "primitive", "detail"].contains(&name))
             || (self.group && kind == "owner" && ["point", "vertex", "primitive", "edge"].contains(&name))
             || (self.group_head && kind == "as_owner" && name == "point")
@@ -564,8 +567,9 @@ pub fn attribute_args_view<'a>(head: &str, arena: &'a SyntaxArena, args: &'a [Sy
             if let Node::Kw(name) = arena.row(id).node { return (id, Some(arena.name(name).as_bytes())); }
         }
         if Some(index) != name_index && index + 1 < args.len() {
-            if let (Node::Kw(kind), Node::Sym(name)) = (arena.row(id).node, arena.row(args[index + 1]).node) {
-                if rules.enum_value(arena.name(kind), arena.name(name)) { pending = Some(arena.name(name).as_bytes()); }
+            let value = arena.row(args[index + 1]).node;
+            if let (Node::Kw(kind), Node::Sym(name) | Node::Kw(name)) = (arena.row(id).node, value) {
+                if rules.enum_value(arena.name(kind), arena.name(name), matches!(value, Node::Kw(_))) { pending = Some(arena.name(name).as_bytes()); }
             }
         }
         (id, None)
@@ -593,9 +597,9 @@ pub fn attribute_args(head: &str, args: &[Syntax]) -> Vec<Syntax> {
     while index + 1 < args.len() {
         let (key, value) = (&args[index], &args[index + 1]);
         if !replacements.contains_key(&index) && !replacements.contains_key(&(index + 1)) {
-            if let (Node::Kw(kind), Node::Sym(name)) = (key.node, value.node) {
+            if let (Node::Kw(kind), Node::Sym(name) | Node::Kw(name)) = (key.node, value.node) {
                 let (kind, name) = (key.name(kind), value.name(name));
-                let enum_value = rules.enum_value(kind, name);
+                let enum_value = rules.enum_value(kind, name, matches!(value.node, Node::Kw(_)));
                 if enum_value { replacements.insert(index + 1, string_row(&mut builder, value, name.as_bytes())); index += 2; continue; }
             }
         }
