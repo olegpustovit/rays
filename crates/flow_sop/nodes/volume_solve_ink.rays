@@ -31,8 +31,10 @@
     (sop/volume_pack (state [v seed] (ink_solve_step v src solid dt weight sweeps tier_b (equal? advection "cubic") confinement (equal? dye_advection "limited"))))))
 
 (defnode sop/ink_solve_refined :label "Refined Ink Solve" :category ["Volume" "Solver"] :output volume
-  :validate (and (int/ge sweeps 1) (and (vol_finite dt) (and (>= dt 0.0) (vol_finite weight))))
-  :code "E_PARAM" :message "sop/ink_solve_refined: sweeps >= 1, dt finite and nonnegative, weight finite"
+  :validate (and (and (vol_finite confinement) (>= confinement 0.0))
+                (and (or (equal? dye_advection "linear") (equal? dye_advection "limited"))
+                     (and (int/ge sweeps 1) (and (vol_finite dt) (and (>= dt 0.0) (vol_finite weight))))))
+  :code "E_PARAM" :message "sop/ink_solve_refined: sweeps >= 1, dt and confinement finite and nonnegative, weight finite, dye advection linear or limited"
   :description "Advance coarse velocity and fine dye together once per frame. The two volumes must share bounds, with two to four fine cells per coarse cell on each axis. Source grids are rates per second. The output shows fine dye and density by default."
   [(flow : volume :label "Velocity")
    (dye : volume :label "Dye")
@@ -42,6 +44,8 @@
    (weight : float 1.0 :label "Dye weight" :min -10 :max 10)
    (sweeps : int 40 :label "Pressure sweeps" :min 1 :max 400 :hard_min 1)
    (tier_b : bool false :label "Multigrid")
+   (confinement : float 0.0 :label "Confinement" :min 0 :max 100 :hard_min 0)
+   (dye_advection : text "linear" :label "Dye advection" :choices ["linear" "limited"])
    (show_velocity : bool false :label "Output velocity")]
   (let* [v (sop/volume_shape flow) d (sop/volume_shape dye)
          velocity (sop/volume_grid flow "velocity" :type "vec3")
@@ -53,6 +57,9 @@
          seed {:flow (assoc v :velocity velocity)
                :volume (assoc (assoc d :dye color) :density
                               (exact (map (fn [(q : vec3)] (dot q [1.0 1.0 1.0])) color)))}
+         limited (equal? dye_advection "limited")
          stepped (state [previous seed]
-                   (ink_refined_solve previous.flow previous.volume source dt weight sweeps tier_b))]
-    (if show_velocity (sop/volume_pack (exact stepped.flow)) (sop/volume_pack (exact stepped.volume)))))
+                   (ink_refined_step previous.flow previous.volume source dt weight sweeps tier_b confinement limited))]
+    (if show_velocity
+      (sop/volume_pack (exact stepped.flow))
+      (if limited (sop/volume_pack stepped.volume) (sop/volume_pack (exact stepped.volume))))))

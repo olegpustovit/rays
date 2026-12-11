@@ -355,3 +355,49 @@ Vulkan ICB re-encoding rebinds its slot. Open:
 - Rendered all 720 frames for the three checked-in sketches in both raster and
   64-spp path-traced modes. The 1080p PNGs, six verified 30 fps H.264 MP4s,
   and per-frame timings are under `D:\rays-vol-out\final\seq`.
+
+## Ink hero studies, first pass (vol-ink-hero)
+
+- `sketches/ink_dark.rays` and `sketches/ink_plume.rays` use a 256×448×256 closed tank,
+  a textured dye jet, limited transport, and confinement. A 120-frame RTX 2080 Ti Vulkan
+  density probe saw distinct folds and rolls by frame 96. Editor cook wall time was 37.5 s
+  on frame 0, then 667 ms median and 819 ms p90 over frames 4–119. These cook times exclude
+  the diagnostic readback and slice export. At about 2.38 s of simulation, the jet's peak raw
+  density gradient was 206 per world unit. The earlier finite-drop study measured 87 per world
+  unit at the same age and had fewer overlapping rolls in the mid-plane slice. The peak
+  includes the nozzle and uses forward differences where all three neighbors exist.
+- The path tracer accepts RGB absorption and a shared scattering coefficient. The scenes use
+  blue-channel albedo 0.95 and RGB absorption for the color. Raster uses its three-octave
+  shadowed scattering approximation. At this stage the refined node had no limited face-flux
+  transport or confinement controls. A two-frame Vulkan probe exported at 2× dye refinement
+  with a 64×112×64 fine grid.
+- The Vulkan PNG export of traced frames requires PXUI `971dfd1b` or later with the
+  premultiplied pipeline fix. The earlier PXUI pin completes tracing and then fails the
+  canvas copy with an invalid render pipeline descriptor.
+- The 1920×1080, 256 spp dark and white stills trace in 128.2 s and 31.8 s, respectively,
+  after cooking and uploading the frame. The white plume has a narrower core and more
+  translucent outer sheets than the reference photograph. The 480×270 raster preview
+  preserves the major creases, with a darker result than the traced dark still.
+- The white plume's 120-frame, 1920×1080 sequence at 64 spp took 643 s wall time.
+  Warm editor cook median/p90 was 659/847 ms and trace median/p90 was 3.74/5.47 s.
+  The Windows artifact directory `D:/rays-vol-out/hero` has the JPEGs, comparisons,
+  iterations, density slices, and per-frame CSVs.
+
+## Ink hero studies, refined dye
+
+- Both hero scenes use 128×224×128 velocity and 256×448×256 dye on the RTX 2080 Ti.
+  The refined limited solver preserves the coarse divergence in the fine cells and
+  conserves dye under closed-wall transport. The renderer still reads back the density
+  for traced frames. The Vulkan full-grid smoke render exported two frames.
+- The dark scene uses a steeper density curve and a narrower side light with lower fill.
+  The white scene uses a tighter frame and more saturation. On an eight-pixel sampling
+  grid, pixels with blue minus red greater than 40 span 89% of the image height in the
+  refined white still, up from 82% in the first pass.
+- The refined white still traced in 9.9 s at 256 spp. Its 120-frame sequence at 64 spp
+  completed in 404 s wall time, with 490 ms median warm cook and 2.05 s median trace.
+- The refined dark still traced in 184.0 s at 1024 spp. The comparison shows darker
+  creases and less grain. The largest lobes remain rounder and softer than the
+  tight sheets in the reference.
+- The dark 120-frame sequence at 64 spp took 502 s wall time, with 526 ms median warm cook
+  and 2.63 s median trace. Both 1080p sequences, stills, reference comparisons and timing
+  CSVs are under `D:/rays-vol-out/hero/round2`.

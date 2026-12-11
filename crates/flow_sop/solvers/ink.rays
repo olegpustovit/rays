@@ -205,13 +205,31 @@
       (error "E_GPU_INDEX_RANGE" "Ink grids require at most 1431655765 cells for 32-bit packed vec3 addressing."))
     (error "E_VOLUME" "Ink grid dimensions must be positive.")))
 
+; Split the normal interval within each coarse cell. Every fine cell inherits the
+; coarse divergence, and fine faces at coarse boundaries share the same flux.
+(defn ink_refine_flux :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (d : {:nx int :ny int :nz int :origin vec3 :size vec3}) (flux : (array vec3))]
+  (let* [rx (int/div d.nx v.nx) ry (int/div d.ny v.ny) rz (int/div d.nz v.nz)]
+    (fluid_map_cells d (fn [(c : int)]
+      (let* [x (int/mod c d.nx)
+             y (int/mod (int/div c d.nx) d.ny)
+             z (int/div c (int/mul d.nx d.ny))
+             parent (grid_index v (int/div x rx) (int/div y ry) (int/div z rz))
+             lo (fluid_face_lower v flux parent)
+             hi (array/nth flux parent)
+             fraction [(/ (float (int/add 1 (int/mod x rx))) (float rx))
+                (/ (float (int/add 1 (int/mod y ry))) (float ry))
+                (/ (float (int/add 1 (int/mod z rz))) (float rz))]]
+        (+ (* (- [1 1 1] fraction) lo) (* fraction hi)))))))
+
 ; Refined state is two aligned V0 records, returned as :flow and :volume for the next step.
 ; The fine volume holds dye and scalar density. The coarse flow holds centre velocity.
-(defn ink_refined_solve :context value
+(defn ink_refined_step :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
    (d : {:nx int :ny int :nz int :origin vec3 :size vec3 :dye (array vec3)})
    (source : {:velocity (array vec3) :dye (array vec3)})
-   (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
+   (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (confinement : float) (limited : bool)]
   (let* [nv (ink_index_grid v) nd (ink_index_grid d)
          aligned (fn [(coarse : int) (fine : int)]
                    (let* [ratio (int/div fine coarse)]
@@ -222,18 +240,27 @@
                (and (aligned v.nx d.nx) (and (aligned v.ny d.ny) (aligned v.nz d.nz))))
       (let* [coarse_solid (array/float nv 0.0)
              coarse_dye (ink_restrict_dye v d)
-             flux (ink_project_flux v source.velocity coarse_dye coarse_solid dt weight sweeps tier_b)
+             flux (ink_project_flux_step v source.velocity coarse_dye coarse_solid dt weight sweeps tier_b tier_b confinement)
              velocity (fluid_at_centres v flux)
-             fine_velocity (grid_map d (fn [(p : vec3)] (fluid_cubic_sampler vec3 v velocity p)))
-             advected (fluid_transport vec3 fluid_sample_vec3 [0.0 0.0 0.0] d d.dye
-                        fine_velocity (array/float 0) false dt true false)
-             conserved (ink_rebalance d.dye advected)
+             conserved (if limited
+                         (ink_transport_limited d d.dye (ink_refine_flux v d flux) dt)
+                         (let* [fine_velocity (grid_map d (fn [(p : vec3)] (fluid_cubic_sampler vec3 v velocity p)))
+                                advected (fluid_transport vec3 fluid_sample_vec3 [0.0 0.0 0.0] d d.dye
+                                           fine_velocity (array/float 0) false dt true false)]
+                           (ink_rebalance d.dye advected)))
              dye (map (fn [(q : vec3) (rate : vec3)] (+ q (* dt rate))) conserved source.dye)]
         {:flow {:nx v.nx :ny v.ny :nz v.nz :origin v.origin :size v.size :velocity velocity}
          :volume {:nx d.nx :ny d.ny :nz d.nz :origin d.origin :size d.size :dye dye
                   :density (map (fn [(q : vec3)] (dot q [1.0 1.0 1.0])) dye)}})
       (error "E_VOLUME" "Refined ink needs equal bounds and integer dye refinement of 2 to 4 on each axis."))
       (error "E_VOLUME" "Ink state and source grids must have one value per cell."))))
+
+(defn ink_refined_solve :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
+   (d : {:nx int :ny int :nz int :origin vec3 :size vec3 :dye (array vec3)})
+   (source : {:velocity (array vec3) :dye (array vec3)})
+   (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
+  (ink_refined_step v d source dt weight sweeps tier_b 0.0 false))
 
 ; A closed-box particle step, with cubic velocity samples at the start and RK2 midpoint.
 (defn ink_advect_particles :context value
