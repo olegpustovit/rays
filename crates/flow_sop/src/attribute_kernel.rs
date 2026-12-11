@@ -1083,6 +1083,12 @@ pub fn resident_vec3(g: &geometry::T, name: &str) -> Option<Arc<Vec<f64>>> {
     }
 }
 
+pub(crate) fn resident_point_weights(g: &geometry::T, name: &str) -> Option<Value> {
+    let attr = geometry::find_attribute(Owner::Point, name, g)?;
+    let (value, count) = resident_of(&attribute::holder(&attr)?)?;
+    (count == geometry::point_count(g) && matches!(value, Value::Floats(1 | 3, _))).then_some(value)
+}
+
 /// Unread point Cd placeholder and its component width (3 or 4), without materialisation.
 pub fn resident_color(g: &geometry::T) -> Option<(Arc<Vec<f64>>, usize)> {
     let holder = geometry::find_attribute(Owner::Point, "Cd", g).and_then(|a| attribute::holder(&a))?;

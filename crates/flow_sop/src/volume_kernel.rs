@@ -250,6 +250,45 @@ fn pack_record(fields: &V::Record) -> Result<volume::T, Diagnostic> {
     volume::create(resolution, origin, size, grids)
 }
 
+pub(crate) fn point_binner(gpu: gpu::Config) -> sop::volume_raster_nodes::DevicePointBinner {
+    Arc::new(move |geometry, bounds, attribute, name| {
+        let Some(points) = ak::resident_vec3(geometry, "P") else { return Ok(None) };
+        let weights = if attribute.is_empty() {
+            None
+        } else {
+            let Some(weights) = ak::resident_point_weights(geometry, attribute) else { return Ok(None) };
+            Some(weights)
+        };
+        let [nx, ny, nz] = bounds.resolution;
+        if bounds.resolution.iter().any(|&n| u32::try_from(n).is_err())
+            || matches!(name, "nx" | "ny" | "nz" | "origin" | "size")
+        {
+            return Ok(None);
+        }
+        let grid = gpu::PointBinGrid {
+            resolution: [nx as u32, ny as u32, nz as u32],
+            origin: bounds.origin.map(|x| x as f32),
+            size: bounds.size.map(|x| x as f32),
+        };
+        let Some(scope) = gpu.backend.as_ref().and_then(|b| b.residency(true)) else { return Ok(None) };
+        let executor = scope.executor();
+        let cooked = (|| {
+            let points = Value::Floats(3, points);
+            let count = rdk_core::geometry::point_count(geometry);
+            let Some(values) = scope.point_bins(grid, &points, count, weights.as_ref())? else { return Ok(None) };
+            let Some(held) = executor.keep(&values)?.filter(E::device::held_by_device) else { return Ok(None) };
+            let vec3 = |[x, y, z]: [f64; 3]| Value::Vec3(x, y, z);
+            let fields = vec![
+                ("nx".into(), Value::Int(nx)), ("ny".into(), Value::Int(ny)), ("nz".into(), Value::Int(nz)),
+                ("origin".into(), vec3(bounds.origin)), ("size".into(), vec3(bounds.size)), (name.into(), held),
+            ];
+            pack_record(&fields.into()).map(Some)
+        })();
+        executor.close();
+        cooked
+    })
+}
+
 fn with_grid(base: &volume::T, name: &str, values: &Value) -> Result<volume::T, Diagnostic> {
     let new_grid = match values {
         Value::Floats(1, xs) => volume::grid(1, (**xs).clone())?,
@@ -362,6 +401,12 @@ pub fn node(
     if let Some(el) = elems {
         parameters.push_str(&String::from_utf8_lossy(&V::key_of(&|r| r.0, &Value::Record(el.to_vec().into()))));
     }
+    let threshold = args.iter().find(|(name, _)| *name == "sparse_threshold").map(|(_, v)| v.clone());
+    let threshold_program = match &threshold {
+        Some(value) if !matches!(value, Value::Float(_) | Value::Int(_)) =>
+            Some(ak::prepare(None, strict, Some(approx.clone()), Some(Sink::SopInput), sources, inputs, value)?),
+        _ => None,
+    };
     let op_owned = operation.to_owned();
     let args_owned = args.to_vec();
     let sources_owned = sources.to_vec();
@@ -437,9 +482,6 @@ pub fn node(
             if let Some((_, payload)) = cooked.last.as_ref().filter(|(previous, _)| frame == *previous) {
                 return Ok(Cooked { payload: payload.clone(), instances: None });
             }
-            // The step replaces the last frame's payload: let go of it first, so its device grids
-            // are not held across the step (a held state grid is read to the host to keep it).
-            cooked.last = None;
             let scope = if gpu.fast && !reference {
                 let fallback = options.resolve.clone().expect("volume resolver");
                 let vols = vols.clone();
@@ -457,6 +499,33 @@ pub fn node(
             } else {
                 None
             };
+            // Classify the previous post-step grids before releasing the cached payload.
+            if let (Some(scope), Some((_, payload::T::Volume(previous)))) = (&scope, &cooked.last) {
+                let evaluated = match &threshold_program {
+                    Some(program) => match executor::force(program, &options, context::input(ctx)) {
+                        Ok(value) => Some(value),
+                        Err(error) => { scope.executor().close(); return Err(error); }
+                    },
+                    None => threshold.clone(),
+                };
+                let threshold = match evaluated {
+                    Some(Value::Float(value)) => value,
+                    Some(Value::Int(value)) => value as f64,
+                    _ => -1.0,
+                };
+                if threshold.is_finite() && threshold >= 0.0 {
+                    let threshold = threshold.min(f64::from(f32::MAX)) as f32;
+                    let device_grid = |name| volume::device(previous).iter().find(|(key, _)| key == name)
+                        .map(|(_, grid)| Value::Floats(grid.components, grid.handle.clone()));
+                    if let (Some(density), Some(velocity)) = (device_grid("dye").or_else(|| device_grid("density")), device_grid("velocity")) {
+                        if let Err(error) = scope.volume_tiles(volume::resolution(previous).map(|n| n as u32), &density, &velocity, threshold) {
+                            scope.executor().close();
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            cooked.last = None;
             options.resident = scope.as_ref().map(|s| s.executor().clone());
             options.state = Some(cooked.state.clone());
             let mut result = None;

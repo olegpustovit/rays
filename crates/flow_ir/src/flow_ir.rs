@@ -133,11 +133,25 @@ pub mod gpu {
 
     /// A backend-neutral resident value scope. Validate topology before retaining its fields;
     /// retain final streams before closing the executor. `None` declines an unsupported stream.
+    #[derive(Clone, Copy)]
+    pub struct PointBinGrid {
+        pub resolution: [u32; 3],
+        pub origin: [f32; 3],
+        pub size: [f32; 3],
+    }
+
     pub trait Residency {
         fn executor(&self) -> &Arc<dyn core_exec::Resident>;
         fn retain_uint32(&self, value: &super::Value) -> Option<Integers>;
         fn retain_float(&self, value: &super::Value) -> Option<Planes>;
         fn pack_planes(&self, values: &[super::Value; 3]) -> Result<Option<super::Value>, Diagnostic>;
+        /// A resident packed grid over finite point data. Count is already known by the cook.
+        fn point_bins(&self, _grid: PointBinGrid, _positions: &super::Value, _count: i64, _weights: Option<&super::Value>) -> Result<Option<super::Value>, Diagnostic> {
+            Ok(None)
+        }
+        fn volume_tiles(&self, _resolution: [u32; 3], _density: &super::Value, _velocity: &super::Value, _threshold: f32) -> Result<bool, Diagnostic> {
+            Ok(false)
+        }
         /// May be called after closing the executor; its retained input streams own the data.
         fn incidence(&self) -> IncidenceBuilder;
         /// point_count, vertices, offsets, kinds, max_polygon_size

@@ -13,7 +13,11 @@
    (tier_b : bool false :label "Multigrid")
    (advection : text "linear" :label "Advection" :choices ["linear" "cubic"])
    (confinement : float 0.0 :label "Confinement" :min 0 :max 100 :hard_min 0)
-   (dye_advection : text "donor" :label "Dye advection" :choices ["donor" "limited"])]
+   (dye_advection : text "donor" :label "Dye advection" :choices ["donor" "limited"])
+   (sparse_threshold : float -1.0 :label "Sparse threshold" :min -1 :max 1 :hard_min -1
+     :description "Negative values disable sparse stepping. A nonnegative cutoff activates tiles where the previous density, dye or velocity magnitude exceeds it."
+     :validate (and (vol_finite sparse_threshold) (>= sparse_threshold -1.0))
+     :code "E_PARAM" :message "Sparse threshold must be finite and at least -1.")]
   (let* [shape (sop/volume_shape volume)
          s (if (fluid_index_grid_fits shape)
              shape
@@ -28,7 +32,7 @@
                :velocity (sop/volume_grid volume "velocity" :type "vec3")
                :dye dye
                :density (exact (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) dye))}]
-    (sop/volume_pack (state [v seed] (ink_solve_step v src solid dt weight sweeps tier_b (equal? advection "cubic") confinement (equal? dye_advection "limited"))))))
+    (sop/volume_pack (state [v seed] (ink_solve_step v src solid dt weight sweeps tier_b (equal? advection "cubic") confinement (equal? dye_advection "limited"))) :sparse_threshold sparse_threshold)))
 
 (defnode sop/ink_solve_refined :label "Refined Ink Solve" :category ["Volume" "Solver"] :output volume
   :validate (and (and (vol_finite confinement) (>= confinement 0.0))

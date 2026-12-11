@@ -238,6 +238,7 @@ fn decode(data: &[u8]) -> Option<FrontResult> {
     let kernel = emit::Kernel {
         tiled: false,
         index_inputs: vec![],
+        sparse_shape: None,
         source,
         entry,
         spirv: emit::SpirvLazy::from_val(spirv),

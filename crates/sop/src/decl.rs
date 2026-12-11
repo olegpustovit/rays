@@ -46,6 +46,7 @@ pub struct FactsDecl {
 /// holds one entry per slot; a required slot is always `Some`; a rest slot continues to the end
 /// (use `connected`). The operator may refuse by wiring, so it returns a `Result`.
 pub type Operator = fn(&str, &Values<'_>, &[Option<node::T>]) -> Result<node::T, String>;
+type BoundOperator = Arc<dyn Fn(&str, &Values<'_>, &[Option<node::T>]) -> Result<node::T, String> + Send + Sync>;
 /// `[@@sop.validate f]`.
 pub type Validate = fn(&Values<'_>) -> Result<(), String>;
 /// The optional `?schema` callback of `<t>_build`: presentation derived from the parameters and the
@@ -224,6 +225,10 @@ pub struct Decl {
 /// field), and rebuild itself after edits. `inputs` is the physical slot list: `Some` for a
 /// connected slot, `None` for an absent optional one.
 pub fn build(decl: &Decl, label: &str, inputs: &[Option<node::T>], values: &[Value]) -> Result<node::T, String> {
+    build_bound(decl, None, label, inputs, values)
+}
+
+fn build_bound(decl: &Decl, bound: Option<&BoundOperator>, label: &str, inputs: &[Option<node::T>], values: &[Value]) -> Result<node::T, String> {
     let meta = &decl.meta;
     let rest = meta.rest;
     let optional: Vec<usize> = meta.optional.iter().copied().filter(|i| Some(*i) != rest).collect();
@@ -252,7 +257,10 @@ pub fn build(decl: &Decl, label: &str, inputs: &[Option<node::T>], values: &[Val
     if let Some(validate) = meta.validate {
         validate(&named)?;
     }
-    let mut made = (decl.operator)(label, &named, inputs)?;
+    let mut made = match bound {
+        Some(operator) => operator(label, &named, inputs),
+        None => (decl.operator)(label, &named, inputs),
+    }?;
     if let Some(facts) = &meta.facts {
         let refined = Facts {
             elementwise: facts.elementwise,
@@ -272,11 +280,12 @@ pub fn build(decl: &Decl, label: &str, inputs: &[Option<node::T>], values: &[Val
     // sparse connections keep their slot.
     let present: Vec<bool> = optional.iter().map(|i| inputs[*i].is_some()).collect();
     let rebuild_decl = decl.clone();
+    let rebuild_operator = bound.cloned();
     let has_optional = !meta.optional.is_empty();
     let rebuild: node::RebuildFn = Arc::new(move |label: &str, physical: &[node::T], values: &[Value]| {
         if !has_optional {
             let slots: Vec<Option<node::T>> = physical.iter().cloned().map(Some).collect();
-            return build(&rebuild_decl, label, &slots, values);
+            return build_bound(&rebuild_decl, rebuild_operator.as_ref(), label, &slots, values);
         }
         let meta = &rebuild_decl.meta;
         let lost = || format!("{} lost a connected input while rebuilding", meta.label);
@@ -299,14 +308,18 @@ pub fn build(decl: &Decl, label: &str, inputs: &[Option<node::T>], values: &[Val
         } else if cursor != physical.len() {
             return Err(format!("{} received extra inputs while rebuilding", meta.label));
         }
-        build(&rebuild_decl, label, &slots, values)
+        build_bound(&rebuild_decl, rebuild_operator.as_ref(), label, &slots, values)
     });
     node::parameterize(schema, values.to_vec(), rebuild, &made)
 }
 
 /// A native node with a static schema; construction and rebuilds share the declaration path.
 pub fn native(meta: &Meta, specs: Vec<Spec>, operator: Operator) -> Factory {
-    let made = factory(&Decl { meta: *meta, schema: schema(meta, specs), operator, dynamic_schema: None });
+    native_bound(meta, specs, operator, None)
+}
+
+pub(crate) fn native_bound(meta: &Meta, specs: Vec<Spec>, operator: Operator, bound: Option<BoundOperator>) -> Factory {
+    let made = factory_bound(&Decl { meta: *meta, schema: schema(meta, specs), operator, dynamic_schema: None }, bound);
     match meta.output {
         Some(output) => edit_graph::with_output(made, output),
         None => made,
@@ -315,6 +328,10 @@ pub fn native(meta: &Meta, specs: Vec<Spec>, operator: Operator) -> Factory {
 
 /// `<t>_factory`: the editor factory of a declaration, built at the default parameter values.
 pub fn factory(decl: &Decl) -> Factory {
+    factory_bound(decl, None)
+}
+
+fn factory_bound(decl: &Decl, bound: Option<BoundOperator>) -> Factory {
     let meta = decl.meta;
     let key = meta.key;
     let defaults: Vec<Value> = decl.schema.default().to_vec();
@@ -344,9 +361,9 @@ pub fn factory(decl: &Decl) -> Factory {
     let construct = move |inputs: &[Option<node::T>]| -> Result<node::T, String> {
         if filter_rest {
             let kept: Vec<Option<node::T>> = inputs.iter().filter(|n| n.is_some()).cloned().collect();
-            build(&decl, key, &kept, &defaults)
+            build_bound(&decl, bound.as_ref(), key, &kept, &defaults)
         } else {
-            build(&decl, key, inputs, &defaults)
+            build_bound(&decl, bound.as_ref(), key, inputs, &defaults)
         }
     };
     if meta.optional.is_empty() && meta.rest.is_none() {

@@ -45,6 +45,7 @@ pub fn compaction() -> &'static Kernel {
         let (source, bytes) = shader!("compact");
         Kernel {
             tiled: false,
+            sparse_shape: None,
             source: source.to_owned(),
             spirv: spirv(bytes, &range(6)),
             entry: "compact_mask".to_owned(),
@@ -197,6 +198,38 @@ pub fn dispatch_arguments() -> &'static Kernel {
             uniform_bytes: 20,
             interface: interface(3, 1),
             ..compaction().clone()
+        }
+    })
+}
+
+pub fn active_volume_tiles() -> &'static Kernel {
+    static KERNEL: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
+    KERNEL.get_or_init(|| {
+        let (source, bytes) = shader!("active_volume_tiles");
+        let bindings = interface(6, 5);
+        Kernel {
+            source: source.to_owned(),
+            spirv: SpirvLazy::from_val(Ok((bytes.to_vec(), "main".to_owned(), bindings.clone()))),
+            entry: "active_volume_tiles".to_owned(),
+            uniform_bytes: 32,
+            interface: bindings,
+            ..compaction_uint32().clone()
+        }
+    })
+}
+
+pub fn volume_point_bins() -> &'static Kernel {
+    static KERNEL: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
+    KERNEL.get_or_init(|| {
+        let (source, bytes) = shader!("volume_point_bins");
+        let bindings = interface(6, 5);
+        Kernel {
+            source: source.to_owned(),
+            spirv: SpirvLazy::from_val(Ok((bytes.to_vec(), "main".to_owned(), bindings.clone()))),
+            entry: "volume_point_bins".to_owned(),
+            uniform_bytes: 64,
+            interface: bindings,
+            ..compaction_uint32().clone()
         }
     })
 }

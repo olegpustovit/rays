@@ -47,10 +47,13 @@ impl SpirvLazy {
 
 // Rows divide the uint32 invocation space and limit padding to less than one million lanes.
 pub const NATIVE_ROW_THREADS: i64 = 1 << 20;
+pub const SPARSE_TILE_BINDING: i64 = 28;
+pub const SPARSE_ARGUMENTS_BINDING: i64 = 29;
 
 #[derive(Clone)]
 pub struct Kernel {
     pub tiled: bool,
+    pub sparse_shape: Option<[u32; 3]>,
     pub source: String,
     pub entry: String,
     /// The same kernel as a Vulkan SPIR-V module, its entry and its bindings, printed when first asked.
@@ -77,6 +80,8 @@ pub struct Kernel {
 #[derive(Clone, Debug)]
 pub struct Options {
     pub tiled: bool,
+    /// Replace the dense invocation index with an 8³ tile and its lane.
+    pub sparse_shape: Option<[u32; 3]>,
     pub spirv: bool,
     pub fast: bool,
     pub instanced: bool,
@@ -99,6 +104,7 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             tiled: false,
+            sparse_shape: None,
             spirv: true,
             fast: false,
             instanced: false,
@@ -418,6 +424,7 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<Kernel, Diagnost
             crate::spirv::kernel(
                 &crate::spirv::Options {
                     tiled: o.tiled,
+                    sparse_shape: o.sparse_shape,
                     fast: o.fast,
                     instanced: o.instanced,
                     motion: o.motion,
@@ -1566,6 +1573,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     if is_raster {
         return Ok(Kernel {
             tiled: false,
+            sparse_shape: None,
             source: format!("  uint sb=0u;\n{body}"),
             entry: String::new(),
             spirv: no_spirv(),
@@ -1634,6 +1642,16 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     for (_, declaration, binding) in &scene_tables {
         arguments.push(format!("{declaration} [[buffer({binding})]]"));
     }
+    if let Some(shape) = o.sparse_shape {
+        if !o.tiled || !fast || o.unfold.is_some() || layout.scene_binding.is_some()
+            || layout.count_base + 2 > SPARSE_TILE_BINDING
+            || shape.into_iter().try_fold(1u32, u32::checked_mul).is_none_or(|n| n == 0)
+        {
+            return Err(value::fail("E_GPU_FORM", "Sparse dispatch needs a bounded tiled fast kernel without scene or unfolding."));
+        }
+        arguments.push(format!("device const uint* tiles [[buffer({SPARSE_TILE_BINDING})]]"));
+        arguments.push(format!("device const uint* tile_args [[buffer({SPARSE_ARGUMENTS_BINDING})]]"));
+    }
     arguments.push(if o.tiled { "uint3 gid [[thread_position_in_grid]]" } else { "uint i [[thread_position_in_grid]]" }.to_owned());
     let prefix = format!(
         "#include <metal_stdlib>\nusing namespace metal;\n{}{}{}{}",
@@ -1651,18 +1669,27 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
         if body.contains("rays_int(") { RAYS_INT_MSL } else { "" }
     );
     let signature = arguments.join(",\n  ");
-    let guard = match layout.counts {
-        None => "  if(i>=uniforms[0]) return;\n".to_owned(),
+    let publish_count = if o.sparse_shape.is_some() { "gid.x==0u && gid.y==0u" } else { "i==0" };
+    let (extent, limit) = match layout.counts {
+        None => (String::new(), "uniforms[0]"),
         Some(off) => {
             let w = off / 4;
-            format!(
-                "  uint n=uniforms[0];\n  if(uniforms[{}]!=0u) n=min(n,count_in[0]*uniforms[{w}]/uniforms[{}]);\n  if(i==0){{count_out[0]=n;count_out[1]=6u*n;count_out[2]=1u;count_out[3]=0u;count_out[4]=0u;count_out[5]=0u;}}\n  if(i>=n) return;\n",
+            (format!(
+                "  uint n=uniforms[0];\n  if(uniforms[{}]!=0u) n=min(n,count_in[0]*uniforms[{w}]/uniforms[{}]);\n  if({publish_count}){{count_out[0]=n;count_out[1]=6u*n;count_out[2]=1u;count_out[3]=0u;count_out[4]=0u;count_out[5]=0u;}}\n",
                 w + 2,
                 w + 1
-            )
+            ), "n")
         }
     };
-    let guard = if o.tiled { format!("  uint i=gid.x+gid.y*{NATIVE_ROW_THREADS}u;\n{guard}") } else { guard };
+    let guard = if let Some([nx, ny, nz]) = o.sparse_shape {
+        let bx = nx.div_ceil(8);
+        let by = ny.div_ceil(8);
+        // Publish the dense extent before checking the tile list, which can be empty.
+        format!("{extent}  uint tile_index=gid.x/512u+gid.y*16384u;\n  if(tile_index>=tile_args[3]) return;\n  uint tile=tiles[tile_index], lane=gid.x%512u;\n  uint x=8u*(tile%{bx}u)+lane%8u;\n  uint y=8u*((tile/{bx}u)%{by}u)+(lane/8u)%8u;\n  uint z=8u*(tile/({bx}u*{by}u))+lane/64u;\n  if(x>={nx}u || y>={ny}u || z>={nz}u) return;\n  uint i=x+{nx}u*(y+{ny}u*z);\n  if(i>={limit}) return;\n")
+    } else {
+        let guard = format!("{extent}  if(i>={limit}) return;\n");
+        if o.tiled { format!("  uint i=gid.x+gid.y*{NATIVE_ROW_THREADS}u;\n{guard}") } else { guard }
+    };
     let body = match o.unfold {
         None => format!("{guard}  uint sb=0u;\n{body}"),
         Some(steps) => {
@@ -1699,9 +1726,15 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
             visibility: vec![ShaderStage::Compute],
         });
     }
+    if o.sparse_shape.is_some() {
+        for binding in [SPARSE_TILE_BINDING, SPARSE_ARGUMENTS_BINDING] {
+            interface.push(Binding { group: 0, binding, kind: BindingKind::StorageBuffer, visibility: vec![ShaderStage::Compute] });
+        }
+    }
     let uniform_layout = trace::frames(&back, &layout.uniform_layout);
     Ok(Kernel {
         tiled: o.tiled,
+        sparse_shape: o.sparse_shape,
         source,
         entry,
         spirv: no_spirv(),

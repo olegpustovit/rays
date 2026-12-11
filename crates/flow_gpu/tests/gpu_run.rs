@@ -57,6 +57,97 @@ fn dispatch_nowait(r: &run::T, inputs: &phost::Inputs) -> Result<run::Output, ra
     run::dispatch(r, &run::Options { wait: Some(false), ..Default::default() }, None, None, inputs)
 }
 
+fn sparse_dispatch_keeps_dense_indices_and_clears_inactive_cells() {
+    let Some((lease, pipes)) = start() else { return };
+    use ogpu_core::{backend as b, types::{BufferDescriptor, BufferUsage}};
+    let device = renderer::renderer::gpu_device(&lease);
+    let queue = renderer::renderer::gpu_queue(&lease);
+    let buffer = |words: i64| b::create_buffer(&device, BufferDescriptor {
+        label: None, size: 4 * words, usage: vec![BufferUsage::Storage, BufferUsage::CopyDst],
+    }, None).unwrap();
+    // The Z axis crosses both 256-thread groups in each Metal tile.
+    let shape = [1, 1, 17];
+    let signal = buffer(17);
+    let velocity = buffer(51);
+    let tiles = buffer(3);
+    let flags = buffer(3);
+    let args = buffer(4);
+    b::write_buffer(&velocity, 0, &[0; 204]).unwrap();
+    let program = tp::compile("(map (fn [(x : int)] (+ (float x) t)) (array/range 17 :type int))");
+    let inputs = prepare(&program, true, 0.0);
+    let dense = runner(&lease, &pipes, &program, true);
+    let expected = array(&tp::ok(run::readback(&tp::ok(dispatch(&dense, &inputs)), None)));
+    let shader = tp::ok(emit::kernel(&emit::Options { fast: true, tiled: true, sparse_shape: Some(shape), ..Default::default() }, &program));
+    let sparse = run::create(None, &lease, &pipes, &shader);
+    for (signal_cells, active) in [(vec![1.0_f32; 17], 17), ({
+        let mut signal_cells = vec![0.0; 17];
+        signal_cells[0] = 1.0;
+        signal_cells
+    }, 16), (vec![0.0; 17], 0)] {
+        let bytes: Vec<_> = signal_cells.into_iter().flat_map(f32::to_le_bytes).collect();
+        b::write_buffer(&signal, 0, &bytes).unwrap();
+        let commands = b::begin_commands(&queue).unwrap();
+        let encoder = b::compute_encoder(&commands).unwrap();
+        tp::ok(run::encode_active_volume_tiles(&encoder, &pipes, shape, &signal, &velocity, 0.5,
+            run::ActiveVolumeTiles { flags: &flags, tiles: &tiles, arguments: &args }));
+        b::end_compute(&encoder).unwrap();
+        b::commit(&commands).unwrap();
+        let output = tp::ok(run::dispatch(&sparse, &run::Options { sparse_tiles: Some((tiles.clone(), args.clone())), ..Default::default() }, None, None, &inputs));
+        let actual = array(&tp::ok(run::readback(&output, None)));
+        assert!(actual[..active].iter().map(|x| x.to_bits()).eq(expected[..active].iter().map(|x| x.to_bits())));
+        assert!(actual[active..].iter().all(|&x| x == 0.0));
+    }
+    run::close(&sparse, false);
+    run::close(&dense, false);
+    for buffer in [&signal, &velocity, &tiles, &flags, &args] { b::destroy_buffer(buffer).unwrap(); }
+    pipelines::close(&pipes);
+}
+
+fn sparse_dispatch_rebuilds_halo_from_post_step_grid() {
+    let Some((lease, pipes)) = start() else { return };
+    use ogpu_core::{backend as b, types::{BufferDescriptor, BufferUsage}};
+    let device = renderer::renderer::gpu_device(&lease);
+    let queue = renderer::renderer::gpu_queue(&lease);
+    let buffer = |words: i64| b::create_buffer(&device, BufferDescriptor {
+        label: None, size: 4 * words, usage: vec![BufferUsage::Storage, BufferUsage::CopyDst],
+    }, None).unwrap();
+    let shape = [32, 1, 1];
+    let seed = buffer(32);
+    let velocity = buffer(96);
+    let tiles = buffer(4);
+    let flags = buffer(4);
+    let args = buffer(4);
+    let mut bytes = [0; 128];
+    bytes[..4].copy_from_slice(&1.0_f32.to_le_bytes());
+    b::write_buffer(&seed, 0, &bytes).unwrap();
+    b::write_buffer(&velocity, 0, &[0; 384]).unwrap();
+    let program = tp::compile("(map (fn [(x : int)] (if (or (int/eq x 0) (or (int/eq x 12) (and (> t 0.5) (int/eq x 20)))) 1.0 0.0)) (array/range 32 :type int))");
+    let shader = tp::ok(emit::kernel(&emit::Options { fast: true, tiled: true, sparse_shape: Some(shape), ..Default::default() }, &program));
+    let sparse = [run::create(None, &lease, &pipes, &shader), run::create(None, &lease, &pipes, &shader)];
+    let dense = runner(&lease, &pipes, &program, true);
+    let mut post_step = seed.clone();
+    for frame in 0..3 {
+        let inputs = prepare(&program, true, f64::from(frame));
+        let commands = b::begin_commands(&queue).unwrap();
+        let encoder = b::compute_encoder(&commands).unwrap();
+        tp::ok(run::encode_active_volume_tiles(&encoder, &pipes, shape, &post_step, &velocity, 0.5,
+            run::ActiveVolumeTiles { flags: &flags, tiles: &tiles, arguments: &args }));
+        b::end_compute(&encoder).unwrap();
+        b::commit(&commands).unwrap();
+        let output = tp::ok(run::dispatch(&sparse[frame as usize % 2],
+            &run::Options { sparse_tiles: Some((tiles.clone(), args.clone())), ..Default::default() },
+            None, None, &inputs));
+        post_step = run::buffer(&output, None).unwrap();
+        let got = array(&tp::ok(run::readback(&output, None)));
+        let want = array(&tp::ok(run::readback(&tp::ok(dispatch(&dense, &inputs)), None)));
+        assert_eq!(got, want);
+        assert_eq!(got[20], if frame == 0 { 0.0 } else { 1.0 });
+    }
+    for runner in sparse.iter().chain(std::iter::once(&dense)) { run::close(runner, false); }
+    for buffer in [&seed, &velocity, &tiles, &flags, &args] { b::destroy_buffer(buffer).unwrap(); }
+    pipelines::close(&pipes);
+}
+
 fn same_kind(a: &Value, b: &Value) -> bool {
     value::ty_of(a) == value::ty_of(b)
 }
@@ -378,4 +469,4 @@ fn closed_runner_preserves_pending_status() {
     pipelines::close(&pipes);
 }
 
-pub const CASES: &[(&str, fn())] = &[("closed_runner_preserves_pending_status", closed_runner_preserves_pending_status), ("guarded_gather",guarded_gather),("specialized_captures", specialized_captures), ("fixtures", fixtures), ("carried", carried), ("statuses", statuses), ("empty_and_outputs", empty_and_outputs), ("refusals", refusals), ("gather_and_region", gather_and_region), ("selected_outputs", selected_outputs)];
+pub const CASES: &[(&str, fn())] = &[("sparse_dispatch_rebuilds_halo_from_post_step_grid", sparse_dispatch_rebuilds_halo_from_post_step_grid),("sparse_dispatch_keeps_dense_indices_and_clears_inactive_cells", sparse_dispatch_keeps_dense_indices_and_clears_inactive_cells), ("closed_runner_preserves_pending_status", closed_runner_preserves_pending_status), ("guarded_gather",guarded_gather),("specialized_captures", specialized_captures), ("fixtures", fixtures), ("carried", carried), ("statuses", statuses), ("empty_and_outputs", empty_and_outputs), ("refusals", refusals), ("gather_and_region", gather_and_region), ("selected_outputs", selected_outputs)];

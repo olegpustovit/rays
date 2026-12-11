@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "bbf5fd964f895f3bba981b9ab6d10bcb")
+  (digest "9f4ee2c8062c90da18237acfa261d933")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -3911,7 +3911,8 @@
         (field "tier_b" "Multigrid" (folder) (bool) (bool false) (primary false) (vec3))
         (field "advection" "Advection" (folder) (choice "linear" "cubic") (choice "linear") (primary false) (vec3))
         (field "confinement" "Confinement" (folder) (float (soft 0 100) (hard 0 nil)) (float 0) (primary false) (vec3))
-        (field "dye_advection" "Dye advection" (folder) (choice "donor" "limited") (choice "donor") (primary false) (vec3)))
+        (field "dye_advection" "Dye advection" (folder) (choice "donor" "limited") (choice "donor") (primary false) (vec3))
+        (field "sparse_threshold" "Sparse threshold" (folder) (float (soft -1 1) (hard -1 nil)) (float -1) (primary false) (vec3) (description "Negative values disable sparse stepping. A nonnegative cutoff activates tiles where the previous density, dye or velocity magnitude exceeds it.")))
       (outputs (output "vol" volume))
       (body lisp)
       (calls))
@@ -3952,7 +3953,8 @@
         (field "cooling" "Cooling rate" (folder) (float (soft 0 10) (hard 0 nil)) (float 0) (primary false) (vec3))
         (field "dissipation" "Dissipation rate" (folder) (float (soft 0 10) (hard 0 nil)) (float 0) (primary false) (vec3))
         (field "turbulence" "Turbulence" (folder) (float (soft 0 25) (hard 0 nil)) (float 0) (primary false) (vec3))
-        (field "turbulence_scale" "Turbulence scale" (folder) (float (soft 0.02 2) (hard 0.0001 nil)) (float 0.4) (primary false) (vec3)))
+        (field "turbulence_scale" "Turbulence scale" (folder) (float (soft 0.02 2) (hard 0.0001 nil)) (float 0.4) (primary false) (vec3))
+        (field "sparse_threshold" "Sparse threshold" (folder) (float (soft -1 1) (hard -1 nil)) (float -1) (primary false) (vec3) (description "Negative values disable sparse stepping. A nonnegative cutoff activates tiles where the previous density, dye or velocity magnitude exceeds it.")))
       (outputs (output "vol" volume))
       (body lisp)
       (calls))

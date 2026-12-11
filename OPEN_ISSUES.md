@@ -172,10 +172,22 @@ integration box was WSL2 without a GPU. Open or unverified:
 - Fixed on vol-rtx: solver nodes keep state and output on the device (zero warm readback), and `scene/volume`
   consumes the device grids directly.
 - `161dc51a1` traces volumes in the moving-camera preview and resets accumulation on camera changes.
-- **Not implemented:** sparse stepping (needs an active-neighbour expansion) and device particle binning.
+- **Opt-in sparse smoke and ink transport.** Set `:sparse_threshold` on `sop/smoke_solve` or
+  `sop/ink_solve`, or edit **Sparse threshold** in the inspector. The default `-1` keeps dense
+  stepping. A nonnegative cutoff classifies the previous resident density or dye and velocity on the GPU,
+  expands active 8³ tiles by one tile in every direction, and dispatches transport and confinement
+  indirectly. Inactive outputs are cleared and pressure remains dense. The initial step is dense.
+  The one-tile halo defines where sources contribute on a warm step. Refined ink still uses its
+  separate coarse and fine grids.
+- On the RTX 2080 Ti (Vulkan), the 256³ smoke fixture took a median 22.213 ms dense and 10.137 ms
+  sparse on the GPU, and 27.507 ms dense and 15.128 ms sparse in wall time. The median covers ten
+  steps after frames zero and one warmed the pipelines. The sparse run issued three indirect passes
+  per measured step. The initial plume and its halo occupy at most 10³ of 32³ tiles.
 - Wave 2 adds opt-in three-band spectral tracking and flow-map density detail to the path tracer.
   The flow-map SOP materializes the extra displacement grid on the host. Raster flow-map detail and
   a colorimetric spectral pipeline for emitters and surfaces remain open.
+- Fast `sop/volume_from_points` bins resident positions and resident float or vec3 attributes on the
+  device. The separate `ink_particles_step` Lisp helper still needs a device gather.
 - Sketches `ink_drop` and `plume` were written on vol-rtx.
 - **Cases near the 5 s cap (vol-cpu remeasure):** `tier_b_smoke_linear` 2.58 s, `tier_b_ink_linear`
   3.65 s, `smoke_solve_node_matches_direct_steps` 4.69 s, `ink_solve_node_matches_direct_steps`

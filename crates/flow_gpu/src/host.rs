@@ -174,6 +174,7 @@ impl Placeholder {
 /// draws it as a mark attribute over a fold's kept arrays (`resident`'s show)
 struct Site {
     run: Option<run::T>,
+    sparse_run: RefCell<Option<([u32; 3], Option<run::T>)>>,
     slots: RefCell<Vec<Rc<HSlot>>>,
     shown: RefCell<Option<Rc<Runner>>>,
     /// from its first unbound region
@@ -189,6 +190,7 @@ struct Site {
 
 pub(crate) struct Data {
     dispatch_profile: RefCell<Option<Vec<(String, emit::SpirvLazy)>>>,
+    sparse_volume_dispatches: Cell<i64>,
     id: i64,
     gpu: renderer::renderer::Gpu,
     pipelines: pipelines::T,
@@ -301,6 +303,11 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
             let s = add_run(&r1.borrow(), r);
             *r1.borrow_mut() = s;
         }
+        if let Some((_, Some(r))) = site.sparse_run.borrow().as_ref() {
+            run::close(r, d1.get());
+            let s = add_run(&r1.borrow(), r);
+            *r1.borrow_mut() = s;
+        }
         if let Some(runner) = site.shown.borrow().as_ref() {
             *runner.output.borrow_mut() = None;
             run::close(&runner.run, d1.get());
@@ -345,6 +352,7 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
         resident_payload_bytes: Cell::new(0),
         adopted_uploads: Cell::new(0),
         dispatch_profile: RefCell::new(None),
+        sparse_volume_dispatches: Cell::new(0),
         adopted_cache: RefCell::new(vec![]),
         adopted_uploaded_bytes: Cell::new(0),
         count_bytes: Cell::new(0),
@@ -706,6 +714,7 @@ pub(crate) struct Scope {
     signed: bool,
     queue: Queue,
     work_stamp: Cell<u64>,
+    volume_tiles: RefCell<Option<([u32; 3], Buffer, Buffer)>>,
     resolve: Option<core_exec::ResolveFn>,
     s: RefCell<SState>,
 }
@@ -783,6 +792,76 @@ impl Scope {
         let made = self.placeholder(false, true, i64::MAX, None, &slot, &Ty::Array(Box::new(Ty::Vec3)), buffer.clone(), None, count);
         run::pack_planes(&self.queue, &self.t.0.pipelines, [&planes[0].buffer.0, &planes[1].buffer.0, &planes[2].buffer.0], &buffer.0, count)?;
         Ok(Some(made))
+    }
+
+    fn point_bins(&self, shape: G::PointBinGrid, points: &Value, count: i64, weights: Option<&Value>) -> Result<Option<Value>, Diagnostic> {
+        let input = |value| {
+            let (buffer, length, _, unpin) = run::pin(float_array(value)?)?;
+            if length != count {
+                unpin();
+                return None;
+            }
+            self.s.borrow_mut().on_close.push(Box::new(move || unpin()));
+            Some(buffer)
+        };
+        let Some(points) = input(points) else { return Ok(None) };
+        let values = match weights {
+            Some(value) => {
+                let Some(buffer) = input(value) else { return Ok(None) };
+                Some((buffer, kind_of(value)))
+            }
+            None => None,
+        };
+        let cells = shape.resolution.map(i64::from).into_iter().try_fold(1, i64::checked_mul)
+            .filter(|&n| (1..=i64::from(u32::MAX / 3)).contains(&n))
+            .ok_or_else(|| value::fail("E_GPU", "Point-bin grid exceeds uint32 addressing."))?;
+        let width = values.as_ref().map_or(1, |(_, width)| *width);
+        let slot = self.range_slot();
+        if !self.s.borrow().extra_slots.iter().any(|s| Rc::ptr_eq(s, &slot)) {
+            self.s.borrow_mut().extra_slots.push(slot.clone());
+        }
+        let scratch = |bytes| -> Result<Buffer, Diagnostic> {
+            let slot_buffer = self.alloc(&slot, bytes)?;
+            let buffer = slot_buffer.0.clone();
+            slot.spent.borrow_mut().push(slot_buffer);
+            Ok(buffer)
+        };
+        let [keys, order, work, blocks] = [4 * count, 4 * count, 4 * count, run::compact_blocks(count) + 4]
+            .map(|bytes| scratch(bytes.max(4)));
+        let (keys, order, work, blocks) = (keys?, order?, work?, blocks?);
+        let grid = self.alloc(&slot, cells * width * 4)?;
+        let ty = Ty::Array(Box::new(if width == 3 { Ty::Vec3 } else { Ty::Float }));
+        let made = self.placeholder(false, true, i64::MAX, None, &slot, &ty, grid.clone(), None, cells);
+        let (_, encoder) = self.commands()?;
+        run::encode_volume_point_bins(&encoder, &self.t.0.pipelines, shape.resolution, shape.origin, shape.size,
+            (&points, count), values.as_ref().map(|(buffer, width)| (buffer, *width as u32)),
+            run::VolumePointBins { keys: &keys, order: &order, scratch: &work, blocks: &blocks, grid: &grid.0 })?;
+        Ok(Some(made))
+    }
+
+    fn select_volume_tiles(&self, shape: [u32; 3], density: &Value, velocity: &Value, threshold: f32) -> Result<bool, Diagnostic> {
+        let Some(density) = self.held_or_adopted(density) else { return Ok(false) };
+        let Some(velocity) = self.held_or_adopted(velocity) else { return Ok(false) };
+        if !matches!(density.kind, 1 | 3) || velocity.kind != 3 {
+            return Ok(false);
+        }
+        let count = shape.map(|n| i64::from(n.div_ceil(8))).into_iter().product::<i64>();
+        let slot = self.range_slot();
+        if !self.s.borrow().extra_slots.iter().any(|s| Rc::ptr_eq(s, &slot)) {
+            self.s.borrow_mut().extra_slots.push(slot.clone());
+        }
+        let scratch = |bytes| -> Result<Buffer, Diagnostic> {
+            let allocation = self.alloc(&slot, bytes)?;
+            let buffer = allocation.0.clone();
+            slot.spent.borrow_mut().push(allocation);
+            Ok(buffer)
+        };
+        let (flags, ids, arguments) = (scratch(4 * count)?, scratch(4 * count)?, scratch(16)?);
+        let (_, encoder) = self.commands()?;
+        run::encode_active_volume_tiles_with_channels(&encoder, &self.t.0.pipelines, shape, &density.buffer.0, density.kind as u8, &velocity.buffer.0, threshold,
+            run::ActiveVolumeTiles { flags: &flags, tiles: &ids, arguments: &arguments })?;
+        *self.volume_tiles.borrow_mut() = Some((shape, ids, arguments));
+        Ok(true)
     }
     fn live_ok(&self) -> bool {
         live(&self.t)
@@ -1153,8 +1232,8 @@ impl Scope {
     }
 
     /// a region's kernel; `unfold` n runs it n passes in each lane (`Emit.kernel ~unfold`)
-    fn emit(&self, unfold: Option<i64>, packed: &Packed) -> Result<Kernel, Diagnostic> {
-        let base = emit::Options { tiled: true, spirv: is_vulkan(), fast: true, unfold, ..emit::Options::default() };
+    fn emit(&self, unfold: Option<i64>, sparse_shape: Option<[u32; 3]>, packed: &Packed) -> Result<Kernel, Diagnostic> {
+        let base = emit::Options { tiled: true, spirv: is_vulkan(), fast: true, unfold, sparse_shape, ..emit::Options::default() };
         if !self.uint32 {
             return emit::kernel(&base, packed);
         }
@@ -1191,11 +1270,12 @@ impl Scope {
         let run_ = if !flow_ir::packed::gpu_refusals(true, true, packed).is_empty() || !types.contains(ty) {
             None
         } else {
-            self.emit(None, packed).ok().map(|msl| run::create(None, &self.t.0.gpu, &self.t.0.pipelines, &msl))
+            self.emit(None, None, packed).ok().map(|msl| run::create(None, &self.t.0.gpu, &self.t.0.pipelines, &msl))
         };
         // the SITES most recently used region sites are kept; a re-prepared drawing has new sites
         let site = Rc::new(Site {
             run: run_,
+            sparse_run: RefCell::new(None),
             unfolds: RefCell::new(vec![]),
             slots: RefCell::new(vec![]),
             shown: RefCell::new(None),
@@ -1530,7 +1610,7 @@ impl Scope {
             match found {
                 Some(r) => r,
                 None => {
-                    let r = self.emit(Some(steps), packed).ok().map(|msl| run::create(None, &self.t.0.gpu, &self.t.0.pipelines, &msl));
+                    let r = self.emit(Some(steps), None, packed).ok().map(|msl| run::create(None, &self.t.0.gpu, &self.t.0.pipelines, &msl));
                     site.unfolds.borrow_mut().push((steps, r.clone()));
                     r
                 }
@@ -1560,9 +1640,28 @@ impl Scope {
             Ok(level) => level,
         };
         let Level { mut count, n, held: held_, inputs, bound_arrays, bound_tables } = level;
-        // A literal map still writes a device buffer for later grid consumers. Its extent
-        // is known without dispatching a reduction or constructing an array on the host.
-        let literal_extent = if steps == 0 && count.is_none() && n > 0
+        let sparse = self.volume_tiles.borrow().as_ref().filter(|(shape, _, _)| {
+            steps == 0 && count.is_none() && n == shape.map(i64::from).into_iter().product::<i64>()
+                && flow_ir::packed::site(packed).1.iter().any(|name| name.as_str().starts_with("sparse_volume_pass__"))
+        }).cloned();
+        let mut sparse_tiles = None;
+        let mut run_ = run_;
+        if let Some((shape, ids, arguments)) = sparse {
+            let mut variant = site.sparse_run.borrow_mut();
+            if variant.as_ref().is_none_or(|(old, _)| *old != shape) {
+                if let Some((_, Some(old))) = variant.take() { run::close(&old, false); }
+                let sparse = self.emit(None, Some(shape), packed).ok()
+                    .map(|kernel| run::create(None, &self.t.0.gpu, &self.t.0.pipelines, &kernel))
+                    .filter(|runner| is_vulkan() || run::max_total_threads(runner).is_ok_and(|threads| threads >= run::METAL_SPARSE_THREADS));
+                *variant = Some((shape, sparse));
+            }
+            if let Some((_, Some(variant))) = variant.as_ref() {
+                run_ = variant.clone();
+                sparse_tiles = Some((ids, arguments));
+            }
+        }
+        // A dense literal map has a known extent. Sparse output can also contain cleared zeros.
+        let literal_extent = if sparse_tiles.is_none() && steps == 0 && count.is_none() && n > 0
             && matches!(tys, [Ty::Array(element)] if **element == Ty::Float)
         {
             let literal = match (packed.code.as_slice(), packed.outputs.as_slice()) {
@@ -1662,9 +1761,14 @@ impl Scope {
             names.push((flow_syntax::symbol::join_path(&path, "/"), run::spirv(&run_)));
             names.len() as u64
         });
-        let opts = Options { profile_tag, uint32_cpu: self.uint32, commands: Some(commands), encoder: Some(encoder.clone()), reset_status: Some(reset_status), count: count.clone(), into: Some((output.0.clone(), cell.0.clone())), into_more: more, ..Options::default() };
+        let opts = Options { profile_tag, uint32_cpu: self.uint32, commands: Some(commands), encoder: Some(encoder.clone()), reset_status: Some(reset_status), count: count.clone(), into: Some((output.0.clone(), cell.0.clone())), into_more: more, sparse_tiles, ..Options::default() };
         let r = run::dispatch(&run_, &opts, Some(&bound), Some(&bound_table), &inputs);
-        if r.is_ok() { self.t.0.dispatches.set(self.t.0.dispatches.get() + 1); }
+        if r.is_ok() {
+            self.t.0.dispatches.set(self.t.0.dispatches.get() + 1);
+            if opts.sparse_tiles.is_some() {
+                self.t.0.sparse_volume_dispatches.set(self.t.0.sparse_volume_dispatches.get() + 1);
+            }
+        }
         // the outputs past the first take a copy of its count cell, encoded after the dispatch
         let r = r.and_then(|o| {
             for (_, c) in &made[1..] {
@@ -2300,7 +2404,7 @@ impl Scope {
                 match existing {
                     Some(r) => Some(r),
                     None => {
-                        let msl = self.emit(None, packed).ok()?;
+                        let msl = self.emit(None, None, packed).ok()?;
                         let runner = Rc::new(Runner {
                             identity: NEXT.fetch_add(1, Ordering::SeqCst),
                             run: run::create(Some(&t.0.shared), &t.0.gpu, &t.0.pipelines, &msl),
@@ -2644,6 +2748,7 @@ fn new_scope(t: &T, uint32: bool, signed: bool, resolve: Option<core_exec::Resol
         queue,
         resolve,
         work_stamp: Cell::new(0),
+        volume_tiles: RefCell::new(None),
         s: RefCell::new(SState {
             literal_extents: Vec::new(),
             table: vec![],
@@ -2792,6 +2897,12 @@ impl G::Residency for HostResidency {
     }
     fn pack_planes(&self, v: &[Value; 3]) -> Result<Option<Value>, Diagnostic> {
         scope_of(&self.guard).map_or(Ok(None), |s| s.pack_planes(v))
+    }
+    fn point_bins(&self, shape: G::PointBinGrid, points: &Value, count: i64, weights: Option<&Value>) -> Result<Option<Value>, Diagnostic> {
+        scope_of(&self.guard).map_or(Ok(None), |scope| scope.point_bins(shape, points, count, weights))
+    }
+    fn volume_tiles(&self, resolution: [u32; 3], density: &Value, velocity: &Value, threshold: f32) -> Result<bool, Diagnostic> {
+        scope_of(&self.guard).map_or(Ok(false), |scope| scope.select_volume_tiles(resolution, density, velocity, threshold))
     }
     fn incidence(&self) -> G::IncidenceBuilder {
         let id = self.id;
@@ -3113,6 +3224,10 @@ pub fn stats(t: &T) -> Stats {
         site_creations: d.site_creations.get(),
         ..totals
     }
+}
+
+pub fn sparse_volume_dispatches(t: &T) -> i64 {
+    t.0.sparse_volume_dispatches.get()
 }
 
 /// Closes the runner of a prepared kernel, by its output's identity: its upload buffers and the

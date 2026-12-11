@@ -1,0 +1,63 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Signal { float signal[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Velocity { float velocity[]; };
+layout(set = 0, binding = 2, std430) buffer Flags { uint flags[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer Tiles { uint tiles[]; };
+layout(set = 0, binding = 4, std430) buffer Args { uint args[]; };
+layout(set = 0, binding = 5, std140) uniform Params { uvec4 shape_pass; uvec4 tiles_threshold; };
+shared uint hit;
+
+uint flatten(uvec3 p, uvec3 n) { return p.x + n.x * (p.y + n.y * p.z); }
+uvec3 expand(uint i, uvec3 n) { return uvec3(i % n.x, (i / n.x) % n.y, i / (n.x * n.y)); }
+
+void main() {
+    uvec3 shape = shape_pass.xyz;
+    uint phase = shape_pass.w & 255u;
+    uint channels = shape_pass.w >> 8;
+    uvec3 tile_shape = tiles_threshold.xyz;
+    uint count = tile_shape.x * tile_shape.y * tile_shape.z;
+    uint lane = gl_LocalInvocationID.x;
+    if (phase == 0) {
+        uint tile = gl_WorkGroupID.x + 32768u * gl_WorkGroupID.y;
+        if (tile >= count) return;
+        if (lane == 0) {
+            hit = 0;
+            if (tile == 0) args[3] = 0;
+        }
+        barrier();
+        uvec3 base = 8 * expand(tile, tile_shape);
+        float threshold = uintBitsToFloat(tiles_threshold.w);
+        for (uint i = lane; i < 512; i += 64) {
+            uvec3 p = base + expand(i, uvec3(8));
+            if (any(greaterThanEqual(p, shape))) continue;
+            uint j = flatten(p, shape);
+            vec3 v = vec3(velocity[3*j], velocity[3*j + 1], velocity[3*j + 2]);
+            float activity = abs(signal[channels*j]);
+            if (channels == 3u) activity = max(activity, max(abs(signal[3*j + 1]), abs(signal[3*j + 2])));
+            if (activity > threshold || length(v) > threshold) {
+                atomicOr(hit, 1);
+                break;
+            }
+        }
+        barrier();
+        if (lane == 0) flags[tile] = hit;
+    } else if (phase == 1) {
+        uint tile = gl_GlobalInvocationID.x;
+        if (tile >= count) return;
+        ivec3 p = ivec3(expand(tile, tile_shape));
+        ivec3 lo = max(p - 1, ivec3(0));
+        ivec3 hi = min(p + 1, ivec3(tile_shape) - 1);
+        for (int z = lo.z; z <= hi.z; z++)
+            for (int y = lo.y; y <= hi.y; y++)
+                for (int x = lo.x; x <= hi.x; x++)
+                    if (flags[flatten(uvec3(x, y, z), tile_shape)] != 0) {
+                        tiles[atomicAdd(args[3], 1)] = tile;
+                        return;
+                    }
+    } else if (gl_GlobalInvocationID.x == 0) {
+        args[0] = max(1u, min(args[3], 32768u));
+        args[1] = max(1u, (args[3] + 32767u) / 32768u);
+        args[2] = 1;
+    }
+}

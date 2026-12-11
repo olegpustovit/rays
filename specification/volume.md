@@ -208,9 +208,7 @@ is exactly one. Neither the solver grid nor its materialized density is changed.
 
 ## 7. Not built yet
 
-- The bridge between the payload and the Lisp record (V1). Until it lands, volumes live as Lisp records inside one
-  graph, and `Payload::Volume` is reachable from Rust only.
-- A volume entry in `specification/memory-budgets.sexp` and a bounded volume pool like the image cap of 64. V1 adds
-  both with the first node that cooks a volume.
-- Half-float grids, 3D textures and 3D `gpu/sample` (V4).
-- Stencil residency: see "Findings" in `docs/fleet-volume.md`.
+- Device-side repacking of solver state into half-float grids and qualification of a
+  512³ refined dye grid on the RTX 2080 Ti.
+- Sparse smoke and ink transport dispatch and device binning for the V8 Lisp particle step.
+- Spectral volume scattering and flow maps. See `OPEN_ISSUES.md` for current status.
