@@ -2,7 +2,7 @@
 //! cargo run -p flow_native --example solver_grid -- smoke 256 256 256
 //! Solver names: smoke, smoke-half, smoke-half-box, ink (donor cell), or ink-limited.
 //! smoke-half-box uses default confinement and Tier A.
-//! RAYS_BENCH_TIMING_ONLY=1 omits the untimed dense readback for large grids.
+//! RAYS_BENCH_TIMING_ONLY=1 omits the untimed final-grid readback.
 //! RAYS_BENCH_FRAMES measures successive cold and warm solver steps.
 //! RAYS_BENCH_BUFFER_LEDGER includes startup memory and queue counters.
 //! RAYS_BENCH_DISPATCH_PROFILE reports the longest dispatches per step.
@@ -149,13 +149,48 @@ fn main() -> ExitCode {
         let volume = ok(payload::volume(&output.payload));
         assert_eq!(volume::resolution(&volume), resolution);
         assert_eq!(volume::device(&volume).len(), 3);
-        if timing_only || frame + 1 < frames { continue; }
-        for (name, grid) in ok(volume::materialise(&volume)) {
-            assert!(grid.values.iter().all(|v| v.is_finite()), "nonfinite {name}");
+        let validate = !timing_only && frame + 1 == frames;
+        let mut density_stats = None;
+        for (name, grid) in volume::device(&volume) {
+            let narrow = half && grid.components == 1;
+            if !validate && !narrow { continue; }
+            let pin = if narrow { flow_gpu::run::pin_half } else { flow_gpu::run::pin };
+            let (buffer, len, _, unpin) = pin(&grid.handle).expect("retained grid format");
+            assert_eq!(len as usize, volume::cell_count(resolution).unwrap());
+            if narrow {
+                let bytes = (len * 2 + 3) & !3;
+                let capacity = if bytes >= 1 << 20 { flow_gpu::run::size_class(bytes) } else { bytes };
+                assert_eq!(ogpu::buffer_size(&buffer), capacity);
+            }
+            if !validate {
+                unpin();
+                continue;
+            }
+            let words = len * grid.components as i64;
+            let stride = if narrow { 2 } else { 4 };
+            let mut stats = (f64::INFINITY, f64::NEG_INFINITY, 0.0);
+            let block = 1 << 20;
+            for start in (0..words).step_by(block) {
+                let count = (words - start).min(block as i64);
+                let read_bytes = (count * stride + 3) & !3;
+                let data = ogpu::read_buffer(&buffer, start * stride, read_bytes).unwrap();
+                for word in data.chunks_exact(stride as usize).take(count as usize) {
+                    let v = if narrow {
+                        flow_syntax::value::binary16_to_float(u16::from_le_bytes(word.try_into().unwrap()))
+                    } else {
+                        f64::from(f32::from_le_bytes(word.try_into().unwrap()))
+                    };
+                    assert!(v.is_finite(), "nonfinite {name}");
+                    if name == "density" {
+                        stats = (stats.0.min(v), stats.1.max(v), stats.2 + v);
+                    }
+                }
+            }
+            unpin();
+            if name == "density" { density_stats = Some((stats.0, stats.1, stats.2 / words as f64)); }
         }
-        let density = &volume::find(&volume, "density").unwrap().values;
-        let (lo, hi, sum) = density.iter().fold((f64::INFINITY, f64::NEG_INFINITY, 0.0), |(lo, hi, sum), &v| (lo.min(v), hi.max(v), sum + v));
-        let mean = sum / density.len() as f64;
+        if !validate { continue; }
+        let (lo, hi, mean) = density_stats.expect("density grid");
         println!("all grids finite, density mean {mean:.6}, range [{lo:.6}, {hi:.6}]");
         let rate = if solver == "smoke" { 0.02 } else { 0.03 };
         let increment = (frames - 1) as f64 * rate;

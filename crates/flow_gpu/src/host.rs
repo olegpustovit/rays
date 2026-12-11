@@ -2425,8 +2425,13 @@ impl Scope {
         let resident = self.find(v);
         if resident.as_ref().is_some_and(|p| p.half.get()) { return Ok(Some(v.clone())); }
         if resident.is_none() && flow_eval::device::held_by_device(v) { return Ok(None); }
+        // A producer can still be queued. Its count cell is readable only after submission.
         let count = match &resident {
-            Some(p) => self.count_of(p)?,
+            Some(p) if p.known => p.length,
+            Some(p) => {
+                self.settle_inner()?;
+                self.count_of(p)?
+            }
             None => data.len() as i64,
         };
         if count == 0 { return Ok(Some(v.clone())); }

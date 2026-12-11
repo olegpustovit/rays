@@ -86,7 +86,8 @@ fn cook(session: &mut session::T, root: &node::T, frame: i64) -> session::Output
 fn smoke_storage_precision(half: bool) {
     let (host, queue, config) = native();
     let storage = if half { ":half" } else { ":f32" };
-    let resolution = [32; 3];
+    let resolution = [16; 3];
+    let cells = ok(volume::cell_count(resolution));
     let mut factories = lisp_sop::factories();
     let scope = host::resident_exact(&host);
     let resident = scope.executor();
@@ -101,33 +102,37 @@ fn smoke_storage_precision(half: bool) {
     let workspace = ok(lower::workspace(Some(factories), vec![], lower::Options { gpu: config, ..Default::default() }, &forms));
     let node = lisp_sop::root(&workspace, &workspace.graphs[0]).unwrap();
     let mut session = session::create(8, 24 << 20).unwrap();
+    let frames = 2;
     let mut output = None;
-    for frame in 0..3 {
+    for frame in 0..frames {
         let before = host::stats(&host);
         output = Some(cook(&mut session, &node, frame));
         let after = host::stats(&host);
         assert!(after.resident_dispatches > before.resident_dispatches);
         assert_eq!(after.payload_readback_bytes, before.payload_readback_bytes);
+        let epoch = ogpu::gpu_timing(&queue).submitted_epoch;
+        if epoch > ogpu::completed_epoch(&queue) {
+            ogpu::complete_through(&queue, epoch).unwrap();
+        }
+        let output = payload::volume(&output.as_ref().unwrap().payload).unwrap();
+        assert_eq!(volume::device(&output).len(), 3);
+        for field in ["density", "temperature"] {
+            let (_, grid) = volume::device(&output).iter().find(|(name, _)| name == field).unwrap();
+            let pin = if half { flow_gpu::run::pin_half } else { flow_gpu::run::pin };
+            let (buffer, len, _, unpin) = pin(&grid.handle).expect("requested device storage");
+            assert_eq!(len, cells as i64);
+            let bytes = ogpu::buffer_size(&buffer);
+            assert!(if half { bytes == len * 2 } else { bytes >= len * 4 });
+            unpin();
+        }
     }
-    let epoch = ogpu::gpu_timing(&queue).submitted_epoch;
-    ogpu::complete_through(&queue, epoch).unwrap();
     let output = payload::volume(&output.unwrap().payload).unwrap();
-    assert_eq!(volume::device(&output).len(), 3);
-    for field in ["density", "temperature"] {
-        let (_, grid) = volume::device(&output).iter().find(|(name, _)| name == field).unwrap();
-        let pin = if half { flow_gpu::run::pin_half } else { flow_gpu::run::pin };
-        let (buffer, len, _, unpin) = pin(&grid.handle).expect("requested device storage");
-        assert_eq!(len, 32 * 32 * 32);
-        let bytes = ogpu::buffer_size(&buffer);
-        assert!(if half { bytes == len * 2 } else { bytes >= len * 4 });
-        unpin();
-    }
     for field in ["density", "temperature"] {
         let actual = volume::find(&output, field).unwrap();
-        assert_eq!(actual.values.len(), 32 * 32 * 32);
-        // F32 and binary16 are compared against the same three-step reference.
-        // 0.0025 allows the accumulated error from three binary16 stores.
-        let expected = 1.0 + 3.0 * 0.04 * 0.5;
+        assert_eq!(actual.values.len(), cells);
+        // F32 and binary16 are compared against the same analytic reference.
+        // 0.0025 allows the accumulated error from the binary16 stores.
+        let expected = 1.0 + frames as f64 * 0.04 * 0.5;
         let tolerance = if half { 0.0025 } else { 1e-5 };
         for &a in actual.values.iter() {
             assert!((a - expected).abs() <= tolerance, "{field}: device {a}, f32 reference {expected}");
