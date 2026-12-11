@@ -385,3 +385,33 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   refused at 11.50 GB requested. The experiment is recorded in
   D:/rays-vol-out/vol-rtx5-grid512-idle. Cold and warm 512^3 timings and
   the private-memory target remain open.
+
+### RTX 2080 Ti pressure allocation follow-up
+
+- `603df7d44` reclaims idle scratch in a stable size and buffer-ID order
+  before widening an output allocation under pressure. It waits for the
+  queue before destruction and checks live aliases before reclaiming a
+  current-scope output. The 32^3 cold/warm resident gate passed in 3.198 s.
+- The 512^3 probe completed its first pressure cycle and reached the
+  final full-resolution correction in the second cycle. The next
+  allocation would have brought the ledger to 11.11 GB against 10.98 GB.
+  The step returned a budget diagnostic. Peak sampled private bytes
+  were 13.17 GB. The completed step, warm timings, and half-precision
+  solver storage with parity coverage remain open. R16F volume textures
+  are available to rendering. The solver's resident array bindings still
+  use f32 for scalar fields.
+- Windows private bytes were 230 MB before the fixtures, 2.40 GB after
+  device seed allocation, 4.55 GB after device source allocation, and
+  4.78 GB after lowering. The two fixture fills added 4.32 GB private and
+  4.29 GB Vulkan allocation. The driver creates those buffers device
+  local and initializes them through vkCmdFillBuffer. Lowering added
+  221 MB after both fixtures already existed.
+- The 256^3 instrumented run measured warm GPU steps from 33.4 to
+  158.4 ms with the same 147 dispatches and one wait at every step.
+  The per-dispatch GPU times accounted for the increase. Warm pipeline
+  compilations stayed at zero. NVIDIA samples showed P0 at 7,000 MHz
+  memory in the early warm steps and P5 at 810 MHz in the late slow steps.
+  The control without per-buffer logging completed eight steps with
+  warm GPU times of 26.8-33.7 ms and final density 1.160000.
+- The confined-smoke Vulkan parity case also timed out at the unchanged
+  5 s cap on origin/vol-rtx4.
