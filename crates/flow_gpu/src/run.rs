@@ -771,18 +771,38 @@ fn ensure(d: &Data, slot: &mut Slot, creations: &mut i64, mapped: bool, length: 
 /// groups of `group` whose count is the uint in `cell` x mul / div (Kernels.dispatch_arguments),
 /// into `groups`: its grid is sized on the device, nothing is read back. The caller sets its
 /// pipeline next.
-pub fn dispatch_arguments(encoder: &ComputeEncoder, pipelines: &pipelines::T, cell: &Buffer, mul: i64, div: i64, capacity: i64, group: i64, groups: &Buffer) -> Result<(), Diagnostic> {
+pub fn dispatch_arguments(encoder: &ComputeEncoder, pipelines: &pipelines::T, cell: &Buffer, mul: i64, div: i64, capacity: i64, group: i64, row_groups: i64, groups: &Buffer) -> Result<(), Diagnostic> {
     let compiled = pipelines::get(pipelines, kernels::dispatch_arguments())?;
-    let mut bound = [0u8; 16];
+    let mut bound = [0u8; 20];
     put_i32(&mut bound, 0, capacity as i32);
     put_i32(&mut bound, 4, mul as i32);
     put_i32(&mut bound, 8, div as i32);
     put_i32(&mut bound, 12, group as i32);
+    put_i32(&mut bound, 16, row_groups as i32);
     gpu(b::set_pipeline(encoder, &compiled.pipeline))?;
     gpu(b::set_buffer(encoder, 0, cell))?;
     gpu(b::set_bytes(encoder, 1, &bound))?;
     gpu(b::set_buffer(encoder, 2, groups))?;
     gpu(b::dispatch_threads(encoder, (1, 1, 1), (1, 1, 1)))
+}
+
+const GROUP: i64 = 256;
+const ROW_GROUPS: i64 = flow_shader::emit::NATIVE_ROW_THREADS / GROUP;
+
+fn dispatch_grid(count: i64) -> (i64, i64, i64) {
+    let row = flow_shader::emit::NATIVE_ROW_THREADS;
+    if count <= 65535 * GROUP { (count, 1, 1) } else { (row, (count + row - 1) / row, 1) }
+}
+
+#[test]
+fn large_dispatch_uses_two_dimensions() {
+    let last_1d = 65535 * GROUP;
+    let row = flow_shader::emit::NATIVE_ROW_THREADS;
+    assert_eq!(dispatch_grid(last_1d), (last_1d, 1, 1));
+    assert_eq!(dispatch_grid(last_1d + 1), (row, 16, 1));
+    assert_eq!(dispatch_grid(1 << 24), (row, 16, 1));
+    assert_eq!(dispatch_grid((1 << 24) + 1), (row, 17, 1));
+    assert_eq!(dispatch_grid(u32::MAX as i64), (row, 4096, 1));
 }
 
 // ---- dispatch
@@ -879,13 +899,14 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
         return error("GPU scene binding changed.");
     }
     let n_inputs = d.state.borrow().inputs.len();
+    let index_input = |i| kernel.index_inputs.get(i) == Some(&true);
     if values.arrays.len() != n_inputs {
         return error("GPU input arity changed.");
     }
     if values.count > 0 {
         let mut missing = false;
         for (i, typed) in kernel.input_uint32.iter().enumerate() {
-            if *typed && bound(i as i64).is_none() && (!o.uint32_cpu || held(&values.arrays[i]).is_some()) {
+            if *typed && !index_input(i) && bound(i as i64).is_none() && (!o.uint32_cpu || held(&values.arrays[i]).is_some()) {
                 missing = true;
             }
         }
@@ -900,7 +921,7 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
         }
     }
     for index in 0..n_inputs {
-        if bound(index as i64).is_none() && (values.arrays[index].len() as i64) < values.count * kernel.input_widths[index] {
+        if !index_input(index) && bound(index as i64).is_none() && (values.arrays[index].len() as i64) < values.count * kernel.input_widths[index] {
             return error("GPU input count changed.");
         }
     }
@@ -964,12 +985,13 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
     if o.commands.is_none() && st.last_epoch > b::completed_epoch(&d.queue) {
         gpu(b::complete_through(&d.queue, st.last_epoch))?;
     }
-    let mut buffers: Vec<Buffer> = Vec::with_capacity(n_inputs);
+    let mut buffers = Vec::with_capacity(n_inputs);
     for index in 0..n_inputs {
+        if index_input(index) { continue; }
         match bound(index as i64) {
             Some(buffer) => {
                 forget_input(&mut st.inputs[index]);
-                buffers.push(buffer);
+                buffers.push((index, buffer));
             }
             None => {
                 let length = values.count * kernel.input_widths[index] * 4;
@@ -989,7 +1011,7 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
                     st.input_uploads += 1;
                     st.input_uploaded_bytes += length;
                 }
-                buffers.push(buffer);
+                buffers.push((index, buffer));
             }
         }
     }
@@ -1098,16 +1120,16 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
             // a device count sizes the grid on the device: groups of 256 to it, not the capacity
             let groups = match (&counted, &o.count, &groups_buffer) {
                 (Some((cell, _)), Some((_, mul, div)), Some(groups)) => {
-                    dispatch_arguments(&encoder, &d.pipelines, cell, *mul, *div, values.count, 256, groups)?;
+                    dispatch_arguments(&encoder, &d.pipelines, cell, *mul, *div, values.count, GROUP, if kernel.tiled { ROW_GROUPS } else { 0 }, groups)?;
                     Some(groups.clone())
                 }
                 _ => None,
             };
             gpu(b::set_pipeline(&encoder, &compiled.pipeline))?;
-            for (index, buffer) in buffers.iter().enumerate() {
-                gpu(b::set_buffer(&encoder, index as i64, buffer))?;
+            for (index, buffer) in &buffers {
+                gpu(b::set_buffer(&encoder, *index as i64, buffer))?;
             }
-            let index = buffers.len() as i64;
+            let index = n_inputs as i64;
             for (k, output) in outputs.iter().enumerate() {
                 gpu(b::set_buffer(&encoder, index + k as i64, output))?;
             }
@@ -1148,7 +1170,10 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
             }
             match groups {
                 Some(groups) => gpu(b::dispatch_threadgroups_indirect(&encoder, &groups, 0, (256, 1, 1))),
-                None => gpu(b::dispatch_threads(&encoder, (values.count, 1, 1), (256, 1, 1))),
+                None => {
+                    let grid = if kernel.tiled { dispatch_grid(values.count) } else { (values.count, 1, 1) };
+                    gpu(b::dispatch_threads(&encoder, grid, (GROUP, 1, 1)))
+                }
             }
         })();
         if shared.is_none() {
@@ -2238,7 +2263,7 @@ pub fn encode_fill(encoder: &ComputeEncoder, pipelines: &pipelines::T, value: Op
     pack_uint32(&mut word, 4, if value.is_none() { 0.0 } else { 1.0 })?;
     pack_uint32(&mut word, 8, value.unwrap_or(0) as f64)?;
     gpu(b::set_bytes(encoder, 1, &word))?;
-    gpu(b::dispatch_threads(encoder, (count, 1, 1), (256, 1, 1)))
+    gpu(b::dispatch_threads(encoder, dispatch_grid(count), (GROUP, 1, 1)))
 }
 
 /// `encode_fill` in a command buffer of its own, waited for: no size-dependent CPU staging.
@@ -2267,7 +2292,7 @@ pub fn fill_float_indices(queue: &Queue, pipelines: &pipelines::T, buffer: &Buff
             gpu(b::set_pipeline(&encoder, &compiled.pipeline))?;
             gpu(b::set_buffer(&encoder, 0, buffer))?;
             gpu(b::set_bytes(&encoder, 1, &(count as u32).to_le_bytes()))?;
-            gpu(b::dispatch_threads(&encoder, (count, 1, 1), (256, 1, 1)))
+            gpu(b::dispatch_threads(&encoder, dispatch_grid(count), (GROUP, 1, 1)))
         })();
         result.and(gpu(b::end_compute(&encoder)))
     })
@@ -2287,7 +2312,7 @@ pub fn encode_float_fill(encoder: &ComputeEncoder, pipelines: &pipelines::T, buf
     gpu(b::set_pipeline(encoder, &compiled.pipeline))?;
     gpu(b::set_buffer(encoder, 0, buffer))?;
     gpu(b::set_bytes(encoder, 1, &bound))?;
-    gpu(b::dispatch_threads(encoder, (count * row.len() as i64, 1, 1), (256, 1, 1)))
+    gpu(b::dispatch_threads(encoder, dispatch_grid(count * row.len() as i64), (GROUP, 1, 1)))
 }
 
 pub fn compact_blocks(count: i64) -> i64 {
@@ -2309,7 +2334,7 @@ pub fn pack_planes(queue: &Queue, pipelines: &pipelines::T, planes: [&Buffer; 3]
                 gpu(b::set_buffer(&encoder, i as i64, buffer))?;
             }
             gpu(b::set_bytes(&encoder, 4, &(count as u32).to_le_bytes()))?;
-            gpu(b::dispatch_threads(&encoder, (count, 1, 1), (256, 1, 1)))
+            gpu(b::dispatch_threads(&encoder, dispatch_grid(count), (GROUP, 1, 1)))
         })();
         let ended = gpu(b::end_compute(&encoder));
         result.and(ended)
@@ -2583,7 +2608,7 @@ pub fn compact(
     };
     let r = (|| -> Result<(), Diagnostic> {
         if let Some(cell) = count_in {
-            dispatch_arguments(&encoder_, pipelines, cell, 1, 1, count, 1024, groups)?;
+            dispatch_arguments(&encoder_, pipelines, cell, 1, 1, count, 1024, 0, groups)?;
         }
         gpu(b::set_pipeline(&encoder_, &compiled.pipeline))?;
         gpu(b::set_buffer(&encoder_, 0, mask))?;
@@ -2625,7 +2650,7 @@ pub fn copy(encoder: &ComputeEncoder, pipelines: &pipelines::T, src: &Buffer, fr
         gpu(b::set_buffer(encoder, 0, src))?;
         gpu(b::set_buffer(encoder, 1, dst))?;
         gpu(b::set_bytes(encoder, 2, &bound))?;
-        gpu(b::dispatch_threads(encoder, (words, 1, 1), (256, 1, 1)))?;
+        gpu(b::dispatch_threads(encoder, dispatch_grid(words), (GROUP, 1, 1)))?;
     }
     Ok(())
 }

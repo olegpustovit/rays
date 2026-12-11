@@ -45,8 +45,12 @@ impl SpirvLazy {
     }
 }
 
+// Rows divide the uint32 invocation space and limit padding to less than one million lanes.
+pub const NATIVE_ROW_THREADS: i64 = 1 << 20;
+
 #[derive(Clone)]
 pub struct Kernel {
+    pub tiled: bool,
     pub source: String,
     pub entry: String,
     /// The same kernel as a Vulkan SPIR-V module, its entry and its bindings, printed when first asked.
@@ -62,6 +66,7 @@ pub struct Kernel {
     pub output_uint32: Vec<bool>,
     pub input_widths: Vec<i64>,
     pub input_uint32: Vec<bool>,
+    pub index_inputs: Vec<bool>,
     pub gathers: Vec<(i64, i64)>,
     pub gather_uint32: Vec<bool>,
     pub counts: Option<i64>,
@@ -71,6 +76,7 @@ pub struct Kernel {
 /// The optional arguments of [`kernel`] / [`generate`].
 #[derive(Clone, Debug)]
 pub struct Options {
+    pub tiled: bool,
     pub spirv: bool,
     pub fast: bool,
     pub instanced: bool,
@@ -89,6 +95,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Options {
         Options {
+            tiled: false,
             spirv: true,
             fast: false,
             instanced: false,
@@ -370,6 +377,7 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<Kernel, Diagnost
         SpirvLazy(Arc::new(Mutex::new(SpirvState::Pending(Box::new(move || {
             crate::spirv::kernel(
                 &crate::spirv::Options {
+                    tiled: o.tiled,
                     fast: o.fast,
                     instanced: o.instanced,
                     motion: o.motion,
@@ -410,7 +418,9 @@ struct Gen {
     instancing: bool,
     moving: bool,
     native: bool,
+    tiled: bool,
     input_uint32: Vec<bool>,
+    index_inputs: Vec<bool>,
     gather_uint32: Vec<bool>,
     output_flags: Vec<bool>,
     uint32_uniforms: Vec<i64>,
@@ -629,8 +639,8 @@ impl Gen {
             Some(r) => format!("{}[{}*{}+{}]", (r.buffer)(self.layout.gathers[u(k)].1 .0), index, width, component),
             None => {
                 let raw = format!(
-                    "gather{k}[clamp(int({index}),0,max(int(uniforms[{}])-1,0))*{width}+{component}]",
-                    self.layout.gather_lengths[u(k)]
+                    "gather{k}[{}clamp(int({index}),0,max(int(uniforms[{}])-1,0)){}*{width}+{component}]",
+                    if self.tiled { "uint(" } else { "" }, self.layout.gather_lengths[u(k)], if self.tiled { ")" } else { "" }
                 );
                 if self.gather_uint32[u(k)] {
                     raw
@@ -969,6 +979,7 @@ impl Gen {
             Instruction::IntConst(n) if self.int32 => int_literal(*n),
             Instruction::IntConst(n) => format!("long({n}L)"),
             Instruction::IntInput(input) if raster => (self.raster.as_ref().unwrap().int_input)(*input),
+            Instruction::IntInput(input) if self.index_inputs[u(*input)] => format!("{}(i)", self.lt()),
             Instruction::IntInput(input) => self.int_cast(format!("input{input}[i]"), !self.input_uint32[u(*input)]),
             Instruction::IntUniform(index) => {
                 let offset = self.layout.uniforms[u(*index)];
@@ -1381,6 +1392,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
             return Err(value::fail("E_GPU_UNFOLD", "An unfolded kernel reads one input and writes one output of its width."));
         }
     }
+    let index_inputs = if o.tiled && fast && o.unfold.is_none() { packed::host::integer_index_sources(&program) } else { vec![false; view.widths.len()] };
     let mut input_uint32 = vec![false; view.widths.len()];
     for i in &o.uint32_inputs {
         if !fast || *i < 0 || *i >= view.widths.len() as i64 || view.widths[u(*i)] != 1 {
@@ -1448,7 +1460,9 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
         instancing: layout.scene_instances.is_some(),
         moving: layout.scene_motion,
         native,
+        tiled: o.tiled,
         input_uint32: input_uint32.clone(),
+        index_inputs: index_inputs.clone(),
         gather_uint32: gather_uint32.clone(),
         output_flags: output_flags.clone(),
         uint32_uniforms: uint32_uniforms.clone(),
@@ -1476,6 +1490,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     let layout = g.layout.clone();
     if is_raster {
         return Ok(Kernel {
+            tiled: false,
             source: format!("  uint sb=0u;\n{body}"),
             entry: String::new(),
             spirv: no_spirv(),
@@ -1489,6 +1504,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
             output_uint32: vec![],
             input_widths: vec![],
             input_uint32: vec![],
+            index_inputs: vec![],
             gathers: vec![],
             gather_uint32: vec![],
             counts: None,
@@ -1520,6 +1536,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     let output_name = |k: usize| if outputs == 1 { "output".to_owned() } else { format!("output{k}") };
     let mut arguments: Vec<String> = Vec::new();
     for index in 0..view.widths.len() {
+        if index_inputs[index] { continue; }
         arguments.push(format!("device const {}* input{index} [[buffer({index})]]", if input_uint32[index] { "uint" } else { "float" }));
     }
     for k in 0..outputs {
@@ -1540,7 +1557,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     for (_, declaration, binding) in &scene_tables {
         arguments.push(format!("{declaration} [[buffer({binding})]]"));
     }
-    arguments.push("uint i [[thread_position_in_grid]]".to_owned());
+    arguments.push(if o.tiled { "uint3 gid [[thread_position_in_grid]]" } else { "uint i [[thread_position_in_grid]]" }.to_owned());
     let prefix = format!(
         "#include <metal_stdlib>\nusing namespace metal;\n{}{}{}{}",
         if layout.scene_binding.is_none() { "" } else { "#include <metal_raytracing>\nusing namespace metal::raytracing;\n" },
@@ -1560,6 +1577,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
             )
         }
     };
+    let guard = if o.tiled { format!("  uint i=gid.x+gid.y*{NATIVE_ROW_THREADS}u;\n{guard}") } else { guard };
     let body = match o.unfold {
         None => format!("{guard}  uint sb=0u;\n{body}"),
         Some(steps) => {
@@ -1580,7 +1598,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     let entry = format!("kernel_{digest}");
     let source = format!("{prefix}kernel void {entry}(\n  {signature}) {{\n{body}}}\n");
     let mut interface: Vec<Binding> = (0..(layout.count_base + if layout.counts.is_none() { 0 } else { 2 }))
-        .filter(|binding| *binding >= count || layout.input_used[u(*binding)])
+        .filter(|binding| *binding >= count || (layout.input_used[u(*binding)] && !index_inputs[u(*binding)]))
         .map(|binding| Binding {
             group: 0,
             binding,
@@ -1598,6 +1616,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     }
     let uniform_layout = trace::frames(&back, &layout.uniform_layout);
     Ok(Kernel {
+        tiled: o.tiled,
         source,
         entry,
         spirv: no_spirv(),
@@ -1612,6 +1631,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
         output_uint32: output_flags,
         input_widths: view.widths.clone(),
         input_uint32,
+        index_inputs,
         gathers: layout.gathers.iter().map(|(_, g)| *g).collect(),
         gather_uint32,
         counts: layout.counts,

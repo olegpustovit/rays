@@ -3713,6 +3713,15 @@ pub mod host {
         t.sources.iter().map(|(r, term)| index_range(*r, term).is_some()).collect()
     }
 
+    /// Integer iotas proven from their source expressions. Ordinary integer arrays retain their binding.
+    pub fn integer_index_sources(t: &T) -> Vec<bool> {
+        index_sources(t).into_iter().enumerate().map(|(index, range)| {
+            range && t.code.iter().any(|instruction| {
+                matches!(Instruction::unguarded(instruction), Instruction::IntInput(i) if *i == index as i64)
+            })
+        }).collect()
+    }
+
     pub fn uniform_shapes(t: &T) -> Vec<Shape> {
         t.uniforms
             .iter()

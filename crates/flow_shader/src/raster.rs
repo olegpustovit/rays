@@ -262,6 +262,7 @@ pub fn spirv(declarations: &str, vertex: &str, fragment: &str) -> Result<(Vec<u8
             buffers: buffers_of(&v),
             workgroup: None,
             grid: false,
+            tiled: false,
             outputs: v
                 .leaves
                 .iter()
@@ -286,6 +287,7 @@ pub fn spirv(declarations: &str, vertex: &str, fragment: &str) -> Result<(Vec<u8
             buffers: buffers_of(&f),
             workgroup: None,
             grid: false,
+            tiled: false,
             outputs: f.leaves.iter().map(|leaf| if leaf.path == ["discard".to_owned()] { Output::Discard } else { Output::Colour }).collect(),
         },
         &f.program,
@@ -345,8 +347,14 @@ fn compute_stage(size: i64, declarations: &str, entry: &str) -> Result<LStage, D
 }
 
 pub fn compute_msl(grid: bool, size: i64, declarations: &str, entry: &str) -> Result<String, Diagnostic> {
+    compute_msl_grid(grid, false, size, declarations, entry)
+}
+
+pub(crate) fn compute_msl_grid(grid: bool, tiled: bool, size: i64, declarations: &str, entry: &str) -> Result<String, Diagnostic> {
     let c = compute_stage(size, declarations, entry)?;
-    let int_input: Box<dyn Fn(i64) -> String> = if grid { Box::new(|_| "long(gid)".to_owned()) } else { Box::new(|_| "long(lid)".to_owned()) };
+    let int_input: Box<dyn Fn(i64) -> String> = if tiled {
+        Box::new(|_| format!("long(gid.x+gid.y*{}u)", emit::NATIVE_ROW_THREADS))
+    } else if grid { Box::new(|_| "long(gid)".to_owned()) } else { Box::new(|_| "long(lid)".to_owned()) };
     let program = c.program.clone();
     let text = emit::stage_body(
         Raster {
@@ -376,7 +384,7 @@ pub fn compute_msl(grid: bool, size: i64, declarations: &str, entry: &str) -> Re
         })
         .collect();
     if grid {
-        arguments.push("uint gid [[thread_position_in_grid]]".to_owned());
+        arguments.push(if tiled { "uint3 gid [[thread_position_in_grid]]" } else { "uint gid [[thread_position_in_grid]]" }.to_owned());
     }
     arguments.push("uint lid [[thread_position_in_threadgroup]]".to_owned());
     Ok(format!("#include <metal_stdlib>\nusing namespace metal;\nkernel void {}(\n    {}) {{\n{}}}\n", identifier(entry), arguments.join(",\n    "), text))
@@ -392,6 +400,10 @@ pub fn compute_program(size: i64, declarations: &str, entry: &str) -> Result<(pa
 }
 
 pub fn compute_spirv(grid: bool, size: i64, declarations: &str, entry: &str) -> Result<Vec<u8>, Diagnostic> {
+    compute_spirv_grid(grid, false, size, declarations, entry)
+}
+
+pub(crate) fn compute_spirv_grid(grid: bool, tiled: bool, size: i64, declarations: &str, entry: &str) -> Result<Vec<u8>, Diagnostic> {
     let (program, buffers) = compute_program(size, declarations, entry)?;
     spirv::stage(
         &spirv::StageSpec {
@@ -400,6 +412,7 @@ pub fn compute_spirv(grid: bool, size: i64, declarations: &str, entry: &str) -> 
             outputs: vec![],
             workgroup: Some(size),
             grid,
+            tiled,
             buffers: buffers.into_iter().map(|(u, binding, words, _)| (u, binding, words)).collect(),
         },
         &program,

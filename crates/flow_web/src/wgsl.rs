@@ -334,6 +334,7 @@ pub fn compute(size: i64, name: &str, buffers: &[(i64, i64, bool, bool)], progra
 /// precision (64-bit integer registers, gathers, loops, placed stages); without it the kernel is the
 /// precise f32-only form, which refuses what `fast` prints.
 struct Printer {
+    index_inputs: Vec<bool>,
     fast: bool,
     image: bool,
     layout: Arc<kernel_layout::T>,
@@ -625,6 +626,7 @@ impl Printer {
                     Some(Placement::Vertex(true, _)) => "vec2<u32>(iid * 4u + quad_corner[vid], 0u)".to_owned(),
                     Some(Placement::Vertex(false, _)) => "vec2<u32>(vid, 0u)".to_owned(),
                     Some(Placement::Fragment(..)) => "vec2<u32>(0u, 0u)".to_owned(),
+                    None if self.index_inputs[*input as usize] => "vec2<u32>(i, 0u)".to_owned(),
                     None => format!("i64_from_f(input{input}[i])"),
                 },
                 Instruction::Stage(stage, r) if compute => format!("vec2<u32>({}, 0u)", self.group(current, guards.is_empty(), &indentation, stage, r)?),
@@ -872,6 +874,7 @@ fn print(fast: bool, image: bool, placement: Option<Placement>, program: &packed
     let raster = placed && !compute;
     let layout = Arc::new(layout);
     let mut printer = Printer {
+        index_inputs: if fast && !placed { packed::host::integer_index_sources(program) } else { vec![false; layout.view.widths.len()] },
         fast,
         image,
         layout: layout.clone(),
@@ -985,7 +988,7 @@ fn print(fast: bool, image: bool, placement: Option<Placement>, program: &packed
                 let _ = writeln!(declarations, "@group(0) @binding({binding}) var{} {decl};", kind_text(kind));
             };
             for (index, used) in layout.input_used.iter().enumerate() {
-                if *used {
+                if *used && !printer.index_inputs[index] {
                     bind(index as i64, Kind::StorageRead, format!("input{index}: array<f32>"));
                 }
             }
@@ -1030,7 +1033,7 @@ fn print(fast: bool, image: bool, placement: Option<Placement>, program: &packed
                 Some(counts) => {
                     let w = counts / 4;
                     format!(
-                        "  let i = gid.x;\n  var n = uniforms[0].x;\n  if ({} != 0u) {{ n = min(n, count_in[0] * {} / {}); }}\n  if (i == 0u) {{ count_out[0] = n; count_out[1] = 6u * n; count_out[2] = 1u; count_out[3] = 0u; count_out[4] = 0u; count_out[5] = 0u; count_out[6] = 6u; count_out[7] = n; count_out[8] = 0u; count_out[9] = 0u; }}\n  if (i >= n) {{ return; }}\n  var sb: u32 = 0u;\n",
+                        "  let i = gid.x + gid.y * 1048576u;\n  var n = uniforms[0].x;\n  if ({} != 0u) {{ n = min(n, count_in[0] * {} / {}); }}\n  if (i == 0u) {{ count_out[0] = n; count_out[1] = 6u * n; count_out[2] = 1u; count_out[3] = 0u; count_out[4] = 0u; count_out[5] = 0u; count_out[6] = 6u; count_out[7] = n; count_out[8] = 0u; count_out[9] = 0u; }}\n  if (i >= n) {{ return; }}\n  var sb: u32 = 0u;\n",
                         word(w + 2),
                         word(w),
                         word(w + 1)

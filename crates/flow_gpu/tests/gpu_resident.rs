@@ -232,6 +232,30 @@ fn stencil_frame(n: i64) -> input::Frame {
     input::Frame { frame: n, tick: n, ..input::at_time(n as f64 / 60.) }
 }
 
+fn resident_range_past_float32_limit() {
+    let Some(gpu) = start() else { return };
+    let host = host::create(&|| 0.0, &gpu);
+    let resident = host::resident(true, true, &host);
+    let count = (1 << 24) + 257;
+    let program = tp::compile(&format!(
+        "(map (fn [(i : int)] (float (int/mod (int/add i (frame/index)) 4093))) (array/range {count} :type int))"
+    ));
+    let live = stencil_frame(1);
+    let ty = flow_syntax::ty::Ty::Array(Box::new(flow_syntax::ty::Ty::Float));
+    let before = host::stats(&host).resident_dispatches;
+    let device = tp::ok(resident.invoke_all(&program, &[ty], &[], &[], &live)).expect("large range must stay on the GPU");
+    let Value::List(outputs) = device else { panic!("expected one output") };
+    let output = tp::ok(resident.finish(&outputs[0]));
+    let values = array(&output);
+    assert_eq!(values.len(), count);
+    for (index, &v) in values.iter().enumerate() {
+        assert_eq!(v, ((index + 1) % 4093) as f64, "cell {index}");
+    }
+    assert_eq!(host::stats(&host).resident_dispatches - before, 1);
+    resident.close();
+    host::close(&host);
+}
+
 fn resident_state_stencil() {
     let Some(gpu) = start() else { return };
     let h = host::create(&|| 0.0, &gpu);
@@ -543,4 +567,4 @@ fn resident_scenarios() {
     common::release_keepalive();
     assert_eq!(ogpu_core::impl_::live_handles().expect("native handles"), baseline);
 }
-pub const CASES: &[(&str, fn())] = &[("resident_state", resident_state), ("resident_state_stencil", resident_state_stencil), ("volume_state_snapshot_keeps_its_gpu_buffer", volume_state_snapshot_keeps_its_gpu_buffer), ("resident_unfold", resident_unfold), ("resident_scenarios", resident_scenarios)];
+pub const CASES: &[(&str, fn())] = &[("resident_state", resident_state), ("resident_state_stencil", resident_state_stencil), ("resident_range_past_float32_limit", resident_range_past_float32_limit), ("volume_state_snapshot_keeps_its_gpu_buffer", volume_state_snapshot_keeps_its_gpu_buffer), ("resident_unfold", resident_unfold), ("resident_scenarios", resident_scenarios)];
