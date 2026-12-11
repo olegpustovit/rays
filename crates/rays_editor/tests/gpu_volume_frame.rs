@@ -62,7 +62,32 @@ fn cook(rig: &mut Rig, frame: i64) -> volume::T {
 }
 
 fn frame_of(vol: &rays::volume::Volume) -> Vec<scene::Node> {
-    frame_with(vol, rays::volume::smoke(3.0, 0.5, 0.3).expect("smoke"))
+    frame_with(vol, bench_medium())
+}
+
+/// The bench's medium: smoke, or with RAYS_VOL_LOOK=1 the same smoke with every look control on
+/// (remap, blackbody glow, dual lobe, four octaves) at the default quality, and with RAYS_VOL_LOOK=2
+/// also at the plume's quality (160 steps, 96 light steps, a 128^3 light grid).
+fn bench_medium() -> rays::volume::Medium {
+    let smoke = rays::volume::smoke(3.0, 0.5, 0.3).expect("smoke");
+    let level = std::env::var("RAYS_VOL_LOOK").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    if level == 0 {
+        return smoke;
+    }
+    let look = rays::volume::Look {
+        density_floor: 0.05,
+        density_gamma: 1.4,
+        ramp: rays::volume::Ramp::Blackbody,
+        kelvin: 2500.,
+        phase_back: -0.3,
+        phase_mix: 0.25,
+        octaves: 4,
+        light_resolution: if level >= 2 { 128 } else { 64 },
+        ..Default::default()
+    };
+    let emission = rays::volume::emission(vec3::create(1.0, 1.0, 1.0), 0.05, 0.3).expect("emission");
+    let (steps, light_steps) = if level >= 2 { (160, 96) } else { (smoke.steps, smoke.light_steps) };
+    rays::volume::Medium { look: rays::volume::look(look).expect("look"), emission, steps, light_steps, ..smoke }
 }
 
 /// Smoke that glows where its temperature passes 0.3: emission comes from the temperature grid, so
@@ -232,7 +257,8 @@ fn bench(n: i64, host_route: bool) {
             v.sort_by(f64::total_cmp);
         }
         let line = format!(
-            "{profile} smoke {n}^3 {} route: wall median {:.2} p90 {:.2} ms, cook median {:.2} ms, GPU median {:.2} p90 {:.2} ms, payload readback {:.1} MiB/frame, {materialised} host materialisations / {} frames ({measured} measured)",
+            "{profile} smoke{} {n}^3 {} route: wall median {:.2} p90 {:.2} ms, cook median {:.2} ms, GPU median {:.2} p90 {:.2} ms, payload readback {:.1} MiB/frame, {materialised} host materialisations / {} frames ({measured} measured)",
+            std::env::var("RAYS_VOL_LOOK").map_or(String::new(), |l| format!(" look{l}")),
             if host_route { "host" } else { "device" },
             percentile(&wall, 0.5), percentile(&wall, 0.9), percentile(&cook_ms, 0.5), percentile(&gpu_ms, 0.5), percentile(&gpu_ms, 0.9), readback, 3 + measured
         );
