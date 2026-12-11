@@ -557,7 +557,8 @@ fn refined_ink_node_projects_and_cooks_both_output_grids() {
       (graph dye :context sop
         (sop/ink_solve_refined (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 2.0))
           (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 4.0))
-          :dt 0.25 :sweeps 2 :dye_advection "limited" :confinement 1.0 :viscosity 0.005))
+          :dt 0.25 :sweeps 2 :dye_advection "limited" :confinement 1.0 :viscosity 0.005
+          :density_threshold 2.5 :density_transition 2.0))
       (graph flow :context sop
         (sop/ink_solve_refined (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 2.0))
           (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 4.0))
@@ -579,7 +580,9 @@ fn refined_ink_node_projects_and_cooks_both_output_grids() {
                 if graph.name == "flow" {
                     assert_eq!(volume::find(&output, "velocity").unwrap().values.as_slice(), &[0.0; 3]);
                 } else {
-                    assert_eq!(volume::find(&output, "density").unwrap().values.as_slice(), &[density; 8]);
+                    let u = (density - 2.5) / 2.0;
+                    assert_eq!(volume::find(&output, "density").unwrap().values.as_slice(), &[u * u * (3.0 - 2.0 * u); 8]);
+                    assert!(volume::find(&output, "dye").unwrap().values.chunks_exact(3).all(|d| d == [density, 0.0, 0.0]));
                 }
             }
             sop::session::close(&mut session);

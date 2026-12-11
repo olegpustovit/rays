@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "a99bb9f9f49fee878cc48bdf0b5164b8")
+  (digest "afeaf9c1c119f71090f3a61f0428bc50")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -3917,6 +3917,8 @@
         (field "confinement" "Confinement" (folder) (float (soft 0 100) (hard 0 nil)) (float 0) (primary false) (vec3))
         (field "viscosity" "Kinematic viscosity" (folder) (float (soft 0 0.05) (hard 0 nil)) (float 0) (primary false) (vec3))
         (field "dye_advection" "Dye advection" (folder) (choice "linear" "limited") (choice "linear") (primary false) (vec3))
+        (field "density_threshold" "Density ramp start" (folder) (float (soft 0 2) (hard 0 nil)) (float 0) (primary false) (vec3))
+        (field "density_transition" "Density ramp width" (folder) (float (soft 0 1) (hard 0 nil)) (float 0) (primary false) (vec3))
         (field "show_velocity" "Output velocity" (folder) (bool) (bool false) (primary false) (vec3)))
       (outputs (output "vol" volume))
       (body lisp)

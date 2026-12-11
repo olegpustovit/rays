@@ -173,6 +173,10 @@ The optional `:viscosity` is kinematic viscosity in squared world units per seco
 It diffuses the forced coarse velocity before confinement and pressure projection using
 eight Jacobi iterations of a backward Euler step with zero diffusive flux at the walls.
 Its default of zero skips diffusion, leaving the dye transport unchanged.
+With a positive `:density_transition`, the refined solver maps display density through
+smoothstep between `:density_threshold` and `:density_threshold + :density_transition`.
+The remap runs in the output kernel and leaves the carried dye unchanged. A zero
+transition preserves the summed dye density.
 The default `:dye_advection "linear"` retains the semi-Lagrangian transport and mass correction.
 
 Graph projection of these nodes (the volume port type and colour, the slice preview, function zones with a typed
