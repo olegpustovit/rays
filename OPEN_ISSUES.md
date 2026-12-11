@@ -269,3 +269,28 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   smoke_strands 30-32) completed at 1080p in raster and at 256 spp path traced.
   The 18 verified JPEG copies, PNGs, per-frame measurements, and NVIDIA telemetry
   are in `D:\rays-vol-out\final\vol-rtx2`.
+
+## RTX odd-grid and Windows follow-up (vol-rtx3)
+
+- Fixed in `785c84add`. Odd Y stops coarsening at 29 layers for 192x464x192, so
+  the coarsest grid is 3x29x3. The 192x512x192 control reaches 3x8x3. The fixed
+  16-sweep red-black SOR solve underconverged on the longer axis. The new
+  budget is max(16, coarsest Ny + 4). Whole-grid divergence fell from
+  0.073553321 to 0.007290353, outlet divergence from 0.003135970 to
+  0.003103925, and GPU time changed from 31.757 to 32.345 ms. The full case
+  passed in 3.044 s, and the 48x116x48 regression passed in 1.20 s with the
+  same 3x29x3 coarse shape. All six pressure probes passed.
+- The standalone release `solver_grid smoke 512 512 512` reached 10,904 MiB
+  device usage and 32.87 GB process private bytes. It spent more than 42
+  minutes paging and the machine restarted before a step completed. There is
+  no valid per-step timing from that run.
+- Windows `origin/dev` at `afe0b4b8c` reproduced the graph picker, nested
+  inspector and split-size test failures. They passed on this lane in 0.326,
+  0.261 and 0.881 s, respectively, after locating visible controls in
+  `509c73b96`, `a49f7cece` and `378f4a7e1`. The assertions are unchanged.
+- Windows `origin/dev` also timed out in the smoke direct-step test, and ink
+  timed out under contention then passed on retry. Smoke workspace lowering
+  alone took about 4.8 s. Smaller grids, uniform sources, a single pressure
+  sweep and splitting domains into separate cases did not consistently fit
+  the same 5 s cap. Those fixture experiments were reverted. Allocation and
+  resident-raster failures remain open.
