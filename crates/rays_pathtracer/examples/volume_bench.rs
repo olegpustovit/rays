@@ -11,9 +11,8 @@ use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::time::Instant;
 
 fn select() {
-    use ogpu_core::impl_::Impl;
     #[cfg(any(windows, target_os = "linux"))]
-    ogpu_core::impl_::select(Impl {
+    ogpu_core::impl_::select(ogpu_core::impl_::Impl {
         backend: ogpu_vulkan::impl_::BACKEND,
         create_driver: || ogpu_vulkan::backend::create_with_validation((false, false)),
         live_handles: ogpu_vulkan::impl_::live_handles,

@@ -47,11 +47,19 @@ pub struct Layout {
     pub locals: Vec<mat4::T>,
 }
 
+/// The registered positions and one static (start index, end index, radius) record per segment.
+#[derive(Clone)]
+pub struct DeviceStrands {
+    pub source: rays::mesh::Mesh,
+    pub edges: Vec<u8>,
+}
+
 /// Prepared analytic primitives: spheres as (centre, radius) float4s whose materials start at
 /// `sphere_material`, strands as linear round curves (control points, radii, each segment's first point
 /// and material).
 #[derive(Clone)]
 pub struct Extras {
+    pub device_strands: Option<DeviceStrands>,
     pub sphere_bytes: Vec<u8>,
     pub sphere_material: i64,
     pub sphere_count: i64,
@@ -65,6 +73,7 @@ pub struct Extras {
 
 pub fn no_extras() -> Extras {
     Extras {
+        device_strands: None,
         sphere_bytes: vec![],
         sphere_material: 0,
         sphere_count: 0,

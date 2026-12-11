@@ -2,7 +2,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rays::material;
 use rays::mesh;
@@ -23,6 +23,7 @@ pub enum Preview {
     Pieces(packed_pieces::T),
     Mesh(mesh::Mesh),
     Device(geometry::T),
+    DeviceLines(geometry::T, Arc<Vec<u32>>, Option<Vec<f64>>),
     Mixed(Box<[T; 2]>),
 }
 
@@ -193,10 +194,6 @@ fn of_host(instances: Option<Vec<mat4::T>>, reason: String, g: &geometry::T) -> 
     };
     // ponytail: piece explosion applies to polygons. Extend the piece layout to line indices if
     // a curve scene needs exploded pieces.
-    let preview = match geometry::find_attribute(Owner::Primitive, "piece", &g) {
-        Some(_) if !curves && geometry::primitive_count(&g) > 0 => Preview::Pieces(packed_pieces::of_geometry("piece", &g)?),
-        _ => Preview::Mesh(rays_mesh::to_mesh(&g).map_err(text)?),
-    };
     let count = geometry::primitive_count(&g);
     let roughness = match primitive_storage(&g, "material_roughness") {
         None => None,
@@ -281,11 +278,27 @@ fn of_host(instances: Option<Vec<mat4::T>>, reason: String, g: &geometry::T) -> 
         }
         batches
     };
+    let resident_lines = curves && batches.len() <= 1 && !topology::resident(topo)
+        && packed::float3::resident(geometry::positions(&g))
+        && [Owner::Point, Owner::Vertex].iter().all(|owner| {
+            ["N", "Cd", "uv"].iter().all(|name| geometry::find_attribute(*owner, name, &g).is_none())
+        });
+    let (preview, host_reason) = if resident_lines {
+        let topo = topology::view::view(topo).map_err(text)?;
+        let (indices, widths) = rays_mesh::curve_edges(&g, &kinds, false, &topo.vertex_points)?;
+        (Preview::DeviceLines(g, Arc::new(indices), widths), None)
+    } else {
+        let preview = match geometry::find_attribute(Owner::Primitive, "piece", &g) {
+            Some(_) if !curves && geometry::primitive_count(&g) > 0 => Preview::Pieces(packed_pieces::of_geometry("piece", &g)?),
+            _ => Preview::Mesh(rays_mesh::to_mesh(&g).map_err(text)?),
+        };
+        (preview, Some(reason))
+    };
     Ok(T {
         preview,
         transforms: instances,
         batches,
-        host_reason: Some(reason),
+        host_reason,
         device_copy: RefCell::new(None),
         host_copy: RefCell::new(None),
     })
@@ -322,15 +335,21 @@ pub fn scene3_result(
         }
         Preview::Mesh(m) => m.clone(),
         Preview::Pieces(pieces) => packed_pieces::mesh_for_explosion(explosion, pieces)?,
-        Preview::Device(g) => {
+        Preview::Device(g) | Preview::DeviceLines(g, ..) => {
             let count = geometry::point_count(g);
-            let mode = if geometry::primitive_count(g) == 0 { mesh::Mode::Points } else { mesh::Mode::Triangles };
+            let lines = match &surface.preview {
+                Preview::DeviceLines(_, indices, widths) => Some((indices, widths)),
+                _ => None,
+            };
+            let mode = if lines.is_some() { mesh::Mode::Lines } else if geometry::primitive_count(g) == 0 { mesh::Mode::Points } else { mesh::Mode::Triangles };
             match device.and_then(|device| device(g)) {
                 Some((key, normals, device_index_count, device_color_width, keep)) => {
-                    let indices = if mode == mesh::Mode::Triangles && device_index_count.is_none() {
-                        Some(topology::view::view(geometry::topology(g)).map_err(text)?.vertex_points)
-                    } else {
-                        None
+                    let indices = match lines {
+                        Some((indices, _)) => Some(indices.clone()),
+                        None if mode == mesh::Mode::Triangles && device_index_count.is_none() => {
+                            Some(topology::view::view(geometry::topology(g)).map_err(text)?.vertex_points)
+                        }
+                        None => None,
                     };
                     let reuse = match &*surface.device_copy.borrow() {
                         Some((bound, m)) if *bound == key => Some(m.clone()),
@@ -359,6 +378,11 @@ pub fn scene3_result(
                                 },
                                 count,
                             )?;
+                            let m = if let Some((_, Some(widths))) = lines {
+                                mesh::view::with_strand_widths(m, widths.clone())?
+                            } else {
+                                m
+                            };
                             *surface.device_copy.borrow_mut() = Some((key, m.clone()));
                             m
                         }
@@ -391,6 +415,8 @@ pub fn scene3_result(
     };
     let drawings = if surface.batches.is_empty() {
         vec![draw(material::default(), m)]
+    } else if matches!(&surface.preview, Preview::DeviceLines(..)) {
+        vec![draw(surface.batches[0].0.clone(), m)]
     } else {
         let view = mesh::view::packed_view(&m)?;
         let mut drawings = Vec::with_capacity(surface.batches.len());

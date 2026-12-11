@@ -315,8 +315,69 @@ fn gpu_render_seek_steps_solver() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+fn gpu_strand_display_stays_resident() {
+    if !common::gpu() { return; }
+    use flow_native::workspace_gpu as wg;
+    use rays_editor::editor_renderer;
+    use rays_pathtracer::rays_pathtracer as trace;
+    use rdk_rays::surface;
+    use std::rc::Rc;
+
+    let gpu = wg::create(None);
+    wg::qualification(&gpu);
+    wg::with_backend(&gpu, true, &mut |config| {
+        let forms = syntax::parse(r#"(workspace strand_display
+          (graph g :context sop
+            (let* [line (sop/line :origin [0.0 -0.5 0.0] :length 1.0)
+                   sized (sop/with_attr line :width (array/float 2 0.14) :type float)
+                   shaded (sop/material sized :color [0.6 0.2 0.1] :roughness 0.5)]
+              (sop/with_attr shaded :P
+                (exact (map (fn [(p : vec3)] (+ p [t 0.0 0.0])) (sop/attr shaded :P)))))))"#).unwrap();
+        let lowered = ok(lower::workspace(None, vec![], lower::Options { gpu: config.clone(), ..Default::default() }, &forms));
+        let root = lisp_sop::root(&lowered, &lowered.graphs[0]).unwrap();
+        let mut session = session::create(16, 8 << 20).unwrap();
+        let cx = context::create(context::Options { time: Some(0.1), ..Default::default() }).unwrap();
+        let output = ok(session::cook(&mut session, Some(0), &cx, &root));
+        let geometry = payload::geometry(&output.payload).unwrap();
+        let before = wg::image_stats(&gpu).0.readback_bytes;
+        let surface = surface::of_geometry(None, &geometry).unwrap();
+        let bind = |g: &rdk_core::geometry::T| wg::display(&gpu, g).map(|(key, n, indices, width, keep)| (key, n, indices, width, Rc::from(keep)));
+        let device = surface::scene3_result(None, Some(&bind), &surface).unwrap();
+        rays::scene3::walk::iter_batches(&mut |d, _| assert!(rays::mesh::view::device(&d.mesh).is_some()), &device);
+        let camera = camera::perspective(None, None, None, vec3::create(0., 0., 2.), vec3::zero()).unwrap();
+        let canvas = canvas::create(32, 32).unwrap();
+        canvas::render(None, &canvas, &[scene::view3d(None, &camera, device.clone())]).unwrap();
+        assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
+        if trace::device_strands_supported() {
+            let trace_scene = |scene| {
+                let (_, mesh, first, _) = editor_renderer::traced_scene(&editor_renderer::empty_meshes(), scene).unwrap();
+                let input = trace::Scene {
+                    objects: vec![first], spheres: vec![], strands: vec![], lights: vec![],
+                    environment: trace::Environment { sky: trace::Linear_color::rgb(0.65, 0.65, 0.65), ground: trace::Linear_color::rgb(0.65, 0.65, 0.65), panels: vec![] },
+                };
+                let mut tracer = trace::create(&trace::CreateOptions { spp: Some(2), bounces: Some(1), ..Default::default() }, 32, 32, &input).unwrap();
+                trace::replace_mesh(&mut tracer, &mesh).unwrap();
+                trace::render(&mut tracer, &camera).unwrap();
+                trace::flush(&mut tracer).unwrap();
+                let bytes = rays::image::pixels(&trace::image(&tracer)).unwrap();
+                trace::destroy(&mut tracer);
+                bytes
+            };
+            let actual = trace_scene(&device);
+            assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
+            let host = surface::scene3_result(None, None, &surface).unwrap();
+            let expected = trace_scene(&host);
+            assert_eq!(actual, expected);
+        }
+        canvas::destroy(&canvas).unwrap();
+        session::close(&mut session);
+    });
+    wg::close(&gpu);
+}
+
 fn main() {
     common::window::run(&[
+        ("gpu_strand_display_stays_resident", gpu_strand_display_stays_resident),
         ("gpu_render_seek_steps_solver", gpu_render_seek_steps_solver),
         ("gpu_volume_frame_stays_resident", gpu_volume_frame_stays_resident),
         ("gpu_volume_frame_bench_128_device", || bench(128, false)),

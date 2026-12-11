@@ -1028,6 +1028,8 @@ fn packed_of_device(mode: scene3::RenderMode, m: &mesh::Mesh, device: (String, b
             None => {
                 let made: Option<(Primitive, Vec<u32>)> = if points {
                     Some((Primitive::PointList, (0..count as u32).collect()))
+                } else if source.mode == mesh::Mode::Lines {
+                    line_indices(source.mode, &source.indices).map(|indices| (Primitive::LineList, indices))
                 } else {
                     triangle_indices(source.mode, &source.indices).map(|indices| {
                         if mode == scene3::RenderMode::Wireframe {

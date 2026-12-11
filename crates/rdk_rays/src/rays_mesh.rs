@@ -239,12 +239,7 @@ fn expanded_normals(
     }
 }
 
-fn curve_mesh(g: &geometry::T, kinds: &[PrimitiveKind]) -> Result<mesh::Mesh, String> {
-    let topo = geometry::topology(g);
-    let (normals, colors, tex_coords) = standards(g)?;
-    let expand = source_has_vertex(&normals) || source_has_vertex(&colors) || source_has_vertex(&tex_coords);
-    let count = (if expand { geometry::vertex_count(g) } else { geometry::point_count(g) }) as usize;
-    let vertex_points = vertex_points_of(topo)?;
+pub(crate) fn curve_edges(g: &geometry::T, kinds: &[PrimitiveKind], expand: bool, vertex_points: &[u32]) -> Result<(Vec<u32>, Option<Vec<f64>>), String> {
     let width = if kinds.contains(&PrimitiveKind::OpenPolyline) {
         geometry::find_attribute(Owner::Point, "width", g)
     } else {
@@ -255,7 +250,16 @@ fn curve_mesh(g: &geometry::T, kinds: &[PrimitiveKind]) -> Result<mesh::Mesh, St
         Some(Storage::Float(values)) => Some(values.as_slice()),
         Some(_) => return Err("Point width on an open polyline must be a float attribute".to_owned()),
     };
-    let (indices, strand_widths) = curve_indices(topo, kinds, expand, &vertex_points, widths)?;
+    curve_indices(geometry::topology(g), kinds, expand, vertex_points, widths)
+}
+
+fn curve_mesh(g: &geometry::T, kinds: &[PrimitiveKind]) -> Result<mesh::Mesh, String> {
+    let topo = geometry::topology(g);
+    let (normals, colors, tex_coords) = standards(g)?;
+    let expand = source_has_vertex(&normals) || source_has_vertex(&colors) || source_has_vertex(&tex_coords);
+    let count = (if expand { geometry::vertex_count(g) } else { geometry::point_count(g) }) as usize;
+    let vertex_points = vertex_points_of(topo)?;
+    let (indices, strand_widths) = curve_edges(g, kinds, expand, &vertex_points)?;
     let colors_out = colors.as_ref().map(|s| color_array(expand, &vertex_points, count, s));
     let tex_out = tex_coords.as_ref().map(|s| tex_coord_array(expand, &vertex_points, count, s));
     let (positions, normals) = if expand {

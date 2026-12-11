@@ -197,9 +197,13 @@ pub fn device_drawing(scene: &d3::Scene3) -> Option<walk::Drawing> {
     match batches.as_slice() {
         [(drawing, false)]
             if drawing.texture.is_none()
-                && mesh::mode(&drawing.mesh) == mesh::Mode::Triangles
                 && mesh::view::device(&drawing.mesh).is_some()
-                && !mesh::view::derived_normals(&drawing.mesh)
+                && match mesh::mode(&drawing.mesh) {
+                    mesh::Mode::Triangles => !mesh::view::derived_normals(&drawing.mesh),
+                    mesh::Mode::Lines => p::device_strands_supported()
+                        && mesh::view::strand_widths(&drawing.mesh).is_some_and(|widths| widths.iter().any(|&width| width > 0.0)),
+                    _ => false,
+                }
                 && mat4::nearly_equal(&drawing.transform, &mat4::identity(), 0.0) =>
         {
             Some(drawing.clone())
@@ -215,9 +219,23 @@ type Traced = (MeshCache, p::Mesh, (mesh::Mesh, p::Material), Option<p::Volume>)
 /// The scene's first mesh and material are the bootstrap for a new tracer.
 pub fn traced_scene(meshes: &MeshCache, scene: &d3::Scene3) -> Result<Traced, String> {
     let volume = rays_pathtracer::volume::from_scene(scene).map_err(|e| e.to_string())?;
+    let empty = || -> Result<_, String> {
+        // Acceleration creation expects a triangle. A zero-area primitive cannot be hit.
+        let empty = mesh::view::create_owned(Some(mesh::Mode::Triangles), None, &[rays_math::vec3::zero(); 3])?;
+        let empty = mesh::recalculate_normals(&empty);
+        Ok((empty, p::material(None, None, None, None, p::Linear_color::rgb(0., 0., 0.))))
+    };
     if let Some(drawing) = device_drawing(scene) {
-        let first = (drawing.mesh.clone(), traced_material(&drawing.material));
-        let traced = p::mesh(None, None, std::slice::from_ref(&first))?;
+        let material = traced_material(&drawing.material);
+        let (first, traced) = if mesh::mode(&drawing.mesh) == mesh::Mode::Lines {
+            let first = empty()?;
+            let traced = p::with_device_strands(p::mesh(None, None, std::slice::from_ref(&first))?, &drawing.mesh, material)?;
+            (first, traced)
+        } else {
+            let first = (drawing.mesh, material);
+            let traced = p::mesh(None, None, std::slice::from_ref(&first))?;
+            (first, traced)
+        };
         return Ok((meshes.clone(), traced, first, volume));
     }
     let mut cache = meshes.clone();
@@ -294,11 +312,7 @@ pub fn traced_scene(meshes: &MeshCache, scene: &d3::Scene3) -> Result<Traced, St
     );
     let placed = result?;
     if placed.is_empty() && (volume.is_some() || !strands.is_empty()) {
-        // ponytail: native acceleration creation expects a triangle. A zero-area primitive
-        // cannot be hit. Use an empty acceleration path when the mesh builder supports it.
-        let empty = mesh::view::create_owned(Some(mesh::Mode::Triangles), None, &[rays_math::vec3::zero(); 3])?;
-        let empty = mesh::recalculate_normals(&empty);
-        let first = (empty, p::material(None, None, None, None, p::Linear_color::rgb(0., 0., 0.)));
+        let first = empty()?;
         let traced = p::mesh(None, Some(&strands), std::slice::from_ref(&first))?;
         return Ok((cache, traced, first, volume));
     }
