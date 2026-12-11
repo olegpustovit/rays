@@ -153,6 +153,25 @@ fn ink_limited_parity() {
     solver_parity_source("ink_limited", true, &source);
 }
 
+fn ink_limited_transport_native_parity() {
+    let source = r#"(workspace limited_transport_probe
+      (defn seed :context value []
+        (let* [s (volume_shape [12 8 4] [0 0 0] [12 8 4]) n (grid_count s)
+               faces (fluid_faces s (array/float n 0.0))
+               velocity (array/vec3 n [0.5 -0.3 0.2])
+               dye (exact (grid_map s (fn [(p : vec3)]
+                     (if (< p.x 5.0) [(* 0.1 (* p.x p.y)) p.z p.y] [0 0 0]))))]
+          (assoc (assoc s :dye dye) :velocity (exact (fluid_at_faces s velocity faces)))))
+      (defnode sop/transport_probe :output volume [(source : volume)]
+        (let* [s (sop/volume_shape source)
+               dye (sop/volume_grid source "dye" :type "vec3")
+               flux (sop/volume_grid source "velocity" :type "vec3")]
+          (sop/volume_pack (state [previous (assoc s :dye dye)]
+            (assoc s :dye (ink_transport_limited s previous.dye flux 1.0))))))
+      (graph simulation :context sop (sop/transport_probe (sop/volume_pack (seed)))))"#;
+    solver_parity_source("ink_limited_transport", false, source);
+}
+
 fn solver_parity_source(solver: &str, tier_b: bool, source: &str) {
     let (host, _, config) = native();
     let cpu = root(source, "simulation", gpu::default());
@@ -201,7 +220,7 @@ fn step_keeps_state_resident_extra(solver: &str, n: i64, tier_b: bool, submissio
     sample_line(&format!("{solver} lowered in {:?}", started.elapsed()));
     let mut session = session::create(8, 64 << 20).unwrap();
     let mut frames = Vec::new();
-    for frame in 0..3 {
+    for frame in 0..6 {
         let before = host::stats(&host);
         let timing = ogpu::gpu_timing(&queue);
         let started = Instant::now();
@@ -218,20 +237,22 @@ fn step_keeps_state_resident_extra(solver: &str, n: i64, tier_b: bool, submissio
             done.submitted_epoch - timing.submitted_epoch,
             done.host_waits - timing.host_waits,
             after.site_creations - before.site_creations,
+            after.buffer_creations - before.buffer_creations,
         );
-        sample_line(&format!("frame {frame}: device grids, dispatches, readback bytes, upload bytes, submissions, waits, new sites {counters:?}"));
+        sample_line(&format!("frame {frame}: device grids, dispatches, readback bytes, upload bytes, submissions, waits, new sites, new buffers {counters:?}"));
         frames.push(counters);
     }
     session::close(&mut session);
     host::close(&host);
     let expected = submissions;
-    for (frame, (grids, dispatches, readback, uploaded, submissions, waits, sites)) in frames.into_iter().enumerate() {
+    for (frame, (grids, dispatches, readback, uploaded, submissions, waits, sites, buffers)) in frames.into_iter().enumerate() {
         assert_eq!(grids, 3, "frame {frame}");
         assert!(dispatches > 0, "frame {frame}");
         if frame > 0 {
             assert_eq!((readback, uploaded, submissions), (0, 0, expected), "{solver} frame {frame}");
             assert!(waits as i64 <= expected, "{solver} frame {frame}");
             if frame > 1 { assert_eq!(sites, 0, "{solver} tier_b={tier_b} warm frame {frame} makes no region site"); }
+            if frame >= 4 { assert_eq!(buffers, 0, "{solver} tier_b={tier_b} warm frame {frame} allocates device buffers"); }
         }
     }
 }
@@ -566,6 +587,7 @@ fn main() {
         ("gpu_open_smoke_a_step_native_parity", || smoke_outlet_parity(false)),
         ("gpu_open_smoke_b_step_native_parity", || smoke_outlet_parity(true)),
         ("gpu_ink_limited_step_native_parity", ink_limited_parity),
+        ("gpu_ink_limited_transport_native_parity", ink_limited_transport_native_parity),
         ("gpu_ink_a_step_native_parity", || solver_parity("ink", false)),
         ("gpu_ink_b_step_native_parity", || solver_parity("ink", true)),
         ("gpu_smoke_64_96_64_a", || workload("smoke", [64, 96, 64], false)),

@@ -15,7 +15,7 @@ use ogpu_core::backend::{self as b, Buffer, Commands, ComputeEncoder, Queue};
 use ogpu_core::types::{BufferDescriptor, BufferUsage};
 use rays_diagnostic::Diagnostic;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -900,10 +900,9 @@ impl Scope {
         slot
     }
 
-    /// a drawing's scope (`signed`) fills and ranges into the host's slot, kept across draws, so a
-    /// warm frame creates no buffer for them; any other scope's is its own, spent with it
+    /// Drawing and solver scopes reuse the host's fill and range storage between frames.
     fn range_slot(&self) -> Rc<HSlot> {
-        if self.signed {
+        if self.signed || self.resolve.is_some() {
             return self.t.0.range_slot.clone();
         }
         let mut s = self.s.borrow_mut();
@@ -1041,7 +1040,7 @@ impl Scope {
         let large = bytes >= 1 << 20;
         let t = &self.t;
         let device = device_of(t);
-        if large {
+        if large || (self.resolve.is_some() && bytes > 24) {
             if let Some((buffer, _)) = run::recycled(&t.0.shared, &device, bytes) {
                 mem::charge(&RESIDENT_OWNER, resident_bytes(&buffer));
                 return Ok((buffer, bytes));
@@ -1224,9 +1223,21 @@ impl Scope {
         for p in held.iter().rev() {
             if !p.dead.get() {
                 p.dead.set(true);
-                if p.owned.get() && !given.contains(&b::buffer_id(&p.buffer.0)) {
-                    given.push(b::buffer_id(&p.buffer.0));
-                    slot.spare.borrow_mut().push(p.buffer.clone());
+                if p.owned.get() {
+                    let mut give = |buffer: &(Buffer, i64)| {
+                        let id = b::buffer_id(&buffer.0);
+                        if !given.contains(&id) {
+                            given.push(id);
+                            slot.spare.borrow_mut().push(buffer.clone());
+                        }
+                    };
+                    give(&p.buffer);
+                    // Fixed-size solver passes never read these count cells at settle.
+                    if self.resolve.is_some() && p.known && !p.counted {
+                        if let Some(cell) = &p.cell {
+                            give(cell);
+                        }
+                    }
                 }
             }
         }
@@ -1968,6 +1979,9 @@ impl Scope {
     }
 
     fn count_of(&self, p: &Placeholder) -> Result<i64, Diagnostic> {
+        if p.known && self.resolve.is_some() {
+            return Ok(p.length);
+        }
         match &p.cell {
             None => Ok(p.length),
             Some((cell, _)) => Ok(p.length.min(self.read_count(cell)? * p.mul / p.div)),
@@ -2093,8 +2107,9 @@ impl Scope {
         // and this run did not take, a size it outgrew, is destroyed; a slot its site no longer
         // keeps destroys them
         let mut buffers: Vec<(Rc<HSlot>, (Buffer, i64))> = vec![];
+        let mut seen = HashSet::new();
         let mut add = |slot: &Rc<HSlot>, x: (Buffer, i64)| {
-            if !buffers.iter().any(|(_, (b2, _))| same_buffer(b2, &x.0)) {
+            if seen.insert(b::buffer_id(&x.0)) {
                 buffers.push((slot.clone(), x));
             }
         };
@@ -2118,13 +2133,12 @@ impl Scope {
                 }
             }
         }
-        let mut purged: Vec<Rc<HSlot>> = vec![];
+        let mut purged = HashSet::new();
         for (s, _) in buffers.iter().rev() {
-            if s.kept.get() && !purged.iter().any(|x| Rc::ptr_eq(x, s)) {
-                purged.push(s.clone());
+            if s.kept.get() && purged.insert(Rc::as_ptr(s)) {
+                purge(s);
             }
         }
-        purged.iter().for_each(|s| purge(s));
         for (slot, b_) in buffers.into_iter().rev() {
             if slot.kept.get() {
                 self.give_back(&slot, b_);

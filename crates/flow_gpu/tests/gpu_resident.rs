@@ -333,6 +333,32 @@ fn volume_state_snapshot_keeps_its_gpu_buffer() {
     assert!(same_identity(&first_snapshot, &flow_eval::device::thaw(&value)));
 }
 
+fn warm_volume_state_reuses_device_buffers() {
+    let Some(gpu) = start() else { return };
+    let host = host::create(&|| 0.0, &gpu);
+    let backend = host::backend(&host);
+    let ty = flow_syntax::ty::Ty::Array(Box::new(flow_syntax::ty::Ty::Vec3));
+    let mut previous = None;
+    for frame in 0..6 {
+        let before = host::stats(&host).buffer_creations;
+        let scope = backend.residency_with_resolver(true, Some(Arc::new(|value| Ok(value.clone())))).unwrap();
+        let resident = scope.executor();
+        let scratch = tp::ok(resident.fill(&ty, 257, &Value::Vec3(1., 2., 3.))).unwrap();
+        let state = tp::ok(resident.fill(&ty, 513, &Value::Vec3(frame as f64, 0., 0.))).unwrap();
+        let kept = tp::ok(resident.keep(&state)).unwrap();
+        if let Some(value) = &previous {
+            assert_eq!(resident.capacity(value), Some(513));
+        }
+        assert_eq!(resident.capacity(&scratch), Some(257));
+        resident.close();
+        if frame >= 4 {
+            assert_eq!(host::stats(&host).buffer_creations - before, 0, "frame {frame}");
+        }
+        previous = Some(kept);
+    }
+    host::close(&host);
+}
+
 fn same_identity(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::IntArray(a), Value::IntArray(b)) => Arc::ptr_eq(a, b),
@@ -567,4 +593,4 @@ fn resident_scenarios() {
     common::release_keepalive();
     assert_eq!(ogpu_core::impl_::live_handles().expect("native handles"), baseline);
 }
-pub const CASES: &[(&str, fn())] = &[("resident_state", resident_state), ("resident_state_stencil", resident_state_stencil), ("resident_range_past_float32_limit", resident_range_past_float32_limit), ("volume_state_snapshot_keeps_its_gpu_buffer", volume_state_snapshot_keeps_its_gpu_buffer), ("resident_unfold", resident_unfold), ("resident_scenarios", resident_scenarios)];
+pub const CASES: &[(&str, fn())] = &[("resident_state", resident_state), ("resident_state_stencil", resident_state_stencil), ("resident_range_past_float32_limit", resident_range_past_float32_limit), ("volume_state_snapshot_keeps_its_gpu_buffer", volume_state_snapshot_keeps_its_gpu_buffer), ("warm_volume_state_reuses_device_buffers", warm_volume_state_reuses_device_buffers), ("resident_unfold", resident_unfold), ("resident_scenarios", resident_scenarios)];

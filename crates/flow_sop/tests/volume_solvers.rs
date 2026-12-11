@@ -294,6 +294,23 @@ fn limited_ink_flux_keeps_each_channel_positive_and_conservative() {
 }
 
 #[test]
+fn limited_ink_rk2_transports_a_mixed_xy_gradient() {
+    let rows = probe(
+        "(let* [s (volume_shape [10 10 1] [0 0 0] [10 10 1]) n (grid_count s)
+                seed (grid_map s (fn [(p : vec3)] (* (* scale (* p.x p.y)) [1 2 3])))
+                faces (fluid_faces s (array/float n 0.0))
+                velocity (array/vec3 n [0.2 -0.3 0.0])
+                flux (fluid_at_faces s velocity faces)
+                dye (ink_transport_limited s seed flux 1.0)]
+          (array/vec3 1 (array/nth dye (grid_index s 5 5 0))))",
+    );
+    let (a, b, c) = rows[0];
+    let expected = (5.5 - 0.2) * (5.5 + 0.3);
+    assert!((a - expected).abs() < 1e-12 && (b - 2.0 * expected).abs() < 1e-12
+        && (c - 3.0 * expected).abs() < 1e-12, "dye {rows:?}");
+}
+
+#[test]
 fn ink_donor_caps_preserve_mass_at_a_courant_number_above_one_half() {
     // At a total Courant number of 1.8 this takes two 0.9 substeps. The dye
     // ramp permits a reconstructed face value beyond the donor's cap.
@@ -332,7 +349,7 @@ fn one_vcycle_beats_forty_jacobi_sweeps_on_a_low_frequency_mode() {
 }
 
 #[test]
-fn adaptive_red_black_cycle_improves_on_the_fixed_jacobi_cycle() {
+fn adaptive_multigrid_cycle_improves_on_the_fixed_jacobi_cycle() {
     let rows = probe(
         "(let* [s (volume_shape [32 4 4] [0 0 0] [32 4 4])
                 m (volume_shape [16 2 2] s.origin s.size)
@@ -445,6 +462,7 @@ fn closed_box_projection_preserves_ink_reflections() {
     let (error, speed) = rows.iter().fold((0.0f64, 0.0f64), |(error, speed), &(x, z, v)| {
         (error.max(x).max(z), speed.max(v))
     });
+    println!("peak reflected velocity error {error:e}, peak speed {speed:e}");
     assert!(speed > 0.1 && error < 1e-10, "peak reflected velocity error {error:e}, peak speed {speed:e}");
 }
 
