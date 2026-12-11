@@ -140,9 +140,10 @@ centre curl, `N` the normalised gradient of `|omega|` (faded to zero where `|ome
 per cell) and `dx` the cell size, so one `confinement` value gives the same look at every resolution. Derivatives at
 the box walls are one-sided over one cell. A step writes zero for any non-finite velocity, density or temperature.
 
-With `:open_top true`, the +Y face of each fluid cell at the top opens to a zero-pressure
-ghost cell. The pressure stencil, residual and projected face gradient use the same boundary
-at every level. On large outlet grids the multigrid cycles damp the coarse correction.
+With `:open_top true`, the +Y face of each fluid cell at the top enforces a zero-pressure
+boundary on the top domain face (`p = 0` half a cell above the top cell centre, weight `2 / hy^2`).
+The pressure stencil, residual, prolongation and projected face gradient use the same boundary
+at every multigrid level, and the coarsest level solves with red-black SOR.
 The other walls and solid cells stay closed. The outlet permits flow in either direction. Density and temperature sample an empty ghost layer on inflow, and the scalar
 advection skips its MacCormack correction for round trips crossing that layer.
 
