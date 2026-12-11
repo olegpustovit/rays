@@ -72,6 +72,9 @@ pub struct Volume {
     pub scattering: f64,
     pub anisotropy: f64,
     pub temperature: Option<Temperature>,
+    /// The scene's look (`rays::volume::Look`): density remap, blackbody ramp and dual-lobe phase.
+    /// The default traces as before looks existed; octaves and the light grid are raster-only.
+    pub look: rays::volume::Look,
 }
 
 impl Volume {
@@ -103,7 +106,15 @@ impl Volume {
                     .into(),
             );
         }
-        let bounds = majorant_grid(self.resolution, &self.density)?;
+        let mut bounds = majorant_grid(self.resolution, &self.density)?;
+        if self.look.remaps() {
+            // the remap is monotone, so the remapped bound bounds every remapped trilinear sample;
+            // the margin covers the device's float pow
+            for b in &mut bounds {
+                let r = self.look.remap(*b);
+                *b = if r > 0. { f64::from((r * (1. + 64. * f32::EPSILON as f64)).max(f32::MIN_POSITIVE as f64) as f32) } else { 0. };
+            }
+        }
         let sigma = self.absorption.iter().copied().fold(0., f64::max) + self.scattering;
         if bounds.iter().any(|b| !((*b * sigma) as f32).is_finite()) {
             return Err("path tracer volume extinction exceeds float32".into());
@@ -219,5 +230,6 @@ pub fn from_scene(scene: &rays::scene3::Scene3) -> Result<Option<Volume>, SceneV
         scattering: sx,
         anisotropy: m.phase_g,
         temperature,
+        look: m.look,
     }))
 }

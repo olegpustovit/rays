@@ -1452,7 +1452,22 @@ fn volume_light_cache_key(density_key: &str, params: &[u8], light_count: usize) 
     h = fnv1a_bytes(h, &params[16 * 4..48 * 4]); // model + inv_model
     h = fnv1a_bytes(h, &params[64 * 4..84 * 4]); // box, density_scale, res, light_count, absorption, scattering, light_steps
     h = fnv1a_bytes(h, &params[128 * 4..(128 + light_count * 20) * 4]);
+    // the look words the bake reads (remap, octaves) and the light grid, only when they differ
+    // from the defaults so earlier keys stay
+    let look = &params[448 * 4..456 * 4];
+    if look != volume_look_words(&volume::Look::default()).as_slice() {
+        h = fnv1a_bytes(h, look);
+        h = fnv1a_bytes(h, &params[111 * 4..114 * 4]);
+    }
     format!("vol-light:{h:016x}")
+}
+
+/// Words 448..455 of the volume uniforms (`volume.rays`): density floor, gamma, remap flag,
+/// blackbody kelvin (0: constant ramp), back lobe g, lobe mix, octaves, octave falloff.
+fn volume_look_words(look: &volume::Look) -> Vec<u8> {
+    let kelvin = if look.ramp == volume::Ramp::Blackbody { look.kelvin } else { 0.0 };
+    let words = [look.density_floor, look.density_gamma, if look.remaps() { 1.0 } else { 0.0 }, kelvin, look.phase_back, look.phase_mix, look.octaves as f64, look.octave_falloff];
+    words.iter().flat_map(|w| (*w as f32).to_le_bytes()).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1505,8 +1520,8 @@ fn volume_uniforms(
     put32(&mut b, 100, bricks[1] as f64);
     put32(&mut b, 101, bricks[2] as f64);
     put32(&mut b, 102, (2 * bricks[0] * bricks[1] * bricks[2]) as f64);
-    // the light grid (scene_core::volume::light_resolution) and its buffer row pitch in texels
-    let light = volume::light_resolution(res);
+    // the light grid (scene_core::volume::light_resolution_max) and its buffer row pitch in texels
+    let light = volume::light_resolution_max(res, vd.medium.look.light_resolution);
     put32(&mut b, 111, light[0] as f64);
     put32(&mut b, 112, light[1] as f64);
     put32(&mut b, 113, light[2] as f64);
@@ -1518,12 +1533,23 @@ fn volume_uniforms(
     put32(&mut b, 106, vh as f64);
     put32(&mut b, 107, (vx + vw).max(1) as f64);
     put32(&mut b, 108, (vy + vh).max(1) as f64);
-    if let Some(w) = world {
-        put32(&mut b, 109, 1.0);
-        put32(&mut b, 110, 2.0_f64.powf(w.baked.exposure));
-    } else {
-        put32(&mut b, 109, 0.0);
-        put32(&mut b, 110, 1.0);
+    for (at, word) in volume_look_words(&vd.medium.look).chunks(4).enumerate() {
+        b[(448 + at) * 4..(449 + at) * 4].copy_from_slice(word);
+    }
+    // word 109: the curve (0 none, 1 ACES, 2 AgX, 3 Filmic, 4 Reinhard, 5 Linear), 110 the exposure
+    match (scene3::walk::film(scene), world) {
+        (Some((tonemap, stops)), w) => {
+            put32(&mut b, 109, (tonemap + 1) as f64);
+            put32(&mut b, 110, 2.0_f64.powf(stops + w.map_or(0.0, |w| w.baked.exposure)));
+        }
+        (None, Some(w)) => {
+            put32(&mut b, 109, 1.0);
+            put32(&mut b, 110, 2.0_f64.powf(w.baked.exposure));
+        }
+        (None, None) => {
+            put32(&mut b, 109, 0.0);
+            put32(&mut b, 110, 1.0);
+        }
     }
     Ok((b, light_count))
 }
@@ -1768,7 +1794,7 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
                     resolution: assets.resolution,
                     voxel_count: volume::cells(&vd.volume) as i64,
                     light_count: light_count as i64,
-                    light_resolution: volume::light_resolution(assets.resolution),
+                    light_resolution: volume::light_resolution_max(assets.resolution, vd.medium.look.light_resolution),
                 }),
             });
             // Draw back faces so rays stay valid when the camera moves inside the volume box.

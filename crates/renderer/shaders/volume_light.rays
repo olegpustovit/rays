@@ -10,7 +10,7 @@
 ; texel buffer (one word a texel, rows padded to word 124 texels), 2 reduces it to the brick table (maximum over each 8^3 brick and
 ; a one-cell apron, scene_core::volume::brick_maxima), 0 bakes the lights.
 ;
-; Buffer 0: params (same 448-float layout as volume.rays).
+; Buffer 0: params (same 456-float layout as volume.rays).
 ; Buffer 1: the brick table, then density from word params[102] (nx * ny * nz floats, x fastest).
 ; Buffer 2: out (max(light_count, 1) * lnz * lny * pitch Rgba16Float texels, two words each, writable).
 ; Buffer 3: temperature for mode 1 (any buffer otherwise).
@@ -145,6 +145,16 @@
   (let* [at (int/mul texel 2)]
     (int/add (store-halves out at c.x c.y) (store-halves out (int/add at 1) c.z 1.))))
 
+(defn store-rgba :context value [(out : (array float)) (texel : int) (c : vec3) (a : float)]
+  (let* [at (int/mul texel 2)]
+    (int/add (store-halves out at c.x c.y) (store-halves out (int/add at 1) c.z a))))
+
+; The look's density remap (words 448..450, scene_core::volume::Look::remap) of a scaled sample.
+(defn look-remap :context value [(params : (array float)) (rho : float)]
+  (if (> (array/nth params 450) 0.5)
+    (pow (max (- rho (array/nth params 448)) 0.) (array/nth params 449))
+    rho))
+
 (defn pack-cell :context value [(id : int) (params : (array float)) (g : (array float)) (temperature : (array float)) (out : (array float))]
   (let* [nx (int (array/nth params 72)) ny (int (array/nth params 73)) nz (int (array/nth params 74))
          count (int/mul nx (int/mul ny nz))]
@@ -230,7 +240,7 @@
                                (fold [opt 0.] [s (range steps)]
                                  (let* [tm (* (+ (float s) 0.5) dt)
                                         sp (fma3 [tm tm tm] dir-l p-local)
-                                        rho (* (max (sample-density params density sp) 0.) density-scale)]
+                                        rho (look-remap params (* (max (sample-density params density sp) 0.) density-scale))]
                                    (+ opt (* (* rho dt) world-per-local)))))
                              0.)
                    lv (volume-light-eval params base p-world)
@@ -238,5 +248,8 @@
                    transmitted [(* radiance.x (exp (* (* -1. optical) sigma-t.x)))
                                 (* radiance.y (exp (* (* -1. optical) sigma-t.y)))
                                 (* radiance.z (exp (* (* -1. optical) sigma-t.z)))]]
-              (int/add done (store-rgb out (int/add (int/mul li layer) row) transmitted))))))
+              ; more than one scattering octave (word 454): unshadowed radiance and the optical depth
+              (if (> (array/nth params 454) 1.5)
+                (int/add done (store-rgba out (int/add (int/mul li layer) row) radiance optical))
+                (int/add done (store-rgb out (int/add (int/mul li layer) row) transmitted)))))))
       0)))

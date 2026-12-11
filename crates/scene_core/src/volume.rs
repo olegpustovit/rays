@@ -26,6 +26,117 @@ pub struct Emission {
     pub threshold: f64,
 }
 
+/// How temperature colours emission: `Constant` is `color * scale * heat`; `Blackbody` is
+/// `color * scale * blackbody(heat * kelvin)`, with heat = max(0, temperature - threshold).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ramp {
+    #[default]
+    Constant,
+    Blackbody,
+}
+
+/// Look controls of `scene/volume` on top of the physical medium. `Look::default()` is the
+/// renderers' behaviour before these existed, bit for bit (every renderer branches on it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    /// Density remap per sample on the scaled density: `max(0, rho - floor)^gamma`.
+    pub density_floor: f64,
+    pub density_gamma: f64,
+    pub ramp: Ramp,
+    /// Kelvin per unit of heat for `Ramp::Blackbody`.
+    pub kelvin: f64,
+    /// Dual-lobe phase `(1 - mix) HG(phase_g) + mix HG(phase_back)`; mix 0 is one lobe.
+    pub phase_back: f64,
+    pub phase_mix: f64,
+    /// Multiple-scattering octaves (Wrenninge 2013): octave i scales scattering, extinction toward
+    /// the light and both lobes' eccentricity by `octave_falloff^i`. 1 is single scattering.
+    pub octaves: i64,
+    pub octave_falloff: f64,
+    /// The raster light bake's cells per axis at most (`light_resolution_max`).
+    pub light_resolution: i64,
+}
+
+pub const MAX_OCTAVES: i64 = 8;
+pub const MAX_LIGHT_RESOLUTION: i64 = 256;
+
+impl Default for Look {
+    fn default() -> Look {
+        Look {
+            density_floor: 0.0,
+            density_gamma: 1.0,
+            ramp: Ramp::Constant,
+            kelvin: 1000.0,
+            phase_back: 0.0,
+            phase_mix: 0.0,
+            octaves: 1,
+            octave_falloff: 0.5,
+            light_resolution: LIGHT_RESOLUTION_MAX,
+        }
+    }
+}
+
+impl Look {
+    /// Whether the density remap is not the identity.
+    pub fn remaps(&self) -> bool {
+        self.density_floor != 0.0 || self.density_gamma != 1.0
+    }
+
+    /// The remapped density of a scaled, nonnegative sample (the identity when `!remaps()`).
+    pub fn remap(&self, rho: f64) -> f64 {
+        if self.remaps() { (rho - self.density_floor).max(0.0).powf(self.density_gamma) } else { rho }
+    }
+
+    /// The phase function at `cos_theta` with both lobes' eccentricity scaled by `k`.
+    pub fn phase(&self, cos_theta: f64, g: f64, k: f64) -> f64 {
+        if self.phase_mix > 0.0 {
+            (1.0 - self.phase_mix) * henyey_greenstein(cos_theta, g * k) + self.phase_mix * henyey_greenstein(cos_theta, self.phase_back * k)
+        } else {
+            henyey_greenstein(cos_theta, g * k)
+        }
+    }
+}
+
+/// Validate a look's ranges.
+pub fn look(l: Look) -> Result<Look, String> {
+    let fin = |x: f64| x.is_finite();
+    if !fin(l.density_floor) || l.density_floor < 0.0 || !fin(l.density_gamma) || l.density_gamma <= 0.0 || l.density_gamma > 16.0 {
+        return Err("Volume.look: density_floor must be >= 0 and density_gamma in (0, 16]".to_owned());
+    }
+    if !fin(l.kelvin) || l.kelvin < 0.0 || l.kelvin > 100_000.0 {
+        return Err("Volume.look: emission_kelvin must be in [0, 100000]".to_owned());
+    }
+    if !fin(l.phase_back) || l.phase_back <= -1.0 || l.phase_back >= 1.0 || !fin(l.phase_mix) || !(0.0..=1.0).contains(&l.phase_mix) {
+        return Err("Volume.look: phase_back must be in (-1, 1) and phase_mix in [0, 1]".to_owned());
+    }
+    if !(1..=MAX_OCTAVES).contains(&l.octaves) || !fin(l.octave_falloff) || !(0.0..=1.0).contains(&l.octave_falloff) {
+        return Err(format!("Volume.look: scatter_octaves must be in 1..={MAX_OCTAVES} and octave_falloff in [0, 1]"));
+    }
+    if !(2..=MAX_LIGHT_RESOLUTION).contains(&l.light_resolution) {
+        return Err(format!("Volume.look: light_resolution must be in 2..={MAX_LIGHT_RESOLUTION}"));
+    }
+    Ok(l)
+}
+
+/// Planck's law sampled at 630, 532 and 465 nm (constants: second radiation constant over each
+/// wavelength, in kelvin), relative to the red sample and white-balanced so 6500 K is [1 1 1].
+pub const BLACKBODY_C: [f64; 3] = [22837.730158730159, 27044.680451127821, 30941.440860215054];
+pub const BLACKBODY_A: [f64; 2] = [1.9381797505019653, 3.5550513109028068];
+
+/// Linear RGB blackbody emission at `kelvin`: the white-balanced Planck chromaticity times
+/// `(K / 1000)^4` (Stefan-Boltzmann, 1 at 1000 K). Deep red near 1000 K, orange at 2000 K,
+/// yellow-white at 4000 K. Zero at K <= 0. `volume.rays` and `volume_transport.rays` mirror it.
+pub fn blackbody(kelvin: f64) -> vec3::T {
+    if kelvin <= 0.0 {
+        return vec3::zero();
+    }
+    let k = kelvin.clamp(1.0, 100_000.0);
+    let [cr, cg, cb] = BLACKBODY_C;
+    let red = 1.0 - (-cr / k).exp();
+    let channel = |a: f64, c: f64| a * ((cr - c) / k).exp() * red / (1.0 - (-c / k).exp());
+    let intensity = (kelvin * 0.001).powi(4);
+    vec3::create(intensity, intensity * channel(BLACKBODY_A[0], cg), intensity * channel(BLACKBODY_A[1], cb))
+}
+
 /// Physical medium parameters for `scene/volume`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Medium {
@@ -36,6 +147,15 @@ pub struct Medium {
     pub density_scale: f64,
     pub steps: i64,
     pub light_steps: i64,
+    pub look: Look,
+}
+
+/// The emitted radiance per unit length of a sample at `heat` = max(0, temperature - threshold).
+pub fn emitted(medium: &Medium, heat: f64) -> vec3::T {
+    match medium.look.ramp {
+        Ramp::Constant => vec3::scale(medium.emission.color, heat * medium.emission.scale),
+        Ramp::Blackbody => mul3(medium.emission.color, vec3::scale(blackbody(heat * medium.look.kelvin), medium.emission.scale)),
+    }
 }
 
 /// Density (and temperature) a device holds, from a resident solver step. `read` copies them to
@@ -114,6 +234,7 @@ pub fn default_medium() -> Medium {
         density_scale: 1.0,
         steps: DEFAULT_STEPS,
         light_steps: DEFAULT_LIGHT_STEPS,
+        look: Look::default(),
     }
 }
 
@@ -154,7 +275,7 @@ pub fn medium(
     if !(1..=MAX_LIGHT_STEPS).contains(&light_steps) {
         return Err(format!("Volume.medium: light_steps must be in 1..={MAX_LIGHT_STEPS}"));
     }
-    Ok(Medium { absorption, scattering, phase_g, emission: emission_, density_scale, steps, light_steps })
+    Ok(Medium { absorption, scattering, phase_g, emission: emission_, density_scale, steps, light_steps, look: Look::default() })
 }
 
 pub fn smoke(scattering: f64, absorption: f64, phase_g: f64) -> Result<Medium, String> {
@@ -618,7 +739,12 @@ pub const LIGHT_RESOLUTION_MAX: i64 = 64;
 
 /// The light volume's cells per axis for a density of `resolution` cells.
 pub fn light_resolution(resolution: [i64; 3]) -> [i64; 3] {
-    resolution.map(|n| n.clamp(2, LIGHT_RESOLUTION_MAX))
+    light_resolution_max(resolution, LIGHT_RESOLUTION_MAX)
+}
+
+/// The light volume's cells per axis with at most `max` (`Look::light_resolution`) per axis.
+pub fn light_resolution_max(resolution: [i64; 3], max: i64) -> [i64; 3] {
+    resolution.map(|n| n.clamp(2, max.max(2)))
 }
 
 /// Direction toward the light for the phase function at `world_pos`, as `volume.rays` computes
@@ -641,8 +767,18 @@ pub fn phase_direction(l: &light::Light, world_pos: vec3::T) -> vec3::T {
 /// radiance there (tint, strength, attenuation, cone) times the per-channel transmittance of a
 /// march toward it, stored at `(light_index * cell_count + cell_index) * 3`.
 pub fn compute_light_volume(v: &Volume, medium: &Medium, transform: &mat4::T, lights: &[light::Light]) -> Vec<f32> {
-    let [nx, ny, nz] = light_resolution(v.0.resolution);
+    compute_light_volume_look(v, medium, transform, lights).0
+}
+
+/// `compute_light_volume` on the look's light grid with remapped density, and each cell's
+/// optical depth toward each light (`integral of rho ds`, world units; `volume_light.rays` stores
+/// it in alpha). With more than one scattering octave the radiance is stored unshadowed: the
+/// march applies `exp(-optical * sigma_t * falloff^i)` per octave.
+pub fn compute_light_volume_look(v: &Volume, medium: &Medium, transform: &mat4::T, lights: &[light::Light]) -> (Vec<f32>, Vec<f32>) {
+    let [nx, ny, nz] = light_resolution_max(v.0.resolution, medium.look.light_resolution);
     let count = (nx * ny * nz) as usize;
+    let unshadowed = medium.look.octaves > 1;
+    let mut optical_out = vec![0.0f32; lights.len().min(MAX_VOLUME_LIGHTS) * count];
     let light_count = lights.len().min(MAX_VOLUME_LIGHTS);
     let inv_model = mat4::inverse(transform).unwrap_or_else(mat4::identity);
     let box_min = v.0.origin;
@@ -684,27 +820,40 @@ pub fn compute_light_volume(v: &Volume, medium: &Medium, transform: &mat4::T, li
                         let dt = t_max / steps as f64;
                         for s in 0..steps {
                             let sample_p = vec3::add(p_local, vec3::scale(dir_local, (s as f64 + 0.5) * dt));
-                            let rho = sample_density(v, sample_p).max(0.0) * medium.density_scale;
+                            let rho = medium.look.remap(sample_density(v, sample_p).max(0.0) * medium.density_scale);
                             optical += rho * dt * world_per_local;
                         }
                     }
                 }
+            }
+            optical_out[li * count + id] = optical as f32;
+            if unshadowed {
+                out[base + id * 3] = radiance.x as f32;
+                out[base + id * 3 + 1] = radiance.y as f32;
+                out[base + id * 3 + 2] = radiance.z as f32;
+                continue;
             }
             out[base + id * 3] = (radiance.x * (-optical * sigma_t.x).exp()) as f32;
             out[base + id * 3 + 1] = (radiance.y * (-optical * sigma_t.y).exp()) as f32;
             out[base + id * 3 + 2] = (radiance.z * (-optical * sigma_t.z).exp()) as f32;
         }
     }
-    out
+    (out, optical_out)
 }
 
 /// Trilinear lookup of a light's baked radiance (clamp to edge), as the device's filtered tap.
-fn sample_light_volume(v: &Volume, light_volume: &[f32], light_index: usize, p_local: vec3::T) -> vec3::T {
-    let [nx, ny, nz] = light_resolution(v.0.resolution);
+fn sample_light_volume(v: &Volume, lres: [i64; 3], light_volume: &[f32], light_index: usize, p_local: vec3::T) -> vec3::T {
+    let c = sample_light_grid(v, lres, light_volume, 3, light_index, p_local);
+    vec3::create(c[0], c[1], c[2])
+}
+
+/// Trilinear lookup of `channels` floats per cell of light `light_index`'s grid (clamp to edge).
+fn sample_light_grid(v: &Volume, lres: [i64; 3], data: &[f32], channels: usize, light_index: usize, p_local: vec3::T) -> [f64; 3] {
+    let [nx, ny, nz] = lres;
     let count = (nx * ny * nz) as usize;
-    let base = light_index * count * 3;
-    if base + count * 3 > light_volume.len() {
-        return vec3::zero();
+    let base = light_index * count * channels;
+    if base + count * channels > data.len() {
+        return [0.0; 3];
     }
     let ux = (((p_local.x - v.0.origin.x) * nx as f64) / v.0.size.x - 0.5).clamp(0.0, (nx - 1) as f64);
     let uy = (((p_local.y - v.0.origin.y) * ny as f64) / v.0.size.y - 0.5).clamp(0.0, (ny - 1) as f64);
@@ -712,14 +861,18 @@ fn sample_light_volume(v: &Volume, light_volume: &[f32], light_index: usize, p_l
     let (i, j, k) = (ux.floor() as i64, uy.floor() as i64, uz.floor() as i64);
     let (i1, j1, k1) = ((i + 1).min(nx - 1), (j + 1).min(ny - 1), (k + 1).min(nz - 1));
     let (tx, ty, tz) = (ux - i as f64, uy - j as f64, uz - k as f64);
-    let at = |x: i64, y: i64, z: i64, c: usize| light_volume[base + (x + nx * (y + ny * z)) as usize * 3 + c] as f64;
+    let at = |x: i64, y: i64, z: i64, c: usize| data[base + (x + nx * (y + ny * z)) as usize * channels + c] as f64;
     let lerp = |a: f64, b: f64, w: f64| a + w * (b - a);
     let chan = |c: usize| {
         let y0 = lerp(lerp(at(i, j, k, c), at(i1, j, k, c), tx), lerp(at(i, j1, k, c), at(i1, j1, k, c), tx), ty);
         let y1 = lerp(lerp(at(i, j, k1, c), at(i1, j, k1, c), tx), lerp(at(i, j1, k1, c), at(i1, j1, k1, c), tx), ty);
         lerp(y0, y1, tz)
     };
-    vec3::create(chan(0), chan(1), chan(2))
+    let mut out = [0.0; 3];
+    for (c, o) in out.iter_mut().enumerate().take(channels) {
+        *o = chan(c);
+    }
+    out
 }
 
 /// Energy-conserving single-step integral (Hillaire, Frostbite 2016):
@@ -750,6 +903,25 @@ pub fn march_ray(
     max_distance_world: f64,
     jitter: f64,
 ) -> MarchResult {
+    march_ray_look(v, medium, transform, lights, (light_volume, &[]), ambient, ray_origin_world, ray_dir_world, max_distance_world, jitter)
+}
+
+/// `march_ray` with the light bake's optical depths (`compute_light_volume_look`), which
+/// multiple-scattering octaves need.
+#[allow(clippy::too_many_arguments)]
+pub fn march_ray_look(
+    v: &Volume,
+    medium: &Medium,
+    transform: &mat4::T,
+    lights: &[light::Light],
+    (light_volume, light_optical): (&[f32], &[f32]),
+    ambient: vec3::T,
+    ray_origin_world: vec3::T,
+    ray_dir_world: vec3::T,
+    max_distance_world: f64,
+    jitter: f64,
+) -> MarchResult {
+    let lres = light_resolution_max(v.0.resolution, medium.look.light_resolution);
     let dir_w = vec3::normalize(ray_dir_world);
     let Some(inv_model) = mat4::inverse(transform) else {
         return MarchResult { radiance: vec3::zero(), transmittance: vec3::create(1.0, 1.0, 1.0) };
@@ -793,13 +965,15 @@ pub fn march_ray(
         }
         let t = t_near + (step as f64 + j) * dt_local;
         let p_local = vec3::add(origin_l, vec3::scale(dir_l, t));
-        let rho = sample_density(v, p_local).max(0.0) * medium.density_scale;
-        let emit_temp = if medium.emission.scale > 0.0 {
-            let temp = if temperature(v).is_some() { sample_temperature(v, p_local) } else { rho };
-            (temp - medium.emission.threshold).max(0.0) * medium.emission.scale
+        let scaled = sample_density(v, p_local).max(0.0) * medium.density_scale;
+        let rho = medium.look.remap(scaled);
+        let heat = if medium.emission.scale > 0.0 {
+            let temp = if temperature(v).is_some() { sample_temperature(v, p_local) } else { scaled };
+            (temp - medium.emission.threshold).max(0.0)
         } else {
             0.0
         };
+        let emit_temp = heat * medium.emission.scale;
         if rho <= 0.0 && emit_temp <= 0.0 {
             continue;
         }
@@ -810,11 +984,24 @@ pub fn march_ray(
         if light_count > 0 && (sigma_s.x > 0.0 || sigma_s.y > 0.0 || sigma_s.z > 0.0) {
             let p_world = mat4::transform_point(transform, p_local);
             for (li, l) in lights.iter().take(light_count).enumerate() {
-                let phase = henyey_greenstein(vec3::dot(dir_w, phase_direction(l, p_world)), medium.phase_g);
-                scatter = vec3::add(scatter, vec3::scale(sample_light_volume(v, light_volume, li, p_local), phase));
+                let cos_theta = vec3::dot(dir_w, phase_direction(l, p_world));
+                let light = sample_light_volume(v, lres, light_volume, li, p_local);
+                if medium.look.octaves <= 1 {
+                    scatter = vec3::add(scatter, vec3::scale(light, medium.look.phase(cos_theta, medium.phase_g, 1.0)));
+                    continue;
+                }
+                // Wrenninge octaves over the unshadowed radiance and the optical depth toward the light
+                let optical = sample_light_grid(v, lres, light_optical, 1, li, p_local)[0];
+                let mut k = 1.0;
+                for _ in 0..medium.look.octaves {
+                    let tr = vec3::create((-optical * sigma_t_unit.x * k).exp(), (-optical * sigma_t_unit.y * k).exp(), (-optical * sigma_t_unit.z * k).exp());
+                    scatter = vec3::add(scatter, vec3::scale(mul3(light, tr), k * medium.look.phase(cos_theta, medium.phase_g, k)));
+                    k *= medium.look.octave_falloff;
+                }
             }
         }
-        let source = vec3::add(vec3::scale(medium.emission.color, emit_temp), mul3(sigma_s, scatter));
+        let emitted = if medium.look.ramp == Ramp::Constant { vec3::scale(medium.emission.color, emit_temp) } else { emitted(medium, heat) };
+        let source = vec3::add(emitted, mul3(sigma_s, scatter));
         let (sr, tr) = integrate_channel(source.x, sigma_t.x, dt_world);
         let (sg, tg) = integrate_channel(source.y, sigma_t.y, dt_world);
         let (sb, tb) = integrate_channel(source.z, sigma_t.z, dt_world);
@@ -854,7 +1041,7 @@ pub fn render_view(
         &vp,
     );
     let inv_vp = mat4::inverse(&native_proj).ok_or_else(|| "Volume.render_view: singular view-projection".to_owned())?;
-    let light_volume = compute_light_volume(v, medium, transform, lights);
+    let (light_volume, light_optical) = compute_light_volume_look(v, medium, transform, lights);
     let pixels = (width * height) as usize;
     if let Some(d) = depth_buffer
         && d.len() != pixels
@@ -882,7 +1069,7 @@ pub fn render_view(
                 _ => f64::INFINITY,
             };
             let jitter = if jittered { interleaved_gradient_noise(px as f64 + 0.5, py as f64 + 0.5) } else { 0.5 };
-            let r = march_ray(v, medium, transform, lights, &light_volume, ambient, near_w, dir_w, max_dist, jitter);
+            let r = march_ray_look(v, medium, transform, lights, (&light_volume, &light_optical), ambient, near_w, dir_w, max_dist, jitter);
             let t_avg = (r.transmittance.x + r.transmittance.y + r.transmittance.z) / 3.0;
             out[idx * 4] = background.x * r.transmittance.x + r.radiance.x;
             out[idx * 4 + 1] = background.y * r.transmittance.y + r.radiance.y;
@@ -966,6 +1153,95 @@ mod tests {
         assert!((inside.transmittance.x - expected_half.x).abs() < 1e-10);
         assert!((inside.transmittance.y - expected_half.y).abs() < 1e-10);
         assert!((inside.transmittance.z - expected_half.z).abs() < 1e-10);
+    }
+
+    /// The blackbody ramp runs deep red -> orange -> yellow-white, is white at 6500 K and rises as
+    /// (K / 1000)^4; zero heat emits nothing and extreme temperatures stay finite.
+    #[test]
+    fn look_blackbody_ramp() {
+        assert_eq!(blackbody(0.0), vec3::zero());
+        assert_eq!(blackbody(-5.0), vec3::zero());
+        let white = blackbody(6500.0);
+        let i = 6.5f64.powi(4);
+        assert!((white.x - i).abs() < 1e-9 * i && (white.y - i).abs() < 1e-9 * i && (white.z - i).abs() < 1e-9 * i, "{white:?}");
+        let mut last = (0.0, 0.0);
+        for k in [800.0, 1000.0, 1500.0, 2000.0, 3000.0, 4000.0, 6500.0] {
+            let c = blackbody(k);
+            assert!((c.x - (k / 1000.0f64).powi(4)).abs() < 1e-12 * c.x, "red carries the intensity at {k}");
+            let (g, b) = (c.y / c.x, c.z / c.x);
+            assert!(g > last.0 && b > last.1 && b <= g + 1e-12 && g <= 1.0 + 1e-12, "{k}: {g} {b}");
+            last = (g, b);
+        }
+        let deep = blackbody(1000.0);
+        assert!(deep.y / deep.x < 0.05 && deep.z / deep.x < 0.01, "1000 K is deep red");
+        let warm = blackbody(3000.0);
+        assert!((0.35..0.6).contains(&(warm.y / warm.x)), "3000 K is orange-yellow");
+        for k in [1e-30, 0.5, 1e5, 1e9] {
+            let c = blackbody(k);
+            assert!(c.x.is_finite() && c.y.is_finite() && c.z.is_finite() && c.x >= 0.0 && c.y >= 0.0 && c.z >= 0.0, "{k}: {c:?}");
+        }
+    }
+
+    /// The look's remap, blackbody emission, dual lobe and octaves against analytic references; the
+    /// default look is the identity.
+    #[test]
+    fn look_remap_emission_phase_octaves() {
+        let box_vol = homogeneous_box([8, 8, 8], vec3::create(-1.0, -1.0, -1.0), vec3::create(2.0, 2.0, 2.0), 0.75).unwrap();
+        let id = mat4::identity();
+        let (o, d) = (vec3::create(0.0, 0.0, 3.0), vec3::create(0.0, 0.0, -1.0));
+        let base = medium(Some(vec3::create(2.1, 6.0, 0.4)), Some(vec3::create(0.05, 0.05, 0.05)), Some(0.0), None, Some(1.0), Some(64), Some(32)).unwrap();
+        assert!(!base.look.remaps() && base.look.remap(0.37) == 0.37);
+        // floor 0.25, gamma 2: 0.75 -> 0.25
+        let remapped = Medium { look: look(Look { density_floor: 0.25, density_gamma: 2.0, ..Look::default() }).unwrap(), ..base };
+        let lv = compute_light_volume(&box_vol, &remapped, &id, &[]);
+        let r = march_ray(&box_vol, &remapped, &id, &[], &lv, vec3::zero(), o, d, f64::INFINITY, 0.5);
+        let st = vec3::scale(vec3::add(base.absorption, base.scattering), 0.25);
+        for (got, sigma) in [(r.transmittance.x, st.x), (r.transmittance.y, st.y), (r.transmittance.z, st.z)] {
+            assert!((got - (-2.0 * sigma).exp()).abs() < 1e-10, "{got} vs {sigma}");
+        }
+
+        // blackbody emission: heat = 0.75 - 0.25 at 2000 K per unit heat -> blackbody(1000 K)
+        let glow = Medium {
+            emission: emission(vec3::create(1.0, 0.8, 0.6), 2.0, 0.25).unwrap(),
+            look: look(Look { ramp: Ramp::Blackbody, kelvin: 2000.0, ..Look::default() }).unwrap(),
+            ..base
+        };
+        let lv = compute_light_volume(&box_vol, &glow, &id, &[]);
+        let r = march_ray(&box_vol, &glow, &id, &[], &lv, vec3::zero(), o, d, f64::INFINITY, 0.37);
+        let le = mul3(vec3::create(1.0, 0.8, 0.6), vec3::scale(blackbody(1000.0), 2.0));
+        let st = vec3::scale(vec3::add(base.absorption, base.scattering), 0.75);
+        for (got, (l, s)) in [(r.radiance.x, (le.x, st.x)), (r.radiance.y, (le.y, st.y)), (r.radiance.z, (le.z, st.z))] {
+            let want = l * (1.0 - (-2.0 * s).exp()) / s;
+            assert!((got - want).abs() < 1e-10 * want.max(1.0), "{got} vs {want}");
+        }
+
+        // the dual-lobe phase is normalised and is one lobe at mix 0
+        let dual = Look { phase_back: -0.4, phase_mix: 0.3, ..Look::default() };
+        let n = 8192;
+        let du = 2.0 / n as f64;
+        let integral: f64 = (0..n).map(|k| dual.phase(-1.0 + (k as f64 + 0.5) * du, 0.6, 1.0) * 2.0 * PI * du).sum();
+        assert!((integral - 1.0).abs() < 1e-4, "{integral}");
+        assert_eq!(Look::default().phase(0.3, 0.6, 1.0), henyey_greenstein(0.3, 0.6));
+
+        // octaves: falloff 0 leaves single scattering (through the unshadowed bake and its
+        // optical depth; filtering the depth rather than the transmittance darkens by the Jensen gap
+        // of the 8^3 light grid, 3.6% here); more octaves add light
+        let smoke_box = homogeneous_box([8, 8, 8], vec3::create(-1.0, -1.0, -1.0), vec3::create(2.0, 2.0, 2.0), 1.5).unwrap();
+        let sun = light::directional(None, Some(3.0), vec3::create(-0.3, -1.0, -0.2)).unwrap();
+        let lit = smoke(2.0, 0.1, 0.4).unwrap();
+        let render = |m: &Medium| {
+            let (lv, od) = compute_light_volume_look(&smoke_box, m, &id, std::slice::from_ref(&sun));
+            march_ray_look(&smoke_box, m, &id, std::slice::from_ref(&sun), (&lv, &od), vec3::zero(), vec3::create(0.3, 0.2, 3.0), d, f64::INFINITY, 0.5)
+        };
+        let single = render(&lit);
+        let zero_falloff = render(&Medium { look: Look { octaves: 4, octave_falloff: 0.0, ..Look::default() }, ..lit });
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-12);
+        assert!(rel(zero_falloff.radiance.x, single.radiance.x) < 0.05, "{zero_falloff:?} vs {single:?}");
+        assert!(zero_falloff.radiance.x <= single.radiance.x, "exp of the filtered depth is the smaller");
+        let octaves = render(&Medium { look: Look { octaves: 4, ..Look::default() }, ..lit });
+        assert!(octaves.radiance.x > 1.2 * single.radiance.x, "{octaves:?} vs {single:?}");
+        assert_eq!(octaves.transmittance, single.transmittance);
+        assert!(look(Look { octaves: 0, ..Look::default() }).is_err() && look(Look { density_gamma: 0.0, ..Look::default() }).is_err());
     }
 
     #[test]

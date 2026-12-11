@@ -80,7 +80,7 @@ fn volume(scene: &str) -> Option<p::Volume> {
         "smoke" => (128, smoke(128), [0.3, 0.3, 0.35], 6., 0.4),
         _ => return None,
     };
-    Some(p::Volume { resolution: [n; 3], origin: [-1., 0.05, -1.], size: [2.; 3], density: Arc::new(density), absorption, scattering, anisotropy: g, temperature: None })
+    Some(p::Volume { look: Default::default(), resolution: [n; 3], origin: [-1., 0.05, -1.], size: [2.; 3], density: Arc::new(density), absorption, scattering, anisotropy: g, temperature: None })
 }
 
 fn box_mesh(center: vec3::T, size: vec3::T) -> rays::mesh::Mesh {
