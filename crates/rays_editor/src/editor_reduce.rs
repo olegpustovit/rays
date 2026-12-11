@@ -1465,6 +1465,7 @@ pub fn reduce(gpu: Option<&flow_ir::flow_ir::gpu::Config>, pump: Option<&dyn Fn(
         && !effects.cook
         && !volume_selection
         && frame_request.is_none()
+        && !actions.contains(&Action::FrameCamera)
         && cook::can_reuse(&previous_cook, &mut value2.live_frame, &timeline, &timeline_changes);
     let (cooked_opt, lit_cache) = if skip_cook {
         (None, value2.lit.clone())

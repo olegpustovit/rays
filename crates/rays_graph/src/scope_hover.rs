@@ -1084,12 +1084,12 @@ pub fn drag_marks(t: &Pane, ui: &mut Ui, mouse: (f64, f64), press: (f64, f64)) {
     let theme = t.theme;
     match &t.drag {
         Some(Drag::Wiring(wg)) => {
-            let (from, color) = (wg.from, sp::ty_color(t, wg.ty.as_ref()));
-            ui.canvas(&b, move |paint, _| {
-                if let Some((a, b)) = clip_segment(from, mouse, pane) {
-                    paint.line(p32(a), p32(b), pxui::Stroke::new(color).width(1.5));
-                }
-            });
+            if let Some((a, b_end)) = clip_segment(wg.from, mouse, pane) {
+                let (a, b_end, color) = (p32(a), p32(b_end), sp::ty_color(t, wg.ty.as_ref()));
+                ui.canvas(&b, move |paint, _| {
+                    paint.line(a, b_end, pxui::Stroke::new(color).width(1.5));
+                });
+            }
         }
         Some(Drag::Marquee { .. }) => {
             let (x0, y0) = press;

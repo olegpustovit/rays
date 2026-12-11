@@ -345,12 +345,18 @@ pub fn editor_w9() {
     let soft_click = |e: &editor::Editor| click_events(head(e, &["rosette", "soft"], (60., 12.)));
     let (text, label) = scenario(vec![(22, Box::new(soft_click)), (24, Box::new(|_| vec![ch('b')]))]);
     check(!has(&text, "^:bypass") && label.as_deref() == Some("Bypass"), &format!("the b key: {}, bypass {}", lab(&label), has(&text, "^:bypass")));
-    let (text, label) = scenario(vec![(22, Box::new(soft_click)), (26, Box::new(|_| click_events((1216., 162.))))]);
+    let (text, label) = scenario(vec![(22, Box::new(soft_click)), (26, Box::new(|e| {
+        let button = pxui::testing::find(&e.core.ui.borrow(), pxui::Role::Button, "Bypass").expect("Bypass button");
+        click_events((f64::from(button.x + button.w / 2.0), f64::from(button.y + button.h / 2.0)))
+    }))]);
     check(!has(&text, "^:bypass") && label.as_deref() == Some("Bypass"), &format!("the inspector's Bypass toggle: {}", lab(&label)));
     let (text, label) = scenario(
         vec![
             (22, Box::new(soft_click)),
-            (26, Box::new(|_| click_events((1220., 92.)))),
+            (26, Box::new(|e| {
+                let field = pxui::testing::find(&e.core.ui.borrow(), pxui::Role::TextField, "Name").expect("Name field");
+                click_events((f64::from(field.x + field.w / 2.0), f64::from(field.y + field.h / 2.0)))
+            })),
             (28, Box::new(|_| vec![ch('a')])),
             (30, Box::new(|_| vec![Event::TextInput("gentle".into())])),
             (32, Box::new(|_| vec![key(Key::Enter)])),

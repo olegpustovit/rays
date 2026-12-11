@@ -287,10 +287,8 @@ fn one_intent(value: &mut EditorModel, intent: Intent) {
             select_source(value, path);
             value.text = text_pane::State { target: Some(path.clone()), nonce: text.nonce + 1, ..text };
         }
-        // opens the references prompt, see `Editor_reduce`
-        Intent::ReferencesOf(_) => {},
-        // read by the carry's report, not an edit
-        Intent::CarryOver(..) => {},
+        // References and carry reports are consumed by the reducer. Preserve the active pane.
+        Intent::ReferencesOf(_) | Intent::CarryOver(..) => value.text = text,
         Intent::FindSet(find, reveal) => {
             text.find = find.clone();
             text.nonce += if *reveal { 1 } else { 0 };
