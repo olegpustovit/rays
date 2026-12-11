@@ -271,7 +271,7 @@ type Written = (Arc<Document>, FrameResult, Vec<Path>, Option<String>, Option<(S
 /// The frame's changes and gestures written to the document, text first: the first refusal leaves
 /// none applied. Returns the document, the result, the nodes added, a graph made, a graph renamed
 /// and the note the echo shows.
-pub fn write_gestures<'a>(value: &ModelView<'a>, loaded: bool, present: &Arc<Document>, tree_edits: &[Edit], in_text: &dyn Fn(i64) -> bool, node_effects: &dyn Fn(Effects) -> Effects, next: Arc<Document>, result: FrameResult) -> Written {
+pub fn write_gestures<'a>(value: &ModelView<'a>, loaded: bool, inspector_drag: bool, present: &Arc<Document>, tree_edits: &[Edit], in_text: &dyn Fn(i64) -> bool, node_effects: &dyn Fn(Effects) -> Effects, next: Arc<Document>, result: FrameResult) -> Written {
     let (mut next, mut result) = if loaded { (next, result) } else { reconciled(value, present, next, result) };
     // Workspace gestures: one rewrite of the source per gesture, lowered into the document, one
     // history entry named by the op. A frame's gestures land together: the first one refused leaves
@@ -394,7 +394,13 @@ pub fn write_gestures<'a>(value: &ModelView<'a>, loaded: bool, present: &Arc<Doc
                         result.label = fe::label(op).to_string();
                         result.edit_error = None;
                         result.effects = param::union_effects(result.effects, document_edit::cook_effects());
-                        first_note(&mut g, echo::words(op).map(|w| format!("Wrote {w}")));
+                        if inspector_drag && matches!(op, Op::SetArg { .. }) {
+                            // The held field already displays the live value. Leave that value
+                            // out of the status text until release so the label can stay shaped.
+                            first_note(&mut g, Some("Adjusting inspector value".to_owned()));
+                        } else {
+                            first_note(&mut g, echo::words(op).map(|w| format!("Wrote {w}")));
+                        }
                     }
                     Err(message) => g.refused = Some(message),
                 },
@@ -1184,7 +1190,8 @@ pub fn reduce(gpu: Option<&flow_ir::flow_ir::gpu::Config>, pump: Option<&dyn Fn(
             tree_edits.push(Edit::Camera(Some(id)));
         }
     }
-    let (written, written_result, added, created, renamed, edit_note) = write_gestures(&value.into(), loaded_flag, &present, &tree_edits, &in_text, &node_effects, next, result);
+    let inspector_drag = frame::mouse_down(MouseButton::LeftButton, frame_) && rays_shell::inspector::dragging(&value.ui.borrow());
+    let (written, written_result, added, created, renamed, edit_note) = write_gestures(&value.into(), loaded_flag, inspector_drag, &present, &tree_edits, &in_text, &node_effects, next, result);
     next = written;
     result = written_result;
     // The workspace pane's layout gestures: moving an item and collapsing a zone edit the layout

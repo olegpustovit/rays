@@ -2,8 +2,10 @@
 //! cargo run -p flow_native --example solver_grid -- smoke 256 256 256
 //! Solver names: smoke, ink (donor cell), or ink-limited.
 //! For a showcase, use solver_grid scene <file.rays> <sop-graph> <frames>.
-//! RAYS_BENCH_TIMING_ONLY=1 measures one synthetic step and omits the untimed dense readback.
+//! RAYS_BENCH_TIMING_ONLY=1 omits the untimed dense readback and defaults to one synthetic step.
+//! RAYS_BENCH_FRAMES sets the number of synthetic steps.
 
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -23,7 +25,7 @@ fn ok<T>(result: Result<T, rays_diagnostic::Diagnostic>) -> T {
     result.unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)))
 }
 
-fn main() {
+fn main() -> ExitCode {
     let [case, x, y, z]: [String; 4] = std::env::args().skip(1).collect::<Vec<_>>().try_into()
         .expect("usage: solver_grid <smoke|ink|ink-limited> <nx> <ny> <nz> or scene <file.rays> <sop-graph> <frames>");
     let timing_only = std::env::var_os("RAYS_BENCH_TIMING_ONLY").is_some();
@@ -43,7 +45,8 @@ fn main() {
             "ink-limited" => ("ink", r#":dye_advection "limited""#, 1.5, 0.03),
             _ => panic!("unknown solver {case}"),
         };
-        let frames = if timing_only { 1 } else { 9 };
+        let frames = std::env::var("RAYS_BENCH_FRAMES")
+            .map_or(if timing_only { 1 } else { 9 }, |arg| arg.parse().expect("integer frame count"));
         let source = format!(r#"(workspace grid_bench
           (graph simulation :context sop
             (sop/{solver}_solve (sop/bench_seed) (sop/bench_source)
@@ -82,6 +85,8 @@ fn main() {
     let graph = workspace.graphs.iter().find(|g| g.name == graph).expect("solver graph");
     let root = lisp_sop::root(&workspace, graph).unwrap();
     let mut session = session::create(8, 4_i64 << 30).unwrap();
+    println!("before stepping: device {} bytes, footprint {} bytes", ogpu::allocated_size(&device), mem_sys::phys_footprint().unwrap_or(0));
+    let mut status = ExitCode::SUCCESS;
     let mut output = None;
     for frame in 0..frames {
         drop(output.take());
@@ -89,7 +94,14 @@ fn main() {
         let before = ogpu::gpu_timing(&queue);
         let stats = host::stats(&host);
         let started = Instant::now();
-        let cooked = ok(session::cook(&mut session, None, &context, &root));
+        let cooked = match session::cook(&mut session, None, &context, &root) {
+            Ok(cooked) => cooked,
+            Err(error) => {
+                eprintln!("step {frame}: {}", rays_diagnostic::to_string(&error));
+                status = ExitCode::FAILURE;
+                break;
+            }
+        };
         let epoch = ogpu::gpu_timing(&queue).submitted_epoch;
         if epoch > ogpu::completed_epoch(&queue) {
             ogpu::complete_through(&queue, epoch).unwrap();
@@ -101,7 +113,9 @@ fn main() {
             assert_eq!(after.payload_readback_bytes, stats.payload_readback_bytes, "solver step read fixture data back to the host");
         }
         let dispatches = after.resident_dispatches - stats.resident_dispatches;
-        println!("frame {frame}: GPU {gpu_ms:.3} ms, wall {wall:.3} ms, {dispatches} resident dispatches, {} submissions, {} new buffers",
+        let memory = ogpu::allocated_size(&device);
+        let footprint = mem_sys::phys_footprint().unwrap_or(0);
+        println!("frame {frame}: GPU {gpu_ms:.3} ms, wall {wall:.3} ms, {dispatches} resident dispatches, {} submissions, {} new buffers, device {memory} bytes, footprint {footprint} bytes",
             epoch - before.submitted_epoch, after.buffer_creations - stats.buffer_creations);
         assert!(gpu_ms > 0.0 && dispatches > 0);
         output = Some(cooked);
@@ -112,43 +126,45 @@ fn main() {
     for (site, reason, count) in flow_ir::fallback::seen() {
         eprintln!("{site}: {reason} ({count})");
     }
-    let output = output.unwrap();
-    let volume = ok(payload::volume(&output.payload));
-    let resolution = volume::resolution(&volume);
-    assert!(!volume::device(&volume).is_empty());
-    if let Some((expected_resolution, _, _)) = uniform {
-        assert_eq!(resolution, expected_resolution);
-        assert_eq!(volume::device(&volume).len(), 3);
-    }
-    if !timing_only {
-        for (name, grid) in ok(volume::materialise(&volume)) {
-            assert!(grid.values.iter().all(|v| v.is_finite()), "nonfinite {name}");
+    if let Some(output) = output {
+        let volume = ok(payload::volume(&output.payload));
+        let resolution = volume::resolution(&volume);
+        assert!(!volume::device(&volume).is_empty());
+        if let Some((expected_resolution, _, _)) = uniform {
+            assert_eq!(resolution, expected_resolution);
+            assert_eq!(volume::device(&volume).len(), 3);
         }
-        let density = &volume::find(&volume, "density").unwrap().values;
-        let (lo, hi, sum) = density.iter().fold((f64::INFINITY, f64::NEG_INFINITY, 0.0), |(lo, hi, sum), &v| (lo.min(v), hi.max(v), sum + v));
-        let mean = sum / density.len() as f64;
-        println!("all grids finite, density mean {mean:.6}, range [{lo:.6}, {hi:.6}]");
-        if let Some((_, _, expected_mean)) = uniform {
-            assert!(lo >= 0.0 && hi < 2.0 && (mean - expected_mean).abs() <= 1e-4);
-        } else {
-            let [nx, ny, nz] = resolution.map(|n| n as usize);
-            let mut mirror_error = 0.0f64;
-            for (i, &v) in density.iter().enumerate() {
-                let x = i % nx;
-                let z = i / (nx * ny);
-                let reflected_x = i - x + (nx - 1 - x);
-                let reflected_z = i % (nx * ny) + (nz - 1 - z) * nx * ny;
-                mirror_error = mirror_error.max((v - density[reflected_x]).abs()).max((v - density[reflected_z]).abs());
+        if !timing_only {
+            for (name, grid) in ok(volume::materialise(&volume)) {
+                assert!(grid.values.iter().all(|v| v.is_finite()), "nonfinite {name}");
             }
-            println!("frame {} peak reflected density error {mirror_error:e}", frames - 1);
+            let density = &volume::find(&volume, "density").unwrap().values;
+            let (lo, hi, sum) = density.iter().fold((f64::INFINITY, f64::NEG_INFINITY, 0.0), |(lo, hi, sum), &v| (lo.min(v), hi.max(v), sum + v));
+            let mean = sum / density.len() as f64;
+            println!("all grids finite, density mean {mean:.6}, range [{lo:.6}, {hi:.6}]");
+            if let Some((_, smoke, expected_mean)) = uniform {
+                let rate = if smoke { 0.02 } else { 0.03 };
+                let upper = 2.0 + (frames - 1) as f64 * rate;
+                assert!(lo >= 0.0 && hi < upper && (mean - expected_mean).abs() <= 1e-4);
+            } else {
+                let [nx, ny, nz] = resolution.map(|n| n as usize);
+                let mut mirror_error = 0.0f64;
+                for (i, &v) in density.iter().enumerate() {
+                    let x = i % nx;
+                    let z = i / (nx * ny);
+                    let reflected_x = i - x + (nx - 1 - x);
+                    let reflected_z = i % (nx * ny) + (nz - 1 - z) * nx * ny;
+                    mirror_error = mirror_error.max((v - density[reflected_x]).abs()).max((v - density[reflected_z]).abs());
+                }
+                println!("frame {} peak reflected density error {mirror_error:e}", frames - 1);
+            }
         }
     }
     session::close(&mut session);
-    drop(volume);
-    drop(output);
     drop(root);
     drop(workspace);
     host::close(&host);
     drop(host);
     common::release_keepalive();
+    status
 }

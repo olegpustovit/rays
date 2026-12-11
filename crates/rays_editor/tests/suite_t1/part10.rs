@@ -256,6 +256,8 @@ fn document_scrub() {
         .replace(r##"(draw/background "#11151c")"##, r##"(let* [stroke (draw/line [0 0 0] [5 5 0] :color "#0f0" :width 3.0)] stroke)"##)
         .replace(":second_size 280", ":second_size 520");
     let mut r = Run::new(editor(&text));
+    // Keep edit phase labels warm and reproducible across wall-clock timings.
+    std::rc::Rc::make_mut(&mut r.e.core).clock = std::sync::Arc::new(|| 0.0);
     r.e.core.ui.borrow_mut().verify_views(false);
     r.e = rays_editor::reduce::select_path(r.e.clone(), &["picture".into(), "stroke".into()]);
     r.e.core.ui.borrow_mut().set_a11y(true);
@@ -288,6 +290,7 @@ fn document_scrub() {
         r.stepb(&[MouseButton::LeftButton], p, vec![Event::PointerMoved(p)]);
     });
     report("document scrub inspector value", &scrub, n);
+    check(r.dump("cook").contains("Adjusting inspector value"), "status should identify the held inspector edit");
     let scrubbed = width(&r);
     let end = (at.0 + 3.0 + 2.0 * n as f64, at.1);
     r.step(end, vec![Event::PointerMoved(end), Event::PointerReleased(MouseButton::LeftButton, end)]);
@@ -295,6 +298,7 @@ fn document_scrub() {
         to(&mut r, end);
     }
     let released = width(&r);
+    check(r.dump("cook").contains("Wrote :width"), "status should report the written value on release");
     eprintln!("ui_frames document scrub: width {start} -> {scrubbed} (released {released})");
     check(scrubbed.parse::<f64>().is_ok_and(|v| v > 3.0), &format!("the scrub did not write the document live: width {scrubbed}"));
     // the release, 2 points on from the last of 41, moves it as far as 2 points do: the drag keeps

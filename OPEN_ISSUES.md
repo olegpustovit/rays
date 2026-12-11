@@ -382,6 +382,32 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   64-spp path-traced modes. The 1080p PNGs, six verified 30 fps H.264 MP4s,
   and per-frame timings are under `D:\rays-vol-out\final\seq`.
 
+### RTX follow-up (vol-rtx4)
+
+- `5d2b61449` holds the inspector's status text steady during a numeric drag
+  and reports the written value on release. The document scrub test fixes its
+  edit-phase clock so a cache miss for a new timing label cannot change the gate.
+  Five Windows runs measured 3,724 scrub allocations vs. 3,903 host-edit
+  allocations per frame. With the fixed clock and original status, the same
+  check measured 3,929 vs. 3,903. The allocation bound is unchanged.
+- `a32f7eca5` removed a constant-map shortcut allocating a full f64 host array.
+  The Windows allocator backtrace caught 1,073,741,824 bytes at 512^3 and
+  134,217,728 at 256^3. A second 512^3 backtrace caught the device-to-host state
+  read after a device-memory refusal retried the step on the CPU. Memory
+  refusal now returns its original diagnostic. The 32^3 smoke fixture bounds
+  host allocations during device seeding and checks residency, readback and
+  density on cold and warm cooks. A focused literal-map test bounds host
+  allocations through device dispatch and extent evaluation.
+- **The full 512^3 step remains open.** Before stepping, 4,294,967,296 bytes of
+  device-born grids corresponded to 4,836,077,568 process private bytes on this
+  driver, with about 0.5 GB working set. The requested allocation pushed the
+  device ledger to 11.27 GB against its 10.98 GB budget. The instrumented run
+  reached that diagnostic without a Rust allocation of 256 MiB or more. The
+  2 GB private-memory target and full-grid warm timing remain unqualified.
+  The 256^3 control with the same backtrace probe threshold scaled by grid
+  size (64 MiB) completed three steps with no payload readback. Its warm GPU
+  times were 37.815 and 34.967 ms, with 76.426 and 73.822 ms step wall.
+
 ## Ink hero studies, first pass (vol-ink-hero)
 
 - `sketches/ink_dark.rays` and `sketches/ink_plume.rays` use a 256×448×256 closed tank,

@@ -45,32 +45,40 @@ fn cook(session: &mut session::T, root: &node::T, frame: i64) -> session::Output
 }
 
 fn smoke_step_consumes_resident_volumes() {
+    let resolution = [32; 3];
     let (host, _, config) = native();
-    let scope = host::resident_exact(&host);
-    let resident = scope.executor();
-    let mut factories = lisp_sop::factories();
-    factories.push(solver_fixture::fixture(resident.as_ref(), "bench_seed", [8; 3], true, 1.0));
-    factories.push(solver_fixture::fixture(resident.as_ref(), "bench_source", [8; 3], true, 0.5));
-    resident.close();
-    drop(scope);
     let forms = syntax::parse(r#"(workspace resident_fixture
       (graph simulation :context sop
         (sop/smoke_solve (sop/bench_seed) (sop/bench_source) :dt 0.04 :sweeps 3 :tier_b true)))"#).unwrap();
+    let mut factories = lisp_sop::factories();
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    // The total allocation bound rules out a fresh dense host f64 seed or source grid.
+    let grid_bytes = (ok(volume::cell_count(resolution)) * size_of::<f64>()) as u64;
+    let seed_alloc = mem_sys::alloc_bytes_total();
+    factories.push(solver_fixture::fixture(resident.as_ref(), "bench_seed", resolution, true, 1.0));
+    factories.push(solver_fixture::fixture(resident.as_ref(), "bench_source", resolution, true, 0.5));
+    resident.close();
+    drop(scope);
+    let seed_alloc = mem_sys::alloc_bytes_total() - seed_alloc;
+    assert!(seed_alloc < grid_bytes, "device-born seed and source allocated {seed_alloc} bytes (one grid is {grid_bytes})");
     let workspace = ok(lower::workspace(Some(factories), vec![], lower::Options { gpu: config, ..Default::default() }, &forms));
     let root = lisp_sop::root(&workspace, &workspace.graphs[0]).unwrap();
-    let mut session = session::create(1, 1 << 20).unwrap();
-    let before = host::stats(&host);
-    let output = cook(&mut session, &root, 0);
-    let after = host::stats(&host);
-    let volume = ok(payload::volume(&output.payload));
-    assert_eq!(volume::device(&volume).len(), 3);
-    assert!(after.resident_dispatches > before.resident_dispatches);
-    assert_eq!(after.payload_readback_bytes, before.payload_readback_bytes);
-    let density = &volume::find(&volume, "density").unwrap().values;
-    assert!(density.iter().all(|v| (v - 1.02).abs() < 1e-4));
+    let mut session = session::create(8, 8 << 20).unwrap();
+    for frame in 0..2 {
+        let before = host::stats(&host);
+        let output = cook(&mut session, &root, frame);
+        let after = host::stats(&host);
+        let volume = ok(payload::volume(&output.payload));
+        assert_eq!(volume::device(&volume).len(), 3);
+        assert!(after.resident_dispatches > before.resident_dispatches);
+        assert_eq!(after.payload_readback_bytes, before.payload_readback_bytes);
+        if frame == 1 {
+            let density = &volume::find(&volume, "density").unwrap().values;
+            assert!(density.iter().all(|v| (v - 1.04).abs() < 1e-4));
+        }
+    }
     session::close(&mut session);
-    drop(volume);
-    drop(output);
     drop(root);
     drop(workspace);
     host::close(&host);

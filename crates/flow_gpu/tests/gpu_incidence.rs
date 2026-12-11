@@ -148,4 +148,38 @@ fn constant_arrays() {
     scope.executor().close();
     flow_gpu::host::close(&host);
 }
-pub const CASES: &[(&str, fn())] = &[("incidence", incidence), ("cell_order", cell_order), ("planes", planes), ("constant_arrays", constant_arrays)];
+fn literal_map_stays_resident() {
+    assert!(common::gpu());
+    let lease = common::lease();
+    let host = flow_gpu::host::create(&|| 0., &lease);
+    let count = 262_144;
+    let source = format!(r#"(workspace w (graph g :context value
+      (let* [tested (map (fn [(i : int)] 1.25) (array/range (int/add {count} (frame/index)) :type "int"))] 0.)))"#);
+    let ws = common::test_program::check_workspace(&source);
+    let evaluated = flow_eval::r#static(&ws, true, None).unwrap();
+    let value = &evaluated.records.iter().find(|(p, _)| p == &["g", "tested"]).unwrap().1[0].1;
+    let compiled = executor::compile(value, &executor::CompileOptions { strict: true, ..Default::default() }).unwrap();
+    let scope = flow_gpu::host::backend(&host).residency_with_resolver(true, Some(std::sync::Arc::new(|v| Ok(v.clone())))).unwrap();
+    let resident = scope.executor();
+    let before = flow_gpu::host::stats(&host);
+    let before_alloc = mem_sys::alloc_bytes_total();
+    let made = executor::force(&compiled, &executor::ForceOptions { strict: true, resident: Some(resident.clone()), ..Default::default() }, &input::at_time(0.)).unwrap();
+    let mapped = flow_gpu::host::stats(&host);
+    assert!(mapped.resident_dispatches > before.resident_dispatches);
+    assert_eq!(resident.extent(&made).unwrap(), Some((1.25, 1.25)));
+    assert_eq!(flow_gpu::host::stats(&host).count_readback_bytes, mapped.count_readback_bytes);
+    let allocated = mem_sys::alloc_bytes_total() - before_alloc;
+    let grid_bytes = count as u64 * size_of::<f64>() as u64;
+    assert!((1..grid_bytes).contains(&allocated), "literal map allocated {allocated} host bytes");
+    let kept = scope.retain_float(&made).expect("literal map must stay on the device");
+    assert_eq!((kept.count, kept.width), (count, 1));
+    resident.close();
+    let after = flow_gpu::host::stats(&host);
+    assert_eq!(after.input_uploaded_bytes, before.input_uploaded_bytes);
+    assert_eq!(after.payload_readback_bytes, before.payload_readback_bytes);
+    kept.release(false);
+    flow_gpu::host::close(&host);
+}
+
+pub const CASES: &[(&str, fn())] = &[("incidence", incidence), ("cell_order", cell_order), ("planes", planes), ("constant_arrays", constant_arrays),
+    ("literal_map_stays_resident", literal_map_stays_resident)];

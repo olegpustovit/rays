@@ -574,7 +574,7 @@ fn idle_gestures_keep_document_and_frame_storage() {
         mem_sys::local_reset();
         let started = std::time::Instant::now();
         let (doc, result, added, created, renamed, note) = editor_reduce::write_gestures(
-            &(&value).into(), false, &value.doc, &[], &|_| false, &|effects| effects, next, result,
+            &(&value).into(), false, false, &value.doc, &[], &|_| false, &|effects| effects, next, result,
         );
         let elapsed = started.elapsed();
         let allocations = mem_sys::local_alloc_count();

@@ -47,6 +47,7 @@ path = "../web_export"
 
 [dev-dependencies.mem_sys]
 path = "../../pxui/crates/open/mem_sys"
+features = ["counting"]
 
 # libtest never gives a test the process main thread, which SDL-backed resource operations need:
 # this target runs from its own main (tests/common/window.rs), one device per process, Vulkan
