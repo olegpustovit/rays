@@ -30,6 +30,7 @@ fn nominal(ty: &Ty) -> Option<Value> {
 }
 fn sample(name: &str, ty: &Ty) -> Value {
     match ty {
+        Ty::Int if name == "sides" => Value::Int(i64::from(op::STRAND_SIDES_DEFAULT)),
         Ty::Int => Value::Int(if name == "index" || name == "active" || name == "first" { 0 } else { 2 }),
         Ty::Float => Value::Float(if name == "ratio" || name == "gain" { 0.5 } else { 1.5 }),
         Ty::Bool => Value::Bool(true),
