@@ -204,11 +204,29 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   volume, and `Volume::majorants` (`majorant_grid`) is built on the host. Zero-readback needs a device majorant pass and a
   device-to-device copy into the tracer's buffers; not started.
 - **Session accounting charges device grids as host f64**; the 4 GiB editor ceiling is a ponytail (editor_setup.rs).
-- **Solver lowering 3.3 s (smoke) / 4.6 s (ink)** in release; render startup ~4 s. **Measured on vol-ptdev**
-  (`gpu_lowering_profile_{smoke,ink}`, debug-optimized test profile, 32^3 / 16^3 cells): smoke 3.013 s, ink 3.686 s. Phases:
-  evaluate 0.69/1.08 s (3 calls), check.functions 0.60/0.84 s, qualify.index 0.39/0.68 s (the walker runs twice), check.seal_* ~0.36 s,
-  kernel compile (`packed.compile`) 0.14/0.03 s. Kernel caching by content hash would not help: most time is the check and
-  evaluate passes, which run before kernels. Still open; no speedup landed yet.
+- **Solver lowering is 2.73 s for smoke and 3.36 s for ink**, above the 1.5 s target.
+  Measured on Windows with `cargo t -p flow_native --test solver_bench gpu_lowering_profile`
+  at `b7607c841` (debug-optimized test profile, 32^3 smoke and 16^3 ink).
+
+  | Phase (seconds) | Smoke | Ink |
+  |---|---:|---:|
+  | Total | 2.732 | 3.362 |
+  | Evaluate (3 calls) | 0.673 | 1.106 |
+  | Check functions | 0.526 | 0.758 |
+  | Qualification index | 0.242 | 0.450 |
+  | Seal terms (source, import, output) | 0.336 | 0.371 |
+  | Packed compile | 0.143 | 0.035 |
+
+  The table lists selected phases. The three evaluations cover the authored graph, the solver header
+  predicates, and the generated SOP call with explicit parameter and cooked-slot bindings. Header
+  validation rounded to zero. Smoke and ink MSL, SPIR-V, and WGSL dumps matched byte for byte before
+  and after the checking changes. `gpu_lowering_shader_hash_{smoke,ink}` pins those bytes.
+
+  **Upgrade path.** A persistent cache for checked lowering inputs needs a sealed-term codec.
+  It must rebuild process-local symbols and arena IDs, validate references before use, and rebind
+  operator implementations in the loading process. This can skip checking and sealing. The authored
+  and generated graph evaluations would still cost about 0.67 s for smoke and 1.07 s for ink combined
+  in the instrumented run, so reaching a warm target under 0.2 s also requires reusing their results.
 - **Ink at 192x272x192 shows faint centre-line streaks** in the wake from about frame 26. (vol-smoke: still open in the solver;
   it is a symmetric-seed artifact and the showcase ink breaks symmetry with a noisy asymmetric seed. See below.)
 - **A failing GPU parity assert hangs to the 60 s cap; one solver .rays parse error silently drops the node library.**
