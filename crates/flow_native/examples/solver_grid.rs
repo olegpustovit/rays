@@ -110,6 +110,14 @@ fn main() -> ExitCode {
             Ok(output) => output,
             Err(error) => {
                 eprintln!("step {frame}: {}", rays_diagnostic::to_string(&error));
+                if ledger {
+                    eprintln!("step {frame}: device allocated {}, attributed {}, budget {} bytes",
+                        ogpu::allocated_size(&device), mem::attributed_device(), mem::device_budget());
+                    let report = mem::report_with(mem::ReportOptions { walk: false, ..Default::default() });
+                    for owner in report.owners.iter().filter(|owner| owner.pool == mem::Pool::Device && owner.bytes > 0) {
+                        eprintln!("device-owner\t{}\t{}\t{}", owner.name, owner.bytes, owner.peak);
+                    }
+                }
                 status = ExitCode::FAILURE;
                 break;
             }

@@ -1124,8 +1124,18 @@ impl Scope {
         if large {
             if let Err(refusal) = run::admit(size) {
                 if share {
-                    if trim && self.drop_idle_scratch(size)? {
-                        return self.alloc_with_trim(slot, bytes, false, narrow);
+                    if trim {
+                        let budget = mem::device_budget();
+                        let used = mem::attributed_device();
+                        let needed = if budget > 0 { (used + size - budget).max(0) } else { size };
+                        let pool = run::trim_free(&t.0.shared, needed);
+                        let scratch = if pool < needed { self.drop_idle_scratch(needed - pool)? } else { 0 };
+                        if pool + scratch > 0 {
+                            if self.s.borrow().ledger {
+                                eprintln!("resident-reclaimed\t{pool}\t{scratch}\t{needed}");
+                            }
+                            return self.alloc_with_trim(slot, bytes, false, narrow);
+                        }
                     }
                     if !narrow {
                         if let Some(buffer) = self.reuse_scratch(bytes, 3 * bytes) {
@@ -1152,9 +1162,18 @@ impl Scope {
     }
 
     /// Before encoding another region, complete the queue and discard idle buffers that do not fit.
-    fn drop_idle_scratch(&self, requested: i64) -> Result<bool, Diagnostic> {
-        let slots: Vec<_> = self.t.0.sites.borrow().iter().flat_map(|(_, site)| site.slots.borrow().clone()).collect();
-        let mut candidates: Vec<_> = slots.iter().flat_map(|slot| slot.spare.borrow().clone()).collect();
+    fn drop_idle_scratch(&self, requested: i64) -> Result<i64, Diagnostic> {
+        let state = self.s.borrow();
+        let mut slots: Vec<_> = self.t.0.sites.borrow().iter().flat_map(|(_, site)| site.slots.borrow().clone()).collect();
+        slots.extend(state.extra_slots.iter().cloned());
+        let mut candidates = Vec::new();
+        for slot in &slots {
+            candidates.extend(slot.spare.borrow().iter().cloned());
+            for (&bytes, buffers) in slot.free.borrow().iter() {
+                candidates.extend(buffers.iter().cloned().map(|buffer| (buffer, bytes)));
+            }
+        }
+        drop(state);
         {
             let state = self.s.borrow();
             for entry in state.table.iter().filter(|p| p.idle_scratch()) {
@@ -1168,13 +1187,17 @@ impl Scope {
         candidates.retain(|(buffer, _)| b::buffer_size(buffer) >= 1 << 20);
         candidates.sort_unstable_by_key(|(buffer, _)| (std::cmp::Reverse(b::buffer_size(buffer)), b::buffer_id(buffer)));
         candidates.dedup_by(|(a, _), (b, _)| same_buffer(a, b));
-        if candidates.is_empty() { return Ok(false); }
+        if candidates.is_empty() { return Ok(0); }
         self.settle_inner()?;
         complete(&self.t, self.s.borrow().epoch)?;
         let mut released = 0;
         for (buffer, _) in candidates {
             for slot in &slots {
                 slot.spare.borrow_mut().retain(|(item, _)| !same_buffer(item, &buffer));
+                slot.free.borrow_mut().retain(|_, items| {
+                    items.retain(|item| !same_buffer(item, &buffer));
+                    !items.is_empty()
+                });
             }
             for alias in self.s.borrow().table.iter().filter(|p| p.owned.get() && same_buffer(&p.buffer.0, &buffer)) {
                 alias.owned.set(false);
@@ -1184,7 +1207,7 @@ impl Scope {
             destroy_resident(&buffer);
             if released >= requested { break; }
         }
-        Ok(true)
+        Ok(released)
     }
 
     /// A large host array (a state the lane keeps, say) several regions read is uploaded once a
@@ -2896,6 +2919,9 @@ fn new_scope(t: &T, uint32: bool, signed: bool, resolve: Option<core_exec::Resol
     }
     let id = NEXT_SCOPE.fetch_add(1, Ordering::SeqCst);
     let reuse_scratch = uint32 && resolve.is_some();
+    if reuse_scratch {
+        run::drain_pool(&t.0.shared);
+    }
     let scope = Rc::new(Scope {
         id,
         t: t.clone(),

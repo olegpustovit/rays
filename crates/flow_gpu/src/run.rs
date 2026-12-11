@@ -281,7 +281,7 @@ fn same_values(old: &Arc<Vec<f64>>, new: &Arc<Vec<f64>>) -> bool {
 
 /// on the creating thread: recycle or destroy what collected or read holders gave back (a buffer a
 /// reader is still converting waits for the next drain)
-fn drain_pool(pool: &Pool) {
+pub(crate) fn drain_pool(pool: &Pool) {
     let mut s = pool.0.s.borrow_mut();
     s.tick += 1;
     if s.tick % 64 == 0 {
@@ -406,6 +406,25 @@ pub(crate) fn recycled_at_most(pool: &Pool, device: &Device, length: i64, maximu
     }
     reclaim(pool, device);
     take_free(pool, length, maximum)
+}
+
+// Only returned buffers are eligible. Retained holders can still be read by
+// another frame or renderer, even after the runner has retired them.
+pub(crate) fn trim_free(pool: &Pool, bytes: i64) -> i64 {
+    drain_pool(pool);
+    let mut state = pool.0.s.borrow_mut();
+    let mut released = 0;
+    while released < bytes {
+        let largest = state.free.iter().enumerate()
+            .max_by_key(|(_, (buffer, capacity))| (*capacity, std::cmp::Reverse(b::buffer_id(buffer))));
+        let Some((index, _)) = largest else { break };
+        let (buffer, capacity) = state.free.remove(index);
+        state.free_ages.remove(&b::buffer_id(&buffer));
+        mem::release(&FREE_OWNER, capacity);
+        let _ = b::destroy_buffer(&buffer);
+        released += capacity;
+    }
+    released
 }
 
 /// Tell the pool's pacing of bytes made outside it.
@@ -2245,6 +2264,9 @@ pub mod private {
     }
     pub fn pool_free_buffers(pool: &Pool) -> usize {
         pool.0.s.borrow().free.len()
+    }
+    pub fn pool_trim_free(pool: &Pool, bytes: i64) -> i64 {
+        trim_free(pool, bytes)
     }
     pub fn pool_drain(pool: &Pool) {
         drain_pool(pool)
