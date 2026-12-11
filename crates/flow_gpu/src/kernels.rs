@@ -201,6 +201,38 @@ pub fn dispatch_arguments() -> &'static Kernel {
     })
 }
 
+pub fn active_volume_tiles() -> &'static Kernel {
+    static KERNEL: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
+    KERNEL.get_or_init(|| {
+        let (source, bytes) = shader!("active_volume_tiles");
+        let bindings = interface(6, 5);
+        Kernel {
+            source: source.to_owned(),
+            spirv: SpirvLazy::from_val(Ok((bytes.to_vec(), "main".to_owned(), bindings.clone()))),
+            entry: "active_volume_tiles".to_owned(),
+            uniform_bytes: 32,
+            interface: bindings,
+            ..compaction_uint32().clone()
+        }
+    })
+}
+
+pub fn volume_point_bins() -> &'static Kernel {
+    static KERNEL: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
+    KERNEL.get_or_init(|| {
+        let (source, bytes) = shader!("volume_point_bins");
+        let bindings = interface(6, 5);
+        Kernel {
+            source: source.to_owned(),
+            spirv: SpirvLazy::from_val(Ok((bytes.to_vec(), "main".to_owned(), bindings.clone()))),
+            entry: "volume_point_bins".to_owned(),
+            uniform_bytes: 64,
+            interface: bindings,
+            ..compaction_uint32().clone()
+        }
+    })
+}
+
 /// A resident packed float3 array's bounds: each lane of the grid the min and max of every
 /// lanes-th element from it, at lane x 6, finished on the host. Buffers: the array, the lanes'
 /// floats, {count, lanes}.

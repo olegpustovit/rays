@@ -2406,6 +2406,129 @@ pub fn encode_cell_order(
     encode_radix_order(encoder, &partition.pipeline, cell_count, keys, [sorted, scratch, blocks])
 }
 
+/// One word per 8³ tile in each of `flags` and `tiles`. `arguments` holds
+/// the three uint32 indirect group counts followed by the number of active tiles.
+pub struct ActiveVolumeTiles<'a> {
+    pub flags: &'a Buffer,
+    pub tiles: &'a Buffer,
+    pub arguments: &'a Buffer,
+}
+
+/// Classify packed float grids, dilate by one tile in every direction and
+/// compact on the device. Slots in the compact list are unordered and unique.
+/// An indirect consumer uses group.x + 32768 * group.y and checks the count
+/// before reading its tile, since the last row may be padded.
+pub fn encode_active_volume_tiles(
+    encoder: &ComputeEncoder, pipelines: &pipelines::T, shape: [u32; 3],
+    signal: &Buffer, velocity: &Buffer, threshold: f32, output: ActiveVolumeTiles<'_>,
+) -> Result<(), Diagnostic> {
+    const GROUP: i64 = 64;
+    const ROW: i64 = 32768;
+    let cells = shape.map(i64::from).into_iter().try_fold(1, i64::checked_mul)
+        .filter(|&n| (1..=i64::from(u32::MAX / 3)).contains(&n))
+        .ok_or_else(|| e_gpu("Active volume tiles require a nonempty uint32-addressed grid."))?;
+    let tiles = shape.map(|n| n.div_ceil(8));
+    let count = tiles.map(i64::from).into_iter().product::<i64>();
+    let buffers = [signal, velocity, output.flags, output.tiles, output.arguments];
+    if threshold < 0.0 || !threshold.is_finite() || count > 65_535 * GROUP
+        || buffers.iter().zip([cells, 3 * cells, count, count, 4]).any(|(buffer, words)| b::buffer_size(buffer) / 4 < words)
+    {
+        return Err(e_gpu("Active volume tiles require a finite threshold and bounded input and output buffers."));
+    }
+    let mut ids = buffers.map(b::buffer_id);
+    ids.sort_unstable();
+    if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(e_gpu("Active volume tiles require distinct buffers."));
+    }
+    let pipeline = pipelines::get(pipelines, kernels::active_volume_tiles())?;
+    gpu(b::set_pipeline(encoder, &pipeline.pipeline))?;
+    for (binding, buffer) in buffers.into_iter().enumerate() {
+        gpu(b::set_buffer(encoder, binding as i64, buffer))?;
+    }
+    let mut params = [0; 32];
+    for (i, word) in shape.into_iter().chain([0]).chain(tiles).chain([threshold.to_bits()]).enumerate() {
+        params[4*i..4*i + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let groups = (GROUP, 1, 1);
+    let work = [(count.min(ROW) * GROUP, (count + ROW - 1) / ROW, 1), (count, 1, 1), (GROUP, 1, 1)];
+    for (phase, threads) in work.into_iter().enumerate() {
+        params[12] = phase as u8;
+        gpu(b::set_bytes(encoder, 5, &params))?;
+        gpu(b::dispatch_threads(encoder, threads, groups))?;
+    }
+    Ok(())
+}
+
+pub struct VolumePointBins<'a> {
+    pub keys: &'a Buffer,
+    pub order: &'a Buffer,
+    pub scratch: &'a Buffer,
+    pub blocks: &'a Buffer,
+    pub grid: &'a Buffer,
+}
+
+/// Bin finite packed f32 points in a half-open world-space box. With weights,
+/// gather float or vec3 channels in input order. Without weights, count points.
+/// The caller owns the buffers and can consume the grid in the same encoder.
+pub fn encode_volume_point_bins(
+    encoder: &ComputeEncoder, pipelines: &pipelines::T, shape: [u32; 3],
+    origin: [f32; 3], size: [f32; 3], points: (&Buffer, i64), weights: Option<(&Buffer, u32)>,
+    output: VolumePointBins<'_>,
+) -> Result<(), Diagnostic> {
+    const GROUP: i64 = 64;
+    const ROW: i64 = flow_shader::emit::NATIVE_ROW_THREADS;
+    let cells = shape.map(i64::from).into_iter().try_fold(1, i64::checked_mul)
+        .filter(|&n| (1..=i64::from(u32::MAX / 3)).contains(&n))
+        .ok_or_else(|| e_gpu("Point bins require a nonempty uint32-addressed grid."))?;
+    let (positions, count) = points;
+    let (values, width) = weights.unwrap_or((positions, 0));
+    if !(0..=65_535 * 1024).contains(&count)
+        || weights.is_some_and(|(_, width)| !matches!(width, 1 | 3))
+        || (0..3).any(|axis| !origin[axis].is_finite() || !(origin[axis] + size[axis]).is_finite()
+            || origin[axis] + size[axis] <= origin[axis] || size[axis] / shape[axis] as f32 <= 0.0)
+    {
+        return Err(e_gpu("Point bins require finite bounds, a bounded point count and float or vec3 weights."));
+    }
+    let writable = [output.keys, output.order, output.scratch, output.blocks, output.grid];
+    let mut ids = writable.map(b::buffer_id);
+    ids.sort_unstable();
+    if ids.windows(2).any(|pair| pair[0] == pair[1])
+        || [positions, values].iter().any(|buffer| ids.contains(&b::buffer_id(buffer)))
+        || [(positions, 3 * count), (values, i64::from(width) * count), (output.grid, i64::from(width.max(1)) * cells),
+            (output.keys, count), (output.order, count), (output.scratch, count)]
+            .iter().any(|(buffer, words)| b::buffer_size(buffer) / 4 < *words)
+        || b::buffer_size(output.blocks) < compact_blocks(count) + 4
+    {
+        return Err(e_gpu("Point binning requires distinct, capacity-sized output and scratch buffers."));
+    }
+    let grid = |n: i64| if n <= 65_535 * GROUP { (n, 1, 1) } else { (ROW, (n + ROW - 1) / ROW, 1) };
+    if grid(cells).1 > 65_535 {
+        return Err(e_gpu("Point bin grid exceeds the device dispatch range."));
+    }
+    let pipeline = pipelines::get(pipelines, kernels::volume_point_bins())?;
+    let dispatch = |phase: u32, threads: (i64, i64, i64)| -> Result<(), Diagnostic> {
+        gpu(b::set_pipeline(encoder, &pipeline.pipeline))?;
+        for (binding, buffer) in [positions, values, output.keys, output.order, output.grid].into_iter().enumerate() {
+            gpu(b::set_buffer(encoder, binding as i64, buffer))?;
+        }
+        let mut params = [0; 64];
+        let words = shape.into_iter().chain([phase])
+            .chain(origin.map(f32::to_bits)).chain([0])
+            .chain(size.map(f32::to_bits)).chain([0])
+            .chain([count as u32, width, threads.0 as u32, 0]);
+        for (i, word) in words.enumerate() {
+            params[4*i..4*i + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        gpu(b::set_bytes(encoder, 5, &params))?;
+        gpu(b::dispatch_threads(encoder, threads, (GROUP, 1, 1)))
+    };
+    if count > 0 {
+        dispatch(0, grid(count))?;
+        encode_cell_order(encoder, pipelines, cells + 1, (output.keys, count), output.order, output.scratch, output.blocks)?;
+    }
+    dispatch(1, grid(cells))
+}
+
 /// Device outputs of the point incidence CSR, plus fan data in the CSR's slot order.
 pub struct Incidence<'a> {
     pub point_offsets: &'a Buffer,

@@ -93,6 +93,92 @@ fn cell_order() {
     for buffer in [&key_buffer, &sorted, &scratch, &blocks] { b::destroy_buffer(buffer).unwrap(); }
     pipelines::close(&pipes);
 }
+fn active_volume_tiles() {
+    if !common::gpu() { return; }
+    let gpu = common::lease();
+    let device = renderer::renderer::gpu_device(&gpu);
+    let queue = renderer::renderer::gpu_queue(&gpu);
+    let pipes = pipelines::create(&|| 0., &device);
+    let shape = [25, 17, 9];
+    let cells = shape.into_iter().product::<u32>() as usize;
+    let signal = buffer(&device, cells as i64);
+    let velocity = buffer(&device, 3 * cells as i64);
+    let flags = buffer(&device, 24);
+    let tiles = buffer(&device, 24);
+    let arguments = buffer(&device, 4);
+    let mut density = vec![0.125_f32.to_bits(); cells];
+    density[cells - 1] = 1.0_f32.to_bits();
+    let mut vectors = vec![0; 3 * cells];
+    vectors[1] = 0.5_f32.to_bits();
+    write(&velocity, &vectors);
+    let sparse = vec![0, 1, 4, 5, 6, 7, 10, 11, 12, 13, 16, 17, 18, 19, 22, 23];
+    for (threshold, expected) in [(0.125, sparse), (0.0, (0..24).collect()), (2.0, vec![])] {
+        write(&signal, &density);
+        let commands = b::begin_commands(&queue).unwrap();
+        let encoder = b::compute_encoder(&commands).unwrap();
+        let output = run::ActiveVolumeTiles { flags: &flags, tiles: &tiles, arguments: &arguments };
+        run::encode_active_volume_tiles(&encoder, &pipes, shape, &signal, &velocity, threshold, output).unwrap();
+        b::end_compute(&encoder).unwrap();
+        let receipt = b::commit(&commands).unwrap();
+        b::complete_through(&queue, receipt.epoch).unwrap();
+        let count = expected.len();
+        assert_eq!(read(&arguments, 4), [count as u32, 1, 1, count as u32]);
+        let mut compacted = read(&tiles, count);
+        compacted.sort_unstable();
+        assert_eq!(compacted, expected);
+    }
+    for b in [&signal, &velocity, &flags, &tiles, &arguments] { b::destroy_buffer(b).unwrap(); }
+    pipelines::close(&pipes);
+}
+
+fn volume_point_bins() {
+    if !common::gpu() { return; }
+    let gpu = common::lease();
+    let device = renderer::renderer::gpu_device(&gpu);
+    let queue = renderer::renderer::gpu_queue(&gpu);
+    let pipes = pipelines::create(&|| 0., &device);
+    let p: [[f32; 3]; 8] = [
+        [0., 0., 0.], [1., 0., 0.], [0.25, 0.5, 0.], [2., 0., 0.],
+        [-0.125, 0., 0.], [1.5, 1.5, 0.5], [0.75, 0.5, 0.], [0., 2., 0.],
+    ];
+    let weights: Vec<f32> = (0..24).map(|k| k as f32 - 7.).collect();
+    let positions = buffer(&device, 24);
+    let values = buffer(&device, 24);
+    let keys = buffer(&device, 8);
+    let order = buffer(&device, 8);
+    let scratch = buffer(&device, 8);
+    let blocks = buffer(&device, run::compact_blocks(8) / 4 + 1);
+    let grid = buffer(&device, 12);
+    write(&positions, &p.into_iter().flatten().map(f32::to_bits).collect::<Vec<_>>());
+    for (count, width) in [(8, 3), (8, 1), (8, 0), (0, 3)] {
+        write(&values, &weights.iter().copied().map(f32::to_bits).collect::<Vec<_>>());
+        let commands = b::begin_commands(&queue).unwrap();
+        let encoder = b::compute_encoder(&commands).unwrap();
+        let output = run::VolumePointBins { keys: &keys, order: &order, scratch: &scratch, blocks: &blocks, grid: &grid };
+        run::encode_volume_point_bins(&encoder, &pipes, [2, 2, 1], [0.; 3], [2., 2., 1.],
+            (&positions, count), (width > 0).then_some((&values, width)), output).unwrap();
+        b::end_compute(&encoder).unwrap();
+        let receipt = b::commit(&commands).unwrap();
+        b::complete_through(&queue, receipt.epoch).unwrap();
+        let stride = width.max(1) as usize;
+        let mut expected = vec![0.0_f32; 4 * stride];
+        for (i, [x, y, z]) in p.into_iter().take(count as usize).enumerate() {
+            if (0.0..2.0).contains(&x) && (0.0..2.0).contains(&y) && (0.0..1.0).contains(&z) {
+                let cell = x as usize + 2 * y as usize;
+                for channel in 0..stride {
+                    expected[cell * stride + channel] += if width == 0 { 1.0 } else { weights[i * stride + channel] };
+                }
+            }
+        }
+        assert_eq!(read(&grid, expected.len()), expected.into_iter().map(f32::to_bits).collect::<Vec<_>>());
+        if count > 0 {
+            assert_eq!(read(&order, 8), [0, 2, 6, 1, 5, 3, 4, 7], "stable order within cells and the outside bucket");
+        }
+    }
+    for b in [&positions, &values, &keys, &order, &scratch, &blocks, &grid] { b::destroy_buffer(b).unwrap(); }
+    pipelines::close(&pipes);
+}
+
 fn planes() {
     assert!(common::gpu());
     let gpu = common::lease();
@@ -148,4 +234,4 @@ fn constant_arrays() {
     scope.executor().close();
     flow_gpu::host::close(&host);
 }
-pub const CASES: &[(&str, fn())] = &[("incidence", incidence), ("cell_order", cell_order), ("planes", planes), ("constant_arrays", constant_arrays)];
+pub const CASES: &[(&str, fn())] = &[("incidence", incidence), ("cell_order", cell_order), ("active_volume_tiles", active_volume_tiles), ("volume_point_bins", volume_point_bins), ("planes", planes), ("constant_arrays", constant_arrays)];

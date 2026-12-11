@@ -1,0 +1,55 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Positions { float positions[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Weights { float weights[]; };
+layout(set = 0, binding = 2, std430) buffer Keys { uint keys[]; };
+layout(set = 0, binding = 3, std430) readonly buffer SortOrder { uint point_order[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer Grid { float grid[]; };
+layout(set = 0, binding = 5, std140) uniform Params {
+    uvec4 shape_phase;
+    vec4 origin;
+    vec4 size;
+    uvec4 extent;
+};
+
+uint lower_bound(uint key, uint count) {
+    uint lo = 0;
+    uint hi = count;
+    while (lo < hi) {
+        uint mid = lo + (hi - lo) / 2;
+        if (keys[point_order[mid]] < key) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + extent.z * gl_GlobalInvocationID.y;
+    uvec3 n = shape_phase.xyz;
+    uint cells = n.x * n.y * n.z;
+    uint points = extent.x;
+    uint width = extent.y;
+    if (shape_phase.w == 0) {
+        if (i >= points) return;
+        vec3 p = vec3(positions[3*i], positions[3*i + 1], positions[3*i + 2]);
+        uint cell = cells;
+        if (all(greaterThanEqual(p, origin.xyz)) && all(lessThan(p, origin.xyz + size.xyz))) {
+            uvec3 c = min(uvec3((p - origin.xyz) / (size.xyz / vec3(n))), n - 1);
+            cell = c.x + n.x * (c.y + n.y * c.z);
+        }
+        keys[i] = cell;
+    } else {
+        if (i >= cells) return;
+        uint lo = lower_bound(i, points);
+        uint hi = lower_bound(i + 1, points);
+        if (width == 0) {
+            grid[i] = float(hi - lo);
+            return;
+        }
+        for (uint c = 0; c < width; ++c) {
+            float sum = 0;
+            for (uint p = lo; p < hi; ++p) sum += weights[width * point_order[p] + c];
+            grid[i * width + c] = sum;
+        }
+    }
+}
