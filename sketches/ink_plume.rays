@@ -85,31 +85,31 @@
   (graph scene :context scene
     (let* [tank (scene/volume (ref ink)
                               :name "ink"
-                              :absorption [9.8 3.1 0.34]
-                              :scattering [6.5 6.5 6.5]
+                              :absorption [9.8 2.8 0.5]
+                              :scattering [9.5 9.5 9.5]
                               :phase 0.32
                               :density_scale 18.0
                               :density_floor 2.0
-                              :density_gamma 0.67
+                              :density_gamma 0.82
                               :scatter_octaves 3
                               :light_resolution 128
                               :steps 160
                               :light_steps 96)
            camera (scene/camera :name "main"
-                                :eye [0.35 -0.36 4.0]
-                                :target [0.0 -0.36 0.0]
+                                :eye [0.35 -0.45 4.3]
+                                :target [0.0 -0.45 0.0]
                                 :up [0.0 -1.0 0.0]
-                                :fov 0.72)
+                                :fov 0.76)
            overview (scene/camera :name "sequence"
-                                  :eye [0.35 -0.37 4.1]
+                                  :eye [0.35 -0.45 4.3]
                                   :target [0.0 -0.4 0.0]
                                   :up [0.0 -1.0 0.0]
-                                  :fov 0.68)
+                                  :fov 0.78)
            key (scene/light :name "key"
                             :shape "Area"
                             :translate [-2.8 1.35 0.85]
                             :target [0.0 -0.4 0.0]
-                            :color "#9dcfff"
+                            :color "#a0e9ff"
                             :intensity 24.0
                             :width 2.6
                             :height 3.2)

@@ -96,9 +96,9 @@
                               :steps 160
                               :light_steps 96)
            camera (scene/camera :name "main"
-                                :eye [0.35 -0.5 2.65]
-                                :target [0.0 -0.5 0.0]
-                                :fov 0.62)
+                                :eye [0.43 -1.13 1.75]
+                                :target [0.0 -1.13 0.0]
+                                :fov 0.53)
            overview (scene/camera :name "sequence"
                                   :eye [0.35 -0.37 4.1]
                                   :target [0.0 -0.4 0.0]
