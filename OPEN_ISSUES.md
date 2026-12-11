@@ -289,26 +289,38 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   0.261 and 0.881 s, respectively, after locating visible controls in
   `509c73b96`, `a49f7cece` and `378f4a7e1`. The assertions are unchanged.
 - Windows `origin/dev` also timed out in the smoke direct-step test, and ink
-  timed out under contention then passed on retry. Smoke workspace lowering
-  alone took about 4.8 s. Smaller grids, uniform sources, a single pressure
-  sweep and splitting domains into separate cases did not consistently fit
-  the same 5 s cap. Those fixture experiments were reverted. Windows origin/dev also
-  reproduced the run_ui_frames allocation failure (3,928 scrub allocations
-  per frame versus 3,915 for host edits). The run_values timeout was fixed
+  timed out under contention then passed on retry. `275c46a1f` checks the
+  smoke reference and stateful node against the same bit patterns in separate
+  cases (4.139 and 2.654 s). Ink passed in 4.838 s. All four showcase checks
+  passed, the slowest in 4.262 s. Windows origin/dev and the lane both reproduced
+  the run_ui_frames allocation failure (3,928 scrub allocations per frame
+  versus 3,915 for host edits), which remains open. `cf190b7d5` moved the empty
+  workspace assertions to their own case and selects the visible camera label.
+  The isolated case passed in 0.279 s. The run_values timeout was fixed
   in `8a47a63cd` by splitting the same checks into three cases (1.071, 2.099
   and 2.360 s).
   The Vulkan viewport case passed in 3.434 s on this lane after `41c8ce0af`
   sized the fixture to expose the mode controls. On Windows origin/dev it
   failed during raster setup with an invalid Vulkan pipeline descriptor.
-  The strand raster-residency case still exceeds 5 s on both Windows
-  origin/dev (5.048 s) and this lane (5.094 s).
+  The strand raster-residency case timed out on Windows origin/dev (5.048 s)
+  and before the Vulkan fix (5.094 s). `38a31e80a` computes the strand instance
+  matrices on Vulkan. The original zero-readback and pixel-parity case now
+  passes in 1.510 s.
 - A guarded 512^3 retry initialized the fixture on the device. It reached
   14.53 GB process private memory and 4,784 MiB NVIDIA device usage before
   the guard stopped it at 8.482 s with 0% sampled GPU utilization. No full
   step completed. The 32^3 control produced finite output and expected
   density in 1.914 GPU ms and 204.255 ms step wall, then hit a Windows
   access violation at teardown. The experimental fixture was reverted.
-  The full-step host allocation spike remains open.
+  A follow-up backtrace identified `volume_kernel::resolve` materializing the
+  entire seed volume to read a grid. `e8e6cb22a` resolves device handles before
+  using the host reader and releases the benchmark's keepalive explicitly.
+  The new 8^3 case passed with zero payload readback in 3.946 s. A 32^3 release
+  control passed finite/density checks and teardown (3.602 GPU ms, 1,241.219 ms
+  step wall, 6,671,216 device bytes). A guarded 512^3 run with validation off
+  progressed to 9,945 MiB sampled VRAM usage and 31% utilization but stopped
+  at 11.611 s with 17.79 GB private and 6.41 GB working set. Its full-step
+  resource requirement and GPU timing remain open.
 - Rendered all 720 frames for the three checked-in sketches in both raster and
   64-spp path-traced modes. The 1080p PNGs, six verified 30 fps H.264 MP4s,
   and per-frame timings are under `D:\rays-vol-out\final\seq`.
