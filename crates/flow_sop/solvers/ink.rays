@@ -1,13 +1,19 @@
+; Set one substep count from the maximum total outward Courant number.
+(defn ink_transport_rates :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (flux : (array vec3))]
+  (let* [h (fluid_spacing s)]
+    (fluid_map_cells s (fn [(c : int)]
+      (let* [hi (/ (array/nth flux c) h) lo (/ (fluid_face_lower s flux c) h)]
+        (dot (- (max hi [0 0 0]) (min lo [0 0 0])) [1 1 1]))))))
+
+(defn ink_transport_rate :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (flux : (array vec3))]
+  (reduce (fn [(a : float) (b : float)] (max a b)) 0.0 (exact (ink_transport_rates s flux))))
+
 ; A donor-cell update uses the same transport at both cells sharing a face.
-; ponytail: first-order transport keeps each dye channel conservative and positive. Upgrade to
-; a flux-limited higher-order update when coarse-grid diffusion obscures the ink filaments.
 (defn ink_transport :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (dye : (array vec3)) (flux : (array vec3)) (dt : float)]
-  (let* [h (fluid_spacing s)
-         outgoing (fluid_map_cells s (fn [(c : int)]
-                    (let* [hi (/ (array/nth flux c) h) lo (/ (fluid_face_lower s flux c) h)]
-                      (dot (- (max hi [0 0 0]) (min lo [0 0 0])) [1 1 1]))))
-         rate (reduce (fn [(a : float) (b : float)] (max a b)) 0.0 (exact outgoing))
+  (let* [h (fluid_spacing s) rate (ink_transport_rate s flux)
          steps (max 1 (ceil (* dt rate)))
          ratio (/ (/ dt (float steps)) h)]
     (iterate steps dye (fn [(g : (array vec3))]
@@ -19,33 +25,98 @@
              (+ (- (transfer lo.y (at 0 -1 0) dc) (transfer hi.y dc (at 0 1 0)))
                 (- (transfer lo.z (at 0 0 -1) dc) (transfer hi.z dc (at 0 0 1))))))))))))
 
-(defn ink_project_flux_with_advection :context value
+(defn ink_minmod :context value [(a : vec3) (b : vec3)]
+  (+ (max [0 0 0] (min a b)) (min [0 0 0] (max a b))))
+
+; Monotonized-central slope, limited independently for each dye channel.
+(defn ink_slope :context value [(left : vec3) (q : vec3) (right : vec3)]
+  (ink_minmod (* 0.5 (- right left)) (ink_minmod (* 2.0 (- q left)) (* 2.0 (- right q)))))
+
+; Reuse the centre slope for both faces. Each of the two cells sharing a
+; face selects the same upwind reconstruction and the same donor cap.
+(defn ink_limited_axis :context value
+  [(lo : float) (hi : float) (q : vec3) (far_left : vec3) (left : vec3)
+   (right : vec3) (far_right : vec3) (cap : float) (left_cap : float) (right_cap : float)]
+  (let* [slope (* 0.5 (ink_slope left q right))
+         a (if (> lo 0.0)
+             (min (* left_cap left) (+ left (* 0.5 (ink_slope far_left left q))))
+             (min (* cap q) (- q slope)))
+         b (if (> hi 0.0)
+             (min (* cap q) (+ q slope))
+             (min (* right_cap right) (- right (* 0.5 (ink_slope q right far_right)))))]
+    (- (* lo a) (* hi b))))
+
+(defn ink_limited_euler :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (g : (array vec3)) (flux : (array vec3)) (ratio : vec3) (caps : (array float))
+   (original : (array vec3)) (correct : bool)]
+  (fluid_map_cells s (fn [(c : int)]
+    (let* [q (array/nth g c) cap (array/nth caps c)
+           hi (* ratio (array/nth flux c)) lo (* ratio (fluid_face_lower s flux c))
+           axis (fn [(f : float) (u : float) (i : int) (j : int) (k : int)]
+                  (let* [at (fn [(d : int)]
+                              (fluid_neighbour s c (int/mul i d) (int/mul j d) (int/mul k d)))
+                         left (at -1) right (at 1)]
+                    (ink_limited_axis f u q (array/nth g (at -2)) (array/nth g left)
+                      (array/nth g right) (array/nth g (at 2)) cap
+                      (array/nth caps left) (array/nth caps right))))
+           x (axis lo.x hi.x 1 0 0) y (axis lo.y hi.y 0 1 0) z (axis lo.z hi.z 0 0 1)
+           next (+ q (+ x (+ y z)))]
+      (if correct (* 0.5 (+ (array/nth original c) next)) next)))))
+
+; Cap each outward reconstruction at q / outgoing CFL, so the sum of all
+; transfers from that donor is at most q. An MC face value is already at
+; most 2q, which makes the cap inactive up to CFL 1/2. Keep the global
+; substep CFL below one so the cap never reduces a constant stencil.
+(defn ink_transport_limited :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (dye : (array vec3)) (flux : (array vec3)) (dt : float)]
+  (let* [rates (ink_transport_rates s flux)
+         rate (reduce (fn [(a : float) (b : float)] (max a b)) 0.0 (exact rates))
+         courant (* dt rate)
+         ; Prefer another small substep to clipping the slope on a single update.
+         minimum (if (> courant 0.5) 2 1)
+         steps (max minimum (ceil (/ courant 0.95)))
+         step (/ dt (float steps))
+         ratio (/ step (fluid_spacing s))
+         caps (map (fn [(r : float)] (/ 1.0 (max 0.5 (* r step)))) rates)]
+    (iterate steps dye (fn [(g : (array vec3))]
+      (let* [predicted (ink_limited_euler s g flux ratio caps g false)]
+        (ink_limited_euler s predicted flux ratio caps g true))))))
+
+(defn ink_project_flux_step :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
    (force : (array vec3)) (dye : (array vec3))
-   (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (cubic : bool)]
+   (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (cubic : bool) (confinement : float)]
   (let* [faces (fluid_faces v solid) masked (fluid_has_solids solid)
          forced (fluid_transport_finish vec3 fluid_sample_vec3 [0.0 0.0 0.0]
                   v v.velocity v.velocity solid masked dt tier_b cubic
                   (fn [(c : int) (adv : vec3)]
                     (+ adv (* dt (+ (array/nth force c)
-                      [0.0 (* (- 0.0 weight) (dot (array/nth dye c) [1.0 1.0 1.0])) 0.0])))))]
-    (fluid_project_step v masked faces (fluid_at_faces v forced faces) sweeps tier_b)))
+                      [0.0 (* (- 0.0 weight) (dot (array/nth dye c) [1.0 1.0 1.0])) 0.0])))))
+         confined (if (= confinement 0.0) forced (fluid_confine v forced (* dt confinement)))]
+    (fluid_project_step v masked faces (fluid_at_faces v confined faces) sweeps tier_b)))
+
+(defn ink_project_flux_with_advection :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
+   (force : (array vec3)) (dye : (array vec3))
+   (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (cubic : bool)]
+  (ink_project_flux_step v force dye solid dt weight sweeps tier_b cubic 0.0))
 
 (defn ink_project_flux :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
    (force : (array vec3)) (dye : (array vec3))
    (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
-  (ink_project_flux_with_advection v force dye solid dt weight sweeps tier_b tier_b))
+  (ink_project_flux_step v force dye solid dt weight sweeps tier_b tier_b 0.0))
 
 ; One step on a shared velocity/dye shape. Three independently transported concentrations are
 ; packed in :dye. :density is their sum, for consumers of a scalar extinction field.
 ; Use nonnegative dt and dye rates. Positive weight makes the dye sink along -Y.
-(defn ink_solve_with_advection :context value
+(defn ink_solve_step :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3) :dye (array vec3)})
    (source : {:velocity (array vec3) :dye (array vec3)})
-   (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (cubic : bool)]
-  (let* [flux (ink_project_flux_with_advection v source.velocity v.dye solid dt weight sweeps tier_b cubic)
-         transported (ink_transport v v.dye flux dt)
+   (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (cubic : bool) (confinement : float) (limited : bool)]
+  (let* [flux (ink_project_flux_step v source.velocity v.dye solid dt weight sweeps tier_b cubic confinement)
+         transported (if limited (ink_transport_limited v v.dye flux dt) (ink_transport v v.dye flux dt))
          dye (fluid_map_cells v (fn [(c : int)]
                (if (< (array/nth solid c) 0.5)
                  (+ (array/nth transported c) (* dt (array/nth source.dye c))) [0.0 0.0 0.0])))]
@@ -53,11 +124,17 @@
      :velocity (fluid_at_centres v flux) :dye dye
      :density (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) dye)}))
 
+(defn ink_solve_with_advection :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3) :dye (array vec3)})
+   (source : {:velocity (array vec3) :dye (array vec3)})
+   (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (cubic : bool)]
+  (ink_solve_step v source solid dt weight sweeps tier_b cubic 0.0 false))
+
 (defn ink_solve :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3) :dye (array vec3)})
    (source : {:velocity (array vec3) :dye (array vec3)})
    (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
-  (ink_solve_with_advection v source solid dt weight sweeps tier_b tier_b))
+  (ink_solve_step v source solid dt weight sweeps tier_b tier_b 0.0 false))
 
 ; Aligned block average. A buoyancy cell sees the mass per unit volume of all its fine cells.
 (defn ink_restrict_dye :context value

@@ -116,11 +116,23 @@ pub mod volume {
                 fl("density_scale", "Density scale", "Medium", 1., 0., 20., Some(0.), None),
                 int("steps", "Ray march steps", "Quality", rvolume::DEFAULT_STEPS, 16, 256, Some(1), Some(rvolume::MAX_STEPS)),
                 int("light_steps", "Light march steps", "Quality", rvolume::DEFAULT_LIGHT_STEPS, 8, 128, Some(1), Some(rvolume::MAX_LIGHT_STEPS)),
+                fl("density_floor", "Density floor", "Look", 0., 0., 2., Some(0.), None),
+                fl("density_gamma", "Density gamma", "Look", 1., 0.25, 4., Some(0.01), Some(16.)),
+                chc("emission_ramp", "Emission ramp", &RAMP_LABELS, "Constant"),
+                fl("emission_kelvin", "Kelvin per unit heat", "Emission", 1000., 100., 4000., Some(0.), Some(100_000.)),
+                fl("phase_back", "Back lobe g", "Look", 0., -0.95, 0.95, Some(-0.999), Some(0.999)),
+                fl("phase_mix", "Back lobe weight", "Look", 0., 0., 1., Some(0.), Some(1.)),
+                int("scatter_octaves", "Scattering octaves", "Look", 1, 1, 8, Some(1), Some(rvolume::MAX_OCTAVES)),
+                fl("octave_falloff", "Octave falloff", "Look", 0.5, 0., 1., Some(0.), Some(1.)),
+                int("light_resolution", "Light grid resolution", "Quality", rvolume::LIGHT_RESOLUTION_MAX, 16, 256, Some(2), Some(rvolume::MAX_LIGHT_RESOLUTION)),
             ]);
             schema_of(fields)
         })
         .clone()
     }
+
+    /// `emission_ramp`: how temperature colours emission (`scene_core::volume::Ramp`).
+    pub const RAMP_LABELS: [&str; 2] = ["Constant", "Blackbody"];
 
     pub fn kind() -> g::Kind {
         kind_make(
@@ -140,11 +152,23 @@ pub mod volume {
         let color = vec3::create(r.f("emission_r"), r.f("emission_g"), r.f("emission_b"));
         let scale = if color == vec3::zero() { 0. } else { r.f("emission_scale") };
         let emission = rvolume::emission(color, scale, r.f("emission_threshold"))?;
-        rvolume::medium(
+        let medium = rvolume::medium(
             Some(vec3::create(r.f("absorption_r"), r.f("absorption_g"), r.f("absorption_b"))),
             Some(vec3::create(r.f("scattering_r"), r.f("scattering_g"), r.f("scattering_b"))),
             Some(r.f("phase")), Some(emission), Some(r.f("density_scale")), Some(r.i("steps")), Some(r.i("light_steps")),
-        )
+        )?;
+        let look = rvolume::look(rvolume::Look {
+            density_floor: r.f("density_floor"),
+            density_gamma: r.f("density_gamma"),
+            ramp: if r.c("emission_ramp") == "Blackbody" { rvolume::Ramp::Blackbody } else { rvolume::Ramp::Constant },
+            kelvin: r.f("emission_kelvin"),
+            phase_back: r.f("phase_back"),
+            phase_mix: r.f("phase_mix"),
+            octaves: r.i("scatter_octaves"),
+            octave_falloff: r.f("octave_falloff"),
+            light_resolution: r.i("light_resolution"),
+        })?;
+        Ok(rvolume::Medium { look, ..medium })
     }
 }
 

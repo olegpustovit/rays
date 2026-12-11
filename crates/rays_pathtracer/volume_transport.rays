@@ -38,6 +38,37 @@
    (majorants : (array float)) (sigma : vec3) (scatter : float)
    (emits : bool) (temperature : (array float)) (emission : vec3) (threshold : float) (emit-direct : bool)
    (o : vec3) (d : vec3) (limit : float) (rng : int)]
+  (medium-track-look s density majorants sigma scatter emits temperature emission threshold emit-direct
+    (medium-plain-look) o d limit rng))
+
+; The look of scene_core::volume::Look the tracer honours. The flags are kernel facts (literals), so
+; a medium without a look compiles to the kernels it had before looks existed.
+(defn medium-plain-look :context value []
+  {:remap false :floor 0. :gamma 1. :blackbody false :kelvin 0. :dual false :g2 0. :mix 0.})
+
+; scene_core::volume::blackbody: Planck at 630/532/465 nm white-balanced at 6500 K, times (K/1000)^4.
+(defn medium-blackbody :context value [(kelvin : float)]
+  (if (<= kelvin 0.)
+    [0. 0. 0.]
+    (let* [k (min (max kelvin 1.) 100000.)
+           red (- 1. (exp (/ -22837.730158730159 k)))
+           g (/ (* (* 1.9381797505019653 (exp (/ -4206.950292397662 k))) red) (- 1. (exp (/ -27044.680451127821 k))))
+           b (/ (* (* 3.5550513109028068 (exp (/ -8103.710701484895 k))) red) (- 1. (exp (/ -30941.440860215054 k))))
+           s (* kelvin 0.001)
+           i (* (* s s) (* s s))]
+      [i (* i g) (* i b)])))
+
+; The density remap of a sample (majorants are remapped on the host: the remap is monotone).
+(defn medium-remap :context value
+  [(look : {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}) (rho : float)]
+  (if look.remap (pow (max (- rho look.floor) 0.) look.gamma) rho))
+
+(defn medium-track-look :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float))
+   (majorants : (array float)) (sigma : vec3) (scatter : float)
+   (emits : bool) (temperature : (array float)) (emission : vec3) (threshold : float) (emit-direct : bool)
+   (look : {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float})
+   (o : vec3) (d : vec3) (limit : float) (rng : int)]
   (let* [n [(float s.nx) (float s.ny) (float s.nz)]
          q (* (/ (- o s.origin) s.size) n) v (* (/ d s.size) n)
          x (medium-slab q.x v.x n.x limit) y (medium-slab q.y v.y n.y limit) z (medium-slab q.z v.z n.z limit)
@@ -74,7 +105,7 @@
                         flight (if active (/ (- 0. (log (max 0.0000000298023223876953125 r.v))) rate) 0.)
                         candidate (+ a.t flight) event (and active (< candidate end))]
                    (if event
-                     (let* [pos (+ p (* v candidate)) rho (max 0. (medium-grid sample-shape density pos))
+                     (let* [pos (+ p (* v candidate)) rho (medium-remap look (max 0. (medium-grid sample-shape density pos)))
                             fraction (min 1. (/ rho bound)) accept (draw r.next)
                             real (/ (* scatter fraction) proposal)
                             hit (and scatters (< accept.v real))
@@ -82,7 +113,8 @@
                             light (if emits
                                     (let* [heat (max 0. (- (medium-grid sample-shape temperature pos) threshold))
                                            weight (if emit-direct (/ 1. rate) (/ fraction proposal))]
-                                      (+ a.light (* (* a.tr weight) (* emission heat))))
+                                      (+ a.light (* (* a.tr weight)
+                                                     (if look.blackbody (* emission (medium-blackbody (* heat look.kelvin))) (* emission heat)))))
                                     a.light)
                             kept (- white (* sigma (/ fraction proposal)))
                             tr (* a.tr (if scatters (/ (- kept real) (max 0.0000001 (- 1. real))) kept))]
@@ -127,10 +159,29 @@
 
 (defn medium-shadow :context value
   [(m : {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float)
-         :majorants (array float) :absorption vec3 :scattering float :g float})
+         :majorants (array float) :absorption vec3 :scattering float :g float
+         :look {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}})
    (visible : bool) (o : vec3) (d : vec3) (limit : float) (rng : int)]
   (if visible
     (let* [sigma (+ m.absorption [m.scattering m.scattering m.scattering])
-           trans (medium-transmittance m.shape m.density m.majorants sigma o d limit rng)]
+           trans (medium-track-look m.shape m.density m.majorants sigma 0. false m.density [0. 0. 0.] 0. false m.look o d limit rng)]
       {:tr trans.tr :rng trans.rng})
     {:tr [1. 1. 1.] :rng rng}))
+
+; Dual-lobe HG (scene_core::volume::Look::phase): u picks the lobe and is rescaled, so a sample takes
+; the same two draws as one lobe.
+(defn medium-look-sample :context value
+  [(d : vec3) (g : float) (look : {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float})
+   (u : float) (v : float)]
+  (if look.dual
+    (if (< u look.mix)
+      (medium-phase-sample d look.g2 (min 0.99999994 (/ u look.mix)) v)
+      (medium-phase-sample d g (min 0.99999994 (/ (- u look.mix) (- 1. look.mix))) v))
+    (medium-phase-sample d g u v)))
+
+(defn medium-look-pdf :context value
+  [(g : float) (look : {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float})
+   (cos-t : float)]
+  (if look.dual
+    (+ (* (- 1. look.mix) (medium-phase-pdf g cos-t)) (* look.mix (medium-phase-pdf look.g2 cos-t)))
+    (medium-phase-pdf g cos-t)))

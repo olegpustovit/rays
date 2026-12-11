@@ -82,6 +82,83 @@ fn red_black_projects_a_rectangular_box_with_a_solid_wall() {
     assert!(rows.iter().all(|&(_, _, leak)| leak == 0.0));
 }
 
+fn assert_smoke_outlet(tier_b: bool) {
+    let rows = probe(&format!(
+        "(let* [s (volume_shape [2 6 2] [0 0 0] [1 1.5 1]) n (grid_count s)
+                solid (array/float n 0.0)
+                column (fn [(p : vec3)] (if (< (length [(- p.x 0.25) 0 (- p.z 0.25)]) 0.3) 1.0 0.0))
+                density (grid_map s (fn [(p : vec3)] (if (> p.y 1.25) (column p) 0.0)))
+                velocity (grid_map s (fn [(p : vec3)] [0 (* scale (column p)) 0]))
+                faces (fluid_faces_boundary s solid true)
+                flux (fluid_at_faces s velocity faces)
+                rhs (fluid_divergence s flux)
+                pressure (fluid_step_pressure_boundary s false faces rhs 256 {tier_b} true)
+                projected (fluid_subtract_pressure_boundary s faces flux pressure true)
+                centred (fluid_project_centres_with_mask_boundary s faces velocity pressure false true)
+                divergence (fluid_divergence s projected)
+                advanced (fluid_transport_finish_boundary float fluid_sample_float 0.0
+                           s density centred solid false 0.5 {tier_b} false true
+                           (fn [(c : int) (d : float)] d))]
+           (fluid_map_cells s (fn [(c : int)]
+             [(array/nth density c) (array/nth advanced c) (abs (array/nth divergence c))])))"
+    ));
+    let (before, after, divergence) =
+        rows.iter().fold((0., 0., 0.), |(a, b, d), &(x, y, z)| {
+            (a + x, b + y, d + z)
+        });
+    assert!(before > 0.0 && after < before * 0.75, "mass {before} -> {after}");
+    let mean = divergence / rows.len() as f64;
+    assert!(mean < 0.01, "mean divergence {mean}");
+}
+
+#[test]
+fn smoke_outlet_lets_a_rising_puff_escape_red_black() {
+    assert_smoke_outlet(false);
+}
+
+#[test]
+fn smoke_outlet_lets_a_rising_puff_escape_multigrid() {
+    assert_smoke_outlet(true);
+}
+
+#[test]
+fn smoke_decay_is_exponential_in_elapsed_time() {
+    let rows = probe(
+        "(let* [s (volume_shape [2 2 2] [0 0 0] [1 1 1]) n (grid_count s)
+                scalar (array/float n scale) zero (array/float n 0.0)
+                velocity (array/vec3 n [0 0 0])
+                seed (assoc (assoc (assoc s :velocity velocity) :temperature scalar) :density scalar)
+                source {:velocity velocity :density zero :temperature zero}
+                step (fn [v (dt : float)]
+                       (smoke_solve_step v source zero dt 0.0 0.0 2 false false false 2.0 1.0 0.0 1.0 0.0))
+                whole (step seed 0.5) halves (step (step seed 0.25) 0.25)]
+           (fluid_map_cells s (fn [(c : int)]
+             [(array/nth whole.density c) (array/nth whole.temperature c)
+              (+ (abs (- (array/nth whole.density c) (array/nth halves.density c)))
+                 (abs (- (array/nth whole.temperature c) (array/nth halves.temperature c))))])))",
+    );
+    for (density, temperature, difference) in rows {
+        assert!((density - (-0.5_f64).exp()).abs() < 1e-12);
+        assert!((temperature - (-1.0_f64).exp()).abs() < 1e-12);
+        assert!(difference < 1e-12);
+    }
+}
+
+#[test]
+fn smoke_turbulence_evolves_and_is_zero_in_empty_air() {
+    let rows = probe(
+        "(let* [s (volume_shape [8 4 4] [0 0 0] [2 1 1])]
+           (grid_map s (fn [(p : vec3)]
+             (let* [a (smoke_turbulence p 0.3 0.0 scale)
+                    b (smoke_turbulence p 0.3 0.1 scale)
+                    empty (smoke_turbulence p 0.3 0.1 0.0)]
+               [(length a) (length (- a b)) (length empty)]))))",
+    );
+    assert!(rows.iter().any(|&(a, _, _)| a > 0.1));
+    assert!(rows.iter().any(|&(_, change, _)| change > 0.1));
+    assert!(rows.iter().all(|&(_, _, empty)| empty == 0.0));
+}
+
 #[test]
 fn closed_box_retains_each_dye_channel_under_buoyancy() {
     let rows = probe(
@@ -104,6 +181,56 @@ fn closed_box_retains_each_dye_channel_under_buoyancy() {
         rows.iter().any(|&(x, _, _)| x.abs() > 0.01),
         "dye did not move"
     );
+}
+
+#[test]
+fn limited_ink_flux_keeps_each_channel_positive_and_conservative() {
+    let rows = probe("(let* [s (volume_shape [12 2 3] [0 0 0] [12 2 3]) n (grid_count s)
+                   pulse (grid_map s (fn [(p : vec3)]
+                           (let* [q (* scale (max 0.0 (- 1.0 (* 0.35 (abs (- p.x 5.0))))))]
+                             [q (* 0.5 q) (* q q)])))
+                   faces (fluid_faces s (array/float n 0.0))
+                   velocity (array/vec3 n [0.8 0.0 0.0])
+                   flux (fluid_at_faces s velocity faces)
+                   donor (ink_transport s pulse flux 0.8)
+                   limited (ink_transport_limited s pulse flux 0.8)]
+              (map (fn [(i : int)]
+                (if (< i n)
+                  (- (array/nth pulse i) (array/nth limited i))
+                  (let* [c (int/sub i n) a (array/nth donor c) b (array/nth limited c)]
+                    [(dot a a) (dot b b) (min b.x (min b.y b.z))])))
+                (array/range (int/mul n 2) :type int)))");
+    let (delta, quality) = rows.split_at(rows.len() / 2);
+    let mass = delta.iter().fold([0.0; 3], |a, &(x, y, z)| {
+        [a[0] + x, a[1] + y, a[2] + z]
+    });
+    assert!(mass.iter().all(|m| m.abs() < 1e-12), "mass error {mass:?}");
+    let (donor, limited) = quality
+        .iter()
+        .fold((0., 0.), |(a, b), &(x, y, _)| (a + x, b + y));
+    assert!(limited > donor, "dye variance {donor} -> {limited}");
+    assert!(quality.iter().all(|&(_, _, q)| q >= -1e-14));
+}
+
+#[test]
+fn ink_donor_caps_preserve_mass_at_a_courant_number_above_one_half() {
+    // At a total Courant number of 1.8 this takes two 0.9 substeps. The dye
+    // ramp permits a reconstructed face value beyond the donor's cap.
+    let rows = probe(
+        "(let* [s (volume_shape [12 2 3] [0 0 0] [12 2 3]) n (grid_count s)
+                seed (grid_map s (fn [(p : vec3)]
+                        (let* [q (* scale (max 0.0 (- 1.0 (* 0.9 (abs (- p.x 5.25))))))]
+                          [q (* 0.5 q) (* q q)])))
+                faces (fluid_faces s (array/float n 0.0))
+                velocity (array/vec3 n [1.0 0.0 0.0])
+                flux (fluid_at_faces s velocity faces)
+                dye (ink_transport_limited s seed flux 1.8)]
+           (map (fn [(a : vec3) (b : vec3)] [(dot a [1 1 1]) (dot b [1 1 1])
+                  (min b.x (min b.y b.z))]) seed dye))",
+    );
+    let (before, after) = rows.iter().fold((0., 0.), |(a, b), &(x, y, _)| (a + x, b + y));
+    assert!((before - after).abs() < 1e-12, "mass {before} -> {after}");
+    assert!(rows.iter().all(|&(_, _, q)| q >= -1e-14));
 }
 
 #[test]
@@ -499,7 +626,7 @@ fn smoke_cpu_step_timing() {
     session::close(&mut session);
     samples.sort_by(f64::total_cmp);
     let median = (samples[9] + samples[10]) / 2.0;
-    println!("CPU smoke {size}Ã‚Â³, 8 domains, 20 cooks: median {median:.3} ms, p90 {:.3} ms", samples[17]);
+    println!("CPU smoke {size}Ãƒâ€šÃ‚Â³, 8 domains, 20 cooks: median {median:.3} ms, p90 {:.3} ms", samples[17]);
 }
 
 fn pressure_probe_source(resolution: u32) -> String {

@@ -48,7 +48,7 @@
 
 ; ---- Scene3Volume: back-face ray marcher ----
 ; Buffer 0: 8 box corners in local space (3 floats each).
-; Buffer 1: params (128-float header + up to 16 lights x 20 floats = 448 floats).
+; Buffer 1: params (128-float header + up to 16 lights x 20 floats + 8 look words = 456 floats).
 ; Buffer 2: bricks, then density: per 8^3 brick (x fastest, counts at words 99..101) the maximum
 ;   density and temperature over its cells and a one-cell apron (scene_core::volume::brick_maxima).
 ; Texture 4 (sampler 5): 3D Rgba16Float volume texture (R = density, G = temperature).
@@ -73,6 +73,24 @@
     (let* [inv (/ 1. d) t0 (* (- lo o) inv) t1 (* (- hi o) inv)]
       (if (<= t0 t1) [t0 t1] [t1 t0]))))
 
+; Dual-lobe HG with both eccentricities scaled by k (scene_core::volume::Look::phase).
+(defn look-phase :context value [(c : float) (g : float) (back : float) (mix : float) (k : float)]
+  (if (> mix 0.)
+    (+ (* (- 1. mix) (hg-phase c (* g k))) (* mix (hg-phase c (* back k))))
+    (hg-phase c (* g k))))
+
+; scene_core::volume::blackbody: Planck at 630/532/465 nm white-balanced at 6500 K, times (K/1000)^4.
+(defn blackbody :context value [(kelvin : float)]
+  (if (<= kelvin 0.)
+    [0. 0. 0.]
+    (let* [k (min (max kelvin 1.) 100000.)
+           red (- 1. (exp (/ -22837.730158730159 k)))
+           g (/ (* (* 1.9381797505019653 (exp (/ -4206.950292397662 k))) red) (- 1. (exp (/ -27044.680451127821 k))))
+           b (/ (* (* 3.5550513109028068 (exp (/ -8103.710701484895 k))) red) (- 1. (exp (/ -30941.440860215054 k))))
+           s (* kelvin 0.001)
+           i (* (* s s) (* s s))]
+      [i (* i g) (* i b)])))
+
 (defn integrate-step-channel :context value [(s : float) (sigma-t : float) (dt : float)]
   (let* [tau (* sigma-t dt)
          step-t (exp (* -1. tau))
@@ -82,6 +100,36 @@
 (defn aces-channel :context value [(x : float)]
   (let* [m (/ (* x (fma 2.51 x 0.03)) (fma x (fma 2.43 x 0.59) 0.14))]
     (pow (min (max m 0.) 1.) 0.45454543828964233)))
+
+; The root film's curves for word 109 >= 2 (rays_pathtracer resolve_preview.rays film-grade): 2 AgX
+; (Sobotka's base, display-encoded), 3 Filmic (Hable, bias 2, white 11.2), 4 Reinhard (extended, on
+; luminance, white 4), 5 Linear; each then gamma 2.2 except AgX.
+(defn unit1 :context value [(c : float)] (min 1. (max 0. c)))
+(defn gamma1 :context value [(c : float)] (pow (unit1 c) 0.45454543828964233))
+(defn hable :context value [(x : float)]
+  (- (/ (+ (* x (+ (* 0.15 x) 0.05)) 0.004) (+ (* x (+ (* 0.15 x) 0.5)) 0.06)) (/ 0.02 0.3)))
+(defn agx-curve :context value [(c : float)]
+  (let* [x (/ (+ (min 4.026069 (max -12.47393 (* (log (max c 0.0000000001)) 1.4426950408889634))) 12.47393) 16.499999)
+         x2 (* x x) x4 (* x2 x2)]
+    (- (+ (* 0.1191 x) (+ (* 0.4298 x2) (+ (* 31.96 x4) (* 15.5 (* x4 x2)))))
+       (+ 0.00232 (+ (* 6.868 (* x2 x)) (* 40.14 (* x4 x)))))))
+(defn film-curve :context value [(k : vec3) (curve : float)]
+  (cond
+    (< curve 2.5)
+      (let* [a [(agx-curve (dot3 k [0.842479062253094 0.0784335999999992 0.0792237451477643]))
+                (agx-curve (dot3 k [0.0423282422610123 0.878468636469772 0.0791661274605434]))
+                (agx-curve (dot3 k [0.0423756549057051 0.0784336 0.879142973793104]))]]
+        [(unit1 (dot3 a [1.19687900512017 -0.0980208811401368 -0.0990297440797205]))
+         (unit1 (dot3 a [-0.0528968517574562 1.15190312990417 -0.0989611768448433]))
+         (unit1 (dot3 a [-0.0529716355144438 -0.0980434501171241 1.15107367264116]))])
+    (< curve 3.5)
+      (let* [white (hable 11.2)]
+        [(gamma1 (/ (hable (* 2. k.x)) white)) (gamma1 (/ (hable (* 2. k.y)) white)) (gamma1 (/ (hable (* 2. k.z)) white))])
+    (< curve 4.5)
+      (let* [lk (max (dot3 k [0.2126 0.7152 0.0722]) 0.)
+             f (/ (+ 1. (/ lk 16.)) (+ 1. lk))]
+        [(gamma1 (* k.x f)) (gamma1 (* k.y f)) (gamma1 (* k.z f))])
+    :else [(gamma1 k.x) (gamma1 k.y) (gamma1 k.z)]))
 
 ; Ray parameter where the ray leaves [lo, hi] along an axis moving at d (cell units; inv = 1/d).
 (defn axis-exit :context value [(o : float) (d : float) (inv : float) (lo : float)]
@@ -99,14 +147,15 @@
   [(params : (array float))
    (m : {:inv-res vec3 :half vec3 :lhalf vec3 :lz float :layers float :density-scale float
          :emit-scale float :emit-thresh float :emit-color vec3 :scattering vec3 :sigma-t vec3
-         :phase-g float :ambient vec3 :ray-dir-w vec3 :has-temp bool :only-trans bool :light-count int})
+         :phase-g float :ambient vec3 :ray-dir-w vec3 :has-temp bool :only-trans bool :light-count int
+         :remap bool :floor float :gamma float :kelvin float :back float :mix float :octaves int :falloff float})
    (acc-l : vec3) (acc-t : vec3) (u : vec3) (p-world : vec3) (dt-world : float)]
   (let* [unit (* u m.inv-res)
          sample (gpu/sample_3d 4 [(clamp-unit unit.x m.half.x) (clamp-unit unit.y m.half.y) (clamp-unit unit.z m.half.z)])
-         rho (* (max sample.x 0.) m.density-scale)
-         emit-t (if (> m.emit-scale 0.)
-                  (* (max (- (if m.has-temp sample.y rho) m.emit-thresh) 0.) m.emit-scale)
-                  0.)]
+         scaled (* (max sample.x 0.) m.density-scale)
+         rho (if m.remap (pow (max (- scaled m.floor) 0.) m.gamma) scaled)
+         heat (if (> m.emit-scale 0.) (max (- (if m.has-temp sample.y scaled) m.emit-thresh) 0.) 0.)
+         emit-t (* heat m.emit-scale)]
     (if (and (<= rho 0.) (<= emit-t 0.))
       {:l acc-l :t acc-t}
       (let* [st (* m.sigma-t rho)]
@@ -126,10 +175,24 @@
                            (let* [base (int/add 128 (int/mul li 20))
                                   origin (at3 params (int/add base 1))
                                   direction (if (< (array/nth params base) 0.5) (unit3 (neg3 origin)) (unit3 (- origin p-world)))
-                                  phase (hg-phase (dot3 m.ray-dir-w direction) m.phase-g)
+                                  c (dot3 m.ray-dir-w direction)
                                   light (gpu/sample_3d 7 [lx ly (/ (fma (float li) m.lz lz) depth)])]
-                             (fma3 (xyz light) [phase phase phase] s-acc)))
-                 source (+ (* m.emit-color emit-t) (* (* m.scattering rho) scatter))
+                             (if (int/le m.octaves 1)
+                               (let* [phase (if (> m.mix 0.) (look-phase c m.phase-g m.back m.mix 1.) (hg-phase c m.phase-g))]
+                                 (fma3 (xyz light) [phase phase phase] s-acc))
+                               ; Wrenninge octaves: the bake holds unshadowed radiance and, in alpha,
+                               ; the optical depth toward the light (scene_core::volume::march_ray_look).
+                               (let* [neg-od (* light.w -1.)
+                                      oct (fold [o {:s s-acc :k 1.}] [i (range m.octaves)]
+                                            (let* [e (* neg-od o.k)
+                                                   w (* o.k (look-phase c m.phase-g m.back m.mix o.k))
+                                                   tr [(exp (* e m.sigma-t.x)) (exp (* e m.sigma-t.y)) (exp (* e m.sigma-t.z))]]
+                                              {:s (fma3 (* (xyz light) tr) [w w w] o.s) :k (* o.k m.falloff)}))]
+                                 oct.s))))
+                 emitted (if (> m.kelvin 0.)
+                           (* m.emit-color (* (blackbody (* heat m.kelvin)) m.emit-scale))
+                           (* m.emit-color emit-t))
+                 source (+ emitted (* (* m.scattering rho) scatter))
                  ir (integrate-step-channel source.x st.x dt-world)
                  ig (integrate-step-channel source.y st.y dt-world)
                  ib (integrate-step-channel source.z st.z dt-world)]
@@ -200,7 +263,12 @@
                 :emit-color (at3 params 84) :scattering scattering :sigma-t (+ (at3 params 76) scattering)
                 :phase-g (array/nth params 71) :ambient (* (at3 params 96) 0.07957747154594767)
                 :ray-dir-w ray-dir-w :has-temp has-temp
-                :only-trans (and (> pass-mode 0.5) (< pass-mode 1.5)) :light-count light-count}
+                :only-trans (and (> pass-mode 0.5) (< pass-mode 1.5)) :light-count light-count
+                ; words 448..455: the look (scene_core::volume::Look); kelvin 0 is the constant ramp
+                :remap (> (array/nth params 450) 0.5) :floor (array/nth params 448) :gamma (array/nth params 449)
+                :kelvin (array/nth params 451) :back (array/nth params 452) :mix (array/nth params 453)
+                :octaves (let* [o (int (array/nth params 454))] (if (int/lt o 1) 1 (if (int/gt o 8) 8 o)))
+                :falloff (array/nth params 455)}
              ; Samples stay on the lattice t-near + (k + jitter) dt-local. Samples outside the cells
              ; that hold density (words 115..120, when word 121 is set) read zero, so k runs only
              ; over the lattice points inside them. A sample in a brick whose apron maxima hold no
@@ -247,11 +315,14 @@
                        :until (fn [prev next] next.done))
              t-avg (/ (+ (+ marched.t.x marched.t.y) marched.t.z) 3.)
              alpha (min (max (- 1. t-avg) 0.) 1.)
-             rad (if (> (array/nth params 109) 0.5)
+             curve (array/nth params 109)
+             rad (if (> curve 0.5)
                    (let* [exp-s (array/nth params 110)]
-                     [(aces-channel (* marched.l.x exp-s))
-                      (aces-channel (* marched.l.y exp-s))
-                      (aces-channel (* marched.l.z exp-s))])
+                     (if (> curve 1.5)
+                       (film-curve (* marched.l exp-s) curve)
+                       [(aces-channel (* marched.l.x exp-s))
+                        (aces-channel (* marched.l.y exp-s))
+                        (aces-channel (* marched.l.z exp-s))]))
                    marched.l)]
         (cond
           m.only-trans [marched.t.x marched.t.y marched.t.z alpha]

@@ -80,6 +80,10 @@ pub struct Scene3 {
     separate_specular: bool,
     samples: i64,
     world: Option<world::Baked>,
+    /// The root film for raster volumes (`with_film`): tonemap index of
+    /// `flow_check::op::FILM_TONEMAPS` (0 ACES, 1 AgX, 2 Filmic, 3 Reinhard, 4 Linear) and exposure in
+    /// stops. None keeps the volume pass's original curve (ACES under a World, none without).
+    film: Option<(i64, f64)>,
 }
 
 pub fn depth_state(write: Option<bool>) -> DepthState {
@@ -94,6 +98,7 @@ pub fn empty() -> Scene3 {
         separate_specular: false,
         samples: 1,
         world: None,
+        film: None,
     }
 }
 
@@ -118,6 +123,7 @@ pub fn create(
         separate_specular: separate_specular.unwrap_or(false),
         samples,
         world: None,
+        film: None,
     })
 }
 
@@ -202,6 +208,11 @@ pub fn volume(medium: Option<volume::Medium>, value: volume::Volume) -> Node {
 }
 
 /// Light the scene with a baked `World` instead of Blinn-Phong.
+/// The root film's tonemap (index into `FILM_TONEMAPS`) and exposure (stops) for raster volumes.
+pub fn with_film(tonemap: i64, exposure: f64, scene: &Scene3) -> Scene3 {
+    Scene3 { film: Some((tonemap.clamp(0, 4), exposure)), ..scene.clone() }
+}
+
 pub fn with_world(baked: world::Baked, scene: &Scene3) -> Scene3 {
     Scene3 { world: Some(baked), ..scene.clone() }
 }
@@ -409,6 +420,10 @@ pub mod walk {
     pub fn world(scene: &Scene3) -> Option<world::Baked> {
         scene.world.clone()
     }
+
+    pub fn film(scene: &Scene3) -> Option<(i64, f64)> {
+        scene.film
+    }
 }
 
 fn same_texture(a: &Option<Texture>, b: &Option<Texture>) -> bool {
@@ -472,6 +487,7 @@ pub fn same(a: &Scene3, b: &Scene3) -> bool {
         && a.separate_specular == b.separate_specular
         && a.samples == b.samples
         && same_world(&a.world, &b.world)
+        && a.film == b.film
 }
 
 #[cfg(test)]

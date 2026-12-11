@@ -592,6 +592,46 @@ fn gpu_rays_volume_sphere_golden() {
     assert_eq!(live_handles(), baseline, "volume golden live-handle delta");
 }
 
+/// The fixture sphere with every look control (density remap, blackbody emission from density,
+/// dual-lobe phase, three scattering octaves over an unshadowed bake, a 24^3 light grid) matches the
+/// CPU reference ray marcher within the filtered tier, 3/255 per channel.
+fn gpu_rays_volume_look_matches_cpu() {
+    if !common::gpu() {
+        return;
+    }
+    common::release_keepalive();
+    let baseline = live_handles();
+    let (sphere, smoke, key, cam) = sphere_frame();
+    let look = volume::look(volume::Look {
+        density_floor: 0.2,
+        density_gamma: 1.5,
+        ramp: volume::Ramp::Blackbody,
+        kelvin: 3000.,
+        phase_back: -0.3,
+        phase_mix: 0.3,
+        octaves: 3,
+        octave_falloff: 0.5,
+        light_resolution: 24,
+    })
+    .expect("look");
+    let med = volume::Medium { emission: volume::emission(vec3::create(1., 0.9, 0.8), 0.02, 0.2).expect("emission"), look, ..smoke };
+    let (w, h) = (96, 96);
+    let canvas_ = canvas::create(w, h).expect("canvas");
+    let ambient = color::rgb(51, 51, 51);
+    let bg = color::rgb(13, 13, 20);
+    let s = d3::create(Some(vec![key.clone()]), Some(ambient), None, None, vec![d3::volume(Some(med), sphere.clone())]).expect("scene");
+    render(&canvas_, None, &[scene::clear(bg), scene::view3d(None, &cam, s)]);
+    let a = 51. / 255.;
+    let reference = volume::render_view(&sphere, &med, &mat4::identity(), &cam, (0, 0, w, h), &[key], vec3::create(a, a, a),
+        vec3::create(13. / 255., 13. / 255., 20. / 255.), None, true).expect("cpu reference");
+    let (worst, count) = cpu_mismatch(&canvas_, &reference, 3);
+    let centre = rgba(&canvas_, w / 2, h / 2);
+    let _ = canvas::destroy(&canvas_);
+    assert!(count == 0, "look sphere vs CPU reference: {count} pixels past 3/255 (max {worst})");
+    assert!(centre.0 > centre.2 + 20, "blackbody core is warm: {centre:?}");
+    assert_eq!(live_handles(), baseline, "volume look live-handle delta");
+}
+
 /// A homogeneous ink box over white matches Beer-Lambert per channel at every pixel (the CPU
 /// reference is exact here: constant density), and an opaque surface inside the box and one in
 /// front of it occlude by depth: in front untouched, inside attenuated over the half chord.
@@ -825,6 +865,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("gpu_rays_float32_attribute_stream", gpu_rays_float32_attribute_stream),
     ("gpu_rays_volume_sphere_and_beer_lambert", gpu_rays_volume_sphere_and_beer_lambert),
     ("gpu_rays_volume_sphere_golden", gpu_rays_volume_sphere_golden),
+    ("gpu_rays_volume_look_matches_cpu", gpu_rays_volume_look_matches_cpu),
     ("gpu_rays_volume_beer_lambert_and_depth", gpu_rays_volume_beer_lambert_and_depth),
     ("gpu_rays_volume_free_parity", gpu_rays_volume_free_parity),
     ("gpu_rays_volume_perf", gpu_rays_volume_perf),
