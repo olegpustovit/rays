@@ -381,17 +381,19 @@ fn solve_nodes_match_direct_steps(solver: &str, grids: &[&str], seed: &str, knob
     source.push_str(&format!(r#"
       (graph simulation :context sop
         (sop/{solver}_solve (sop/volume_pack (seed_box)) (sop/test_rate) :dt 0.05 {knobs} :sweeps 3))"#));
-    for (reference, steps) in [("first", 1), ("second", 2)] {
-        source.push_str(&format!(r#"
-              (graph {solver}_{reference} :context sop
-                (let* [b (seed_box)
-                       v {{:nx b.nx :ny b.ny :nz b.nz :origin b.origin :size b.size :velocity b.velocity {seed}}}
-                       solid (exact (grid_map b (fn [(p : vec3)] 0.0)))]
-                  (sop/volume_pack
-                    (let* [result (iterate {steps} {{:field v :rate 1.0}}
-                      (fn [prev] {{:field (exact ({solver}_solve prev.field (rate_box prev.rate) solid {args})) :rate (+ prev.rate 1.0)}}))]
-                      result.field))))"#));
-    }
+    let reference_grids = grids.iter()
+        .map(|name| format!(":{name} result.field.{name} :first_{name} result.previous.{name}"))
+        .collect::<Vec<_>>().join(" ");
+    source.push_str(&format!(r#"
+      (graph reference :context sop
+        (let* [b (seed_box)
+               v {{:nx b.nx :ny b.ny :nz b.nz :origin b.origin :size b.size :velocity b.velocity {seed}}}
+               solid (exact (grid_map b (fn [(p : vec3)] 0.0)))
+               result (iterate 2 {{:previous v :field v :rate 1.0}}
+                 (fn [prev] {{:previous prev.field
+                              :field (exact ({solver}_solve prev.field (rate_box prev.rate) solid {args}))
+                              :rate (+ prev.rate 1.0)}}))]
+          (sop/volume_pack {{:nx b.nx :ny b.ny :nz b.nz :origin b.origin :size b.size {reference_grids}}})))"#));
     source.push(')');
     let workspace = crate::lower::workspace(None, Vec::new(), crate::lower::Options::default(), &parse(&source))
         .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
@@ -401,8 +403,10 @@ fn solve_nodes_match_direct_steps(solver: &str, grids: &[&str], seed: &str, knob
         assert!(g.network.states.is_empty());
         sop::edit_graph::compile_node(&g.network.geometry, g.root.unwrap()).unwrap()
     };
-    let reference = |name| grid_bits(&cook_volume(1, &compile(&format!("{solver}_{name}"))), grids);
-    let (first, second) = (reference("first"), reference("second"));
+    let reference = cook_volume(1, &compile("reference"));
+    let first_names: Vec<_> = grids.iter().map(|name| format!("first_{name}")).collect();
+    let first = grid_bits(&reference, &first_names.iter().map(String::as_str).collect::<Vec<_>>());
+    let second = grid_bits(&reference, grids);
     assert_ne!(first, second, "{solver} must evolve");
     for (domains, generation) in [(1, 0), (8, 2)] {
         let node = compile("simulation");

@@ -23,7 +23,10 @@
          ratio (/ (/ dt (float steps)) h)]
     (iterate steps dye (fn [(g : (array vec3))]
       (fluid_map_cells s (fn [(c : int)]
-        (let* [dc (array/nth g c) hi (* ratio (array/nth flux c)) lo (* ratio (fluid_face_lower s flux c))
+        (let* [centre (array/nth g c)
+               ; Preserve the dye type during provisional inference of an outer iterate.
+               dc [centre.x centre.y centre.z]
+               hi (* ratio (array/nth flux c)) lo (* ratio (fluid_face_lower s flux c))
                transfer (fn [(v : float) (a : vec3) (b : vec3)] (* v (if (> v 0.0) a b)))
                at (fn [(i : int) (j : int) (k : int)] (array/nth g (fluid_neighbour s c i j k)))]
           (+ (+ dc (- (transfer lo.x (at -1 0 0) dc) (transfer hi.x dc (at 1 0 0))))

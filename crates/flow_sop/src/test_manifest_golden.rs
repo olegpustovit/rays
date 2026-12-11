@@ -63,11 +63,23 @@ const GOLDEN: &str = include_str!("../flow_manifest.sexp");
         }).unwrap().join().unwrap_or_else(|_| panic!("node golden {name} failed"));
     }
 
+    const SOLVER_NODES: [&str; 3] = ["sop/smoke_solve", "sop/ink_solve", "sop/ink_solve_refined"];
+
     fn node_goldens(part: usize) {
         let nodes = catalog::node_definitions().unwrap();
         let size = nodes.len().div_ceil(4);
-        for node in nodes.iter().skip(part * size).take(size) { checked_node_matches(&node.kind.qualified); }
+        for node in nodes.iter().skip(part * size).take(size) {
+            if !SOLVER_NODES.contains(&node.kind.qualified.as_str()) {
+                checked_node_matches(&node.kind.qualified);
+            }
+        }
     }
+
+    // Each solver expands a pressure solve and transport when checked in isolation.
+    // Give each the same case deadline as the other goldens.
+    #[test] fn smoke_solve_golden() { checked_node_matches(SOLVER_NODES[0]) }
+    #[test] fn ink_solve_golden() { checked_node_matches(SOLVER_NODES[1]) }
+    #[test] fn refined_ink_solve_golden() { checked_node_matches(SOLVER_NODES[2]) }
     #[test] fn node_goldens_1() { node_goldens(0) }
     #[test] fn node_goldens_2() { node_goldens(1) }
     #[test] fn node_goldens_3() { node_goldens(2) }
