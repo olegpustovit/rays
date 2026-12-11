@@ -51,8 +51,10 @@
      (push : float) (spread : float) (drift : float) (amount : float) (p : vec3)]
     (let* [d (volume_sample shape density p)
            v (volume_sample_vec3 shape velocity p)
-           ; Soft vertical envelope: full mid-band, gentle residual at the tip (no hard hem kink).
-           fade (max 0.12 (min 1.0 (* (- 2.1 (abs (- p.y 0.15))) 1.15)))
+           ; Height along the 3-unit curtain (base y=-1.45); taper deflection to 0 over the top 15%.
+           along (max 0.0 (min 1.0 (/ (- p.y -1.45) 3.0)))
+           top_taper (min 1.0 (/ (max 0.0 (- 0.85 along)) 0.15))
+           fade (* top_taper (max 0.0 (min 1.0 (* (- 2.1 (abs (- p.y 0.15))) 1.15))))
            u (max 0.0 (min 1.0 (* d 0.75)))
            w (* fade (* u (* u (- 3.0 (* 2.0 u)))))
            soft_x (/ p.x (+ (abs p.x) 0.22))
@@ -64,7 +66,8 @@
 
   ; Buoyant plume solved with V3's clamped MacCormack + 3-level multigrid V-cycle (tier_b = true on multiples of 4).
   ; sop/smoke_solve advances one step per cooked frame from the seed; play the timeline to evolve the plume.
-  (graph smoke :context sop [(buoyancy : float 2.8) (confinement : float 8.4) (sweeps : int 6)]
+  ; Open-top plume (vol-smoke solver): smoke leaves +Y so f60 does not form a lid shelf under the strands.
+  (graph smoke :context sop [(buoyancy : float 3.6) (confinement : float 16.0) (sweeps : int 6)]
     (let* [res [12.0 16.0 12.0]
            origin [-1.0 -1.4 -1.0]
            size [2.0 3.0 2.0]
@@ -72,11 +75,16 @@
            src (sop/volume_pack (smoke_source res origin size))]
       (sop/smoke_solve seed
                        src
-                       :dt 0.06
+                       :dt 0.04
                        :buoyancy buoyancy
                        :confinement confinement
                        :sweeps sweeps
-                       :tier_b true)))
+                       :tier_b true
+                       :open_top true
+                       :cooling 0.8
+                       :dissipation 0.35
+                       :turbulence 9.0
+                       :turbulence_scale 0.28)))
 
   ; Vertical curtain of strands softly parted by smoke density and plume velocity, then curve-smoothed.
   ; Open polylines with a point float `width` (world-space diameter) are traced as strands.
