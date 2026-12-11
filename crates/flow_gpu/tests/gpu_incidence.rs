@@ -131,6 +131,36 @@ fn active_volume_tiles() {
     pipelines::close(&pipes);
 }
 
+fn active_volume_tiles_crosses_dispatch_row() {
+    if !common::gpu() { return; }
+    let lease = common::lease();
+    let device = renderer::renderer::gpu_device(&lease);
+    let queue = renderer::renderer::gpu_queue(&lease);
+    let pipes = pipelines::create(&|| 0., &device);
+    let count = 32769;
+    let cells = 8 * count;
+    let signal = buffer(&device, cells);
+    let velocity = buffer(&device, 3 * cells);
+    let flags = buffer(&device, count);
+    let tiles = buffer(&device, count);
+    let arguments = buffer(&device, 4);
+    write(&signal, &vec![1.0_f32.to_bits(); cells as usize]);
+    write(&velocity, &vec![0; 3 * cells as usize]);
+    let commands = b::begin_commands(&queue).unwrap();
+    let encoder = b::compute_encoder(&commands).unwrap();
+    run::encode_active_volume_tiles(&encoder, &pipes, [1, 1, cells as u32], &signal, &velocity, 0.1,
+        run::ActiveVolumeTiles { flags: &flags, tiles: &tiles, arguments: &arguments }).unwrap();
+    b::end_compute(&encoder).unwrap();
+    let receipt = b::commit(&commands).unwrap();
+    b::complete_through(&queue, receipt.epoch).unwrap();
+    assert_eq!(read(&arguments, 4), [32768, 2, 1, count as u32]);
+    let mut ids = read(&tiles, count as usize);
+    ids.sort_unstable();
+    assert!(ids.into_iter().eq(0..count as u32));
+    for b in [&signal, &velocity, &flags, &tiles, &arguments] { b::destroy_buffer(b).unwrap(); }
+    pipelines::close(&pipes);
+}
+
 fn volume_point_bins() {
     if !common::gpu() { return; }
     let gpu = common::lease();
@@ -234,4 +264,12 @@ fn constant_arrays() {
     scope.executor().close();
     flow_gpu::host::close(&host);
 }
-pub const CASES: &[(&str, fn())] = &[("incidence", incidence), ("cell_order", cell_order), ("active_volume_tiles", active_volume_tiles), ("volume_point_bins", volume_point_bins), ("planes", planes), ("constant_arrays", constant_arrays)];
+pub const CASES: &[(&str, fn())] = &[
+    ("incidence", incidence),
+    ("cell_order", cell_order),
+    ("active_volume_tiles", active_volume_tiles),
+    ("active_volume_tiles_crosses_dispatch_row", active_volume_tiles_crosses_dispatch_row),
+    ("volume_point_bins", volume_point_bins),
+    ("planes", planes),
+    ("constant_arrays", constant_arrays),
+];
