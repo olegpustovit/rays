@@ -240,35 +240,33 @@ fn a_isogrid() {
 }
 
 fn find_node(p: &mut P) -> ((f64, f64), (f64, f64)) {
-    let mut node = None;
-    let mut empty = None;
-    let step = if std::env::var("RAYS_SLOW").as_deref() == Ok("1") { 16 } else { 24 };
-    'scan: for y in (40..440).step_by(step) {
-        for x in (890..1270).step_by(step) {
-            let q = (x as f64, y as f64);
-            p.step(&[], [Event::PointerMoved(q)], q);
-            p.step(
-                &[],
-                [
-                    Event::PointerPressed(MouseButton::LeftButton, q),
-                    Event::PointerReleased(MouseButton::LeftButton, q),
-                ],
-                q,
-            );
-            p.idle(2, q);
-            let s = p.selected();
-            if s > 0 && node.is_none() {
-                node = Some(q);
+    use flow_graph::projection::Item;
+    use rays_graph::scope_frame::{sx, sy};
+
+    let (node, empty) = {
+        let graph = p.graph();
+        let bounds = |x, y, w, h| (sx(graph, x), sy(graph, y), sx(graph, x + w), sy(graph, y + h));
+        let in_view = |(x, y): (f64, f64)| {
+            x > graph.x as f64 + 12. && x < (graph.x + graph.width) as f64 - 12.
+                && y > graph.y as f64 + 30. && y < (graph.y + graph.height) as f64 - 12.
+        };
+        let node = graph.geo.items.iter().filter_map(|(card, x, y)| {
+            if !matches!(&card.item, Item::Item(node) if node.zone.is_none()) {
+                return None;
             }
-            if s == 0 && empty.is_none() {
-                empty = Some(q);
-            }
-            if node.is_some() && empty.is_some() {
-                break 'scan;
-            }
-        }
-    }
-    let (node, empty) = (node.expect("no node found"), empty.expect("no empty point"));
+            let at = (sx(graph, x + card.w / 2.), sy(graph, y + card.h.min(20.) / 2.));
+            in_view(at).then_some(at)
+        }).next().expect("no visible card");
+        let empty = (0..graph.height).step_by(24).flat_map(|y| {
+            (0..graph.width).step_by(24).map(move |x| ((graph.x + x) as f64, (graph.y + y) as f64))
+        }).find(|&(x, y)| {
+            in_view((x, y)) && graph.geo.items.iter().all(|(card, ax, ay)| {
+                let (x0, y0, x1, y1) = bounds(*ax, *ay, card.w, card.h);
+                x < x0 - 8. || x > x1 + 8. || y < y0 - 8. || y > y1 + 8.
+            })
+        }).expect("no empty point in the graph");
+        (node, empty)
+    };
     p.step(&[], [Event::PointerMoved(node)], node);
     p.step(
         &[],
