@@ -316,10 +316,10 @@ pub fn run_ref_picker() {
     (graph editor :context editor
       (ui/workspace (ui/split "horizontal" (ui/graph "scene") (ui/inspector)))))"#;
     let mut r = Run::new(editor(text));
+    r.e.core.ui.borrow_mut().set_a11y(true);
     let m = (450., 300.);
     r.step(m, vec![]);
     r.step(m, vec![]);
-    let (ix, iy, _, _) = r.panes().inspector;
     let click = |r: &mut Run, p: (f64, f64)| {
         r.step(p, vec![Event::PointerMoved(p)]);
         r.step(p, vec![Event::PointerPressed(LB, p), Event::PointerReleased(LB, p)]);
@@ -328,9 +328,14 @@ pub fn run_ref_picker() {
     click(&mut r, ((bx + 60) as f64, (by + 12) as f64));
     r.step(m, vec![]);
     check(r.dump("scope selected") == "scene/geom", &format!("the scene geometry node was not selected, got: {}", r.dump("scope selected")));
-    click(&mut r, ((ix + 180) as f64, (iy + 190) as f64));
+    let center = |rect: pxui::Rect| (f64::from(rect.x + rect.w / 2.0), f64::from(rect.y + rect.h / 2.0));
+    let row = pxui::testing::find(&r.e.core.ui.borrow(), pxui::Role::Label, "Geometry")
+        .expect("Geometry inspector row");
+    r.click((f64::from(row.x + row.w * 0.75), center(row).1));
     r.step(m, vec![]);
-    click(&mut r, ((ix + 180) as f64, (iy + 245) as f64));
+    let target = pxui::testing::find(&r.e.core.ui.borrow(), pxui::Role::MenuItem, "g2")
+        .expect("g2 graph picker item");
+    r.click(center(target));
     r.step(m, vec![]);
     check(has(&r.source(), "(ref g2)"), &format!("inspector ref picker did not change ref to g2: {}", r.source()));
     undo(&mut r);
