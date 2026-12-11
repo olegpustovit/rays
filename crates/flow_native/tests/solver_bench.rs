@@ -117,6 +117,12 @@ fn smoke_step_consumes_resident_volumes() {
             assert!(density.iter().all(|v| (v - 1.04).abs() < 1e-4));
         }
     }
+    let scratch_peak = mem::report_with(mem::ReportOptions { walk: false, ..Default::default() }).owners
+        .iter().filter(|owner| owner.name == "flow_gpu.resident" && owner.pool == mem::Pool::Device)
+        .map(|owner| owner.peak).sum::<i64>();
+    sample_line(&format!("32^3 smoke resident scratch peak {scratch_peak} bytes"));
+    let scratch_limit = (ok(volume::cell_count(resolution)) * size_of::<f32>() * 24) as i64;
+    assert!((1..=scratch_limit).contains(&scratch_peak), "resident scratch peak {scratch_peak} exceeds {scratch_limit} bytes");
     session::close(&mut session);
     drop(root);
     drop(workspace);

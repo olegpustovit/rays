@@ -1682,6 +1682,7 @@ struct Ctx {
     clobber: bool,
     in_loop: std::cell::Cell<bool>,
     aliases: Vec<Vec<i64>>,
+    resident_references: Vec<usize>,
 }
 
 fn addr(s: &Statement) -> usize { s as *const Statement as usize }
@@ -1933,6 +1934,37 @@ impl Ctx {
         let kept: Vec<&Statement> = if in_loop { statements.iter().filter(|s| !self.hoisted(s)).collect() } else { statements.iter().collect() };
         let top = !in_loop;
         let arena_dying: Option<&Vec<Vec<i64>>> = if top_body { self.planned.as_ref().map(|p| &p.dying) } else { None };
+        // A block may release values it defines and uses entirely within the block.
+        // A value read before its first assignment can be carried across loop iterations.
+        let mut resident_dying = vec![Vec::new(); kept.len()];
+        if !self.resident_references.is_empty() {
+            let mut first_local = BTreeSet::new();
+            let mut seen = BTreeSet::new();
+            let mut references = vec![0; self.program.locals.len()];
+            let uses: Vec<_> = kept.iter().map(|statement| {
+                let uses = mentions(Vec::new(), statement);
+                if let StatementNode::Assign(n, _) | StatementNode::Invoke { result: n, .. } = &statement.node {
+                    if !seen.contains(n) && !c::reads(statement).contains(n) {
+                        first_local.insert(*n);
+                    }
+                }
+                for n in &uses {
+                    if let Some(count) = references.get_mut(ix(*n)) { *count += 1; }
+                }
+                seen.extend(uses.iter().copied());
+                uses
+            }).collect();
+            let mut used: BTreeSet<_> = self.program.results.iter().copied().collect();
+            for (index, uses) in uses.into_iter().enumerate().rev() {
+                for n in uses {
+                    if self.resident_references.get(ix(n)).is_some_and(|total| *total == references[ix(n)])
+                        && (top_body || first_local.contains(&n)) && used.insert(n)
+                    {
+                        resident_dying[index].push(n);
+                    }
+                }
+            }
+        }
         let mut runs: Vec<Run> = Vec::with_capacity(kept.len());
         for s in kept.iter() {
             let remembered_kind = matches!(s.node, StatementNode::Iterate { .. } | StatementNode::Counted { .. } | StatementNode::Invoke { .. });
@@ -2001,6 +2033,11 @@ impl Ctx {
             for (i, run) in runs.iter().enumerate() {
                 if let Err(d) = run(st) {
                     return Err(if d.span.is_none() { Diagnostic { span: spans[i].clone(), ..d } } else { d });
+                }
+                if st.resident_on && st.marks.is_none() {
+                    for n in &resident_dying[i] {
+                        st.values[ix(*n)] = Value::NoGeo;
+                    }
                 }
             }
             Ok(())
@@ -2658,6 +2695,20 @@ pub fn prepare(program: &Program, clobber: bool, remember_loops: bool, approx: &
         }
     }
     let constants: Vec<Value> = program.constants.iter().map(c::value_of_literal).collect();
+    let mut resident_references = Vec::new();
+    if !remember_loops {
+        resident_references.resize(program.locals.len(), 0);
+        for statement in &program.body {
+            for n in mentions(Vec::new(), statement) {
+                if let Some(count) = resident_references.get_mut(ix(n)) { *count += 1; }
+            }
+        }
+        for slot in &program.state_slots {
+            for index in &slot.source.iter {
+                if let c::Iteration::LocalIndex(n) = index { resident_references[ix(*n)] += 1; }
+            }
+        }
+    }
     let slot_keys: Vec<SlotKey> = program
         .state_slots
         .iter()
@@ -2746,6 +2797,7 @@ pub fn prepare(program: &Program, clobber: bool, remember_loops: bool, approx: &
         clobber,
         in_loop: std::cell::Cell::new(false),
         aliases,
+        resident_references,
     };
     let body = ctx.block(&program.body, true);
     let pooled = program.locals.len() > 256 || program.locals.iter().all(plain);

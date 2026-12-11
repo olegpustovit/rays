@@ -3,6 +3,7 @@
 //! Solver names: smoke, ink (donor cell), or ink-limited.
 //! RAYS_BENCH_TIMING_ONLY=1 omits the untimed dense readback for large grids.
 //! RAYS_BENCH_FRAMES measures successive cold and warm solver steps.
+//! RAYS_BENCH_BUFFER_LEDGER logs resident buffer IDs, sites, widths and capacities to stderr.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -72,9 +73,11 @@ fn main() -> ExitCode {
     let root = lisp_sop::root(&workspace, &workspace.graphs[0]).unwrap();
     let mut session = session::create(8, 4_i64 << 30).unwrap();
     let timing_only = std::env::var_os("RAYS_BENCH_TIMING_ONLY").is_some();
+    let ledger = std::env::var_os("RAYS_BENCH_BUFFER_LEDGER").is_some();
     println!("before stepping: device {} bytes, footprint {} bytes", ogpu::allocated_size(&device), mem_sys::phys_footprint().unwrap_or(0));
     let mut status = ExitCode::SUCCESS;
     for frame in 0..frames {
+        if ledger { eprintln!("resident-frame\t{frame}"); }
         let context = context::create(context::Options { frame: Some(frame), ..Default::default() }).unwrap();
         let before = ogpu::gpu_timing(&queue);
         let stats = host::stats(&host);
