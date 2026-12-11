@@ -122,6 +122,87 @@ fn smoke_outlet_lets_a_rising_puff_escape_multigrid() {
 }
 
 #[test]
+fn multigrid_open_top_reaches_the_divergence_bound_at_small_grid() {
+    // 16x24x16 (3 coarsening levels -> 2x3x2) with both an open-top outflow velocity field
+    // (nonzero vertical flux out the top) and a multi-mode manufactured RHS.
+    let rows = probe(
+        "(let* [s (volume_shape [16 24 16] [0 0 0] [1.0 1.5 1.0]) n (grid_count s)
+                solid (array/float n 0.0)
+                faces (fluid_faces_boundary s solid true)
+                velocity (grid_map s (fn [(p : vec3)]
+                  (let* [dx (- p.x 0.5) dz (- p.z 0.5)
+                         r2 (* 6.0 (+ (* dx dx) (* dz dz)))
+                         jet (* scale (exp (- 0.0 r2)))]
+                    [(* 0.4 (* (sin (* 6.283185307179586 p.y)) (* dx jet)))
+                     (* jet (+ 0.5 (* 1.5 (sin (* 1.5707963267948966 (/ p.y 1.5))))))
+                     (* 0.4 (* (cos (* 4.1887902047863905 p.y)) (* dz jet)))])))
+                flux (fluid_at_faces s velocity faces)
+                rhs (fluid_velocity_divergence_with_mask_boundary s velocity faces false true)
+                p (fluid_box_project_pressure_boundary s faces rhs true)
+                projected (fluid_subtract_pressure_boundary s faces flux p true)
+                div (fluid_divergence s projected)
+                centred (fluid_project_centres_with_mask_boundary s faces velocity p false true)
+                expected (fluid_at_centres s projected)]
+           (fluid_map_cells s (fn [(c : int)]
+             (let* [r (fluid_residual_cell_boundary s faces rhs p c true)
+                    d (array/nth div c)
+                    a (array/nth centred c) b (array/nth expected c)
+                    cmatch (+ (abs (- a.x b.x)) (+ (abs (- a.y b.y)) (abs (- a.z b.z))))]
+               [(abs d) (abs (- d r)) cmatch]))))",
+    );
+    let (nx, ny, nz) = (16usize, 24usize, 16usize);
+    let mean = rows.iter().map(|&(d, _, _)| d).sum::<f64>() / rows.len() as f64;
+    let mut top_sum = 0.0;
+    let mut top_count = 0usize;
+    for z in 0..nz {
+        for y in (ny - 2)..ny {
+            for x in 0..nx {
+                top_sum += rows[x + nx * (y + ny * z)].0;
+                top_count += 1;
+            }
+        }
+    }
+    let top_mean = top_sum / top_count as f64;
+    let max_res_err = rows.iter().map(|&(_, e, _)| e).fold(0.0, f64::max);
+    let max_centre_err = rows.iter().map(|&(_, _, c)| c).fold(0.0, f64::max);
+    println!("16x24x16 open-top CPU: mean |div|={mean:.6}, top2 |div|={top_mean:.6}, max |div-res|={max_res_err:.3e}, max centre err={max_centre_err:.3e}");
+    assert!(max_res_err < 1e-11, "divergence vs residual mismatch {max_res_err}");
+    assert_eq!(max_centre_err, 0.0, "fused centre projection differs from face average: {max_centre_err}");
+    assert!(mean < 0.01, "16x24x16 open-top mean absolute divergence {mean}");
+    assert!(top_mean < 0.01, "16x24x16 open-top near-outlet divergence {top_mean}");
+}
+
+#[test]
+fn red_black_open_top_projects_a_masked_box_with_consistent_face_dirichlet() {
+    let rows = probe(
+        "(let* [s (volume_shape [6 5 4] [0 0 0] [1.2 1.0 0.8]) n (grid_count s)
+                solid (grid_map s (fn [(p : vec3)] (if (and (< p.y 0.4) (and (> p.x 0.4) (< p.x 0.8))) 1.0 0.0)))
+                faces (fluid_faces_boundary s solid true)
+                velocity (grid_map s (fn [(p : vec3)]
+                  [(* 0.3 (* scale (- p.x 0.6))) (* scale (+ 0.5 p.y)) (* 0.2 (- p.z 0.4))]))
+                flux (fluid_at_faces s velocity faces)
+                rhs (fluid_divergence s flux)
+                p (fluid_step_pressure_boundary s true faces rhs 320 false true)
+                projected (fluid_subtract_pressure_boundary s faces flux p true)
+                div (fluid_divergence s projected)
+                centred (fluid_project_centres_with_mask_boundary s faces velocity p true true)
+                expected (fluid_at_centres s projected)]
+           (fluid_map_cells s (fn [(c : int)]
+             (let* [r (fluid_residual_cell_boundary s faces rhs p c true)
+                    d (array/nth div c)
+                    a (array/nth centred c) b (array/nth expected c)
+                    cmatch (+ (abs (- a.x b.x)) (+ (abs (- a.y b.y)) (abs (- a.z b.z))))]
+               [(abs d) (abs (- d r)) cmatch]))))",
+    );
+    let mean = rows.iter().map(|&(d, _, _)| d).sum::<f64>() / rows.len() as f64;
+    let max_res_err = rows.iter().map(|&(_, e, _)| e).fold(0.0, f64::max);
+    let max_centre_err = rows.iter().map(|&(_, _, c)| c).fold(0.0, f64::max);
+    assert!(max_res_err < 1e-11, "masked open-top divergence vs residual {max_res_err}");
+    assert_eq!(max_centre_err, 0.0, "masked open-top centre mismatch {max_centre_err}");
+    assert!(mean < 0.01, "masked open-top mean absolute divergence {mean}");
+}
+
+#[test]
 fn smoke_decay_is_exponential_in_elapsed_time() {
     let rows = probe(
         "(let* [s (volume_shape [2 2 2] [0 0 0] [1 1 1]) n (grid_count s)
