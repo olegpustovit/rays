@@ -225,6 +225,10 @@ pub fn sealable(gesture_only: bool, h: &EditorHistory) -> bool {
     }
 }
 
+pub(crate) fn scrubbing_value(h: &EditorHistory) -> bool {
+    matches!(&h.merge, Some(Merge::Gesture(key)) if key.starts_with("scrub:"))
+}
+
 pub fn seal(gesture_only: bool, h: &mut EditorHistory) {
     if sealable(gesture_only, h) {
         h.merge = None;
