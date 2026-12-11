@@ -576,6 +576,28 @@ fn velocity_maccormack_corrects_and_limits_each_component() {
 }
 
 #[test]
+fn limited_refined_flux_preserves_divergence_and_dye_mass() {
+    let rows = probe(
+        "(let* [s (volume_shape [2 2 1] [0 0 0] [2 2 1])
+         d (volume_shape [4 6 2] s.origin s.size)
+         faces (map (fn [(i : int)]
+                  (case i 0 [1 -1 0] 1 [0 1 0] 2 [-1 0 0] :else [0 0 0]))
+                  (array/range 4 :type int))
+         flux (ink_refine_flux s d faces)
+         div (fluid_divergence d flux)
+         dye (grid_map d (fn [(p : vec3)] (if (< p.x 1.0) [scale p.y p.z] [0 0 0])))
+         next (ink_transport_limited d dye flux 0.4)]
+       (map (fn [(i : int)]
+         (let* [a (array/nth dye i) b (array/nth next i)]
+           [(array/nth div i) (- b.x a.x) (min b.x (min b.y b.z))]))
+         (array/range (grid_count d) :type int)))",
+    );
+    assert!(rows.iter().all(|&(div, _, min)| div.abs() < 1e-12 && min >= -1e-12));
+    assert!(rows.iter().any(|&(_, delta, _)| delta.abs() > 0.01));
+    assert!(rows.iter().map(|&(_, delta, _)| delta).sum::<f64>().abs() < 1e-12);
+}
+
+#[test]
 fn refined_ink_restricts_buoyancy_and_conserves_each_channel() {
     let rows = probe(
         "(let* [s (volume_shape [2 2 1] [0 0 0] [2 2 1])
