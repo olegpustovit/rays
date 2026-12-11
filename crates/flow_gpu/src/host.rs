@@ -1744,12 +1744,12 @@ impl Scope {
         }
         let (commands, encoder) = match self.commands() {
             Ok(pair) => pair,
-            Err(error) => {
+            Err(_) => {
                 for (o, c) in made {
                     self.give_back(&slot, o);
                     self.give_back(&slot, c);
                 }
-                return Err(error);
+                return Ok(None);
             }
         };
         if self.s.borrow().ledger {
