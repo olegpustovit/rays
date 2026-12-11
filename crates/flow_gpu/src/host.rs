@@ -185,7 +185,6 @@ struct Site {
     inputs: RefCell<Option<phost::Inputs>>,
     /// its kernel run n passes in a lane, by n
     unfolds: RefCell<Vec<(i64, Option<run::T>)>>,
-    constant_array: RefCell<Option<(i64, Value)>>,
 }
 
 pub(crate) struct Data {
@@ -677,6 +676,7 @@ fn scope_of(g: &Guard) -> Option<Rc<Scope>> {
 
 struct SState {
     table: Vec<Rc<Placeholder>>,
+    literal_extents: Vec<(usize, f64)>,
     epoch: i64,
     status_runs: Vec<run::T>,
     integers: Vec<(usize, Uint32Holder)>,
@@ -1198,7 +1198,6 @@ impl Scope {
         let site = Rc::new(Site {
             run: run_,
             unfolds: RefCell::new(vec![]),
-            constant_array: RefCell::new(None),
             slots: RefCell::new(vec![]),
             shown: RefCell::new(None),
             plan: RefCell::new(None),
@@ -1550,10 +1549,9 @@ impl Scope {
             Ok(level) => level,
         };
         let Level { mut count, n, held: held_, inputs, bound_arrays, bound_tables } = level;
-        // A literal map needs no device evaluation. Keep its exact host value
-        // for scalar consumers (such as the solid-grid maximum), while later
-        // device regions bind the same immutable array through the fill cache.
-        if self.resolve.is_some() && steps == 0 && count.is_none() && n >= 256
+        // A literal map still writes a device buffer for later grid consumers. Its extent
+        // is known without dispatching a reduction or constructing an array on the host.
+        let literal_extent = if steps == 0 && count.is_none() && n > 0
             && matches!(tys, [Ty::Array(element)] if **element == Ty::Float)
         {
             let literal = match (packed.code.as_slice(), packed.outputs.as_slice()) {
@@ -1561,20 +1559,10 @@ impl Scope {
                 ([Instruction::IntInput(0), Instruction::Const(x)], [output]) if output.as_slice() == [1] => Some(*x),
                 _ => None,
             };
-            if let Some(x) = literal.filter(|x| x.is_finite() && *x as f32 as f64 == *x) {
-                let mut cached = site.constant_array.borrow_mut();
-                if let Some((length, value)) = cached.as_ref() {
-                    if *length == n {
-                        return Ok(Some(vec![value.clone()]));
-                    }
-                }
-                let mut values = value::array_buffer(n as usize)?;
-                values.resize(n as usize, x);
-                let value = Value::Floats(1, Arc::new(values));
-                *cached = Some((n, value.clone()));
-                return Ok(Some(vec![value]));
-            }
-        }
+            literal.filter(|x| x.is_finite() && *x as f32 as f64 == *x)
+        } else {
+            None
+        };
         // A mapped head can still carry a count cell although its length is exact.
         // Unfold needs the exact length, not an indirect dispatch from that cell.
         if steps > 0 && source.and_then(|v| self.find(v)).is_some_and(|p| p.known && p.length == n) {
@@ -1709,7 +1697,11 @@ impl Scope {
                                 && self.s.borrow().table.iter().any(|q| q.known && q.length == n && matches!(&q.cell, Some((c, _)) if same_buffer(c, cell_)))
                         }
                     };
-                Ok(Some(made.into_iter().zip(tys).map(|((output, cell), ty)| self.placeholder(count.is_some(), known, clamped, count.clone(), &slot, ty, output, Some(cell), length)).collect()))
+                let values: Vec<_> = made.into_iter().zip(tys).map(|((output, cell), ty)| self.placeholder(count.is_some(), known, clamped, count.clone(), &slot, ty, output, Some(cell), length)).collect();
+                if let (Some(x), [value]) = (literal_extent, values.as_slice()) {
+                    self.s.borrow_mut().literal_extents.push((raw(value).expect("array placeholder"), x));
+                }
+                Ok(Some(values))
             }
         }
     }
@@ -1730,6 +1722,9 @@ impl Scope {
         let uploaded = float_array(&p.hold).is_some_and(|a| a.len() as i64 == p.length);
         if uploaded || p.uint32 || !p.known || p.length <= 0 || !matches!(v, Value::Floats(1, _)) {
             return Ok(None);
+        }
+        if let Some((_, x)) = self.s.borrow().literal_extents.iter().rev().find(|(key, _)| *key == p.key) {
+            return Ok(Some((*x, *x)));
         }
         let compiled = pipelines::get(&self.t.0.pipelines, kernels::extent())?;
         let out = {
@@ -2084,6 +2079,7 @@ impl Scope {
             let mut slots: Vec<Rc<HSlot>> = s.touched.iter().rev().flat_map(|site| site.slots.borrow().clone()).collect();
             slots.extend(std::mem::take(&mut s.extra_slots));
             s.touched.clear();
+            s.literal_extents.clear();
             s.invoked = 0;
             s.exact = s.cut;
             s.cut = i64::MAX;
@@ -2635,6 +2631,7 @@ fn new_scope(t: &T, uint32: bool, signed: bool, resolve: Option<core_exec::Resol
         resolve,
         work_stamp: Cell::new(0),
         s: RefCell::new(SState {
+            literal_extents: Vec::new(),
             table: vec![],
             epoch: 0,
             status_runs: vec![],

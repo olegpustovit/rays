@@ -1,5 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use flow_gpu::host;
 use flow_ir::flow_ir::gpu::{self, Residency};
@@ -13,6 +15,41 @@ mod common;
 mod sampler;
 #[path = "common/solver_fixture.rs"]
 mod solver_fixture;
+
+struct GridAllocationCounter;
+
+#[global_allocator]
+static ALLOCATOR: GridAllocationCounter = GridAllocationCounter;
+static GRID_BYTES: AtomicUsize = AtomicUsize::new(0);
+static GRID_ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+fn count_grid_allocation(bytes: usize) {
+    let grid = GRID_BYTES.load(Ordering::Relaxed);
+    if grid != 0 && bytes >= grid && bytes.is_multiple_of(grid) {
+        GRID_ALLOCS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+unsafe impl GlobalAlloc for GridAllocationCounter {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count_grid_allocation(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count_grid_allocation(layout.size());
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        count_grid_allocation(size);
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
 
 fn ok<T>(result: Result<T, rays_diagnostic::Diagnostic>) -> T {
     result.unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)))
@@ -45,32 +82,42 @@ fn cook(session: &mut session::T, root: &node::T, frame: i64) -> session::Output
 }
 
 fn smoke_step_consumes_resident_volumes() {
+    let resolution = [32; 3];
     let (host, _, config) = native();
-    let scope = host::resident_exact(&host);
-    let resident = scope.executor();
-    let mut factories = lisp_sop::factories();
-    factories.push(solver_fixture::fixture(resident.as_ref(), "bench_seed", [8; 3], true, 1.0));
-    factories.push(solver_fixture::fixture(resident.as_ref(), "bench_source", [8; 3], true, 0.5));
-    resident.close();
-    drop(scope);
     let forms = syntax::parse(r#"(workspace resident_fixture
       (graph simulation :context sop
         (sop/smoke_solve (sop/bench_seed) (sop/bench_source) :dt 0.04 :sweeps 3 :tier_b true)))"#).unwrap();
+    let mut factories = lisp_sop::factories();
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    let bytes = ok(volume::cell_count(resolution)) * size_of::<f64>();
+    GRID_BYTES.store(bytes, Ordering::Relaxed);
+    factories.push(solver_fixture::fixture(resident.as_ref(), "bench_seed", resolution, true, 1.0));
+    factories.push(solver_fixture::fixture(resident.as_ref(), "bench_source", resolution, true, 0.5));
+    resident.close();
+    drop(scope);
+    GRID_BYTES.store(0, Ordering::Relaxed);
+    assert_eq!(GRID_ALLOCS.swap(0, Ordering::Relaxed), 0, "device-born seed and source");
     let workspace = ok(lower::workspace(Some(factories), vec![], lower::Options { gpu: config, ..Default::default() }, &forms));
     let root = lisp_sop::root(&workspace, &workspace.graphs[0]).unwrap();
-    let mut session = session::create(1, 1 << 20).unwrap();
-    let before = host::stats(&host);
-    let output = cook(&mut session, &root, 0);
-    let after = host::stats(&host);
-    let volume = ok(payload::volume(&output.payload));
-    assert_eq!(volume::device(&volume).len(), 3);
-    assert!(after.resident_dispatches > before.resident_dispatches);
-    assert_eq!(after.payload_readback_bytes, before.payload_readback_bytes);
-    let density = &volume::find(&volume, "density").unwrap().values;
-    assert!(density.iter().all(|v| (v - 1.02).abs() < 1e-4));
+    let mut session = session::create(8, 8 << 20).unwrap();
+    for frame in 0..2 {
+        let before = host::stats(&host);
+        GRID_BYTES.store(bytes, Ordering::Relaxed);
+        let output = cook(&mut session, &root, frame);
+        GRID_BYTES.store(0, Ordering::Relaxed);
+        assert_eq!(GRID_ALLOCS.swap(0, Ordering::Relaxed), 0, "frame {frame} host grid allocations");
+        let after = host::stats(&host);
+        let volume = ok(payload::volume(&output.payload));
+        assert_eq!(volume::device(&volume).len(), 3);
+        assert!(after.resident_dispatches > before.resident_dispatches);
+        assert_eq!(after.payload_readback_bytes, before.payload_readback_bytes);
+        if frame == 1 {
+            let density = &volume::find(&volume, "density").unwrap().values;
+            assert!(density.iter().all(|v| (v - 1.04).abs() < 1e-4));
+        }
+    }
     session::close(&mut session);
-    drop(volume);
-    drop(output);
     drop(root);
     drop(workspace);
     host::close(&host);

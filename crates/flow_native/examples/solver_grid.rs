@@ -2,7 +2,9 @@
 //! cargo run -p flow_native --example solver_grid -- smoke 256 256 256
 //! Solver names: smoke, ink (donor cell), or ink-limited.
 //! RAYS_BENCH_TIMING_ONLY=1 omits the untimed dense readback for large grids.
+//! RAYS_BENCH_FRAMES measures successive cold and warm solver steps.
 
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,10 +24,12 @@ fn ok<T>(result: Result<T, rays_diagnostic::Diagnostic>) -> T {
     result.unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)))
 }
 
-fn main() {
+fn main() -> ExitCode {
     let [case, x, y, z]: [String; 4] = std::env::args().skip(1).collect::<Vec<_>>().try_into()
         .expect("usage: solver_grid <smoke|ink|ink-limited> <nx> <ny> <nz>");
     let resolution = [x, y, z].map(|arg| arg.parse::<i64>().expect("integer resolution"));
+    let frames: i64 = std::env::var("RAYS_BENCH_FRAMES").map_or(1, |arg| arg.parse().expect("integer frame count"));
+    assert!(frames > 0);
     let [nx, ny, nz] = resolution;
     let (solver, extra, expected) = match case.as_str() {
         "smoke" => ("smoke", ":confinement 1.0", 1.02),
@@ -67,29 +71,39 @@ fn main() {
     println!("workload ready, host budget {} bytes, device budget {} bytes", mem::budget(), mem::device_budget());
     let root = lisp_sop::root(&workspace, &workspace.graphs[0]).unwrap();
     let mut session = session::create(8, 4_i64 << 30).unwrap();
-    let context = context::create(context::Options { frame: Some(0), ..Default::default() }).unwrap();
-    let before = ogpu::gpu_timing(&queue);
-    let readback = host::stats(&host).payload_readback_bytes;
-    let started = Instant::now();
-    let output = ok(session::cook(&mut session, None, &context, &root));
-    let epoch = ogpu::gpu_timing(&queue).submitted_epoch;
-    if epoch > ogpu::completed_epoch(&queue) {
-        ogpu::complete_through(&queue, epoch).unwrap();
-    }
-    assert_eq!(host::stats(&host).payload_readback_bytes, readback, "solver step read fixture data back to the host");
-    let gpu_ms = (ogpu::gpu_timing(&queue).gpu_seconds - before.gpu_seconds) * 1000.0;
-    let memory = ogpu::allocated_size(&device);
-    let footprint = mem_sys::phys_footprint().unwrap_or(0);
-    let dispatches = host::stats(&host).resident_dispatches;
-    println!("step: GPU {gpu_ms:.3} ms, wall {:.3} ms, {dispatches} resident dispatches, device {memory} bytes, footprint {footprint} bytes", started.elapsed().as_secs_f64() * 1000.0);
-    for (site, reason, count) in flow_ir::fallback::seen() {
-        eprintln!("{site}: {reason} ({count})");
-    }
-    assert!(gpu_ms > 0.0 && dispatches > 0);
-    let volume = ok(payload::volume(&output.payload));
-    assert_eq!(volume::resolution(&volume), resolution);
-    assert_eq!(volume::device(&volume).len(), 3);
-    if std::env::var_os("RAYS_BENCH_TIMING_ONLY").is_none() {
+    let timing_only = std::env::var_os("RAYS_BENCH_TIMING_ONLY").is_some();
+    println!("before stepping: device {} bytes, footprint {} bytes", ogpu::allocated_size(&device), mem_sys::phys_footprint().unwrap_or(0));
+    let mut status = ExitCode::SUCCESS;
+    for frame in 0..frames {
+        let context = context::create(context::Options { frame: Some(frame), ..Default::default() }).unwrap();
+        let before = ogpu::gpu_timing(&queue);
+        let stats = host::stats(&host);
+        let started = Instant::now();
+        let output = match session::cook(&mut session, None, &context, &root) {
+            Ok(output) => output,
+            Err(error) => {
+                eprintln!("step {frame}: {}", rays_diagnostic::to_string(&error));
+                status = ExitCode::FAILURE;
+                break;
+            }
+        };
+        let epoch = ogpu::gpu_timing(&queue).submitted_epoch;
+        if epoch > ogpu::completed_epoch(&queue) {
+            ogpu::complete_through(&queue, epoch).unwrap();
+        }
+        let wall = started.elapsed().as_secs_f64() * 1000.0;
+        let after = host::stats(&host);
+        assert_eq!(after.payload_readback_bytes, stats.payload_readback_bytes, "solver step read fixture data back to the host");
+        let gpu_ms = (ogpu::gpu_timing(&queue).gpu_seconds - before.gpu_seconds) * 1000.0;
+        let memory = ogpu::allocated_size(&device);
+        let footprint = mem_sys::phys_footprint().unwrap_or(0);
+        let dispatches = after.resident_dispatches - stats.resident_dispatches;
+        println!("step {frame}: GPU {gpu_ms:.3} ms, wall {wall:.3} ms, {dispatches} resident dispatches, device {memory} bytes, footprint {footprint} bytes");
+        assert!(gpu_ms > 0.0 && dispatches > 0);
+        let volume = ok(payload::volume(&output.payload));
+        assert_eq!(volume::resolution(&volume), resolution);
+        assert_eq!(volume::device(&volume).len(), 3);
+        if timing_only || frame + 1 < frames { continue; }
         for (name, grid) in ok(volume::materialise(&volume)) {
             assert!(grid.values.iter().all(|v| v.is_finite()), "nonfinite {name}");
         }
@@ -97,14 +111,18 @@ fn main() {
         let (lo, hi, sum) = density.iter().fold((f64::INFINITY, f64::NEG_INFINITY, 0.0), |(lo, hi, sum), &v| (lo.min(v), hi.max(v), sum + v));
         let mean = sum / density.len() as f64;
         println!("all grids finite, density mean {mean:.6}, range [{lo:.6}, {hi:.6}]");
-        assert!(lo >= 0.0 && hi < 2.0 && (mean - expected).abs() <= 1e-4);
+        let rate = if solver == "smoke" { 0.02 } else { 0.03 };
+        let increment = (frames - 1) as f64 * rate;
+        assert!(lo >= 0.0 && hi < 2.0 + increment && (mean - (expected + increment)).abs() <= 1e-4);
+    }
+    for (site, reason, count) in flow_ir::fallback::seen() {
+        eprintln!("{site}: {reason} ({count})");
     }
     session::close(&mut session);
-    drop(volume);
-    drop(output);
     drop(root);
     drop(workspace);
     host::close(&host);
     drop(host);
     common::release_keepalive();
+    status
 }

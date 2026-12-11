@@ -39,6 +39,28 @@ fn is_ds_code(ds: &[rays_diagnostic::Diagnostic], code: &str) -> bool {
 }
 
 #[test]
+fn device_memory_refusal_does_not_retry_the_array_on_the_host() {
+    use crate::{core_exec, flow_ir::executor};
+    use std::sync::Arc;
+
+    struct Refuse(&'static str);
+    impl core_exec::Resident for Refuse {
+        fn invoke(&self, _: &core_exec::Packed, _: &[Value], _: &[Value], _: &input::Frame) -> Result<Option<Value>, rays_diagnostic::Diagnostic> {
+            Err(v::fail(self.0, "device refused the array"))
+        }
+    }
+
+    let val = value("(map (fn [(x : float)] (+ x t)) (array/range 32))");
+    let compiled = executor_compile(&val, true);
+    let live = live_at(1.0);
+    let force = |code| executor::force(&compiled, &executor::ForceOptions {
+        resident: Some(Arc::new(Refuse(code))), strict: true, ..Default::default()
+    }, &live);
+    failure("E_ARRAY_MEMORY", force("E_ARRAY_MEMORY"));
+    assert_eq!(ok(force("E_GPU")), ok(force_reference(&val, &live)));
+}
+
+#[test]
 fn op_direct_and_literal_selectors() {
     let op = op::find(&[], "array/max_length", &context::value()).unwrap();
     let direct = |args: Vec<(Symbol, Value)>| (op.body)(&input::at_time(0.), &|_, _| panic!("node"), &args);

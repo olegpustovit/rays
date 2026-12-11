@@ -1981,12 +1981,13 @@ pub mod executor {
     /// supported scalar dataflow uses its operator records. Failures rerun the reference for its
     /// precise diagnostic. `strict` requires packed numeric bodies at compilation and execution,
     /// without cost-based interpreter placement or error fallback. A failed resident attempt
-    /// closes the scope and retries the whole value on CPU under the requested `strict` policy.
+    /// closes the scope and retries on CPU, except when an allocation was refused.
     pub fn force(program: &Program, o: &ForceOptions, live: &Frame) -> Result<Value, Diagnostic> {
         match force_impl(program, o, None, &Counters::default(), live) {
-            Err(_) if o.resident.is_some() => {
+            Err(error) if o.resident.is_some() => {
                 // A failed field closed the shared scope: earlier fields' placeholders are invalid too.
                 o.resident.as_ref().unwrap().close();
+                if error.code == "E_ARRAY_MEMORY" { return Err(error); }
                 let mut o = o.clone();
                 o.resident = None;
                 force_impl(program, &o, None, &Counters::default(), live)
