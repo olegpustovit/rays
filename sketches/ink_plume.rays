@@ -1,0 +1,148 @@
+(workspace ink_plume
+
+  ; Seed an irregular drop near the lid with asymmetric downward velocity.
+  (defn ink_seed :context value [(res : vec3) (origin : vec3) (size : vec3)]
+    (let* [s (volume_shape res origin size)
+           drop (fn [(p : vec3)]
+                  (let* [radius (length (- p [0.0 0.64 0.0]))]
+                    (if (> radius 0.36)
+                        0.0
+                        (let* [r (+ radius
+                                    (* 0.17
+                                       (- (noise3 (* p 11.0) :seed 5 :octaves 3)
+                                          0.5)))
+                               u (max 0.0 (min 1.0 (/ (- 0.23 r) 0.045)))
+                               n (noise3 (* p 18.0) :seed 3 :octaves 3)]
+                          (* (* u (* u (- 3.0 (* 2.0 u)))) (+ 0.6 (* 0.8 n)))))))
+           dye (exact (grid_map s (fn [(p : vec3)] (* (drop p) [0.15 0.55 0.95]))))
+           vel (exact (grid_map s
+                                (fn [(p : vec3)]
+                                  (let* [w (drop p)]
+                                    (if (> w 0.0)
+                                        (let* [a (noise3 (* p 16.0) :seed 7 :octaves 2)
+                                               b (noise3 (* p 16.0) :seed 13 :octaves 2)]
+                                          (* w
+                                             [(* 2.8 (- a 0.5)) -2.7 (* 2.8 (- b 0.5))]))
+                                        [0.0 0.0 0.0])))))
+           density (exact (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) dye))]
+      {:nx s.nx
+       :ny s.ny
+       :nz s.nz
+       :origin s.origin
+       :size s.size
+       :velocity vel
+       :dye dye
+       :density density}))
+
+  ; Feed a narrow jet through a noisy opening above the initial drop.
+  (defn ink_source :context value [(res : vec3) (origin : vec3) (size : vec3)]
+    (let* [s (volume_shape res origin size)
+           jet (fn [(p : vec3)]
+                 (let* [q (- p [-0.035 0.79 0.025])
+                        radius (length (* q [1.0 0.8 1.0]))]
+                   (if (> radius 0.14)
+                       0.0
+                       (let* [n (noise3 (* p 36.0) :seed 23 :octaves 2)
+                              r (+ radius (* 0.035 (- n 0.5)))]
+                         (max 0.0 (min 1.0 (/ (- 0.085 r) 0.023)))))))
+           vel (exact (grid_map s
+                                (fn [(p : vec3)]
+                                  (let* [w (jet p)]
+                                    (if (> w 0.0)
+                                        (let* [a (- (noise3 (* p 27.0) :seed 29 :octaves 2)
+                                                    0.5)
+                                               b (- (noise3 (* p 27.0) :seed 31 :octaves 2)
+                                                    0.5)]
+                                          (* w [(* 5.0 a) -6.0 (* 5.0 b)]))
+                                        [0.0 0.0 0.0])))))
+           dye (exact (grid_map s
+                                (fn [(p : vec3)]
+                                  (* (* 4.5 (jet p)) [0.15 0.55 0.95]))))]
+      {:nx s.nx
+       :ny s.ny
+       :nz s.nz
+       :origin s.origin
+       :size s.size
+       :velocity vel
+       :dye dye}))
+
+  ; Positive weight makes the dye sink. The hero grid has uniform cell sizes.
+  (graph ink :context sop [(nx : float 256.0) (ny : float 448.0) (nz : float 256.0) (weight : float 4.0) (sweeps : int 8) (dt : float 0.022) (confinement : float 14.0)]
+    (let* [res [nx ny nz]
+           origin [-0.8 -1.8 -0.8]
+           size [1.6 2.8 1.6]
+           seed (sop/volume_pack (ink_seed res origin size))
+           src (sop/volume_pack (ink_source res origin size))]
+      (sop/ink_solve seed
+                     src
+                     :dt dt
+                     :weight weight
+                     :confinement confinement
+                     :sweeps sweeps
+                     :tier_b true
+                     :dye_advection "limited")))
+
+  (graph scene :context scene
+    (let* [tank (scene/volume (ref ink)
+                              :name "ink"
+                              :absorption [9.8 3.1 0.34]
+                              :scattering [6.5 6.5 6.5]
+                              :phase 0.32
+                              :density_scale 18.0
+                              :density_floor 2.0
+                              :density_gamma 0.67
+                              :scatter_octaves 3
+                              :light_resolution 128
+                              :steps 160
+                              :light_steps 96)
+           camera (scene/camera :name "main"
+                                :eye [0.35 -0.36 4.0]
+                                :target [0.0 -0.36 0.0]
+                                :up [0.0 -1.0 0.0]
+                                :fov 0.72)
+           overview (scene/camera :name "sequence"
+                                  :eye [0.35 -0.37 4.1]
+                                  :target [0.0 -0.4 0.0]
+                                  :up [0.0 -1.0 0.0]
+                                  :fov 0.68)
+           key (scene/light :name "key"
+                            :shape "Area"
+                            :translate [-2.8 1.35 0.85]
+                            :target [0.0 -0.4 0.0]
+                            :color "#9dcfff"
+                            :intensity 24.0
+                            :width 2.6
+                            :height 3.2)
+           fill (scene/light :name "fill"
+                             :shape "Area"
+                             :translate [2.2 -1.0 3.0]
+                             :target [0.0 -0.4 0.0]
+                             :color "#629dff"
+                             :intensity 2.0
+                             :width 2.0
+                             :height 2.5)
+           sky (scene/world (ref world)
+                            :name "studio"
+                            :background "Color"
+                            :background_color [1.0 1.0 1.0])]
+      (scene/root (scene/merge tank camera overview key fill sky)
+                  :camera camera
+                  :film (ref grade)
+                  :renderer "Path traced"
+                  :bounces 12
+                  :width 1920
+                  :height 1080
+                  :max_spp 256)))
+
+  (graph world :context world
+    (world/gradient :name "studio"
+                    :zenith [0.016 0.021 0.035]
+                    :horizon [0.016 0.021 0.035]
+                    :nadir [0.016 0.021 0.035]
+                    :sharpness 1))
+
+  (graph grade :context material
+    (material/film :tonemap "Linear"))
+
+  (graph settings :context settings
+    (settings/config :title "Ink plume" :width 1920 :height 1080)))

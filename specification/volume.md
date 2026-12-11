@@ -165,6 +165,20 @@ number, so an Euler stage can move at most the available dye out of a cell.
 Graph projection of these nodes (the volume port type and colour, the slice preview, function zones with a typed
 `p` rail, inspector rows listing grids, resolution, bounds, value range and memory) is V2's.
 
+For a reusable density ramp on a cooked grid, pass a scalar function to `sop/volume_map`. This example
+maps densities below 0.1 to zero and those above 0.3 to one, with a cubic transition between them.
+
+```lisp
+(sop/volume_map volume
+  :grid "density"
+  :function (fn [(p : vec3) (density : float)]
+    (let* [t (min 1.0 (max 0.0 (/ (- density 0.1) 0.2)))]
+      (* (* t t) (- 3.0 (* 2.0 t))))))
+```
+
+For appearance alone, `scene/volume` applies `density_scale`, then `density_floor` and
+`density_gamma` at sample time. This keeps the solver's carried dye and density intact.
+
 ## 7. Not built yet
 
 - The bridge between the payload and the Lisp record (V1). Until it lands, volumes live as Lisp records inside one
