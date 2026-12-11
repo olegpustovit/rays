@@ -6,9 +6,14 @@
       (let* [hi (/ (array/nth flux c) h) lo (/ (fluid_face_lower s flux c) h)]
         (dot (- (max hi [0 0 0]) (min lo [0 0 0])) [1 1 1]))))))
 
+; Keep the outgoing map local to the exact fold so the donor path can read only its extent.
 (defn ink_transport_rate :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (flux : (array vec3))]
-  (reduce (fn [(a : float) (b : float)] (max a b)) 0.0 (exact (ink_transport_rates s flux))))
+  (let* [h (fluid_spacing s)
+         outgoing (fluid_map_cells s (fn [(c : int)]
+                    (let* [hi (/ (array/nth flux c) h) lo (/ (fluid_face_lower s flux c) h)]
+                      (dot (- (max hi [0 0 0]) (min lo [0 0 0])) [1 1 1]))))]
+    (reduce (fn [(a : float) (b : float)] (max a b)) 0.0 (exact outgoing))))
 
 ; A donor-cell update uses the same transport at both cells sharing a face.
 (defn ink_transport :context value

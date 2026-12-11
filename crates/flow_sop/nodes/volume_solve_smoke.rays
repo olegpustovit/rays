@@ -21,7 +21,10 @@
    (dissipation : float 0.0 :label "Dissipation rate" :min 0 :max 10 :hard_min 0)
    (turbulence : float 0.0 :label "Turbulence" :min 0 :max 25 :hard_min 0)
    (turbulence_scale : float 0.4 :label "Turbulence scale" :min 0.02 :max 2 :hard_min 0.0001)]
-  (let* [s (sop/volume_shape volume)
+  (let* [shape (sop/volume_shape volume)
+         s (if (fluid_float_index_grid_fits shape)
+             shape
+             (error "E_GPU_FLOAT_RANGE" "sop/smoke_solve requires at most 16777216 cells with float32 index transport."))
          solid (if (sop/volume_has_grid volume "solid")
                  (sop/volume_grid volume "solid" :type "float")
                  (exact (map (fn [(i : int)] 0.0) (array/range (grid_count s) :type int))))

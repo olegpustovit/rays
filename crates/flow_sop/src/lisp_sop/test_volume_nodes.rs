@@ -24,6 +24,34 @@ fn cook_image(domains: i64, n: &sop::node::T) -> sop::image::T {
         .unwrap_or_else(|d| panic!("{}", rays_diagnostic::error_to_string(&d)))
 }
 
+fn assert_dense_solver_rejects_oversized_float_index_grid(solver: &str) {
+    let source = format!(
+        "(workspace index_limit
+           (defn oversized_volume :context value [] (volume_shape [256 384 256] [0 0 0] [1 1 1]))
+           (graph g :context sop
+             (let* [v (sop/volume_pack (oversized_volume))]
+               (sop/{solver}_solve v v))))"
+    );
+    let root = lisp_sop::workspace_node(&[], &source);
+    let mut session = new_session(64, 64 * 1024 * 1024);
+    let error = match sop::session::cook(&mut session, None, &context(1, 257), &root) {
+        Err(error) => error,
+        Ok(_) => panic!("{solver} accepted an oversized grid"),
+    };
+    sop::session::close(&mut session);
+    assert_eq!(error.code, "E_GPU_FLOAT_RANGE", "{solver}: {error:?}");
+}
+
+#[test]
+fn smoke_rejects_oversized_float_index_grid_before_reading_grids() {
+    assert_dense_solver_rejects_oversized_float_index_grid("smoke");
+}
+
+#[test]
+fn ink_rejects_oversized_float_index_grid_before_reading_grids() {
+    assert_dense_solver_rejects_oversized_float_index_grid("ink");
+}
+
 #[test]
 fn volume_bridge_round_trips_fixture_and_shares_unchanged_grids() {
     let source = format!(
