@@ -165,3 +165,129 @@ This is 1.57 traversal queries per sample including shadows, about 0.40 candidat
 These are trace wall times, excluding cook, acceleration setup and PNG output. Raster side count has no effect on the analytic intersection. The counter adds work only when enabled. The full scene stays above one second in all three modes.
 
 The three 1080p volume-only raster frames match the pre-change binary byte for byte. Metal regressions cover neutral compositing within one RGBA level, a sparse resident grid with no CPU density read, the depth and Beer–Lambert checks, strand lighting and resident matrices, and ordinary CLI sequence export. PNG tests check CRC and Adler values of multi-block images. The emitted renderer SPIR-V passes validation. A baseline rebuild at `8621ed699` reproduces the Metal sphere and volume-free golden mismatches at the same pixel counts and peak errors. It also reproduces the `fast_trace_curves` SPIR-V digest mismatch. PXUI's focused premultiplied pipeline creation test and dependency gate pass. The pinned checkout's full validation stops on a missing menu-context fuzz argument and the prose shape gate. Native Vulkan rendering remains unverified.
+
+## Native triangle instances and the M1 traversal reference
+
+For an all-instanced strand scene, the path tracer shares one capped unit cylinder
+per side count. A GPU map writes the midpoint, orientation and scale of each instance and the shading table
+from resident positions. A position update refits the TLAS with its existing BLAS
+references. The hit's instance ordinal addresses the segment's material and frame.
+The side shading normal is radial and the two caps use axial normals. Mixed-method
+scenes use their existing procedural intersections. The unassigned material keeps
+the established tube default.
+
+Metal consumes native 68-byte user-ID instance records. Vulkan translates
+portable 64-byte row-major records to native descriptors on the recording queue
+before BUILD or UPDATE. The backend preserves the original instance count and
+ordered set of BLASes on refit. Vulkan shader code and backend tests can be built
+without a Vulkan ray-tracing GPU. Native end-to-end rendering is qualified on Metal.
+[Apple Metal instance descriptors](https://developer.apple.com/documentation/metal/mtlaccelerationstructureuseridinstancedescriptor)
+[Khronos acceleration structure builds and updates](https://docs.vulkan.org/spec/latest/chapters/accelstructures.html)
+
+Set `RAYS_PT_ANALYTIC_STRANDS=1` to reproduce the procedural cylinder for the
+same `"instanced"` material. Use `RAYS_RENDER_PROFILE=passes RAYS_RENDER_PATH_STATS=1`
+for the strand-only throughput comparison. Sum the ordinary `trace` GPU timings and
+divide the corresponding camera, continuation, and shadow query counts by that time.
+The replay is a separate dispatch and its timing is excluded from throughput.
+Regenerate the Vulkan instance writer with:
+
+```sh
+glslangValidator --target-env vulkan1.1 -V -Os --source-entrypoint main -e pack_strands \
+  crates/rays_pathtracer/src/strand_instances.comp -o crates/rays_pathtracer/src/strand_instances.spv
+spirv-val --target-env vulkan1.1 crates/rays_pathtracer/src/strand_instances.spv
+```
+
+The standalone Metal reference reports command-buffer GPU time for ray generation,
+one closest-hit query against one opaque triangle, and one result write per pixel.
+Each run uses three warmups and 101 measured dispatches. Separate verification
+passes assert the expected checkerboard of hits at distance 1 and misses inside the
+triangle's bounding box. The triangle's acceleration structure is 1,536 bytes.
+
+| Dispatch grid | Queries per dispatch | Hits and misses each | Pooled Mrays/s over three runs |
+| --- | ---: | ---: | ---: |
+| 720×1080 | 777,600 | 388,800 | 2,962–2,964 |
+| 1920×1080 | 2,073,600 | 1,036,800 | 3,448–3,478 |
+
+The 1080p benchmark processes 209.43 million coherent queries in 60.22–60.75 ms.
+That puts 208 million queries at about 60 ms on this workload. Smoke strands add
+instance traversal, an irregular ray distribution, shadow queries, and shading.
+
+```sh
+xcrun clang -O0 -g -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal \
+  crates/rays_pathtracer/examples/metal_triangle_bench.m -o target/metal_triangle_bench
+while ! mkdir /tmp/rays-gpu.lock 2>/dev/null; do sleep 5; done
+trap 'rmdir /tmp/rays-gpu.lock' EXIT
+target/metal_triangle_bench
+```
+
+| Apple M1, 1920×1080 at 64 spp | Procedural cylinder | Native five-sided cylinder |
+| --- | ---: | ---: |
+| Strand-only traversal queries, million | 207.919 / 207.998 | 206.478 / 206.553 |
+| Strand-only fused trace GPU, s | 6.209 / 6.288 | 7.494 / 7.516 |
+| Strand-only effective Mrays/s | 33.49 / 33.08 | 27.55 / 27.48 |
+| Procedural candidate calls, million | 63.30 / 64.17 | — |
+| Any-hit shadow returns, million | 1.095 / 1.128 | 4.863 / 4.897 |
+| GPU refit with transform packing, ms | 0.538 / 0.572 | 0.409 / 0.375 |
+| Metal acceleration allocation, MB | 2.25 | 6.45 |
+| Full scene, ordinary trace wall, s | 9.341 / 9.487 | 10.722 / 10.829 |
+
+Each cell lists warm frames 1 and 2. The native path retained the rounded highlights
+and had thinner silhouettes at some angles. Its full-frame mean absolute RGB error
+against the analytic cylinder was 6.22/255 on both warm stills, with identical alpha.
+Opaque traversal internals are unavailable to the shader counters. The higher shadow
+hit count comes from the changed intersection geometry and sampled paths. These
+counts alone do not localize the difference.
+
+At the measured production rates, a reasonable 64 spp M1 budget is 6.5–7.0 s
+of GPU trace for isolated procedural strands and 9.5–10 s trace wall for the
+full procedural scene. The native instance budget is about 7.6 s isolated and
+11 s for the full scene. One second would require processing at least 207 million
+production queries per second even before volume work, over 7× current native
+throughput. The single-triangle result establishes room for a different workload
+or traversal strategy. It cannot predict that throughput on the smoke scene.
+
+## Raster strand visibility
+
+The optional Metal pass first writes the visible primitive ID and uses early
+depth equality plus that ID to shade the winner once. A depth-equal tie retains
+the original draw's winner. Separate atomic counter runs distinguish raster
+coverage from entries into the World lighting shader. Both full smoke and
+isolated strand outputs were byte-identical across 21 PNG pairs.
+
+| Warm isolated strands, 1080p | Lighting entries per covered pixel before | After | GPU time before (ms) | After (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Lines | 1.0002–1.0003 | 1.0000 | 2.858–2.865 | 2.962–2.971 |
+| Five-sided instances, including matrix map | 1.0233–1.0240 | 1.0000 | 6.985–6.996 | 7.702–7.703 |
+
+The raw coverage ratio for cylinders reached 1.0511. Early depth already removes
+most overdraw on this scene. The additional visibility pass increases GPU time
+and remains opt-in via `RAYS_RASTER_STRAND_VISIBILITY=1`. The timing runs used the
+ordinary shaders, with the counters in a separate diagnostic binary.
+
+## Raster smoke volume
+
+The full-resolution shader retains the 64-step lattice along the clipped ray.
+It reuses the occupancy classification until a ray leaves the current brick.
+The original empty-brick skip was already effective on a sparse control, where
+it skipped 78,561 lattice sites. It skipped only 0–14 sites per warm frame in
+these smoke scenes. They fetched density 16.6–35.8 million times, or about
+44–63 times per active ray, before sample reuse was applied to the brick probe.
+
+An optional Metal mode, `RAYS_RASTER_VOLUME_PREVIEW=half`, marches eligible
+neutral volumes on a half-width, half-height target. Reconstruction combines
+four taps with spatial and scene-depth weights and marches the full-resolution
+ray if the taps do not match its depth. The switch is explicit. Full resolution
+is still the default.
+
+| Warm 1080p M1 (ms) | Original full march | Optimized full march | Half march plus reconstruction | Whole frame with preview |
+| --- | ---: | ---: | ---: | ---: |
+| Lines plus smoke | 12.19–19.10 | 9.38–11.87 | 3.60–4.41 | 9.92–10.32 |
+| Five-sided instances plus smoke | 13.11–20.21 | 9.67–12.21 | 5.07–6.70 | 15.34–16.08 |
+| Volume-only, two-pass composite | 36.63–37.92 | 18.24–22.15 | Falls back to full | — |
+
+Optimized full-resolution PNGs matched the originals byte for byte, including
+the volume-only and sparse occluder controls. The preview differed by at most
+one 8-bit channel level on the line stills and three on instances and the sparse
+occluder. These changes were imperceptible in the comparison stills. The volume
+stage reached single-digit milliseconds in both smoke scenes with preview.
+Only one measured complete frame reached single digits.
