@@ -243,5 +243,8 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   | Limited | 561.1 / 787.4 | 336.4 / 405.9 | 734.1 / 1005.8 | 411.1 / 475.9 |
 
   Limited/donor moved from 2.30× to 1.33× by GPU median (1.47× at p90). The full limited-ink solver
-  parity and 256³ pressure cases still hit the 5 s timeout before they report a result. The focused Metal
-  transport parity case passes, and the 128³ Metal pressure gate reports mean absolute divergence 0.00334.
+  parity and 256³ pressure cases still hit the 5 s timeout before they report an assertion result. On M1,
+  prepacking the 256³ RHS and deferring its graph setup got the pressure case to its cook at 1.71 s, but
+  the cook still exceeded the deadline. The 6³ limited parity fixture still timed out when reusing one
+  lowered graph for CPU and Metal execution. The focused Metal transport parity case passes, and the
+  128³ Metal pressure gate reports mean absolute divergence 0.00334.
