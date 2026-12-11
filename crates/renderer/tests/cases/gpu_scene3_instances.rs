@@ -72,7 +72,7 @@ fn fixture() -> Fixture {
 }
 
 fn entry(f: &Fixture, scissor: (i64, i64, i64, i64), uniforms: Vec<u8>) -> SampledDraw {
-    SampledDraw { ui: None,
+    SampledDraw { instance_matrices: None, ui: None,
         family: PipelineFamily::Scene3,
         blend: Blend::Replace,
         texture: None,
@@ -173,6 +173,90 @@ fn gpu_scene3_shared_mesh_and_instances() {
     }
     renderer::destroy(&runtime).unwrap();
     println!("Scene3 shared-mesh and instances passed");
+}
+
+fn gpu_scene3_strand_world_area_light_matches_mesh() {
+    if !common::gpu() {
+        return;
+    }
+    use ogpu_core::types::{AddressMode, MipFilter, SamplerDescriptor, SamplerFilter};
+    use scene_execution::{AuxiliaryResource, SampledTexture, TextureLevel};
+
+    let runtime = renderer::create_offscreen(&config()).unwrap();
+    let f = fixture();
+    let texture = |key: &str, pixel: [u8; 4]| SampledTexture {
+        key: key.to_owned(),
+        levels: Rc::new(vec![TextureLevel { width: 1, height: 1, bytes: new_bytes(pixel.to_vec()) }]),
+        gpu: None,
+        sampler: SamplerDescriptor {
+            label: None, min_filter: SamplerFilter::Nearest, mag_filter: SamplerFilter::Nearest, mip_filter: MipFilter::NoMip,
+            address_u: AddressMode::ClampToEdge, address_v: AddressMode::ClampToEdge, lod_min: 0., lod_max: 0., max_anisotropy: 1,
+        },
+    };
+    let mut world = vec![0; 64 * 4];
+    set(&mut world, 27, 1.);
+    let black = texture("test-world-black", [0, 0, 0, 255]);
+    let world = Rc::new(AuxiliaryResource {
+        key: "test-strand-world".to_owned(), buffer: new_bytes(world), texture: black.clone(), environment: Some(black),
+        sun_shadow: None, volume_light: None, device_volume: None,
+    });
+    let draw = |mode: f32, texture: &SampledTexture| {
+        let mut bytes = uniform(true);
+        for (i, v) in [(0, 1.), (3, 0.), (50, 3.), (56, 0.7), (57, 0.8), (58, 0.9), (59, 1.), (73, 1.),
+            (75, mode), (77, 0.38), (78, 0.04), (84, 3.), (85, 0.7), (87, 2.), (88, 1.), (89, 0.9), (90, 0.8), (92, 0.8),
+            (95, -1.), (96, 1.5), (97, 1.), (98, 9.), (99, 1.), (101, 0.15)] {
+            set(&mut bytes, i, v);
+        }
+        let mut e = entry(&f, (0, 0, 4, 4), bytes);
+        e.family = PipelineFamily::Scene3World;
+        e.auxiliary = Some(world.clone());
+        e.texture = Some(Rc::new(texture.clone()));
+        e
+    };
+    for (mode, texture) in [(-1., texture("test-world-tinted", [170, 210, 230, 160])), (-2., texture("test-world-white", [255; 4]))] {
+        let reference = render(&runtime, vec![draw(0., &texture)]);
+        assert!(reference[0] > 8 && reference[0] < 250, "the area light should contribute visible RGB");
+        let strand = render(&runtime, vec![draw(mode, &texture)]);
+        for row in 0..4 {
+            for (pixel, expected) in strand[row * 256..][..16].chunks_exact(4).zip(reference[row * 256..][..16].chunks_exact(4)) {
+                assert!(pixel[..3].iter().zip(&expected[..3]).all(|(a, b)| a.abs_diff(*b) <= 1));
+                assert_eq!(pixel[3], expected[3]);
+            }
+        }
+    }
+    let white = texture("test-world-white", [255; 4]);
+    let overlapping = |mode: f32, layers: usize| {
+        let mut draw = draw(mode, &white);
+        draw.draw.state.depth_compare = Comparison::Less;
+        draw.draw.state.depth_write = true;
+        let mut vertices = f.vertices.repeat(layers);
+        let mut attributes = f.attributes.repeat(layers);
+        let mut indices = vec![0; layers * 12];
+        for (layer, (z, color)) in [(0.5, 0xff0000ff), (0.25, 0x00ff00ff), (0.25, 0x0000ffff)].into_iter().take(layers).enumerate() {
+            for i in layer * 3..(layer + 1) * 3 {
+                set(&mut vertices, i * 6 + 2, z);
+                set_u32(&mut attributes, i * 3, color);
+                set_u32(&mut indices, i, i as u32);
+            }
+        }
+        draw.draw.mesh = Mesh {
+            key: MeshKey::Host(format!("strand-depth-{layers}")),
+            vertices: new_bytes(vertices),
+            vertex_count: (layers * 3) as i64,
+            indices: new_bytes(indices),
+            index_count: (layers * 3) as i64,
+            ..f.mesh.clone()
+        };
+        draw.vertex_attributes = Some((format!("strand-depth-attributes-{layers}"), new_bytes(attributes)));
+        render(&runtime, vec![draw])
+    };
+    let nearest = overlapping(-2., 2);
+    assert_ne!(nearest, overlapping(-2., 1));
+    assert_eq!(nearest, overlapping(-2., 3), "strict depth keeps the first coplanar winner");
+    for _ in 0..3 {
+        assert_eq!(nearest, overlapping(scene_execution::WORLD_OPAQUE_STRAND, 3));
+    }
+    renderer::destroy(&runtime).unwrap();
 }
 
 struct Resident {
@@ -561,7 +645,7 @@ fn gpu_borrowed_vertex_encoder_observation() {
         gpu: None,
         sampler: SamplerDescriptor { label: None, min_filter: SamplerFilter::Nearest, mag_filter: SamplerFilter::Nearest, mip_filter: MipFilter::NoMip, address_u: AddressMode::ClampToEdge, address_v: AddressMode::ClampToEdge, lod_min: 0., lod_max: 0., max_anisotropy: 1 },
     });
-    let draw = Rc::new(SampledDraw { ui: None,
+    let draw = Rc::new(SampledDraw { instance_matrices: None, ui: None,
         family: PipelineFamily::Ui, blend: Blend::Alpha, texture: Some(texture), auxiliary: None, vertex_attributes: None, samples: 1,
         draw: GeometryDraw {
             mesh: Mesh { key: MeshKey::GpuVertices { name: Rc::new("observed\nui".into()), indices: Some(Rc::new("shared\nhost-indices".into())) }, vertices: se::empty_bytes(), shared_vertices: None, vertex_count: 8, indices, index_count: 12, primitive: Primitive::TriangleList },
@@ -652,6 +736,7 @@ fn gpu_borrowed_vertex_encoder_observation() {
 }
 
 pub const CASES: &[(&str, fn())] = &[
+    ("gpu_scene3_strand_world_area_light_matches_mesh", gpu_scene3_strand_world_area_light_matches_mesh),
         ("gpu_scene3_shared_mesh_and_instances", gpu_scene3_shared_mesh_and_instances),
         ("gpu_scene3_device_indices_and_white", gpu_scene3_device_indices_and_white),
         ("gpu_scene3_resident_colors3", gpu_scene3_resident_colors3),

@@ -177,8 +177,8 @@ fn make_volume_light_pipeline(backend_name: &str, backend_device: &Device) -> Re
     }
 }
 
-struct FamilyShape {
-    source: &'static str,
+struct FamilyShape<'a> {
+    source: &'a str,
     entries: (&'static str, &'static str),
     vertex_buffers: Vec<i64>,
     shared: Vec<i64>,
@@ -189,7 +189,7 @@ fn texture(t: i64) -> Vec<(i64, Kind)> {
     vec![(t, Kind::Texture), (t + 1, Kind::Sampler)]
 }
 
-fn shape_of(family: PipelineFamily) -> FamilyShape {
+fn shape_of(family: PipelineFamily) -> FamilyShape<'static> {
     let scene3 = (vec![1, 3, 4, 5], vec![2]);
     match family {
         // the vertex words 0, the constants 1
@@ -249,7 +249,7 @@ fn shape_of(family: PipelineFamily) -> FamilyShape {
         // vertices 0, params 1 (shared), bricks and density 2, 3D volume texture 4 (sampler 5),
         // scene depth 6, light texture 7 (sampler 8)
         Scene3Volume => {
-            let mut resources = vec![(2, Kind::Buffer)];
+            let mut resources = Vec::new();
             resources.extend(texture(4));
             resources.push((6, Kind::Texture));
             resources.extend(texture(7));
@@ -257,7 +257,7 @@ fn shape_of(family: PipelineFamily) -> FamilyShape {
                 source: shaders::SCENE3_VOLUME,
                 entries: ("volume_vertex", "volume_fragment"),
                 vertex_buffers: vec![],
-                shared: vec![1],
+                shared: vec![1, 2],
                 fragment_resources: resources,
             }
         }
@@ -302,9 +302,30 @@ fn spirv_of(family: PipelineFamily) -> (&'static [u8], &'static [u8]) {
 }
 
 fn make_pipeline(backend_name: &str, backend_device: &Device, family: PipelineFamily, blend: Blend, samples: i64) -> Result<Pipeline, Error> {
+    make_shaped_pipeline(backend_name, backend_device, family, blend, samples, shape_of(family))
+}
+
+fn make_volume_preview_pipelines(device: &Device) -> Result<(Pipeline, Pipeline), Error> {
+    let mut half = shape_of(Scene3Volume);
+    half.source = shaders::SCENE3_VOLUME_HALF;
+    half.entries.1 = "volume_half_fragment";
+    let mut compose = shape_of(Scene3Volume);
+    compose.source = shaders::SCENE3_VOLUME_PREVIEW;
+    compose.entries.1 = "volume_preview_fragment";
+    compose.fragment_resources.extend(texture(9));
+    let half = make_shaped_pipeline("metal", device, Scene3Volume, Blend::Replace, 1, half)?;
+    match make_shaped_pipeline("metal", device, Scene3Volume, Blend::Premultiplied, 1, compose) {
+        Ok(compose) => Ok((half, compose)),
+        Err(e) => {
+            let _ = backend::destroy_pipeline(&half);
+            Err(e)
+        }
+    }
+}
+
+fn make_shaped_pipeline(backend_name: &str, backend_device: &Device, family: PipelineFamily, blend: Blend, samples: i64, shape: FamilyShape<'_>) -> Result<Pipeline, Error> {
     // Every pipeline is generated (shaders/*.rays) and binds in its Lisp declaration order: buffer 0
     // and the vertex buffers, the one buffer both stages read, then the fragment's resources.
-    let shape = shape_of(family);
     let mut resources: Vec<(i64, Kind, Visibility)> = Vec::new();
     for binding in std::iter::once(0).chain(shape.vertex_buffers.iter().copied()) {
         resources.push((binding, Kind::Buffer, Visibility::Vertex));
@@ -386,6 +407,30 @@ fn make_pipeline(backend_name: &str, backend_device: &Device, family: PipelineFa
     )
 }
 
+fn make_strand_visibility(device: &Device) -> Result<(Pipeline, Pipeline), Error> {
+    let source = shaders::SCENE3_WORLD
+        .replace("  float3 normal;", "  float3 normal;\n  uint instance [[flat]];")
+        .replace("  return o;", "  o.instance = iid;\n  return o;")
+        .replace("fragment float4 world_fragment(", include_str!("strand_visibility.metal"))
+        .replace("device const float* buffer6 [[buffer(6)]]) {", "device const float* buffer6 [[buffer(6)]]) {\n  if (in.position.z >= 1.0f || previous.a != 0.0f || any(uint3(round(previous.rgb * 255.0f)) != strand_tag(primitive, in.instance))) return {previous};")
+        .replace("  return colour;", "  return {colour};");
+    let mut tag = shape_of(Scene3World);
+    tag.source = &source;
+    tag.entries.1 = "strand_tag_fragment";
+    tag.fragment_resources.clear();
+    let mut shade = shape_of(Scene3World);
+    shade.source = &source;
+    shade.entries.1 = "strand_shade_fragment";
+    let tag = make_shaped_pipeline("metal", device, Scene3World, Blend::Replace, 1, tag)?;
+    match make_shaped_pipeline("metal", device, Scene3World, Blend::Replace, 1, shade) {
+        Ok(shade) => Ok((tag, shade)),
+        Err(e) => {
+            let _ = backend::destroy_pipeline(&tag);
+            Err(e)
+        }
+    }
+}
+
 pub fn create_renderer(
     backend_name: &str,
     device: Option<Device>,
@@ -404,11 +449,16 @@ pub fn create_renderer(
     let sun: scene_execution::SunFactory = Rc::new(move |device: &Device| make_sun_depth_pipeline(&sun_name, device));
     let volume_depth: scene_execution::SunFactory = Rc::new(move |device: &Device| make_volume_depth_pipeline(&vol_depth_name, device));
     let volume_light: scene_execution::VolumeLightFactory = Rc::new(move |device: &Device| make_volume_light_pipeline(&vol_light_name, device));
+    let volume_preview = (backend_name == "metal" && std::env::var("RAYS_RASTER_VOLUME_PREVIEW").as_deref() == Ok("half"))
+        .then_some(make_volume_preview_pipelines as scene_execution::VolumePreviewFactory);
     scene_execution::create(
         device,
         gpu_vertices,
         Some(sun),
-        Some((volume_depth, volume_light)),
+        Some((volume_depth, volume_light, volume_preview)),
+        (cfg!(all(target_os = "macos", target_arch = "aarch64")) && backend_name == "metal"
+            && std::env::var("RAYS_RASTER_STRAND_VISIBILITY").as_deref() == Ok("1"))
+            .then_some(make_strand_visibility as scene_execution::StrandVisibilityFactory),
         offscreen,
         driver,
         configuration,

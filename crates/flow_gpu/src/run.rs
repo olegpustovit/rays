@@ -819,6 +819,8 @@ pub struct Options {
     pub wait: Option<bool>,
     /// default true; false keeps ORed error flags from earlier encodings on this runner
     pub reset_status: Option<bool>,
+    /// The caller's status storage, with extra words written by a diagnostic kernel.
+    pub status: Option<Buffer>,
     pub uint32_cpu: bool,
     /// only encodes into the caller's command buffer (epoch 0 until the caller commits it)
     pub commands: Option<Commands>,
@@ -1029,7 +1031,11 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
             v
         }
     };
-    let status = ensure(d, &mut st.status, &mut st.creations, false, 4)?;
+    let status = match &o.status {
+        Some(buffer) if o.commands.is_some() && !reset_status => buffer.clone(),
+        Some(_) => return error("External GPU status requires caller-owned commands and status reset."),
+        None => ensure(d, &mut st.status, &mut st.creations, false, 4)?,
+    };
     // the device count words and cells of a fast kernel; without a `count` its own cell stands in
     let counted: Option<(Buffer, Buffer)> = match kernel.counts {
         None => None,

@@ -83,6 +83,9 @@ pub struct Options {
     pub motion: bool,
     pub curves: Option<Curves>,
     pub spheres: bool,
+    pub skip_triangles: bool,
+    /// Metal strand queries write five per-thread counters after the status word.
+    pub strand_stats: bool,
     pub uint32_scalars: bool,
     /// uint32 words hold a signed 32-bit Int: an output below zero is exact, not a range error
     pub signed_words: bool,
@@ -102,6 +105,8 @@ impl Default for Options {
             motion: false,
             curves: None,
             spheres: true,
+            skip_triangles: false,
+            strand_stats: false,
             uint32_scalars: false,
             signed_words: false,
             uint32_outputs: vec![],
@@ -319,6 +324,41 @@ pub const CURVE_CAPSULE_MSL: &str = concat!(
     "  return valid && value>=tmin && value<=tmax && value<best ? value : best;\n",
     "}\n",
     "inline bool rays_curve_intersect(float3 origin,float3 direction,float tmin,float tmax,float4 sa,float4 sb,thread float &distance,thread float &parameter) {\n",
+    "#if !defined(RAYS_TUBE_ONLY)\n",
+    "  if(RAYS_RIBBON_ONLY || (!RAYS_CYLINDER_ONLY && sb.w<0.0f)) {\n",
+    "    float3 axis=sb.xyz-sa.xyz,oa=origin-sa.xyz,side=cross(direction,axis);\n",
+    "    float span=dot(side,side),offset=dot(oa,side);\n",
+    "    if(!(span>0.0f) || offset*offset>sa.w*sa.w*span) return false;\n",
+    "    float u=dot(oa,cross(side,direction))/span;\n",
+    "    float t=dot(axis*u-oa,direction);\n",
+    "    if(u<0.0f || u>1.0f || t<tmin || t>tmax) return false;\n",
+    "    distance=t;parameter=u;return true;\n",
+    "  }\n",
+    "  if(!RAYS_RIBBON_ONLY && (RAYS_CYLINDER_ONLY || sb.w==0.0f)) {\n",
+    "    float3 row=sb.xyz;float size=dot(row,row);\n",
+    "    if(!(size>0.0f)) return false;\n",
+    "    float shift=dot(sa.xyz-origin,direction);\n",
+    "    float3 delta=origin-sa.xyz+direction*shift;\n",
+    "    float y=dot(row,delta),dy=dot(row,direction);\n",
+    "    float3 o=(delta-row*(y/size))/sa.w,d=(direction-row*(dy/size))/sa.w;\n",
+    "    float qa=dot(d,d),qb=dot(d,o),qc=dot(o,o)-1.0f;\n",
+    "    float disc=qb*qb-qa*qc,best=INFINITY;\n",
+    "    tmin-=shift;tmax-=shift;\n",
+    "    if(qa>0.0f && disc>=0.0f) {\n",
+    "      float root=sqrt(disc),a=(-qb-root)/qa,b=(-qb+root)/qa;\n",
+    "      best=rays_curve_nearer(best,a,abs(y+a*dy)<0.5f,tmin,tmax);\n",
+    "      best=rays_curve_nearer(best,b,abs(y+b*dy)<0.5f,tmin,tmax);\n",
+    "    }\n",
+    "    if(dy!=0.0f) {\n",
+    "      float a=(-0.5f-y)/dy,b=(0.5f-y)/dy;\n",
+    "      float3 pa=o+d*a,pb=o+d*b;\n",
+    "      best=rays_curve_nearer(best,a,dot(pa,pa)<=1.0f,tmin,tmax);\n",
+    "      best=rays_curve_nearer(best,b,dot(pb,pb)<=1.0f,tmin,tmax);\n",
+    "    }\n",
+    "    if(!isfinite(best)) return false;\n",
+    "    distance=best+shift;parameter=clamp(y+best*dy+0.5f,0.0f,1.0f);return true;\n",
+    "  }\n",
+    "#endif\n",
     "  float shift=dot((sa.xyz+sb.xyz)*0.5f-origin,direction);\n",
     "  float3 o=origin+direction*shift,ba=sb.xyz-sa.xyz,oa=o-sa.xyz,ob=o-sb.xyz;\n",
     "  tmin-=shift;tmax-=shift;\n",
@@ -370,7 +410,7 @@ pub fn settled(vulkan: bool, msl: &Kernel) -> Kernel {
 /// `options.spirv` (default true) also keeps the means to print the SPIR-V form, which holds the
 /// program until it is printed: a host that will never ask, Metal's, passes false.
 pub fn kernel(options: &Options, program: &packed::T) -> Result<Kernel, Diagnostic> {
-    let spirv = if !options.spirv {
+    let spirv = if !options.spirv || options.strand_stats {
         no_spirv()
     } else {
         let (o, p) = (options.clone(), program.clone());
@@ -382,7 +422,9 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<Kernel, Diagnost
                     instanced: o.instanced,
                     motion: o.motion,
                     curves: o.curves.is_some(),
+                    strand_variant: o.curves,
                     spheres: o.spheres,
+                    skip_triangles: o.skip_triangles,
                     uint32_scalars: o.uint32_scalars,
                     signed_words: o.signed_words,
                     uint32_outputs: o.uint32_outputs.clone(),
@@ -409,6 +451,7 @@ fn u(x: i64) -> usize {
 type Guards = Vec<(i64, bool)>;
 
 struct Gen {
+    strand_stats: bool,
     layout: Arc<kernel_layout::T>,
     fast: bool,
     /// Int registers are 32-bit (`integer32`): a fast compute kernel, never a raster stage.
@@ -418,6 +461,7 @@ struct Gen {
     instancing: bool,
     moving: bool,
     native: bool,
+    triangle_strands: bool,
     tiled: bool,
     input_uint32: Vec<bool>,
     index_inputs: Vec<bool>,
@@ -673,6 +717,7 @@ impl Gen {
         let curve = matches!(stage, Stage::TraceCurves(_) | Stage::TraceCurvesAny);
         let any = matches!(stage, Stage::TraceAny | Stage::TraceCurvesAny);
         let (instancing, moving, native) = (self.instancing, self.moving, self.native);
+        let triangles = self.triangle_strands && curve;
         let key = (self.current().id, guards.to_vec(), curve, any, r.to_vec());
         let name = match self.hits.get(&key) {
             Some(name) => name.clone(),
@@ -681,6 +726,17 @@ impl Gen {
                 fn declare(scope: &mut scope::T, name: &str, ty: &str, field: &str, zero: &str) {
                     scope.decls.push_str(&format!("  {ty} {name}{field}={zero};\n"));
                 }
+                let query_count = match (self.strand_stats && curve, any) {
+                    (true, false) => "path_counts[0]++;",
+                    (true, true) => "path_counts[1]++;",
+                    _ => "",
+                };
+                let candidate_count = match (self.strand_stats && curve, any) {
+                    (true, false) => "path_counts[2]++;",
+                    (true, true) => "path_counts[3]++;",
+                    _ => "",
+                };
+                let any_hit = if self.strand_stats && curve && any { "path_counts[4]++;" } else { "" };
                 if curve && !native {
                     // a0..a7 and a6, a7 again: every operand print counts a read
                     let mut a: Vec<String> = Vec::new();
@@ -691,12 +747,17 @@ impl Gen {
                     let a7 = self.float_of(r[7]);
                     let committed = "q.get_committed_intersection_type()==intersection_type::bounding_box";
                     let tail = if any {
-                        format!("{name}={committed};")
+                        String::new()
                     } else {
                         format!("{name}_h={committed};{name}_t=q.get_committed_distance();{name}_p=q.get_committed_primitive_id();{name}_u=best_parameter;")
                     };
+                    let accept = if any {
+                        format!("{name}=true;{any_hit}break;")
+                    } else {
+                        "q.commit_bounding_box_intersection(t);if(t<best){best=t;best_parameter=u;}".to_owned()
+                    };
                     let body = format!(
-                        "{{ray r(float3({},{},{}),float3({},{},{}),{},{});intersection_params params;intersection_query<> q(r,scene_curves,params);float best=INFINITY;uint best_primitive=0u;float best_parameter=0.0f;while(q.next()){{if(q.get_candidate_intersection_type()==intersection_type::bounding_box){{uint k=q.get_candidate_primitive_id();float t,u;if(rays_curve_intersect(r.origin,r.direction,{},min({},best),scene_strands[2u*k],scene_strands[2u*k+1u],t,u)){{q.commit_bounding_box_intersection(t);if(t<best){{best=t;best_primitive=k;best_parameter=u;}}}}}}}}{}}}",
+                        "{{{query_count}ray r(float3({},{},{}),float3({},{},{}),{},{});intersection_params params;intersection_query<> q(r,scene_curves,params);float best=INFINITY;float best_parameter=0.0f;while(q.next()){{if(q.get_candidate_intersection_type()==intersection_type::bounding_box){{{candidate_count}uint k=q.get_candidate_primitive_id();float t,u;if(rays_curve_intersect(r.origin,r.direction,{},min({},best),scene_strands[2u*k],scene_strands[2u*k+1u],t,u)){{{accept}}}}}}}{}}}",
                         a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a6, a7, tail
                     );
                     let scope = self.current();
@@ -717,7 +778,9 @@ impl Gen {
                     }
                     let tags: Vec<&str> = if !moving { vec![] } else { vec![if instancing { "instance_motion" } else { "primitive_motion" }] };
                     let mut data: Vec<&str> = Vec::new();
-                    if curve {
+                    if triangles {
+                        data.push("instancing");
+                    } else if curve {
                         data.push("curve_data");
                     } else if !any {
                         data.push("triangle_data");
@@ -738,11 +801,12 @@ impl Gen {
                         "scene".to_owned()
                     };
                     let call = format!("q.intersect(ray(float3({},{},{}),float3({},{},{}),{},{}),{})", a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], target);
-                    let kind = if curve { "curve" } else { "triangle" };
+                    let kind = if curve && !triangles { "curve" } else { "triangle" };
                     let scope = self.current();
                     let store = if any {
                         declare(scope, &name, "bool", "", "false");
-                        format!("{name}={call}.type==intersection_type::{kind};")
+                        let count_hit = if any_hit.is_empty() { String::new() } else { format!("if({name}){{{any_hit}}}") };
+                        format!("{name}={call}.type==intersection_type::{kind};{count_hit}")
                     } else {
                         declare(scope, &name, "bool", "_h", "false");
                         declare(scope, &name, "float", "_t", "0.0f");
@@ -755,19 +819,23 @@ impl Gen {
                         if instancing && !curve {
                             declare(scope, &name, "uint", "_i", "0u");
                         }
-                        format!(
-                            "auto h={call};{name}_h=h.type==intersection_type::{kind};{name}_t=h.distance;{name}_p=h.primitive_id;{}",
-                            if curve {
-                                format!("{name}_u=h.curve_parameter;")
-                            } else {
-                                format!("{name}_uv=h.triangle_barycentric_coord;{}", if instancing { format!("{name}_i=h.instance_id;") } else { String::new() })
-                            }
-                        )
+                        if triangles {
+                            format!("auto h={call};if(h.type==intersection_type::triangle){{{name}_h=true;{name}_t=h.distance;{name}_p=h.instance_id;uint sides=uint(scene_strands[2u*h.instance_id+1u].w);{name}_u=h.primitive_id<2u*sides?0.5f:float(h.primitive_id&1u);}}")
+                        } else {
+                            format!(
+                                "auto h={call};{name}_h=h.type==intersection_type::{kind};{name}_t=h.distance;{name}_p=h.primitive_id;{}",
+                                if curve {
+                                    format!("{name}_u=h.curve_parameter;")
+                                } else {
+                                    format!("{name}_uv=h.triangle_barycentric_coord;{}", if instancing { format!("{name}_i=h.instance_id;") } else { String::new() })
+                                }
+                            )
+                        }
                     };
                     let indentation = scope::indent(scope);
                     scope.code.push_str(&format!(
-                        "{indentation}{{intersector<{data}> q;q.assume_geometry_type(geometry_type::{kind});q.force_opacity(forced_opacity::opaque);{}{}{}}}\n",
-                        if curve {
+                        "{indentation}{{{query_count}intersector<{data}> q;q.assume_geometry_type(geometry_type::{kind});q.force_opacity(forced_opacity::opaque);{}{}{}}}\n",
+                        if curve && !triangles {
                             "q.assume_curve_type(curve_type::round);q.assume_curve_basis(curve_basis::linear);q.assume_curve_control_point_count(2);"
                         } else {
                             ""
@@ -1370,7 +1438,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
         return Err(reason);
     }
     let fast = o.fast;
-    let (program, back) = if raster.is_some() { (program.clone(), Back::identity()) } else { noise::helpers(o.instanced, o.motion, o.curves, o.spheres, program)? };
+    let (program, back) = if raster.is_some() { (program.clone(), Back::identity()) } else { noise::helpers(o.instanced, o.motion, o.curves, o.spheres, o.skip_triangles, program)? };
     let layout = noise::checked(
         &back,
         kernel_layout::plan(
@@ -1378,7 +1446,8 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
             &program,
         ),
     );
-    let native = o.curves == Some(Curves::Native) && layout.scene_strands.is_some();
+    let triangle_strands = o.curves == Some(Curves::TriangleInstances);
+    let native = matches!(o.curves, Some(Curves::Native | Curves::TriangleInstances)) && layout.scene_strands.is_some();
     let view = layout.view.clone();
     if let Some(steps) = o.unfold {
         if steps <= 0
@@ -1453,6 +1522,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     }
     let is_raster = raster.is_some();
     let mut g = Gen {
+        strand_stats: o.strand_stats,
         fast,
         int32: fast && raster.is_none(),
         raster,
@@ -1460,6 +1530,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
         instancing: layout.scene_instances.is_some(),
         moving: layout.scene_motion,
         native,
+        triangle_strands,
         tiled: o.tiled,
         input_uint32: input_uint32.clone(),
         index_inputs: index_inputs.clone(),
@@ -1486,7 +1557,11 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     };
     g.print()?;
     g.counting = false;
-    let body = g.print()?;
+    let mut body = g.print()?;
+    if o.strand_stats {
+        body.insert_str(0, "  uint path_counts[5]={};\n");
+        body.push_str("  for(uint c=0u;c<5u;c++) atomic_store_explicit(&status[1u+5u*i+c],path_counts[c],memory_order_relaxed);\n");
+    }
     let layout = g.layout.clone();
     if is_raster {
         return Ok(Kernel {
@@ -1528,9 +1603,9 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
             }
             if let Some(s) = layout.scene_strands {
                 all.push((false, "device const float4* scene_strands".to_owned(), s, "scene_strands["));
-                all.push((true, "primitive_acceleration_structure scene_curves".to_owned(), s + 1, "scene_curves"));
+                all.push((true, format!("{} scene_curves", structure_type(triangle_strands, false)), s + 1, "scene_curves"));
             }
-            all.into_iter().filter(|(_, _, _, name)| body.contains(name)).map(|(accel, declaration, binding, _)| (accel, declaration, binding)).collect()
+            all.into_iter().filter(|(_, _, binding, name)| !(o.skip_triangles && *binding == b) && body.contains(name)).map(|(accel, declaration, binding, _)| (accel, declaration, binding)).collect()
         }
     };
     let output_name = |k: usize| if outputs == 1 { "output".to_owned() } else { format!("output{k}") };
@@ -1561,7 +1636,15 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     let prefix = format!(
         "#include <metal_stdlib>\nusing namespace metal;\n{}{}{}{}",
         if layout.scene_binding.is_none() { "" } else { "#include <metal_raytracing>\nusing namespace metal::raytracing;\n" },
-        if o.curves == Some(Curves::Loop) && layout.scene_strands.is_some() { format!("{CURVE_CAPSULE_MSL}\n") } else { String::new() },
+        if layout.scene_strands.is_some() && !native {
+            let mode = match o.curves {
+                Some(Curves::Ribbon) => "#define RAYS_RIBBON_ONLY 1\n#define RAYS_CYLINDER_ONLY 0\n",
+                Some(Curves::Cylinder) => "#define RAYS_RIBBON_ONLY 0\n#define RAYS_CYLINDER_ONLY 1\n",
+                Some(Curves::Mixed) => "#define RAYS_RIBBON_ONLY 0\n#define RAYS_CYLINDER_ONLY 0\n",
+                _ => "#define RAYS_TUBE_ONLY 1\n",
+            };
+            format!("{mode}{CURVE_CAPSULE_MSL}\n")
+        } else { String::new() },
         if body.contains("rays_mod(") { RAYS_MOD_MSL } else { "" },
         if body.contains("rays_int(") { RAYS_INT_MSL } else { "" }
     );

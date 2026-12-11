@@ -6,6 +6,7 @@ use crate::mesh_build::{advance_build, destroy_gpu, discard_build, finish_build,
 use crate::mesh_data;
 use ogpu_core::backend::{self as b, Accel, AccelDescriptor, Buffer, Commands, Device, Geometry, Queue, Receipt, Status, Texture};
 use ogpu_core::types::{BufferUsage, Memory};
+use rays::material::StrandMethod;
 use rays_math::color::linear;
 use rays_math::vec3;
 use std::rc::Rc;
@@ -27,6 +28,8 @@ pub struct Material {
     /// Round-corners radius in scene units (0 = off). A render-time shading bevel: the normal rolls over
     /// onto adjacent faces within this distance of an edge, without changing geometry.
     pub round: f64,
+    pub strand_method: Option<StrandMethod>,
+    pub strand_sides: u8,
 }
 
 pub fn material(roughness: Option<f64>, metallic: Option<f64>, emission: Option<LinearColor>, round: Option<f64>, albedo: LinearColor) -> Material {
@@ -37,6 +40,8 @@ pub fn material(roughness: Option<f64>, metallic: Option<f64>, emission: Option<
         emission: emission.unwrap_or(linear::rgb(0., 0., 0.)),
         texture: None,
         round: round.unwrap_or(0.),
+        strand_method: None,
+        strand_sides: 5,
     }
 }
 
@@ -405,10 +410,17 @@ pub fn device_strands_supported() -> bool {
     ogpu_core::impl_::backend().is_ok_and(|backend| backend == "metal")
 }
 
-/// Attach one untransformed line drawing. The tracer packs its registered positions and static
-/// edges directly into the analytic segment records and acceleration-structure input.
+pub fn device_strand_method_supported(method: Option<StrandMethod>) -> bool {
+    device_strands_supported() || (method == Some(StrandMethod::Instanced) && crate::mesh_build::triangle_strands_enabled())
+}
+
+/// Attach one untransformed line drawing. The tracer maps its registered positions and static
+/// edges directly into the strand shading table and acceleration input on the device.
 pub fn with_device_strands(mut mesh: Mesh, source: &rays::mesh::Mesh, material: Material) -> Result<Mesh, String> {
     use rays::mesh::{self, view};
+    if !device_strand_method_supported(material.strand_method) {
+        return Err("path tracer device strand method is unavailable on this backend".to_owned());
+    }
     let widths = view::strand_widths(source).ok_or("path tracer device strands require widths")?;
     if widths.len() > (i32::MAX as usize / 2) {
         return Err("path tracer device strands exceed the index range".to_owned());
@@ -418,14 +430,20 @@ pub fn with_device_strands(mut mesh: Mesh, source: &rays::mesh::Mesh, material: 
     {
         return Err("path tracer device strands need a flat mesh and registered line positions".to_owned());
     }
-    let mut edges = Vec::with_capacity(widths.len() * 12);
+    let mut edges = Vec::with_capacity(widths.len() * 16);
     let mut indices = Vec::with_capacity(widths.len() * 4);
     let mut ids = Vec::with_capacity(widths.len() * 4);
+    let method = match material.strand_method {
+        Some(StrandMethod::Ribbon) => 1u32,
+        Some(StrandMethod::Instanced) => 2,
+        _ => 0,
+    };
     for (ends, &width) in view::unread(source).indices.chunks_exact(2).zip(widths) {
         if width == 0.0 { continue; }
         edges.extend_from_slice(&ends[0].to_le_bytes());
         edges.extend_from_slice(&ends[1].to_le_bytes());
         add_f32(&mut edges, width * 0.5);
+        edges.extend_from_slice(&method.to_le_bytes());
         indices.extend_from_slice(&(((ids.len() / 4) as i32) * 2).to_le_bytes());
         ids.extend_from_slice(&(mesh.materials.len() as i32).to_le_bytes());
     }
@@ -840,7 +858,8 @@ fn move_async(t: &PathTracer, moved: &Mesh) -> Result<MeshBuild, String> {
                 owned.push(instance_buffer.clone());
                 let scratch = frame_data::buffer(Memory::DeviceLocal, vec![BufferUsage::Storage], &t.device, "pathtracer-scratch", 1024)?;
                 owned.push(scratch.clone());
-                let tables = upload_tables(&material_bytes(&moved.materials), &t.device, moved, None)?;
+                let triangles = t.gpu.shape.curve_method == flow_shader::trace::Curves::TriangleInstances;
+                let tables = upload_tables(&material_bytes(&moved.materials), &t.device, moved, None, triangles)?;
                 owned.extend(table_buffers(&tables));
                 let mut build = MeshBuild {
                     gpu: GpuMesh { instance_buffer: Some(instance_buffer), owns_prototype: false, tables, ..t.gpu.clone() },
@@ -1037,7 +1056,7 @@ fn device_build(t: &PathTracer, o: &mut DeviceOwned, m: &Mesh, d: &mesh_data::De
     let soup_colors = local(t, o, "pathtracer-colors", if d.colored { 12 * corners } else { 12 })?;
     let materials = shared(&t.device, "pathtracer-materials", material_key)?;
     o.owned.push(materials.clone());
-    let tables = upload_tables(material_key, &t.device, &mesh_data::MeshData { ids: vec![0; 4], ..m.clone() }, None)?;
+    let tables = upload_tables(material_key, &t.device, &mesh_data::MeshData { ids: vec![0; 4], ..m.clone() }, None, false)?;
     o.owned.extend(table_buffers(&tables));
     let blas = b::create_accel(&t.device, corner_triangles(&soup_positions, corners), true).map_err(gpu_err)?;
     o.structure = Some(blas.clone());
@@ -1070,7 +1089,9 @@ fn device_build(t: &PathTracer, o: &mut DeviceOwned, m: &Mesh, d: &mesh_data::De
             colors: soup_colors,
             materials,
             curves: None,
+            device_strand_refit: None,
             native_curves: false,
+            strand_blas: vec![],
             prototypes: None,
             structure: blas,
             primitive: None,
@@ -1108,8 +1129,16 @@ fn build_async(t: &mut PathTracer, m: &Mesh) -> Result<Option<MeshBuild>, String
             if t.strand_pack.is_none() {
                 t.strand_pack = Some(crate::mesh_build::strand_pack_pipeline(&t.device)?);
             }
-            let packed = (&positions, &t.strand_pack.as_ref().unwrap().1);
-            crate::mesh_build::upload_mesh_async(None, &material_bytes(&m.materials), &t.device, &t.queue, m, Some(packed)).map(Some)
+            let pipeline = &t.strand_pack.as_ref().unwrap().1;
+            let materials = material_bytes(&m.materials);
+            if crate::mesh_build::refit_device_strands(&t.queue, &t.gpu, m, &materials, &positions, pipeline, t.profile)? {
+                t.refits += 1;
+                edited(t);
+                Ok(None)
+            } else {
+                let packed = (&positions, pipeline, t.profile);
+                crate::mesh_build::upload_mesh_async(None, &materials, &t.device, &t.queue, m, Some(packed)).map(Some)
+            }
         }
         None => upload_mesh_async(Some(&t.gpu), &t.device, &t.queue, m).map(Some),
     }
@@ -1348,9 +1377,10 @@ fn lisp_facts(t: &PathTracer) -> lisp_kernel::Facts {
         } else if t.gpu.native_curves {
             Some(flow_shader::emit::Curves::Native)
         } else {
-            Some(flow_shader::emit::Curves::Loop)
+            Some(t.gpu.shape.curve_method)
         },
         spheres: t.gpu.tables.sphere_count > 0,
+        skip_triangles: t.gpu.shape.curves_only,
         volume: t.volume.is_some(),
         volume_emission: t.volume.as_ref().is_some_and(|v| v.temperature.is_some()),
         volume_remap: t.volume.as_ref().is_some_and(|v| v.description.look.remaps()),
@@ -1541,10 +1571,30 @@ fn encode_rgba(t: &PathTracer, commands: &Commands, slot: usize) -> Result<(), S
     flow_gpu::image_sink::encode(&t.convert, commands, &f.resolved, t.width, t.height, &f.outputs[slot]).map_err(|d| rays_diagnostic::to_string(&d))
 }
 
+fn encode_profiled(t: &PathTracer, commands: &Commands, name: &str, profile: bool, encode: impl FnOnce(&Commands) -> Result<(), String>) -> Result<(), String> {
+    if !profile {
+        return encode(commands);
+    }
+    // Metal reports submission timestamps. Put each diagnostic pass in its own submission.
+    let pass = b::begin_commands(&t.queue).map_err(gpu_err)?;
+    let receipt = match encode(&pass).and_then(|()| b::commit(&pass).map_err(gpu_err)) {
+        Ok(receipt) => receipt,
+        Err(e) => {
+            let _ = b::abandon(&pass);
+            return Err(e);
+        }
+    };
+    wait(&t.queue, receipt)?;
+    if let Some(seconds) = b::gpu_duration(&t.queue, receipt) {
+        eprintln!("pathtracer pass={name} gpu_ms={:.4}", seconds * 1000.);
+    }
+    Ok(())
+}
+
 /// The Lisp kernels' frame (pathtrace.rays): a preview traces its primary hits, then one centre sample
 /// reprojected onto the history, then the 3x3 resolve; an accumulation band adds its pixels' samples to the
 /// film (the first band of frame zero also records the primary hits), and the last band resolves it.
-fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, camera: &Camera, fov: f64, row_offset: i64, rows: i64, last: bool, slot: usize, previous: usize, next: usize) -> Result<(), String> {
+fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, camera: &Camera, fov: f64, row_offset: i64, rows: i64, last: bool, slot: usize, previous: usize, next: usize, strand_stats: bool) -> Result<(), String> {
     let tables = &t.gpu.tables;
     let scene_ = flow_gpu::run::Scene {
         accel: t.gpu.structure.clone(),
@@ -1571,7 +1621,8 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
         let table = |name: &str| lisp_table(t, tables, &geo, &pgeo, pcol, name);
         let mut resident: Vec<Accel> = t.gpu.primitive.iter().cloned().collect();
         resident.extend(t.gpu.scene_blas.iter().cloned());
-        lisp_kernel::dispatch(
+        let stats = (name == lisp_kernel::STRAND_STATS_KERNEL).then(|| lisp_kernel::strand_stats_buffer(&t.device, n)).transpose()?;
+        let result = encode_profiled(t, commands, name, t.profile || strand_stats, |commands| lisp_kernel::dispatch(
             kernels,
             &t.lease,
             &t.flow_pipelines,
@@ -1584,10 +1635,18 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
             if traced { Some(scene_.clone()) } else { None },
             Some(extras.clone()),
             resident,
+            stats.clone(),
             &words,
             &table,
             name,
-        )
+        ));
+        if let Some(stats) = stats {
+            let result = result.and_then(|()| lisp_kernel::report_strand_stats(&stats, n, t.spp, t.bounces, t.frame, t.gpu.native_curves || t.gpu.shape.curve_method == flow_shader::trace::Curves::TriangleInstances));
+            let _ = b::destroy_buffer(&stats);
+            result
+        } else {
+            result
+        }
     };
     if t.moving {
         run(true, &history, "preview-geometry", &geo)?;
@@ -1596,6 +1655,11 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
     } else {
         if row_offset == 0 && t.frame == 0 {
             run(true, &history, "geometry", &geo)?;
+        }
+        if strand_stats {
+            // Counter instructions affect Metal's code generation. Replay into the resolve scratch
+            // while the ordinary accumulation kernel still has the same inputs.
+            run(true, &history, lisp_kernel::STRAND_STATS_KERNEL, &f.resolved)?;
         }
         run(true, &history, "trace", &f.accum)?;
         if last {
@@ -1643,7 +1707,10 @@ pub fn render(t: &mut PathTracer, camera: &Camera) -> Result<(), String> {
         _ => 0,
     };
     let free_slots = 3 - if t.building.is_none() { 0 } else { 1 } - refitting;
-    let bands = if t.moving { 1 } else { 1.max(t.bands.min(t.height.min(free_slots))) };
+    let strand_stats = !t.moving && t.gpu.shape.curves_only && t.gpu.curves.is_some() && t.volume.is_none()
+        && t.gpu.tables.sphere_count == 0 && std::env::var_os("RAYS_RENDER_PATH_STATS").is_some()
+        && ogpu_core::impl_::backend().as_deref() == Ok("metal");
+    let bands = if t.moving || t.profile || strand_stats { 1 } else { 1.max(t.bands.min(t.height.min(free_slots))) };
     let rows_per_band = (t.height + bands - 1) / bands;
     let slot = t.next_output_slot;
     let previous = t.history_slot;
@@ -1655,7 +1722,7 @@ pub fn render(t: &mut PathTracer, camera: &Camera) -> Result<(), String> {
         let rows = 1.max(rows_per_band.min(t.height - row_offset));
         let last = index == bands - 1;
         let commands = b::begin_commands(&t.queue).map_err(gpu_err)?;
-        let encoded = encode_lisp(t, &kernels, &commands, camera, fov, row_offset, rows, last, slot, previous, next).and_then(|()| b::commit(&commands).map_err(gpu_err));
+        let encoded = encode_lisp(t, &kernels, &commands, camera, fov, row_offset, rows, last, slot, previous, next, strand_stats).and_then(|()| b::commit(&commands).map_err(gpu_err));
         match encoded {
             Err(e) => {
                 let _ = b::abandon(&commands);
@@ -1687,10 +1754,17 @@ pub fn replace_mesh(t: &mut PathTracer, m: &Mesh) -> Result<(), String> {
         p.stale = true;
     }
     flush(t)?;
+    let before = b::gpu_timing(&t.queue).gpu_seconds;
+    let started = std::time::Instant::now();
     let build = build_async(t, m)?;
     if let Some(build) = build {
         let gpu = finish_build(&t.device, &t.queue, build)?;
         install_gpu(t, gpu);
+    }
+    if t.profile {
+        let strand_bvh_bytes = t.gpu.curves.as_ref().map_or(0, |(accel, _)| b::accel_sizes(accel).structure_size);
+        eprintln!("pathtracer pass=mesh strand_segments={} strand_bvh_bytes={strand_bvh_bytes} gpu_ms={:.4} wall_ms={:.4}",
+            t.gpu.tables.strand_count, (b::gpu_timing(&t.queue).gpu_seconds - before) * 1000., started.elapsed().as_secs_f64() * 1000.);
     }
     t.latest = m.clone();
     Ok(())

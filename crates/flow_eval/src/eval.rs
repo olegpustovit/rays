@@ -2431,7 +2431,12 @@ fn graph_value(a: &mut Arena, c: &ExecCtx, name: &str, over: &[(Symbol, Value)],
     let instance = a.cells.len() as i64;
     a.cells.push(GraphCell { instance, graph: name.to_owned(), default: over.is_empty(), inputs: Vec::new(), result: Value::NoGeo });
     a.cache.insert(key, instance as usize);
-    let (value, inputs) = eval_graph_body(a, c, &graph, over, record, instance)?;
+    let (mut value, inputs) = eval_graph_body(a, c, &graph, over, record, instance)?;
+    if let Value::Struct(material) = &value && material.name == "material/strand" {
+        // SOPs cache this reference and the surface colours. The renderer resolves the method.
+        let fields = material.fields.iter().cloned().chain([("_strand_instance".into(), Value::Int(instance))]);
+        value = value::struct_value(material.name.clone(), material.ty.clone(), fields.collect::<Vec<_>>().into());
+    }
     a.cells[instance as usize].inputs = inputs;
     a.cells[instance as usize].result = value.clone();
     Ok(value)

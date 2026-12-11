@@ -112,8 +112,8 @@ pub fn expand(program: &packed::T) -> Result<(packed::T, Back), Diagnostic> {
 }
 
 /// A kernel's scene/trace and noise3 helpers spliced, `back` naming each register's slot in `program`.
-pub fn helpers(instanced: bool, motion: bool, curves: Option<Curves>, spheres: bool, program: &packed::T) -> Result<(packed::T, Back), Diagnostic> {
-    let (program, traced) = trace::expand(instanced, motion, curves, spheres, program)?;
+pub fn helpers(instanced: bool, motion: bool, curves: Option<Curves>, spheres: bool, skip_triangles: bool, program: &packed::T) -> Result<(packed::T, Back), Diagnostic> {
+    let (program, traced) = trace::expand(instanced, motion, curves, spheres, skip_triangles, program)?;
     let (program, noised) = expand(&program)?;
     let back = match (&traced, &noised) {
         _ if traced.is_identity() && noised.is_identity() => Back::identity(),

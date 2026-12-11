@@ -138,6 +138,7 @@ pub fn cases() -> Vec<(&'static str, fn())> {
         ("drawing_host_inputs", drawing_t::host_inputs),
         ("materials_face_materials", materials_face_materials),
         ("materials_refs", materials_refs),
+        ("strand_material_methods", materials_t::strand_material_methods),
         ("materials_follow", materials_follow),
         ("textpane_graph_drafts", textpane_graph_drafts),
         ("textpane_fn_frames", textpane_fn_frames),

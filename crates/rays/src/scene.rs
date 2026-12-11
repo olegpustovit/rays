@@ -681,6 +681,7 @@ pub mod layer {
 
     pub(crate) fn clear_cache_context(context: &CacheContext) {
         font::raster::clear_cache_context(&context.0.shapes.fonts);
+        lowering::release_strand_compute(&context.0.scene3);
     }
 
     pub fn same(a: &[Node], b: &[Node]) -> bool {

@@ -314,7 +314,7 @@ fragment float4 scene3_fragment(
   float r77=as_type<float>(0x0u);
   uint r78=0u;
   int r79=0;
-  float r80=0,r81=0,r82=0,r83=0,r84=0,r85=0,r440=0.0f,r441=0.0f,r442=0.0f,r446=0.0f,r447=0.0f,r448=0.0f;
+  float r80=0,r81=0,r82=0,r83=0,r84=0,r85=0,r451=0.0f,r452=0.0f,r453=0.0f,r457=0.0f,r458=0.0f,r459=0.0f;
   float r17=rsqrt(fabs((fma((in.normal.z),(in.normal.z),(fma((in.normal.y),(in.normal.y),(((in.normal.x)*(in.normal.x)))))))));
   float r18=((in.normal.x)*r17);
   float r19=((in.normal.y)*r17);
@@ -346,237 +346,243 @@ fragment float4 scene3_fragment(
   r84=r77;
   r85=r77;
   for(r79=long(r78);r79<(over79?long(r78):r56);r79++){
-  uint r86=20u,r91=8u,r94=1u,r99=2u;
-  float r104=as_type<float>(0xbf800000u),r112=0.0f,r113=0.0f,r114=0.0f,r116=0.0f,r124=as_type<float>(0x0u),r125=0.0f,r126=0.0f,r127=0.0f,r128=0.0f,r129=as_type<float>(0x0u),r130=0.0f;
-  float r131=0.0f,r132=0.0f,r133=as_type<float>(0x3fc00000u);
-  uint r135=9u,r139=2u,r143=1u;
-  float r149=0.0f,r150=0.0f,r153=as_type<float>(0xbf800000u),r173=0.0f;
-  uint r174=13u;
-  float r177=0.0f;
-  uint r181=14u;
-  float r184=0.0f,r186=0.0f,r187=0.0f;
-  uint r188=9u,r191=1u,r194=2u;
-  float r206=0.0f,r207=as_type<float>(0x0u),r209=as_type<float>(0x0u),r214=as_type<float>(0xbf800000u);
-  uint r240=14u;
-  float r250=as_type<float>(0x0u);
-  uint r251=0u;
-  int r252=0;
-  float r253=0,r254=0,r255=0,r256=0,r343=0.0f,r348=0.0f,r353=0.0f,r354=0.0f,r355=0.0f,r356=as_type<float>(0x0u),r357=0.0f,r358=0.0f;
-  float r359=0.0f,r360=0.0f,r361=0.0f,r362=0.0f,r363=0.0f;
-  uint r368=4u;
-  float r378=as_type<float>(0x0u),r421=0.0f,r422=0.0f,r423=0.0f;
+  uint r86=20u;
+  float r90=as_type<float>(0x0u);
+  uint r92=8u,r95=1u,r100=2u;
+  float r105=as_type<float>(0xbf800000u),r113=0.0f,r114=0.0f,r115=0.0f,r117=0.0f,r125=as_type<float>(0x0u),r126=0.0f,r127=0.0f,r128=0.0f,r129=0.0f,r130=as_type<float>(0x0u),r131=0.0f;
+  float r132=0.0f,r133=0.0f,r134=as_type<float>(0x3fc00000u);
+  uint r136=9u,r140=2u,r144=1u;
+  float r150=0.0f,r151=0.0f,r154=as_type<float>(0xbf800000u),r174=0.0f;
+  uint r175=13u;
+  float r178=0.0f;
+  uint r182=14u;
+  float r185=0.0f,r187=0.0f,r188=0.0f,r189=as_type<float>(0x0u);
+  uint r190=1u,r195=2u,r198=8u,r201=9u;
+  float r217=0.0f,r218=as_type<float>(0x0u),r220=as_type<float>(0x0u),r225=as_type<float>(0xbf800000u);
+  uint r251=14u,r261=0u;
+  int r262=0;
+  float r263=0,r264=0,r265=0,r266=0,r355=0.0f,r360=0.0f,r365=0.0f,r366=0.0f,r367=0.0f,r368=as_type<float>(0x0u),r369=0.0f,r370=0.0f;
+  float r371=0.0f,r372=0.0f,r373=0.0f,r374=0.0f,r375=0.0f;
+  uint r380=4u;
+  float r432=0.0f,r433=0.0f,r434=0.0f;
   uint r87=(uint(r79)*r86);
   uint r89=((84u)+r87);
-  float r90=buffer2[r89*1+0];
-  float r93=buffer2[((r89+r91))*1+0];
-  uint r95=(r89+r94);
-  float r96=buffer2[r95*1+0];
-  float r98=buffer2[((r95+r94))*1+0];
-  float r101=buffer2[((r95+r99))*1+0];
-  float r103=(r90<(as_type<float>(0x3f000000u)));
-  if(r103!=0.0f) {
-    float r105=(r96*r104);
-    float r106=(r98*r104);
-    float r107=(r101*r104);
-    float r111=rsqrt(fabs((fma(r107,r107,(fma(r106,r106,((r105*r105))))))));
-    r112=(r105*r111);
-    r113=(r106*r111);
-    r114=(r107*r111);
+  float r91=buffer2[r89*1+0];
+  float r94=buffer2[((r89+r92))*1+0];
+  uint r96=(r89+r95);
+  float r97=buffer2[r96*1+0];
+  float r99=buffer2[((r96+r95))*1+0];
+  float r102=buffer2[((r96+r100))*1+0];
+  float r104=(r91<(as_type<float>(0x3f000000u)));
+  if(r104!=0.0f) {
+    float r106=(r97*r105);
+    float r107=(r99*r105);
+    float r108=(r102*r105);
+    float r112=rsqrt(fabs((fma(r108,r108,(fma(r107,r107,((r106*r106))))))));
+    r113=(r106*r112);
+    r114=(r107*r112);
+    r115=(r108*r112);
   }
-  if(r103==0.0f) {
-    r116=(r90<(as_type<float>(0x40200000u)));
-    if(r116!=0.0f) {
-      float r117=(r96-(in.world.x));
-      float r118=(r98-(in.world.y));
-      float r119=(r101-(in.world.z));
-      float r123=sqrt(fabs((fma(r119,r119,(fma(r118,r118,((r117*r117))))))));
-      r125=(r123>r124);
-      if(r125!=0.0f) {
-        r126=(r123==0.0f?0.0f:r117/r123);
-        r127=(r123==0.0f?0.0f:r118/r123);
-        r128=(r123==0.0f?0.0f:r119/r123);
+  if(r104==0.0f) {
+    r117=(r91<(as_type<float>(0x40200000u)));
+    if(r117!=0.0f) {
+      float r118=(r97-(in.world.x));
+      float r119=(r99-(in.world.y));
+      float r120=(r102-(in.world.z));
+      float r124=sqrt(fabs((fma(r120,r120,(fma(r119,r119,((r118*r118))))))));
+      r126=(r124>r125);
+      if(r126!=0.0f) {
+        r127=(r124==0.0f?0.0f:r118/r124);
+        r128=(r124==0.0f?0.0f:r119/r124);
+        r129=(r124==0.0f?0.0f:r120/r124);
       }
-      r130=(r125!=0.0f?r126:r129);
-      r131=(r125!=0.0f?r127:r129);
-      r132=(r125!=0.0f?r128:r129);
-      uint r137=(((r90<r133))!=0.0f?r135:(15u));
-      uint r138=(r89+r137);
-      float r148=fma((((buffer2[((r138+r139))*1+0])*r123)),r123,(fma((buffer2[((r138+r143))*1+0]),r123,(buffer2[r138*1+0]))));
-      r149=(r148>r124);
-      if(r149!=0.0f) {
-        r150=(r148==0.0f?0.0f:r93/r148);
+      r131=(r126!=0.0f?r127:r130);
+      r132=(r126!=0.0f?r128:r130);
+      r133=(r126!=0.0f?r129:r130);
+      uint r138=(((r91<r134))!=0.0f?r136:(15u));
+      uint r139=(r89+r138);
+      float r149=fma((((buffer2[((r139+r140))*1+0])*r124)),r124,(fma((buffer2[((r139+r144))*1+0]),r124,(buffer2[r139*1+0]))));
+      r150=(r149>r125);
+      if(r150!=0.0f) {
+        r151=(r149==0.0f?0.0f:r94/r149);
       }
-      float r152=(r149!=0.0f?r150:(as_type<float>(0x0u)));
-      uint r157=(r89+r135);
-      float r158=buffer2[r157*1+0];
-      float r160=buffer2[((r157+r143))*1+0];
-      float r162=buffer2[((r157+r139))*1+0];
-      float r166=rsqrt(fabs((fma(r162,r162,(fma(r160,r160,((r158*r158))))))));
-      float r172=fma(((r132*r153)),((r162*r166)),(fma(((r131*r153)),((r160*r166)),((((r130*r153))*((r158*r166)))))));
-      r173=(r90>=r133);
-      if(r173!=0.0f) {
-        r177=(r172<(buffer2[((r89+r174))*1+0]));
-        if(r177==0.0f) {
-          r184=pow(fabs((max(r172,(as_type<float>(0x0u))))),(buffer2[((r89+r181))*1+0]));
+      float r153=(r150!=0.0f?r151:(as_type<float>(0x0u)));
+      uint r158=(r89+r136);
+      float r159=buffer2[r158*1+0];
+      float r161=buffer2[((r158+r144))*1+0];
+      float r163=buffer2[((r158+r140))*1+0];
+      float r167=rsqrt(fabs((fma(r163,r163,(fma(r161,r161,((r159*r159))))))));
+      float r173=fma(((r133*r154)),((r163*r167)),(fma(((r132*r154)),((r161*r167)),((((r131*r154))*((r159*r167)))))));
+      r174=(r91>=r134);
+      if(r174!=0.0f) {
+        r178=(r173<(buffer2[((r89+r175))*1+0]));
+        if(r178==0.0f) {
+          r185=pow(fabs((max(r173,(as_type<float>(0x0u))))),(buffer2[((r89+r182))*1+0]));
         }
-        r186=(r152*((r177!=0.0f?(as_type<float>(0x0u)):r184)));
+        r187=(r153*((r178!=0.0f?(as_type<float>(0x0u)):r185)));
       }
-      r187=(r173!=0.0f?r186:r152);
+      r188=(r174!=0.0f?r187:r153);
     }
-    if(r116==0.0f) {
-      uint r189=(r89+r188);
-      float r190=buffer2[r189*1+0];
-      float r193=buffer2[((r189+r191))*1+0];
-      float r196=buffer2[((r189+r194))*1+0];
-      float r200=rsqrt(fabs((fma(r196,r196,(fma(r193,r193,((r190*r190))))))));
-      float r201=(r190*r200);
-      float r202=(r193*r200);
-      float r203=(r196*r200);
-      r206=((fabs(r203))<(as_type<float>(0x3f7fbe77u)));
-      float r211=(r206!=0.0f?r207:r209);
-      float r212=(r206!=0.0f?r207:(as_type<float>(0x3f800000u)));
-      float r213=(r206!=0.0f?(as_type<float>(0x3f800000u)):r209);
-      float r217=fma(r212,r203,((r214*((r213*r202)))));
-      float r220=fma(r213,r201,((r214*((r211*r203)))));
-      float r223=fma(r211,r202,((r214*((r212*r201)))));
-      float r227=rsqrt(fabs((fma(r223,r223,(fma(r220,r220,((r217*r217))))))));
-      float r228=(r217*r227);
-      float r229=(r220*r227);
-      float r230=(r223*r227);
-      float r233=fma(r202,r230,((r214*((r203*r229)))));
-      float r236=fma(r203,r228,((r214*((r201*r230)))));
-      float r239=fma(r201,r229,((r214*((r202*r228)))));
-      long r244=long(round((sqrt(fabs((buffer2[((r89+r240))*1+0]))))));
-      long r245=r244;
-      long r247=(((r245<long(r191)?1.0f:0.0f))!=0.0f?long(r191):r245);
-      long r248=as_type<long>(ulong(r247)*ulong(r247));
-      float r249=float(r248);
-      bool over252=r247>long(r251) && ulong(r247-long(r251))>4096uL;
-      sb|=over252?1u:0u;
-      r253=r250;
-      r254=r250;
-      r255=r250;
-      r256=r250;
-      for(r252=long(r251);r252<(over252?long(r251):r247);r252++){
-  uint r257=0u;
-  int r258=0;
-  float r259=0,r260=0,r261=0,r262=0,r335=0.0f,r336=0.0f,r337=0.0f,r338=0.0f;
-  if(r103==0.0f) {
-    if(r116==0.0f) {
-      bool over258=r247>long(r257) && ulong(r247-long(r257))>4096uL;
-      sb|=over258?1u:0u;
-      r259=r253;
-      r260=r254;
-      r261=r255;
-      r262=r256;
-      for(r258=long(r257);r258<(over258?long(r257):r247);r258++){
-  float r264=as_type<float>(0x3f000000u);
-  uint r273=12u,r277=13u;
-  float r295=0.0f,r299=as_type<float>(0xbf800000u),r306=as_type<float>(0x0u);
-  uint r308=15u,r310=2u,r314=1u;
-  float r320=0.0f,r323=0.0f,r326=0.0f,r327=0.0f,r328=0.0f,r329=0.0f,r330=0.0f,r331=0.0f,r332=0.0f,r333=0.0f;
-  if(r103==0.0f) {
-    if(r116==0.0f) {
-      float r266=float(r247);
-      float r276=(((((r266==0.0f?0.0f:(((float(r258))+r264))/r266))-r264))*(buffer2[((r89+r273))*1+0]));
-      float r280=(((((r266==0.0f?0.0f:(((float(r252))+r264))/r266))-r264))*(buffer2[((r89+r277))*1+0]));
-      float r287=((fma(r280,r233,(fma(r276,r228,r96))))-(in.world.x));
-      float r288=((fma(r280,r236,(fma(r276,r229,r98))))-(in.world.y));
-      float r289=((fma(r280,r239,(fma(r276,r230,r101))))-(in.world.z));
-      float r293=sqrt(fabs((fma(r289,r289,(fma(r288,r288,((r287*r287))))))));
-      r295=(r293>(as_type<float>(0x0u)));
-      if(r295!=0.0f) {
-        float r296=(r293==0.0f?0.0f:r287/r293);
-        float r297=(r293==0.0f?0.0f:r288/r293);
-        float r298=(r293==0.0f?0.0f:r289/r293);
-        uint r309=(r89+r308);
-        float r319=fma((((buffer2[((r309+r310))*1+0])*r293)),r293,(fma((buffer2[((r309+r314))*1+0]),r293,(buffer2[r309*1+0]))));
-        r320=(r319>r306);
-        if(r320!=0.0f) {
-          r323=(((r249*r319))==0.0f?0.0f:((r93*(max((fma(r203,((r298*r299)),(fma(r202,((r297*r299)),((r201*((r296*r299)))))))),r306))))/((r249*r319)));
+    if(r117==0.0f) {
+      uint r191=(r89+r190);
+      float r192=buffer2[r191*1+0];
+      float r194=buffer2[((r191+r190))*1+0];
+      float r197=buffer2[((r191+r195))*1+0];
+      float r200=buffer2[((r89+r198))*1+0];
+      uint r202=(r89+r201);
+      float r203=buffer2[r202*1+0];
+      float r205=buffer2[((r202+r190))*1+0];
+      float r207=buffer2[((r202+r195))*1+0];
+      float r211=rsqrt(fabs((fma(r207,r207,(fma(r205,r205,((r203*r203))))))));
+      float r212=(r203*r211);
+      float r213=(r205*r211);
+      float r214=(r207*r211);
+      r217=((fabs(r214))<(as_type<float>(0x3f7fbe77u)));
+      float r222=(r217!=0.0f?r218:r220);
+      float r223=(r217!=0.0f?r218:(as_type<float>(0x3f800000u)));
+      float r224=(r217!=0.0f?(as_type<float>(0x3f800000u)):r220);
+      float r228=fma(r223,r214,((r225*((r224*r213)))));
+      float r231=fma(r224,r212,((r225*((r222*r214)))));
+      float r234=fma(r222,r213,((r225*((r223*r212)))));
+      float r238=rsqrt(fabs((fma(r234,r234,(fma(r231,r231,((r228*r228))))))));
+      float r239=(r228*r238);
+      float r240=(r231*r238);
+      float r241=(r234*r238);
+      float r244=fma(r213,r241,((r225*((r214*r240)))));
+      float r247=fma(r214,r239,((r225*((r212*r241)))));
+      float r250=fma(r212,r240,((r225*((r213*r239)))));
+      long r255=long(round((sqrt(fabs((buffer2[((r89+r251))*1+0]))))));
+      long r256=r255;
+      long r258=(((r256<long(r190)?1.0f:0.0f))!=0.0f?long(r190):r256);
+      long r259=as_type<long>(ulong(r258)*ulong(r258));
+      float r260=float(r259);
+      bool over262=r258>long(r261) && ulong(r258-long(r261))>4096uL;
+      sb|=over262?1u:0u;
+      r263=r189;
+      r264=r189;
+      r265=r189;
+      r266=r189;
+      for(r262=long(r261);r262<(over262?long(r261):r258);r262++){
+  uint r267=0u;
+  int r268=0;
+  float r269=0,r270=0,r271=0,r272=0,r347=0.0f,r348=0.0f,r349=0.0f,r350=0.0f;
+  if(r104==0.0f) {
+    if(r117==0.0f) {
+      bool over268=r258>long(r267) && ulong(r258-long(r267))>4096uL;
+      sb|=over268?1u:0u;
+      r269=r263;
+      r270=r264;
+      r271=r265;
+      r272=r266;
+      for(r268=long(r267);r268<(over268?long(r267):r258);r268++){
+  float r274=as_type<float>(0x3f000000u);
+  uint r283=12u,r287=13u;
+  float r306=0.0f,r311=as_type<float>(0xbf800000u),r318=as_type<float>(0x0u);
+  uint r320=15u,r322=2u,r326=1u;
+  float r332=0.0f,r335=0.0f,r338=0.0f,r339=0.0f,r340=0.0f,r341=0.0f,r342=0.0f,r343=0.0f,r344=0.0f,r345=0.0f;
+  if(r104==0.0f) {
+    if(r117==0.0f) {
+      float r276=float(r258);
+      float r286=(((((r276==0.0f?0.0f:(((float(r268))+r274))/r276))-r274))*(buffer2[((r89+r283))*1+0]));
+      float r290=(((((r276==0.0f?0.0f:(((float(r262))+r274))/r276))-r274))*(buffer2[((r89+r287))*1+0]));
+      float r297=((fma(r290,r244,(fma(r286,r239,r192))))-(in.world.x));
+      float r298=((fma(r290,r247,(fma(r286,r240,r194))))-(in.world.y));
+      float r299=((fma(r290,r250,(fma(r286,r241,r197))))-(in.world.z));
+      float r302=fma(r299,r299,(fma(r298,r298,((r297*r297)))));
+      r306=(((r302>(as_type<float>(0x0u))))!=0.0f&&(as_type<float>(0x3f800000u))!=0.0f);
+      if(r306!=0.0f) {
+        float r307=sqrt(fabs(r302));
+        float r308=(r307==0.0f?0.0f:r297/r307);
+        float r309=(r307==0.0f?0.0f:r298/r307);
+        float r310=(r307==0.0f?0.0f:r299/r307);
+        uint r321=(r89+r320);
+        float r331=fma((((buffer2[((r321+r322))*1+0])*r307)),r307,(fma((buffer2[((r321+r326))*1+0]),r307,(buffer2[r321*1+0]))));
+        r332=(r331>r318);
+        if(r332!=0.0f) {
+          r335=(((r260*r331))==0.0f?0.0f:((r200*(max((fma(r214,((r310*r311)),(fma(r213,((r309*r311)),((r212*((r308*r311)))))))),r318))))/((r260*r331)));
         }
-        float r325=(r320!=0.0f?r323:(as_type<float>(0x0u)));
-        r326=fma(r296,r325,r259);
-        r327=fma(r297,r325,r260);
-        r328=fma(r298,r325,r261);
-        r329=(r262+r325);
+        float r337=(r332!=0.0f?r335:(as_type<float>(0x0u)));
+        r338=fma(r308,r337,r269);
+        r339=fma(r309,r337,r270);
+        r340=fma(r310,r337,r271);
+        r341=(r272+r337);
       }
-      r330=(r295!=0.0f?r326:r259);
-      r331=(r295!=0.0f?r327:r260);
-      r332=(r295!=0.0f?r328:r261);
-      r333=(r295!=0.0f?r329:r262);
+      r342=(r306!=0.0f?r338:r269);
+      r343=(r306!=0.0f?r339:r270);
+      r344=(r306!=0.0f?r340:r271);
+      r345=(r306!=0.0f?r341:r272);
     }
   }
-  float next258_0=r330;
-  float next258_1=r331;
-  float next258_2=r332;
-  float next258_3=r333;
-  r259=next258_0;
-  r260=next258_1;
-  r261=next258_2;
-  r262=next258_3;
+  float next268_0=r342;
+  float next268_1=r343;
+  float next268_2=r344;
+  float next268_3=r345;
+  r269=next268_0;
+  r270=next268_1;
+  r271=next268_2;
+  r272=next268_3;
       }
-      r335=r259;
-      r336=r260;
-      r337=r261;
-      r338=r262;
+      r347=r269;
+      r348=r270;
+      r349=r271;
+      r350=r272;
     }
   }
-  float next252_0=r335;
-  float next252_1=r336;
-  float next252_2=r337;
-  float next252_3=r338;
-  r253=next252_0;
-  r254=next252_1;
-  r255=next252_2;
-  r256=next252_3;
+  float next262_0=r347;
+  float next262_1=r348;
+  float next262_2=r349;
+  float next262_3=r350;
+  r263=next262_0;
+  r264=next262_1;
+  r265=next262_2;
+  r266=next262_3;
       }
-      float r340=r253;
-      float r341=r254;
-      float r342=r255;
-      r343=r256;
-      r348=((sqrt(fabs((fma(r342,r342,(fma(r341,r341,((r340*r340)))))))))>r250);
-      if(r348!=0.0f) {
-        float r352=rsqrt(fabs((fma(r342,r342,(fma(r341,r341,((r340*r340))))))));
-        r353=(r340*r352);
-        r354=(r341*r352);
-        r355=(r342*r352);
+      float r352=r263;
+      float r353=r264;
+      float r354=r265;
+      r355=r266;
+      r360=((sqrt(fabs((fma(r354,r354,(fma(r353,r353,((r352*r352)))))))))>r189);
+      if(r360!=0.0f) {
+        float r364=rsqrt(fabs((fma(r354,r354,(fma(r353,r353,((r352*r352))))))));
+        r365=(r352*r364);
+        r366=(r353*r364);
+        r367=(r354*r364);
       }
-      r357=(r348!=0.0f?r353:r356);
-      r358=(r348!=0.0f?r354:r356);
-      r359=(r348!=0.0f?r355:r356);
+      r369=(r360!=0.0f?r365:r368);
+      r370=(r360!=0.0f?r366:r368);
+      r371=(r360!=0.0f?r367:r368);
     }
-    r360=(r116!=0.0f?r130:r357);
-    r361=(r116!=0.0f?r131:r358);
-    r362=(r116!=0.0f?r132:r359);
-    r363=(r116!=0.0f?r187:r343);
+    r372=(r117!=0.0f?r131:r369);
+    r373=(r117!=0.0f?r132:r370);
+    r374=(r117!=0.0f?r133:r371);
+    r375=(r117!=0.0f?r188:r355);
   }
-  float r364=(r103!=0.0f?r112:r360);
-  float r365=(r103!=0.0f?r113:r361);
-  float r366=(r103!=0.0f?r114:r362);
-  float r367=(r103!=0.0f?r93:r363);
-  uint r369=(r89+r368);
-  float r370=buffer2[r369*1+0];
-  float r372=buffer2[((r369+r94))*1+0];
-  float r374=buffer2[((r369+r99))*1+0];
-  float r380=((max((fma(r34,r366,(fma(r33,r365,((r32*r364)))))),r378))*r367);
-  float r381=(r364+r48);
-  float r382=(r365+r49);
-  float r383=(r366+r50);
-  float r387=rsqrt(fabs((fma(r383,r383,(fma(r382,r382,((r381*r381))))))));
-  float r398=((pow(fabs((max((fma(r34,((r383*r387)),(fma(r33,((r382*r387)),((r32*((r381*r387)))))))),r378))),(buffer2[(68u)*1+0])))*r367);
-  float r411=(r380>r378);
-  if(r411!=0.0f) {
-    r421=fma((((buffer2[(60u)*1+0])*r370)),r398,r83);
-    r422=fma((((buffer2[(61u)*1+0])*r372)),r398,r84);
-    r423=fma((((buffer2[(62u)*1+0])*r374)),r398,r85);
+  float r376=(r104!=0.0f?r113:r372);
+  float r377=(r104!=0.0f?r114:r373);
+  float r378=(r104!=0.0f?r115:r374);
+  float r379=(r104!=0.0f?r94:r375);
+  uint r381=(r89+r380);
+  float r382=buffer2[r381*1+0];
+  float r384=buffer2[((r381+r95))*1+0];
+  float r386=buffer2[((r381+r100))*1+0];
+  float r391=((max((fma(r34,r378,(fma(r33,r377,((r32*r376)))))),r90))*r379);
+  float r392=(r376+r48);
+  float r393=(r377+r49);
+  float r394=(r378+r50);
+  float r398=rsqrt(fabs((fma(r394,r394,(fma(r393,r393,((r392*r392))))))));
+  float r409=((pow(fabs((max((fma(r34,((r394*r398)),(fma(r33,((r393*r398)),((r32*((r392*r398)))))))),r90))),(buffer2[(68u)*1+0])))*r379);
+  float r422=(r391>r90);
+  if(r422!=0.0f) {
+    r432=fma((((buffer2[(60u)*1+0])*r382)),r409,r83);
+    r433=fma((((buffer2[(61u)*1+0])*r384)),r409,r84);
+    r434=fma((((buffer2[(62u)*1+0])*r386)),r409,r85);
   }
-  float next79_0=(fma((((buffer2[(56u)*1+0])*r370)),r380,r80));
-  float next79_1=(fma((((buffer2[(57u)*1+0])*r372)),r380,r81));
-  float next79_2=(fma((((buffer2[(58u)*1+0])*r374)),r380,r82));
-  float next79_3=((r411!=0.0f?r421:r83));
-  float next79_4=((r411!=0.0f?r422:r84));
-  float next79_5=((r411!=0.0f?r423:r85));
+  float next79_0=(fma((((buffer2[(56u)*1+0])*r382)),r391,r80));
+  float next79_1=(fma((((buffer2[(57u)*1+0])*r384)),r391,r81));
+  float next79_2=(fma((((buffer2[(58u)*1+0])*r386)),r391,r82));
+  float next79_3=((r422!=0.0f?r432:r83));
+  float next79_4=((r422!=0.0f?r433:r84));
+  float next79_5=((r422!=0.0f?r434:r85));
   r80=next79_0;
   r81=next79_1;
   r82=next79_2;
@@ -584,33 +590,33 @@ fragment float4 scene3_fragment(
   r84=next79_4;
   r85=next79_5;
   }
-  float r428=r80;
-  float r429=r81;
-  float r430=r82;
-  float r431=r83;
-  float r432=r84;
-  float r433=r85;
-  float r434=((in.color.x)*r13);
-  float r435=((in.color.y)*r13);
-  float r436=((in.color.z)*r13);
-  float r439=((buffer2[(75u)*1+0])>r23);
-  if(r439!=0.0f) {
-    r440=fma(r428,r434,r431);
-    r441=fma(r429,r435,r432);
-    r442=fma(r430,r436,r433);
+  float r439=r80;
+  float r440=r81;
+  float r441=r82;
+  float r442=r83;
+  float r443=r84;
+  float r444=r85;
+  float r445=((in.color.x)*r13);
+  float r446=((in.color.y)*r13);
+  float r447=((in.color.z)*r13);
+  float r450=((buffer2[(75u)*1+0])>r23);
+  if(r450!=0.0f) {
+    r451=fma(r439,r445,r442);
+    r452=fma(r440,r446,r443);
+    r453=fma(r441,r447,r444);
   }
-  if(r439==0.0f) {
-    r446=(((r428+r431))*r434);
-    r447=(((r429+r432))*r435);
-    r448=(((r430+r433))*r436);
+  if(r450==0.0f) {
+    r457=(((r439+r442))*r445);
+    r458=(((r440+r443))*r446);
+    r459=(((r441+r444))*r447);
   }
-  float r449=(r439!=0.0f?r440:r446);
-  float r450=(r439!=0.0f?r441:r447);
-  float r451=(r439!=0.0f?r442:r448);
-  float r455=((((buffer2[(59u)*1+0])*(in.color.w)))*r13);
-  colour.x=r449;
-  colour.y=r450;
-  colour.z=r451;
-  colour.w=r455;
+  float r460=(r450!=0.0f?r451:r457);
+  float r461=(r450!=0.0f?r452:r458);
+  float r462=(r450!=0.0f?r453:r459);
+  float r466=((((buffer2[(59u)*1+0])*(in.color.w)))*r13);
+  colour.x=r460;
+  colour.y=r461;
+  colour.z=r462;
+  colour.w=r466;
   return colour;
 }

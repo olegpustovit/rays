@@ -702,6 +702,8 @@ pub mod workspace {
             // ponytail: frames before the first output are cooked even for stateless scenes; skip them when the
             // cook reports no carried state, if long seeks on static scenes become slow.
             let first = frame;
+            let profiling = std::env::var_os("RAYS_RENDER_PROFILE");
+            let profile_passes = profiling.as_deref() == Some(std::ffi::OsStr::new("passes"));
             let mut raster_canvas: Option<rays::canvas::Canvas> = None;
             let mut tracer_slot: Option<trace::PathTracer> = None;
             let rendered = (|| -> Result<(), Diagnostic> {
@@ -712,7 +714,9 @@ pub mod workspace {
             }
             let live = input::Frame { dt: 1. / 60., frame, tick: frame, size: (width, height), ..input::at_time(frame as f64 / 60.) };
             let at = rays::frame::Frame { input: live, pixel_scale: (1., 1.), fps: 60., mouse_delta: (0., 0.) };
+            let cook_started = (raster && profile_passes).then(std::time::Instant::now);
             editor_loop::update(&mut editor, &at);
+            let cook_ms = cook_started.map_or(0., |start| start.elapsed().as_secs_f64() * 1000.);
             let core = &editor.core;
             if let Some(message) = core.cook.error.as_ref().or(editor.context_error.as_ref()) {
                 return Err(fail(message.clone()));
@@ -745,7 +749,34 @@ pub mod workspace {
                 let film = core.doc.root.film;
                 let scene = if film.tonemap != 0 || film.exposure != 0. { rays::scene3::with_film(film.tonemap, film.exposure, scene) } else { scene.clone() };
                 let view = rays::scene::view3d(Some((0, 0, width, height)), &camera, scene);
-                rays::canvas::render(Some(1), &canvas, &[view]).and_then(|()| rays::canvas::save_png(&canvas, path)).map_err(fail)?;
+                let before = if profiling.is_some() { Some(rays::canvas::private::native_stats(&canvas).map_err(fail)?) } else { None };
+                let (captures, readbacks) = if profile_passes { rays::canvas::pixel_stats(&canvas) } else { (0, 0) };
+                let started = std::time::Instant::now();
+                rays::canvas::render(Some(1), &canvas, &[view]).map_err(fail)?;
+                let (render_ms, readback_ms, png_started) = if profile_passes {
+                    let rendered = std::time::Instant::now();
+                    rays::canvas::private::readback(&canvas).map_err(fail)?;
+                    let read = std::time::Instant::now();
+                    ((rendered - started).as_secs_f64() * 1000., (read - rendered).as_secs_f64() * 1000., Some(read))
+                } else {
+                    (0., 0., None)
+                };
+                rays::canvas::save_png(&canvas, path).map_err(fail)?;
+                if let Some(before) = before {
+                    let finished = std::time::Instant::now();
+                    let after = rays::canvas::private::native_stats(&canvas).map_err(fail)?;
+                    let elapsed = (finished - started).as_secs_f64() * 1000.;
+                    let gpu_ms = (after.gpu_duration_seconds - before.gpu_duration_seconds) * 1000.;
+                    eprintln!("render frame={frame} raster_and_png_ms={elapsed:.3} raster_gpu_ms={gpu_ms:.3}");
+                    if let Some(png_started) = png_started {
+                        let (after_captures, after_readbacks) = rays::canvas::pixel_stats(&canvas);
+                        eprintln!("raster frame={frame} cook_wall_ms={cook_ms:.3} render_wall_ms={render_ms:.3} readback_wall_ms={readback_ms:.3} png_wall_ms={:.3} submissions={} host_waits={} upload_bytes={} new_pipeline_entries={} draws={} captures={} readbacks={}",
+                            (finished - png_started).as_secs_f64() * 1000., after.gpu_submitted_epoch - before.gpu_submitted_epoch,
+                            after.gpu_host_waits - before.gpu_host_waits, after.uploaded_bytes - before.uploaded_bytes,
+                            after.pipeline_cache_entries - before.pipeline_cache_entries, after.logical_draws - before.logical_draws,
+                            after_captures - captures, after_readbacks - readbacks);
+                    }
+                }
                 continue;
             }
             let (_, mesh, first, volume) = crate::editor_renderer::traced_scene(&crate::editor_renderer::empty_meshes(), scene).map_err(fail)?;
@@ -754,7 +785,8 @@ pub mod workspace {
                 spp: batch, bounces: Some(core.doc.root.bounces),
                 exposure: Some(2f64.powf(core.doc.root.film.exposure)),
                 grade: crate::film_grade::tracer_grade(core.doc.root.film),
-                round_samples: Some(core.doc.root.round_samples), ..Default::default()
+                round_samples: Some(core.doc.root.round_samples),
+                profile: Some(profile_passes), ..Default::default()
             };
             let scene_input = trace::Scene {
                 objects: vec![first], spheres: vec![], strands: vec![],
@@ -774,6 +806,7 @@ pub mod workspace {
                 trace::set_lights(tracer, &scene_input.lights)?;
                 trace::set_world(tracer, walk::world(scene).as_ref())?;
                 trace::reset(tracer);
+                let started = std::time::Instant::now();
                 let report = std::env::var_os("RAYS_RENDER_PROGRESS").is_some();
                 let mut progress = -1;
                 while trace::samples(tracer) < samples {
@@ -786,6 +819,9 @@ pub mod workspace {
                             eprintln!("RAYS_PROGRESS {percent}");
                         }
                     }
+                }
+                if profiling.is_some() {
+                    eprintln!("render frame={frame} samples={samples} trace_wall_ms={:.3}", started.elapsed().as_secs_f64() * 1000.);
                 }
                 let canvas = match &raster_canvas {
                     Some(canvas) => canvas.clone(),

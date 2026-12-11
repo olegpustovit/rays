@@ -17,10 +17,13 @@ demos; the demo scene is `sketches/pathtracer.rays` (Lisp; the editor's Path tra
 - Input: a list of `rdk_core::geometry::T` objects, each with one metallic-roughness
   material (`albedo`, `roughness`, `metallic`, `emission`), plus analytic
   `sphere`s (intersected analytically beside the triangle structure, so they
-  are exact and never tessellated) and `strand`s (round polylines of constant
-  thickness traced as linear curve segments: native curves where
-  `Ogpu.Caps.Ray_tracing_curves` is present, a capsule test per segment
-  elsewhere, as on the M1).
+  are exact and never tessellated) and strands of constant segment thickness.
+  The default tube uses native curves when available and capsule tests elsewhere.
+  A `material/strand` can select ribbons, tubes, or instanced cylinders. A
+  scene with only instanced strands uses a triangle BLAS per material side count and
+  a TLAS with one transform per segment. Surface normals follow the circular
+  cross-section along the sides and the segment axis at the caps. Scenes that
+  mix strand methods share a procedural structure.
   In the editor's Path traced renderer and PNG export, an open polyline in
   `scene/geometry` becomes a strand when it has a point float attribute named
   `width`. Width is the diameter in world units. A width of 0.02 gives a
@@ -136,10 +139,13 @@ file-backed HDRIs (a baked `Rays.World` is the environment; see World path).
    Exact prototype-byte matches reuse the GPU prototype and BLAS on later
    edits; only transforms and the TLAS change. The triangle structure holds
    triangles only (a degenerate triangle, never hit, when a mesh has none):
-   spheres and strands are scene/trace's analytic primitives beside it, and
-   native strands build a curve-only primitive structure in the same command
-   buffer. A scene's BLASes build side by side in slices of one scratch buffer
-   and the TLAS builds in the next encoder of the same command buffer,
+   sphere and strand queries run beside it. Procedural strands build a
+   swept-bounds BLAS. Native tubes build a curve BLAS. For instanced strands,
+   the shared cylinder triangles build before their TLAS in the same command
+   buffer. Resident strand positions feed the instance records and shading
+   table on the GPU. Position changes refit the TLAS with the same instance
+   order, count and cylinder prototypes. A scene's BLASes build side by side
+   in slices of one scratch buffer. The TLAS builds in the next encoder of the same command buffer,
    uncompacted (ponytail). Every build also uploads the kernel's tables
    (`Mesh_build.tables`): float material ids (per triangle, then per strand
    segment), per-instance rows (first triangle, material or -1, the normal

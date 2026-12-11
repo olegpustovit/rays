@@ -454,7 +454,7 @@ fn gpu_strand_display_stays_resident() {
         canvas::render(None, &canvas, &[scene::view3d(None, &camera, device.clone())]).unwrap();
         assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
         if trace::device_strands_supported() {
-            let trace_scene = |scene| {
+            let trace_scene = |scene: &rays::scene3::Scene3, moved: Option<&rays::scene3::Scene3>| {
                 let (_, mesh, first, _) = editor_renderer::traced_scene(&editor_renderer::empty_meshes(), scene).unwrap();
                 let input = trace::Scene {
                     objects: vec![first], spheres: vec![], strands: vec![], lights: vec![],
@@ -465,14 +465,49 @@ fn gpu_strand_display_stays_resident() {
                 trace::render(&mut tracer, &camera).unwrap();
                 trace::flush(&mut tracer).unwrap();
                 let bytes = rays::image::pixels(&trace::image(&tracer)).unwrap();
+                if let Some(moved) = moved {
+                    let (_, mesh, _, _) = editor_renderer::traced_scene(&editor_renderer::empty_meshes(), moved).unwrap();
+                    trace::replace_mesh(&mut tracer, &mesh).unwrap();
+                    assert_eq!(trace::private::refits(&tracer), 1);
+                    trace::reset(&mut tracer);
+                    trace::render(&mut tracer, &camera).unwrap();
+                    trace::flush(&mut tracer).unwrap();
+                    assert_ne!(rays::image::pixels(&trace::image(&tracer)).unwrap(), bytes);
+                }
                 trace::destroy(&mut tracer);
                 bytes
             };
-            let actual = trace_scene(&device);
+            let later = context::create(context::Options { time: Some(0.35), ..Default::default() }).unwrap();
+            let moved = ok(session::cook(&mut session, Some(0), &later, &root));
+            let moved = surface::of_geometry(None, &payload::geometry(&moved.payload).unwrap()).unwrap();
+            let moved = surface::scene3_result(None, Some(&bind), &moved).unwrap();
+            let actual = trace_scene(&device, Some(&moved));
+            assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
+            let instanced = |scene: &rays::scene3::Scene3| rays::scene3::walk::map_materials(&|material| {
+                let mut material = material.clone();
+                material.strand_method = Some(rays::material::StrandMethod::Instanced);
+                material.emissive = rays_math::color::white();
+                material
+            }, scene);
+            let raster = |scene| {
+                canvas::render(None, &canvas, &[scene::view3d(None, &camera, scene)]).unwrap();
+                canvas::pixels(&canvas).unwrap()
+            };
+            let gpu_pixels = raster(instanced(&device));
+            assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
+            let native = trace_scene(&instanced(&device), Some(&instanced(&moved)));
             assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
             let host = surface::scene3_result(None, None, &surface).unwrap();
-            let expected = trace_scene(&host);
+            let host_pixels = raster(instanced(&host));
+            assert!(gpu_pixels.iter().any(|pixel| pixel.r > 128), "the strand should be visible");
+            assert!(gpu_pixels.iter().zip(&host_pixels).all(|(a, b)| a.r.abs_diff(b.r) <= 1 && a.g.abs_diff(b.g) <= 1 && a.b.abs_diff(b.b) <= 1 && a.a == b.a),
+                "the GPU instance should match the ordinary draw of the transformed cylinder");
+            let expected = trace_scene(&host, None);
             assert_eq!(actual, expected);
+            let expected_native = trace_scene(&instanced(&host), None);
+            assert!(native.chunks_exact(4).any(|p| p[0] > 128), "the instanced strand should be visible");
+            assert!(native.iter().zip(&expected_native).all(|(&a, &b)| a.abs_diff(b) <= 1),
+                "native Metal instances from device and host positions should match");
         }
         canvas::destroy(&canvas).unwrap();
         session::close(&mut session);

@@ -251,6 +251,9 @@ pub enum PipelineFamily {
 }
 use PipelineFamily::*;
 
+/// The World uniform's word 75 marks an opaque, untextured strand draw.
+pub const WORLD_OPAQUE_STRAND: f32 = -3.0;
+
 /// Every level holds `width * height` texels of 4, 8 or 16 bytes (the size level 0 implies):
 /// `Rgba8_unorm`, `Rgba16_float` or `Rgba32_float`.
 #[derive(Clone)]
@@ -344,6 +347,7 @@ const DEVICE_VOLUME_CAPACITY: usize = 4;
 /// `texture` and `auxiliary` are `Rc`s: draws are merged only when they share the same ones.
 #[derive(Clone)]
 pub struct SampledDraw {
+    pub instance_matrices: Option<Rc<InstanceMatrices>>,
     pub family: PipelineFamily,
     pub blend: Blend,
     pub texture: Option<Rc<SampledTexture>>,
@@ -356,6 +360,30 @@ pub struct SampledDraw {
     /// A UI layer its owner paints into the frame's pass in this draw's place (no mesh, texture
     /// or pipeline of its own).
     pub ui: Option<UiLayer>,
+}
+
+/// A device-produced Scene3 table of clip, world and normal matrices, 192 bytes per instance.
+pub struct InstanceMatrices {
+    buffer: Buffer,
+    count: i64,
+}
+
+impl InstanceMatrices {
+    pub fn byte_len(&self) -> i64 { backend::buffer_size(&self.buffer) }
+
+    pub fn from_buffer(buffer: Buffer, count: i64) -> Result<Self, Error> {
+        if count <= 0 || count.checked_mul(192) != Some(backend::buffer_size(&buffer)) {
+            let _ = backend::destroy_buffer(&buffer);
+            return Err(failure_error("Scene3.instances", ErrorKind::InvalidArgument, "invalid instance matrix table size"));
+        }
+        Ok(Self { buffer, count })
+    }
+}
+
+impl Drop for InstanceMatrices {
+    fn drop(&mut self) {
+        let _ = backend::destroy_buffer(&self.buffer);
+    }
 }
 
 /// Where a UI layer is painted: the frame's open 1-sample, depth-free pass over its RGBA8 target
@@ -644,6 +672,7 @@ struct PreparedRun {
 #[derive(Clone, PartialEq)]
 struct AutomaticSignature {
     family: PipelineFamily,
+    opaque_strand: bool,
     blend: Blend,
     samples: i64,
     state: State,
@@ -653,6 +682,7 @@ struct AutomaticSignature {
     buffer: i64,
     index_offset: i64,
     gpu_vertices: Option<(String, i64, Vec<i64>)>,
+    instance_matrices: Option<(i64, i64)>,
     vertex_attributes: Option<i64>,
     uniform_buffer: Option<i64>,
     uniform_offset: Option<i64>,
@@ -663,6 +693,8 @@ struct AutomaticSignature {
 
 #[derive(Clone)]
 struct PlanDraw {
+    _instance_matrices: Option<Rc<InstanceMatrices>>,
+    opaque_strand: bool,
     draw: BatchDraw,
     textures: Vec<(ShaderStage, i64, Texture)>,
     samplers: Vec<(ShaderStage, i64, Sampler)>,
@@ -712,6 +744,7 @@ struct AutomaticCandidate {
 }
 
 struct PreparedSlot {
+    instance_matrices: Option<Rc<InstanceMatrices>>,
     family: PipelineFamily,
     blend: Blend,
     samples: i64,
@@ -865,8 +898,17 @@ struct SunMap {
     key: String,
 }
 
+pub type StrandVisibilityFactory = fn(&Device) -> Result<(Pipeline, Pipeline), Error>;
+
 pub type SunFactory = Rc<dyn Fn(&Device) -> Result<Pipeline, Error>>;
 pub type VolumeLightFactory = Rc<dyn Fn(&Device) -> Result<(backend::Library, Pipeline), Error>>;
+pub type VolumePreviewFactory = fn(&Device) -> Result<(Pipeline, Pipeline), Error>;
+
+struct VolumePreview {
+    march: Pipeline,
+    compose: Pipeline,
+    target: Option<(i64, i64, Texture)>,
+}
 
 /// 24-bit RGBA8 camera depth map for `Scene3Volume` opaque occlusion, allocated lazily on first
 /// frame with both a volume and opaque geometry.
@@ -933,6 +975,8 @@ pub struct SceneExecution {
     icb_stats: IcbStats,
     uploaded: i64,
     swept_unregistered: i64,
+    strand_visibility_factory: Option<StrandVisibilityFactory>,
+    strand_visibility: Option<(Pipeline, Pipeline)>,
     sun_factory: Option<SunFactory>,
     sun: Option<SunMap>,
     sun_passes: i64,
@@ -940,6 +984,8 @@ pub struct SceneExecution {
     volume_depth: Option<VolumeDepthTarget>,
     volume_depth_valid: bool,
     volume_depth_passes: i64,
+    volume_preview_factory: Option<VolumePreviewFactory>,
+    volume_preview: Option<VolumePreview>,
     volume_light_factory: Option<VolumeLightFactory>,
     volume_light: Option<VolumeLightCompute>,
     volume_light_passes: i64,
@@ -1187,6 +1233,11 @@ pub fn prepare_scene3(clear: (f64, f64, f64, f64), clear_depth: f64, entries: &[
                 Primitive::TriangleList => mesh.index_count % 3 == 0,
                 Primitive::PointList | Primitive::TriangleStrip => true,
             }
+            && entry.instance_matrices.as_ref().is_none_or(|_| {
+                matches!(entry.family, Scene3 | Scene3Textured | Scene3World)
+                    && mesh.primitive == Primitive::TriangleList
+                    && entry.draw.state.transform_uniforms.as_ref().is_some_and(|b| blen(b) == 5456 && f32_at(b, 83) == 1.0)
+            })
             && valid_index_length(mesh)
             && valid_vertex_attributes(entry)
             && valid_extent(entry.draw.state.viewport)
@@ -1224,7 +1275,7 @@ const BLENDS: [Blend; 6] = [Blend::Replace, Blend::Alpha, Blend::Add, Blend::Mul
 
 const FAMILIES: [PipelineFamily; 10] = [Scene2, Scene2Textured, Scene3, Scene3Points, Scene3Textured, Scene3World, Scene3Volume, Ui, Marks, MarksFill];
 
-const BLEND_COUNT: i64 = 6;
+const BLEND_COUNT: i64 = 7;
 const PIPELINE_VARIANTS_PER_SAMPLE: i64 = 10 * BLEND_COUNT;
 
 fn pipeline_slot(family: PipelineFamily, blend: Blend, samples: i64) -> i64 {
@@ -1247,6 +1298,7 @@ fn pipeline_slot(family: PipelineFamily, blend: Blend, samples: i64) -> i64 {
         Blend::Multiply => 3,
         Blend::Screen => 4,
         Blend::Subtract => 5,
+        Blend::Premultiplied => 6,
     };
     let samples = match samples {
         1 => 0,
@@ -1285,7 +1337,8 @@ pub fn create(
     device: Option<Device>,
     gpu_vertices: Option<GpuVerticesOwner>,
     sun_depth: Option<SunFactory>,
-    volume_factories: Option<(SunFactory, VolumeLightFactory)>,
+    volume_factories: Option<(SunFactory, VolumeLightFactory, Option<VolumePreviewFactory>)>,
+    strand_visibility_factory: Option<StrandVisibilityFactory>,
     offscreen: bool,
     driver: Box<dyn backend::Driver>,
     configuration: &Configuration,
@@ -1328,7 +1381,7 @@ pub fn create(
     let samples = sample_counts(&device);
     let mut pipelines: Vec<PipelineVariant> = Vec::new();
     for family in FAMILIES {
-        for blend in BLENDS {
+        for blend in BLENDS.into_iter().chain((family == Scene3Volume).then_some(Blend::Premultiplied)) {
             for sample in &samples {
                 match make(&device, family, blend, *sample) {
                     Ok(pipeline) => pipelines.push(PipelineVariant { family, blend, samples: *sample, pipeline, argument: None }),
@@ -1404,14 +1457,18 @@ pub fn create(
                 },
                 uploaded: 0,
                 swept_unregistered: 0,
+                strand_visibility_factory,
+                strand_visibility: None,
                 sun_factory: sun_depth,
                 sun: None,
                 sun_passes: 0,
-                volume_depth_factory: volume_factories.as_ref().map(|(d, _)| d.clone()),
+                volume_depth_factory: volume_factories.as_ref().map(|(d, ..)| d.clone()),
                 volume_depth: None,
                 volume_depth_valid: false,
                 volume_depth_passes: 0,
-                volume_light_factory: volume_factories.map(|(_, l)| l),
+                volume_preview_factory: volume_factories.as_ref().and_then(|(_, _, preview)| *preview),
+                volume_preview: None,
+                volume_light_factory: volume_factories.map(|(_, l, _)| l),
                 volume_light: None,
                 volume_light_passes: 0,
                 device_volumes: Vec::new(),
@@ -2368,7 +2425,7 @@ fn upload_texture(
                 let _ = backend::abandon(&commands);
                 Err(e)
             }
-            Ok(receipt) => backend::complete_through(&value.queue, receipt.epoch),
+            Ok(receipt) => complete_raster_pass(&value.queue, receipt, "texture_upload"),
         }
     })();
     if let Err(e) = uploaded {
@@ -2565,6 +2622,8 @@ fn coalesce_draws(draws: &[Draw]) -> Result<Vec<Draw>, Error> {
         matches!((&first.draw.mesh.key, &next.draw.mesh.key), (MeshKey::Host(_), MeshKey::Host(_)))
             && first.ui.is_none()
             && next.ui.is_none()
+            && first.instance_matrices.is_none()
+            && next.instance_matrices.is_none()
             && first.family == next.family
             && first.blend == next.blend
             && first.samples == next.samples
@@ -2630,6 +2689,7 @@ fn prepared_bytes_of(draws: &[Draw]) -> i64 {
 pub(crate) fn retained_draw_bytes(entry: &SampledDraw) -> i64 {
     let texture_bytes = crate::renderer_lowering::sampled_texture_bytes;
     entry.draw.mesh.retained_vertex_bytes()
+        .saturating_add(entry.instance_matrices.as_ref().map_or(0, |m| m.byte_len()))
         .saturating_add(entry.draw.mesh.indices.capacity() as i64)
         .saturating_add(entry.vertex_attributes.as_ref().map_or(0, |(_, b)| b.capacity() as i64))
         .saturating_add(entry.draw.state.transform_uniforms.as_ref().map_or(0, |b| b.capacity() as i64))
@@ -2682,6 +2742,12 @@ fn auxiliary_signature(entry: &(Rc<AuxiliaryResource>, CachedAuxiliaryRef, Cache
     )
 }
 
+fn is_opaque_strand(slot: &PreparedSlot) -> bool {
+    slot.family == Scene3World && slot.blend == Blend::Replace
+        && slot.state.as_ref().and_then(|state| state.transform_uniforms.as_ref())
+            .is_some_and(|b| b.get(75 * 4..76 * 4) == Some(&WORLD_OPAQUE_STRAND.to_le_bytes()))
+}
+
 /// Submission signatures share the affine bytes, which are immutable, so a caller reusing its own
 /// buffer cannot turn into a false cache hit. Completed ring slices may be replayed when the whole uniform set is
 /// unchanged. A changed set gets a different page and offsets.
@@ -2689,8 +2755,8 @@ fn automatic_signature(slot: &PreparedSlot) -> AutomaticSignature {
     let mut signature_state = slot.state.clone().expect("slot state");
     if let Some(ui) = &slot.ui {
         return AutomaticSignature {
-            family: slot.family, blend: slot.blend, samples: slot.samples, state: signature_state, texture: None,
-            auxiliary: None, environment: None, buffer: 0, index_offset: 0, gpu_vertices: None, vertex_attributes: None,
+            family: slot.family, opaque_strand: false, blend: slot.blend, samples: slot.samples, state: signature_state, texture: None,
+            auxiliary: None, environment: None, buffer: 0, index_offset: 0, gpu_vertices: None, vertex_attributes: None, instance_matrices: None,
             uniform_buffer: None, uniform_offset: None, vertex_count: 0, index_count: 0, ui: Some(ui.identity()),
         };
     }
@@ -2700,6 +2766,7 @@ fn automatic_signature(slot: &PreparedSlot) -> AutomaticSignature {
     }
     AutomaticSignature {
         family: slot.family,
+        opaque_strand: is_opaque_strand(slot),
         blend: slot.blend,
         samples: slot.samples,
         state: signature_state,
@@ -2708,6 +2775,7 @@ fn automatic_signature(slot: &PreparedSlot) -> AutomaticSignature {
         environment: slot.environment.as_ref().map(|(source, cached)| texture_signature(source, cached)),
         buffer: backend::buffer_id(&item.buffer),
         gpu_vertices: slot.gpu_vertices.as_ref().map(gpu_identity),
+        instance_matrices: slot.instance_matrices.as_ref().map(|m| (backend::buffer_id(&m.buffer), m.count)),
         vertex_attributes: slot.vertex_attributes.as_ref().map(|a| backend::buffer_id(&a.borrow().buffer)),
         index_offset: item.index_offset,
         uniform_buffer: slot.uniform.as_ref().map(|u| backend::buffer_id(&u.buffer)),
@@ -2725,6 +2793,7 @@ fn same_plan_shape(left: &[AutomaticSignature], right: &[AutomaticSignature]) ->
     left.len() == right.len()
         && left.iter().zip(right.iter()).all(|(a, b)| {
             a.family == b.family
+                && a.opaque_strand == b.opaque_strand
                 && a.blend == b.blend
                 && a.samples == b.samples
                 && a.state.viewport == b.state.viewport
@@ -2737,6 +2806,7 @@ fn same_plan_shape(left: &[AutomaticSignature], right: &[AutomaticSignature]) ->
                 && a.buffer == b.buffer
                 && a.index_offset == b.index_offset
                 && a.gpu_vertices == b.gpu_vertices
+                && a.instance_matrices == b.instance_matrices
                 && a.vertex_attributes == b.vertex_attributes
                 && a.uniform_buffer == b.uniform_buffer
                 && a.uniform_offset == b.uniform_offset
@@ -3014,6 +3084,7 @@ const PREPARED_SCRATCH_CAPACITY: usize = 65_536;
 
 fn make_prepared_slot() -> PreparedSlot {
     PreparedSlot {
+        instance_matrices: None,
         family: Scene2,
         blend: Blend::Replace,
         samples: 1,
@@ -3053,6 +3124,7 @@ fn clear_prepared_scratch(scratch: &mut PreparedScratch) {
         slot.auxiliary = None;
         slot.environment = None;
         slot.gpu_vertices = None;
+        slot.instance_matrices = None;
         slot.mesh = None;
         slot.uniform = None;
         slot.vertex_attributes = None;
@@ -3356,6 +3428,24 @@ fn encode_batch(value: &mut SceneExecution, encoder: &backend::RenderEncoder, co
         if !batch.resources.is_empty() {
             backend::use_resources(&encoder, &batch.resources)?;
         }
+        if let (Some(make), Some(draw)) = (value.strand_visibility_factory, strand_visibility_draw(batch)) {
+            if value.strand_visibility.is_none() {
+                value.strand_visibility = Some(make(&value.device)?);
+            }
+            let (tag, shade) = value.strand_visibility.as_ref().expect("strand visibility pipelines");
+            let bd = &draw.draw;
+            backend::set_render_pipeline(encoder, tag)?;
+            for (stage, index, buffer, offset) in &bd.buffers {
+                if *stage == ShaderStage::Vertex {
+                    backend::set_stage_buffer(encoder, *stage, *index, Some(*offset), buffer)?;
+                }
+            }
+            let (index_type, indices, offset, count) = bd.index.as_ref().expect("indexed strands");
+            backend::draw_indexed(encoder, bd.primitive, *index_type, indices, *offset, *count, Some(bd.instances))?;
+            backend::set_depth_state(encoder, Some(DepthState { depth_compare: Comparison::Equal, depth_write: false }))?;
+            encode_direct_draw(encoder, draw, shade)?;
+            return Ok(reopened);
+        }
         let icb = batch.icb.borrow().clone();
         match icb {
             Some(icb) => {
@@ -3368,40 +3458,62 @@ fn encode_batch(value: &mut SceneExecution, encoder: &backend::RenderEncoder, co
                     backend::draw_batch(&encoder, &batch.driver_draws)?;
                 } else {
                     for draw in &batch.draws {
-                        let bd = &draw.draw;
-                        backend::set_render_pipeline(&encoder, &bd.pipeline)?;
-                        for (stage, index, buffer, offset) in &bd.buffers {
-                            backend::set_stage_buffer(&encoder, *stage, *index, Some(*offset), buffer)?;
-                        }
-                        for (stage, index, texture) in &draw.textures {
-                            backend::set_stage_texture(&encoder, *stage, *index, texture)?;
-                        }
-                        for (stage, index, sampler) in &draw.samplers {
-                            backend::set_stage_sampler(&encoder, *stage, *index, sampler)?;
-                        }
-                        match (&bd.index, &draw.indirect) {
-                            (Some((index_type, buffer, offset, _)), Some((arguments, arguments_offset))) => {
-                                backend::draw_indexed_indirect(&encoder, bd.primitive, *index_type, buffer, *offset, arguments, *arguments_offset)?
-                            }
-                            (None, _) => {
-                                backend::draw(&encoder, bd.primitive, bd.vertex_start, bd.vertex_count, Some(bd.instances))?
-                            }
-                            (Some((index_type, buffer, offset, count)), None) => backend::draw_indexed(
-                                &encoder,
-                                bd.primitive,
-                                *index_type,
-                                buffer,
-                                *offset,
-                                *count,
-                                Some(bd.instances),
-                            )?,
-                        }
+                        encode_direct_draw(encoder, draw, &draw.draw.pipeline)?;
                     }
                 }
             }
         }
     }
     Ok(reopened)
+}
+
+fn encode_direct_draw(encoder: &backend::RenderEncoder, draw: &PlanDraw, pipeline: &Pipeline) -> Result<(), Error> {
+    let bd = &draw.draw;
+    backend::set_render_pipeline(encoder, pipeline)?;
+    for (stage, index, buffer, offset) in &bd.buffers {
+        backend::set_stage_buffer(encoder, *stage, *index, Some(*offset), buffer)?;
+    }
+    for (stage, index, texture) in &draw.textures {
+        backend::set_stage_texture(encoder, *stage, *index, texture)?;
+    }
+    for (stage, index, sampler) in &draw.samplers {
+        backend::set_stage_sampler(encoder, *stage, *index, sampler)?;
+    }
+    match (&bd.index, &draw.indirect) {
+        (Some((index_type, buffer, offset, _)), Some((arguments, arguments_offset))) => {
+            backend::draw_indexed_indirect(encoder, bd.primitive, *index_type, buffer, *offset, arguments, *arguments_offset)?
+        }
+        (None, _) => {
+            backend::draw(encoder, bd.primitive, bd.vertex_start, bd.vertex_count, Some(bd.instances))?
+        }
+        (Some((index_type, buffer, offset, count)), None) => backend::draw_indexed(
+            encoder,
+            bd.primitive,
+            *index_type,
+            buffer,
+            *offset,
+            *count,
+            Some(bd.instances),
+        )?,
+    }
+    Ok(())
+}
+
+fn strand_visibility_draw(batch: &BatchPlan) -> Option<&PlanDraw> {
+    let [draw] = batch.draws.as_slice() else { return None };
+    if !draw.opaque_strand || batch.samples != 1 || batch.state.depth_compare != Comparison::Less
+        || !batch.state.depth_write || batch.state.depth_load != Load::Clear || batch.state.depth_clear != 1.0
+        || draw.indirect.is_some()
+    {
+        return None;
+    }
+    let (_, _, _, count) = draw.draw.index.as_ref()?;
+    // Pack the winning primitive and instance into the existing color attachment's 24 RGB bits.
+    match draw.draw.primitive {
+        Primitive::LineList if draw.draw.instances == 1 && *count / 2 <= 1 << 24 => Some(draw),
+        Primitive::TriangleList if *count / 3 <= 64 && draw.draw.instances <= 1 << 18 => Some(draw),
+        _ => None,
+    }
 }
 
 fn encode_icb(icb: &Icb, draws: &[PlanDraw]) -> Result<(), Error> {
@@ -3470,9 +3582,42 @@ fn submit_frame(value: &mut SceneExecution, frame: &Acquired, commands: &backend
     }
 }
 
-/// Encodes `batches` into one command buffer and completes it.
+pub fn profile_raster_passes() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RAYS_RENDER_PROFILE").as_deref() == Some(std::ffi::OsStr::new("passes")))
+}
+
+/// Completes a submission and reports its GPU timestamp and host wait in pass profile mode.
+pub fn complete_raster_pass(queue: &Queue, receipt: backend::Receipt, pass: &str) -> Result<(), Error> {
+    let started = profile_raster_passes().then(std::time::Instant::now);
+    backend::complete_through(queue, receipt.epoch)?;
+    if let Some(started) = started {
+        let wait_ms = started.elapsed().as_secs_f64() * 1000.;
+        let gpu_ms = backend::gpu_duration(queue, receipt).map_or_else(|| "unavailable".to_owned(), |d| format!("{:.3}", d * 1000.));
+        eprintln!("raster pass={pass} gpu_ms={gpu_ms} wait_ms={wait_ms:.3}");
+    }
+    Ok(())
+}
+
+fn raster_pass_name(batch: &BatchPlan) -> &'static str {
+    match batch.family {
+        Scene3Volume => "volume_march",
+        Scene3 | Scene3Textured | Scene3World | Scene3Points => match batch.draws.as_slice() {
+            [draw] if draw.draw.primitive == Primitive::LineList => "lines_draw",
+            [draw] if draw._instance_matrices.is_some() => "device_instances_draw",
+            [draw] if draw.draw.instances > 1 => "host_instances_draw",
+            [_] if batch.family == Scene3World && batch.state.transform_uniforms.as_ref()
+                .is_some_and(|bytes| bytes.get(76 * 4..77 * 4) == Some(&2f32.to_le_bytes())) => "world_background",
+            _ => "scene3_color",
+        },
+        _ => "color",
+    }
+}
+
+/// Normally encodes a frame into one command buffer. Offscreen pass profiling submits finished
+/// render passes separately so a backend with command-buffer timestamps can measure each one.
 fn encode_frame(value: &mut SceneExecution, frame: &Acquired, clear: (f64, f64, f64, f64), batches: &[Rc<BatchPlan>]) -> Result<(), Error> {
-    let commands = match value.frame_commands.as_ref() {
+    let mut commands = match value.frame_commands.as_ref() {
         Some(commands) => match backend::rebegin_commands(commands) {
             Ok(()) => commands.clone(),
             Err(_) => match backend::begin_commands(&value.queue) {
@@ -3499,20 +3644,57 @@ fn encode_frame(value: &mut SceneExecution, frame: &Acquired, clear: (f64, f64, 
     };
     static ENCODED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     value.encoded_frame = ENCODED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let profile = matches!(frame, Acquired::Offscreen)
+        && profile_raster_passes() && batches.iter().all(|batch| batch.ui.is_none());
     let encoded = (|| -> Result<(), Error> {
         run_frame_hooks(value, &commands, batches)?;
+        let preview = render_volume_preview(value, &commands, batches)?;
+        if profile && preview.is_some() {
+            let receipt = backend::commit(&commands)?;
+            complete_raster_pass(&value.queue, receipt, "volume_march_half")?;
+            commands = backend::begin_commands(&value.queue)?;
+        }
         let mut open: Option<backend::RenderEncoder> = None;
+        let mut open_pass_start = 0;
         for (index, batch) in batches.iter().enumerate() {
             let later = &batches[index + 1..];
             let encoder = match open.take() {
                 Some(encoder) => encoder,
                 None => begin_pass(value, &commands, clear, later, batch)?,
             };
-            let encoder = encode_batch(value, &encoder, &commands, batch)?.unwrap_or(encoder);
+            let preview_composite = preview.as_ref().filter(|(at, ..)| *at == index);
+            let encoder = if let Some((_, pipeline, texture, sampler)) = preview_composite {
+                let (_, _, width, height) = batch.state.viewport;
+                draw_volume_preview(&encoder, batch, pipeline, (width, height), Some((texture, sampler)))?;
+                encoder
+            } else {
+                encode_batch(value, &encoder, &commands, batch)?.unwrap_or(encoder)
+            };
             if joins_pass(batch) && later.first().is_some_and(|next| joins_pass(next)) {
                 open = Some(encoder);
             } else {
                 backend::end_render(&encoder)?;
+                if profile {
+                    let receipt = backend::commit(&commands)?;
+                    let pass = if preview_composite.is_some() && open_pass_start == index {
+                        "volume_reconstruct"
+                    } else if open_pass_start == index {
+                        if value.strand_visibility_factory.is_some() && strand_visibility_draw(batch).is_some() {
+                            "strand_visibility_draw"
+                        } else {
+                            raster_pass_name(batch)
+                        }
+                    } else if batches[open_pass_start..=index].iter().all(|joined| joined.family == Scene3Volume) {
+                        "volume_march"
+                    } else {
+                        "color"
+                    };
+                    complete_raster_pass(&value.queue, receipt, pass)?;
+                    if !later.is_empty() {
+                        commands = backend::begin_commands(&value.queue)?;
+                        open_pass_start = index + 1;
+                    }
+                }
             }
         }
         Ok(())
@@ -3523,6 +3705,7 @@ fn encode_frame(value: &mut SceneExecution, frame: &Acquired, clear: (f64, f64, 
             discard(frame);
             Err(e)
         }
+        Ok(()) if profile => Ok(()),
         Ok(()) => submit_frame(value, frame, &commands),
     }
 }
@@ -3661,7 +3844,11 @@ fn render_sun(value: &mut SceneExecution) -> Result<(), Error> {
             )?;
             backend::set_stage_buffer(&encoder, ShaderStage::Vertex, 2, None, &world.borrow().buffer)?;
             backend::set_stage_buffer(&encoder, ShaderStage::Vertex, 3, Some(offset), &buffer)?;
-            backend::set_stage_buffer(&encoder, ShaderStage::Vertex, 4, Some(instances_offset), &buffer)?;
+            let (matrices, matrix_offset, instance_count) = slot.instance_matrices.as_ref().map_or_else(
+                || (&buffer, instances_offset, if bytes_ > 5456 { (bytes_ - 5456) / 192 } else { 1 }),
+                |m| (&m.buffer, 0, m.count),
+            );
+            backend::set_stage_buffer(&encoder, ShaderStage::Vertex, 4, Some(matrix_offset), matrices)?;
             let (indices, index_offset, index_count) = match slot.gpu_vertices.as_ref().and_then(|source| source.indices.clone()) {
                 Some((buffer, count)) => (buffer, 0, count),
                 None => (item.buffer.clone(), item.index_offset, item.index_count),
@@ -3673,7 +3860,7 @@ fn render_sun(value: &mut SceneExecution) -> Result<(), Error> {
                 &indices,
                 index_offset,
                 index_count,
-                Some(if bytes_ > 5456 { (bytes_ - 5456) / 192 } else { 1 }),
+                Some(instance_count),
             )?;
         }
         backend::end_render(&encoder)
@@ -3685,7 +3872,7 @@ fn render_sun(value: &mut SceneExecution) -> Result<(), Error> {
         }
         Ok(()) => {
             let receipt = backend::commit(&commands)?;
-            backend::complete_through(&value.queue, receipt.epoch)?;
+            complete_raster_pass(&value.queue, receipt, "sun_shadow")?;
             value.sun.as_mut().expect("sun map").key = key;
             value.sun_passes += 1;
             Ok(())
@@ -3704,6 +3891,88 @@ pub fn volume_light_passes(value: &SceneExecution) -> i64 {
 
 pub fn volume_depth_passes(value: &SceneExecution) -> i64 {
     value.volume_depth_passes
+}
+
+fn draw_volume_preview(
+    encoder: &backend::RenderEncoder,
+    batch: &BatchPlan,
+    pipeline: &Pipeline,
+    (width, height): (i64, i64),
+    preview: Option<(&Texture, &Sampler)>,
+) -> Result<(), Error> {
+    let bounds = Rect { x: 0, y: 0, width, height };
+    backend::set_viewport(encoder, bounds)?;
+    backend::set_scissor(encoder, bounds)?;
+    backend::set_cull(encoder, batch.state.cull)?;
+    backend::set_render_pipeline(encoder, pipeline)?;
+    let draw = &batch.draws[0];
+    for (stage, index, buffer, offset) in &draw.draw.buffers {
+        backend::set_stage_buffer(encoder, *stage, *index, Some(*offset), buffer)?;
+    }
+    for (stage, index, texture) in &draw.textures {
+        backend::set_stage_texture(encoder, *stage, *index, texture)?;
+    }
+    for (stage, index, sampler) in &draw.samplers {
+        backend::set_stage_sampler(encoder, *stage, *index, sampler)?;
+    }
+    if let Some((texture, sampler)) = preview {
+        backend::set_stage_texture(encoder, ShaderStage::Fragment, 9, texture)?;
+        backend::set_stage_sampler(encoder, ShaderStage::Fragment, 10, sampler)?;
+    }
+    let (index_type, indices, offset, count) = draw.draw.index.as_ref().expect("volume box indices");
+    backend::draw_indexed(encoder, draw.draw.primitive, *index_type, indices, *offset, *count, Some(1))
+}
+
+fn render_volume_preview(
+    value: &mut SceneExecution,
+    commands: &backend::Commands,
+    batches: &[Rc<BatchPlan>],
+) -> Result<Option<(usize, Pipeline, Texture, Sampler)>, Error> {
+    let Some(factory) = value.volume_preview_factory else { return Ok(None) };
+    let mut volumes = batches.iter().enumerate().filter(|(_, b)| b.family == Scene3Volume);
+    let Some((index, batch)) = volumes.next() else { return Ok(None) };
+    let width = value.configuration.physical_width;
+    let height = value.configuration.physical_height;
+    let full = (0, 0, width, height);
+    let word = |at: usize| batch.state.transform_uniforms.as_ref()
+        .and_then(|b| b.get(at * 4..at * 4 + 4))
+        .map_or(0.0, |bytes| f32::from_le_bytes(bytes.try_into().expect("float word")));
+    // ponytail: one tone-mapped neutral volume in an even, full-target viewport. Revisit when
+    // previews need multiple volumes, HDR intermediate color, MSAA, or inset viewports.
+    if batch.draws.len() != 1 || volumes.next().is_some() || batch.samples != 1
+        || batch.state.viewport != full || batch.state.scissor != full
+        || width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0
+        || word(89) != 3.0 || word(109) <= 0.0
+    {
+        return Ok(None);
+    }
+    let (width, height) = (width / 2, height / 2);
+    if value.volume_preview.is_none() {
+        let (march, compose) = factory(&value.device)?;
+        value.volume_preview = Some(VolumePreview { march, compose, target: None });
+    }
+    let preview = value.volume_preview.as_mut().expect("volume preview pipelines");
+    if preview.target.as_ref().is_none_or(|(w, h, _)| (*w, *h) != (width, height)) {
+        let target = backend::create_texture(&value.device, volume_depth_descriptor(
+            "scene-volume-preview", width, height, vec![TextureUsage::TextureBinding, TextureUsage::RenderAttachment],
+        ))?;
+        if let Some((_, _, old)) = preview.target.replace((width, height, target)) {
+            let _ = backend::destroy_texture(&old);
+        }
+    }
+    let target = preview.target.as_ref().expect("volume preview target").2.clone();
+    let encoder = backend::render_encoder(commands, &RenderTarget {
+        colors: vec![ColorAttachment {
+            texture: target.clone(), resolve: None, load: Load::Clear, store: Store::Store,
+            clear: (0.0, 0.0, 0.0, 0.0),
+        }],
+        depth: None,
+    })?;
+    draw_volume_preview(&encoder, batch, &preview.march, (width, height), None)?;
+    backend::end_render(&encoder)?;
+    let compose = preview.compose.clone();
+    let (_, sampler) = sampler_for(value, &volume_light_sampler())?;
+    Ok(Some((index, compose, target, sampler)))
 }
 
 fn volume_depth_descriptor(label: &str, width: i64, height: i64, usage: Vec<TextureUsage>) -> TextureDescriptor {
@@ -3845,7 +4114,11 @@ fn render_volume_depth(value: &mut SceneExecution) -> Result<(), Error> {
                 },
             )?;
             backend::set_stage_buffer(&encoder, ShaderStage::Vertex, 1, Some(offset), &buffer)?;
-            backend::set_stage_buffer(&encoder, ShaderStage::Vertex, 2, Some(instances_offset), &buffer)?;
+            let (matrices, matrix_offset, instance_count) = slot.instance_matrices.as_ref().map_or_else(
+                || (&buffer, instances_offset, if bytes_ > 5456 { (bytes_ - 5456) / 192 } else { 1 }),
+                |m| (&m.buffer, 0, m.count),
+            );
+            backend::set_stage_buffer(&encoder, ShaderStage::Vertex, 2, Some(matrix_offset), matrices)?;
             let (indices, index_offset, index_count) = match slot.gpu_vertices.as_ref().and_then(|source| source.indices.clone()) {
                 Some((buffer, count)) => (buffer, 0, count),
                 None => (item.buffer.clone(), item.index_offset, item.index_count),
@@ -3857,7 +4130,7 @@ fn render_volume_depth(value: &mut SceneExecution) -> Result<(), Error> {
                 &indices,
                 index_offset,
                 index_count,
-                Some(if bytes_ > 5456 { (bytes_ - 5456) / 192 } else { 1 }),
+                Some(instance_count),
             )?;
         }
         backend::end_render(&encoder)
@@ -3869,7 +4142,7 @@ fn render_volume_depth(value: &mut SceneExecution) -> Result<(), Error> {
         }
         Ok(()) => {
             let receipt = backend::commit(&commands)?;
-            backend::complete_through(&value.queue, receipt.epoch)?;
+            complete_raster_pass(&value.queue, receipt, "volume_depth")?;
             if !value.volume_depth_valid {
                 value.volume_depth_valid = true;
                 drop_plans(value);
@@ -3909,8 +4182,11 @@ pub fn device_volume_fills(value: &SceneExecution) -> i64 {
     value.device_volume_fills
 }
 
+/// Maximum preview grid size for six face searches. Larger grids need a parallel reduction.
+pub const DEVICE_VOLUME_BOUNDS_MAX_CELLS: i64 = 4096;
+
 /// Packs each device-resident volume of the frame not packed yet into its Rgba32Float texture and
-/// brick table, on the device: two `volume_light` modes per channel, then a blit. A texture of the
+/// brick table and small-grid bounds, on the device, then blits the packed texels. A texture of the
 /// same shape whose volume left the frame is reused, so a solver frame allocates nothing.
 fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
     let mut requests: Vec<(String, [i64; 3], Bytes, DeviceVolumeSource)> = Vec::new();
@@ -3954,7 +4230,7 @@ fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
                     usage: vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst],
                 })?;
                 let buffer = |label: &str, size: i64, usage: Vec<BufferUsage>| backend::create_buffer(&value.device, BufferDescriptor { label: Some(label.to_owned()), size, usage }, None);
-                let bricks = match buffer("scene-volume-device-bricks", (bx * by * bz * 8).max(16), vec![BufferUsage::Storage]) {
+                let bricks = match buffer("scene-volume-device-bricks", bx * by * bz * 8 + 24, vec![BufferUsage::Storage]) {
                     Ok(b) => b,
                     Err(e) => {
                         let _ = backend::destroy_texture(&texture);
@@ -4000,6 +4276,12 @@ fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
                 backend::set_buffer(&encoder, 3, source)?;
                 backend::dispatch_threads(&encoder, (bricks, 1, 1), (256, 1, 1))?;
             }
+            if nx * ny * nz <= DEVICE_VOLUME_BOUNDS_MAX_CELLS {
+                backend::set_bytes(&encoder, 0, &fill_params(params, 3.0, 0.0, pitch))?;
+                backend::set_buffer(&encoder, 1, &device.density)?;
+                backend::set_buffer(&encoder, 2, &target.bricks)?;
+                backend::dispatch_threads(&encoder, (6, 1, 1), (256, 1, 1))?;
+            }
         }
         backend::end_compute(&encoder)?;
         let blit = backend::blit_encoder(&commands)?;
@@ -4024,7 +4306,7 @@ fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
             Err(e)
         }
         Ok(receipt) => {
-            backend::complete_through(&value.queue, receipt.epoch)?;
+            complete_raster_pass(&value.queue, receipt, "volume_pack_and_blit")?;
             value.device_volume_fills += requests.len() as i64;
             while value.device_volumes.len() > DEVICE_VOLUME_CAPACITY {
                 let Some(at) = value.device_volumes.iter().position(|d| !live.contains(&d.key)) else { break };
@@ -4151,7 +4433,7 @@ fn render_volume_lights(value: &mut SceneExecution) -> Result<(), Error> {
             Err(e)
         }
         Ok(receipt) => {
-            let done = backend::complete_through(&value.queue, receipt.epoch);
+            let done = complete_raster_pass(&value.queue, receipt, "volume_light_bake_and_blit");
             let created: Vec<(String, Texture)> = requests.iter().zip(&staged).map(|((spec, ..), (_, texture, ..))| (spec.key.clone(), texture.clone())).collect();
             release(&mut staged, true);
             done?;
@@ -4212,6 +4494,7 @@ fn assoc(table: &[(i64, i64)], slot: i64) -> i64 {
 /// One draw's plan: the bindings its pipeline's Lisp declaration order expects.
 fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Error> {
     let slot = &value.prepared_scratch.slots[index];
+    let opaque_strand = is_opaque_strand(slot);
     let family = slot.family;
     let blend = slot.blend;
     let samples = slot.samples;
@@ -4221,6 +4504,7 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
     let slot_environment = slot.environment.clone();
     let slot_uniform = slot.uniform.clone();
     let slot_gpu_vertices = slot.gpu_vertices.clone();
+    let instance_matrices = slot.instance_matrices.clone();
     let slot_vertex_attributes = slot.vertex_attributes.clone();
     let transform_uniforms = slot.state.as_ref().expect("slot state").transform_uniforms.clone();
     let sun_requested = sun_key_of(slot).is_some();
@@ -4283,6 +4567,7 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
         let buffers = vec![
             (vertex_stage, 0, item.buffer.clone(), 0),
             (vertex_stage, 1, uniform.buffer.clone(), uniform.offset),
+            (vertex_stage, 2, bricks.clone(), 0),
             (fragment_stage, 1, uniform.buffer.clone(), uniform.offset),
             (fragment_stage, 2, bricks, 0),
         ];
@@ -4291,6 +4576,8 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
         let index = Some((IndexType::Uint32, item.buffer.clone(), item.index_offset, item.index_count));
         let driver_pipeline = value.pipelines[variant].pipeline.clone();
         return Ok(PlanDraw {
+            _instance_matrices: None,
+            opaque_strand: false,
             draw: BatchDraw {
                 pipeline: driver_pipeline,
                 buffers,
@@ -4415,6 +4702,14 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
         }
         (None, None) => {}
     }
+    if let Some(m) = &instance_matrices {
+        for (stage, slot, buffer, offset) in &mut buffers {
+            if *stage == vertex_stage && *slot == 7 {
+                *buffer = m.buffer.clone();
+                *offset = 0;
+            }
+        }
+    }
     // The generated pipelines bind in their Lisp declaration order (shaders/*.rays): ui.rays its
     // records as floats 0 and words 1, the affine 2, the atlas 3 (sampler 4); scene.rays its records
     // 0 and 1, surface 2, instances 3, attributes 4 and 5, the texture 6 (sampler 7), and for World
@@ -4486,14 +4781,16 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
             all
         }
     };
-    let instances = match (family, &transform_uniforms) {
+    let instances = instance_matrices.as_ref().map_or_else(|| match (family, &transform_uniforms) {
         (Scene3 | Scene3Points | Scene3Textured | Scene3World, Some(b)) if blen(b) > 5456 && (blen(b) - 5456).is_multiple_of(192) => {
             (blen(b) as i64 - 5456) / 192
         }
         _ => 1,
-    };
+    }, |m| m.count);
     let driver_pipeline = value.pipelines[variant].pipeline.clone();
     Ok(PlanDraw {
+        _instance_matrices: instance_matrices,
+        opaque_strand,
         draw: BatchDraw {
             pipeline: driver_pipeline,
             buffers,
@@ -5068,6 +5365,7 @@ fn prepare_all(
         slot.uniform = uniform;
         slot.vertex_attributes = attributes;
         slot.gpu_vertices = gpu_vertices;
+        slot.instance_matrices = entry.instance_matrices.clone();
         value.prepared_scratch.length += 1;
     }
     Ok(())
@@ -5324,6 +5622,10 @@ pub fn destroy(value: &mut SceneExecution) -> Result<(), Error> {
     for (_, sampler) in std::mem::take(&mut value.samplers) {
         record(backend::destroy_sampler(&sampler), &mut first);
     }
+    if let Some((tag, shade)) = value.strand_visibility.take() {
+        record(backend::destroy_pipeline(&shade), &mut first);
+        record(backend::destroy_pipeline(&tag), &mut first);
+    }
     if let Some(sun) = value.sun.take() {
         record(backend::destroy_texture(&sun.color), &mut first);
         record(backend::destroy_texture(&sun.depth), &mut first);
@@ -5337,6 +5639,13 @@ pub fn destroy(value: &mut SceneExecution) -> Result<(), Error> {
             record(backend::destroy_texture(&depth), &mut first);
         }
         record(backend::destroy_pipeline(&vd.pipeline), &mut first);
+    }
+    if let Some(preview) = value.volume_preview.take() {
+        if let Some((_, _, target)) = preview.target {
+            record(backend::destroy_texture(&target), &mut first);
+        }
+        record(backend::destroy_pipeline(&preview.march), &mut first);
+        record(backend::destroy_pipeline(&preview.compose), &mut first);
     }
     if let Some(vl) = value.volume_light.take() {
         for (_, texture) in vl.outputs {

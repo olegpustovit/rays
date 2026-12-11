@@ -574,37 +574,74 @@ pub mod image {
 // ---------------------------------------------------------------------------------------------
 
 mod png {
+    const CRC_TABLE: [[u32; 256]; 8] = {
+        let mut tables = [[0; 256]; 8];
+        let mut i = 0;
+        while i < tables[0].len() {
+            let mut crc = i as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb8_8320 } else { 0 };
+                bit += 1;
+            }
+            tables[0][i] = crc;
+            i += 1;
+        }
+        let mut row = 1;
+        while row < tables.len() {
+            let mut i = 0;
+            while i < tables[row].len() {
+                let crc = tables[row - 1][i];
+                tables[row][i] = (crc >> 8) ^ tables[0][crc as u8 as usize];
+                i += 1;
+            }
+            row += 1;
+        }
+        tables
+    };
+
     fn add_u32(b: &mut Vec<u8>, x: u32) {
         b.extend_from_slice(&x.to_be_bytes());
     }
 
     fn crc(data: &[u8]) -> u32 {
         let mut crc: u32 = 0xffff_ffff;
-        for &c in data {
-            crc ^= c as u32;
-            for _ in 0..8 {
-                crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb8_8320 } else { 0 };
+        // Each row advances a byte's contribution past a different number of following bytes.
+        let mut chunks = data.chunks_exact(8);
+        for bytes in &mut chunks {
+            let mut word = u64::from_le_bytes(bytes.try_into().unwrap()) ^ u64::from(crc);
+            crc = 0;
+            for table in CRC_TABLE.iter().rev() {
+                crc ^= table[word as u8 as usize];
+                word >>= 8;
             }
+        }
+        for &c in chunks.remainder() {
+            crc = (crc >> 8) ^ CRC_TABLE[0][(crc as u8 ^ c) as usize];
         }
         crc ^ 0xffff_ffff
     }
 
     fn adler(data: &[u8]) -> u32 {
         let (mut a, mut b) = (1u32, 0u32);
-        for &c in data {
-            a = (a + c as u32) % 65521;
-            b = (b + a) % 65521;
+        // After 5552 bytes, even all 255s keep both unreduced sums within u32.
+        for chunk in data.chunks(5552) {
+            for &c in chunk {
+                a += c as u32;
+                b += a;
+            }
+            a %= 65521;
+            b %= 65521;
         }
         (b << 16) | a
     }
 
     fn chunk(out: &mut Vec<u8>, kind: &str, data: &[u8]) {
         add_u32(out, data.len() as u32);
+        let start = out.len();
         out.extend_from_slice(kind.as_bytes());
         out.extend_from_slice(data);
-        let mut all = kind.as_bytes().to_vec();
-        all.extend_from_slice(data);
-        add_u32(out, crc(&all));
+        add_u32(out, crc(&out[start..]));
     }
 
     pub fn encode(width: i64, height: i64, rgba: &[u8]) -> Vec<u8> {
@@ -869,6 +906,12 @@ pub mod canvas {
         let d = &mut *guard;
             sync_cpu(d)?;
             Ok((d.width, d.height, d.generation, copy_buffer("Canvas.snapshot", &d.rgba)?))
+    }
+
+    /// Bring the latest GPU canvas into the existing CPU storage without making a snapshot.
+    pub fn readback(x: &Canvas) -> Result<(), Error> {
+        check("Canvas.readback", x)?;
+        sync_cpu(&mut x.0.borrow_mut())
     }
 
     pub fn capture(x: &Canvas) -> Result<image::Image, Error> {

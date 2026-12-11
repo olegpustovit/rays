@@ -17,6 +17,29 @@ an empty name, white, 0.4, and black. Material graphs support the ordinary
 value expressions and typed inputs. Their fields are static in the editor;
 time-dependent material graphs are refused by its existing context check.
 
+A strand material applies to open curves with a point float `width` attribute
+in world-space diameter. It accepts the same name, color, roughness and emission.
+Use `sop/material` to assign it to all curves or to a primitive group. The inspector
+shows the method as a choice and the cylinder side count as an integer.
+
+```lisp
+(graph silk :context material
+  (material/strand :method "instanced" :sides 8 :color [0.85 0.87 0.9] :roughness 0.38))
+```
+
+| Method | Path tracing | Raster |
+| --- | --- | --- |
+| `"ribbon"` | Ray-facing strips with rounded shading normals | Raster lines |
+| `"tube"` | Round capsules | Raster lines |
+| `"instanced"` | Analytic cylinders with smooth sides and flat ends | A shared cylinder mesh with smooth side normals and flat caps |
+
+`:sides` sets the instanced raster cylinder's tessellation from 3 to 32. The
+default is 5. On Metal, the raster instance matrices are generated from the
+resident positions. The path tracer intersects the local unit cylinder directly.
+Editing the method or sides redraws the curves using their existing cooked
+positions. With no strand material assignment, the path tracer uses capsules
+and raster uses lines. A `material/strand` with no `:method` uses `"ribbon"`.
+
 The registered `sop/material` node has one geometry input, `:group`, and
 `:material`. A material reference supplies its surface fields. The node also
 accepts inline `:color`, `:roughness`, and `:emission`; a text `:material`
@@ -28,7 +51,8 @@ The cook stores primitive `shop_materialpath` (text), `material_color`
 (float4), `material_roughness` (float), and `material_emission` (float4).
 Lowering carries material values into the assignment's numeric parameters;
 there is no mutable material registry and no renderer dependency in Flow or
-the geometry libraries. Editing a referenced graph changes the cook key.
+the geometry libraries. Shading changes in a referenced graph change the cook
+key. Strand method and side count are resolved during composition.
 
 The generic `.rays` host prepares `Rays_editor.Surface`. It groups
 triangles by surface properties, shares their mesh planes, and applies the
@@ -36,8 +60,8 @@ same surfaces in raster and path-traced modes. Raster uses
 Blinn–Phong shininess derived from roughness; tracing maps it back to
 roughness. Existing `Cd` remains a vertex tint. Explosion moves each whole
 piece before the material split, so face groups cannot tear a shard apart.
-Packed instance transforms are preserved. Unsupported curve materials return
-an error; ordinary curve and point previews remain supported.
+Packed instance transforms are preserved. Ordinary curve and point previews
+remain supported.
 
 ## Reaching and making materials in the editor
 

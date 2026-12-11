@@ -2,6 +2,8 @@
 //! (upload, primitive structure, compaction, instance structure) without waiting.
 use crate::frame_data::{buffer, gpu_err, put_f32, put_u32, storage};
 use crate::mesh_data;
+use flow_shader::trace::Curves;
+use rays::material::StrandMethod;
 use ogpu_core::backend::{self as b, Accel, AccelDescriptor, Buffer, Commands, Device, Geometry, Queue, Receipt};
 use ogpu_core::types::{BufferUsage, Memory};
 
@@ -13,6 +15,8 @@ pub struct Shape {
     pub motion: bool,
     pub spheres: bool,
     pub curves: bool,
+    pub curves_only: bool,
+    pub curve_method: Curves,
     pub scene: bool,
 }
 
@@ -64,15 +68,26 @@ pub struct DeviceGpu {
 pub type PrototypeKey = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
 
 #[derive(Clone)]
+pub(crate) struct DeviceStrandRefit {
+    keys: [Vec<u8>; 9],
+    triangle_sides: u8,
+    edges: Buffer,
+    descriptor: AccelDescriptor,
+    scratch: Buffer,
+}
+
+#[derive(Clone)]
 pub struct GpuMesh {
     pub device: Option<DeviceGpu>,
     pub positions: Buffer,
     pub normals: Buffer,
     pub colors: Buffer,
     pub materials: Buffer,
-    /// strands as native curves, or (no native curves) one capsule box per segment, with their data
+    /// Strand acceleration, plus its geometry or instance buffers.
     pub curves: Option<(Accel, Vec<Buffer>)>,
+    pub(crate) device_strand_refit: Option<DeviceStrandRefit>,
     pub native_curves: bool,
+    pub strand_blas: Vec<Accel>,
     /// Vulkan motion instances: the prototype's one-instance structure the kernel's nested query reads,
     /// with its instance record
     pub prototypes: Option<(Accel, Buffer)>,
@@ -165,9 +180,14 @@ pub fn destroy_gpu(gpu: &GpuMesh) {
         }
         if let Some((curves, buffers)) = &gpu.curves {
             let _ = b::destroy_accel(curves);
+            for prototype in &gpu.strand_blas { let _ = b::destroy_accel(prototype); }
             for value in buffers {
                 let _ = b::destroy_buffer(value);
             }
+        }
+        if let Some(refit) = &gpu.device_strand_refit {
+            let _ = b::destroy_buffer(&refit.edges);
+            let _ = b::destroy_buffer(&refit.scratch);
         }
     }
 }
@@ -282,6 +302,15 @@ pub fn submit_instances(device: &Device, queue: &Queue, build: &mut MeshBuild) -
 }
 
 pub fn mesh_shape(mesh: &mesh_data::MeshData) -> Shape {
+    let mut strand_modes = 0;
+    for id in mesh.extras.ids.chunks_exact(4) {
+        let material = i32::from_le_bytes(id.try_into().unwrap()) as usize;
+        strand_modes |= match mesh.materials[material].strand_method {
+            Some(StrandMethod::Ribbon) => 2,
+            Some(StrandMethod::Instanced) => 4,
+            _ => 1,
+        };
+    }
     Shape {
         instanced: mesh.instances.is_some(),
         colored: !mesh.colors.is_empty() || mesh.device.as_ref().map(|d| d.colored).unwrap_or(false),
@@ -289,6 +318,10 @@ pub fn mesh_shape(mesh: &mesh_data::MeshData) -> Shape {
         motion: matches!(&mesh.instances, Some(i) if i.motion_transforms.is_some()),
         spheres: mesh.extras.sphere_count > 0,
         curves: mesh.extras.segments > 0,
+        // A strand-only editor scene carries one zero-area triangle to allocate the bootstrap BVH.
+        curves_only: mesh.extras.segments > 0 && (mesh.triangles == 0
+            || (mesh.triangles == 1 && mesh.positions.as_slice() == [0; 36])),
+        curve_method: match strand_modes { 0 | 1 => Curves::Loop, 2 => Curves::Ribbon, 4 => Curves::Cylinder, _ => Curves::Mixed },
         scene: mesh.scene.is_some(),
     }
 }
@@ -309,7 +342,7 @@ fn i32_at(bytes: &[u8], offset: usize) -> i64 {
     i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as i64
 }
 
-pub fn upload_tables(material_data: &[u8], device: &Device, mesh: &mesh_data::MeshData, strand_table: Option<&Buffer>) -> Result<Tables, String> {
+pub fn upload_tables(material_data: &[u8], device: &Device, mesh: &mesh_data::MeshData, strand_table: Option<&Buffer>, triangles: bool) -> Result<Tables, String> {
     let some = |k: &[usize]| {
         for m in 0..material_data.len() / 48 {
             for c in k {
@@ -374,10 +407,22 @@ pub fn upload_tables(material_data: &[u8], device: &Device, mesh: &mesh_data::Me
     }
     let e = &mesh.extras;
     let spheres: Vec<f64> = (0..4 * e.sphere_count as usize).map(|j| f32_at(&e.sphere_bytes, 4 * j)).collect();
-    let strands: Vec<f64> = (0..if strand_table.is_some() { 0 } else { 8 * e.segments as usize })
-        .map(|j| {
-            let first = i32_at(&e.indices, 4 * (j / 8)) as usize + (j % 8) / 4;
-            if j % 4 == 3 { f32_at(&e.radii, 4 * first) } else { f32_at(&e.points, 12 * first + 4 * (j % 4)) }
+    let strands: Vec<f64> = (0..if strand_table.is_some() { 0 } else { e.segments as usize })
+        .flat_map(|segment| {
+            let first = i32_at(&e.indices, 4 * segment) as usize;
+            let point = |p| std::array::from_fn(|axis| f32_at(&e.points, 12 * p + 4 * axis));
+            let r = f32_at(&e.radii, 4 * first);
+            let material = i32_at(&e.ids, 4 * segment) as usize;
+            let [ax, ay, az] = point(first);
+            let [bx, by, bz] = point(first + 1);
+            match mesh.materials[material].strand_method {
+                Some(StrandMethod::Instanced) => {
+                    let ([x, y, z], [ix, iy, iz]) = cylinder_frame([ax, ay, az], [bx, by, bz]);
+                    [x, y, z, r, ix, iy, iz, if triangles { f64::from(strand_sides(mesh, segment)) } else { 0. }]
+                }
+                Some(StrandMethod::Ribbon) => [ax, ay, az, r, bx, by, bz, -r],
+                _ => [ax, ay, az, r, bx, by, bz, r],
+            }
         })
         .collect();
     let id = |bytes: &[u8]| -> Vec<f64> { (0..bytes.len() / 4).map(|i| i32_at(bytes, 4 * i) as f64).collect() };
@@ -490,33 +535,88 @@ fn accel(device: &Device, o: &mut OwnedResources, descriptor: AccelDescriptor) -
 const STRAND_PACK: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
-struct Edge { uint start; uint end; float radius; };
+struct Edge { uint start; uint end; float radius; uint method; };
+struct StrandInstance {
+    packed_float3 x, y, z, center;
+    uint options, mask, table_offset, blas, id;
+};
 kernel void pack_strands(device const packed_float3* points [[buffer(0)]],
                          device const Edge* edges [[buffer(1)]],
                          device float4* table [[buffer(2)]],
                          device packed_float3* input [[buffer(3)]],
                          constant uint2& params [[buffer(4)]],
                          uint segment [[thread_position_in_grid]]) {
+    if (segment >= params.x) return;
     Edge edge = edges[segment];
     float3 a = float3(points[edge.start]);
     float3 b = float3(points[edge.end]);
     uint pair = 2 * segment;
-    table[pair] = float4(a, edge.radius);
-    table[pair + 1] = float4(b, edge.radius);
-    if (params.y) {
+    float radius = edge.radius;
+    float3 axis = b - a;
+    float length_squared = dot(axis, axis);
+    if (edge.method == 2) {
+        float3 yrow = length_squared > 0.0f ? axis / length_squared : float3(0.0f);
+        table[pair] = float4((a + b) * 0.5f, radius);
+        table[pair + 1] = float4(yrow, params.y > 1u ? float(params.y) : 0.0f);
+    } else {
+        table[pair] = float4(a, radius);
+        table[pair + 1] = float4(b, edge.method == 1 ? -radius : radius);
+    }
+    if (params.y > 1u) {
+        bool valid = isfinite(length_squared) && length_squared > 0.0f && radius > 0.0f;
+        float3 y = valid ? axis * rsqrt(length_squared) : float3(0, 1, 0);
+        float3 x = normalize(cross(y, abs(y.z) < 0.9f ? float3(0, 0, 1) : float3(1, 0, 0)));
+        float scale = valid ? radius : 1.0f;
+        StrandInstance instance = {packed_float3(x * scale), packed_float3(valid ? axis : y),
+            packed_float3(cross(x, y) * scale), packed_float3(valid ? (a + b) * 0.5f : float3(0)),
+            0u, valid ? 255u : 0u, 0u, 0u, 0u};
+        reinterpret_cast<device StrandInstance*>(input)[segment] = instance;
+    } else if (params.y) {
         input[pair] = packed_float3(a);
         input[pair + 1] = packed_float3(b);
         device float* radii = reinterpret_cast<device float*>(input + 2 * params.x);
-        radii[pair] = radii[pair + 1] = edge.radius;
+        radii[pair] = radii[pair + 1] = radius;
     } else {
-        float3 lo = min(a, b) - edge.radius;
-        float3 hi = max(a, b) + edge.radius;
+        float3 extent = radius;
+        if (edge.method != 0) {
+            if (length_squared > 0.0f) {
+                extent *= sqrt(max(float3(0.0f), 1.0f - axis * axis / length_squared));
+            }
+        }
+        float3 lo = min(a, b) - extent;
+        float3 hi = max(a, b) + extent;
         float3 pad = 1e-5f * max(float3(1.0f), max(abs(lo), abs(hi)));
         input[pair] = packed_float3(lo - pad);
         input[pair + 1] = packed_float3(hi + pad);
     }
 }
 "#;
+
+/// Each ribbon edge stays inside the disk perpendicular to its segment, for any facing ray.
+pub fn strand_bounds(a: [f64; 3], b: [f64; 3], radius: f64, ribbon: bool) -> ([f64; 3], [f64; 3]) {
+    let axis = std::array::from_fn::<_, 3, _>(|i| b[i] - a[i]);
+    let length_squared = axis.iter().map(|x| x * x).sum::<f64>();
+    let extent = |i: usize| if ribbon && length_squared > 0. {
+        radius * (1. - axis[i] * axis[i] / length_squared).max(0.).sqrt()
+    } else { radius };
+    let ends = |i: usize| {
+        let r = extent(i);
+        let low = a[i].min(b[i]) - r;
+        let high = a[i].max(b[i]) + r;
+        let epsilon = 1e-5 * 1.0f64.max(low.abs().max(high.abs()));
+        (low - epsilon, high + epsilon)
+    };
+    let [x, y, z] = std::array::from_fn(ends);
+    ([x.0, y.0, z.0], [x.1, y.1, z.1])
+}
+
+/// A circular cylinder only needs its origin and the axial row of the inverse instance matrix.
+/// Distances in its radial plane are independent of rotation around that row.
+pub fn cylinder_frame(a: [f64; 3], b: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let axis = std::array::from_fn::<_, 3, _>(|i| b[i] - a[i]);
+    let length2 = axis.iter().map(|x| x * x).sum::<f64>();
+    (std::array::from_fn(|i| (a[i] + b[i]) * 0.5), if length2 > 0. { axis.map(|x| x / length2) } else { [0.; 3] })
+}
 
 pub fn strand_pack_pipeline(device: &Device) -> Result<(b::Library, b::Pipeline), String> {
     use ogpu_core::shader::{self, Binding, BindingKind, EntryPoint, Stage};
@@ -526,10 +626,13 @@ pub fn strand_pack_pipeline(device: &Device) -> Result<(b::Library, b::Pipeline)
         kind: if binding == 4 { BindingKind::UniformBuffer } else { BindingKind::StorageBuffer },
         visibility: vec![Stage::Compute],
     }).collect();
+    let backend = ogpu_core::impl_::backend().map_err(gpu_err)?;
+    let source = if backend == "metal" { STRAND_PACK.as_bytes() }
+                 else { include_bytes!("strand_instances.spv") };
     let shader = shader::create(shader::Descriptor {
-        backend: "metal".to_owned(),
+        backend,
         label: Some("pathtracer-pack-strands".to_owned()),
-        bytes: STRAND_PACK.as_bytes().to_vec(),
+        bytes: source.to_vec(),
         entry_points: vec![EntryPoint { name: "pack_strands".to_owned(), stage: Stage::Compute }],
         bindings: bindings.clone(),
     }).map_err(gpu_err)?;
@@ -543,69 +646,237 @@ pub fn strand_pack_pipeline(device: &Device) -> Result<(b::Library, b::Pipeline)
     }
 }
 
-fn pack_device_strands(device: &Device, queue: &Queue, o: &mut OwnedResources, extras: &mesh_data::Extras, source: &Buffer, pipeline: &b::Pipeline, native: bool) -> Result<(Accel, Vec<Buffer>), String> {
+fn strand_pack_dispatch(queue: &Queue, pipeline: &b::Pipeline, buffers: [&Buffer; 4], count: i64, mode: u8, refit: Option<(&Accel, &DeviceStrandRefit)>) -> Result<Receipt, String> {
+    let cmd = b::begin_commands(queue).map_err(gpu_err)?;
+    let result = (|| {
+        let encoder = b::compute_encoder(&cmd)?;
+        b::set_pipeline(&encoder, pipeline)?;
+        for (slot, buffer) in buffers.into_iter().enumerate() {
+            b::set_buffer(&encoder, slot as i64, buffer)?;
+        }
+        let mut params = [0; 8];
+        put_u32(&mut params, 0, count);
+        put_u32(&mut params, 4, i64::from(mode));
+        b::set_bytes(&encoder, 4, &params)?;
+        b::dispatch_threads(&encoder, (count, 1, 1), (64, 1, 1))?;
+        b::end_compute(&encoder)?;
+        if let Some((structure, saved)) = refit {
+            let encoder = b::accel_encoder(&cmd)?;
+            b::refit_accel(&encoder, structure, saved.descriptor.clone(), &saved.scratch, None)?;
+            b::end_accel(&encoder)?;
+        }
+        b::commit(&cmd)
+    })();
+    if result.is_err() { let _ = b::abandon(&cmd); }
+    result.map_err(gpu_err)
+}
+
+fn strand_refit_keys<'a>(mesh: &'a mesh_data::MeshData, materials: &'a [u8]) -> [&'a [u8]; 9] {
+    let extras = &mesh.extras;
+    [&mesh.positions, &mesh.normals, &mesh.colors, &mesh.uv, &mesh.ids, materials,
+        &extras.ids, &extras.indices, &extras.device_strands.as_ref().expect("device strands").edges]
+}
+
+fn strand_sides(mesh: &mesh_data::MeshData, segment: usize) -> u8 {
+    mesh.materials[i32_at(&mesh.extras.ids, 4 * segment) as usize].strand_sides.clamp(3, 32)
+}
+
+fn instance_kind() -> b::InstanceKind {
+    if ogpu_core::impl_::backend().is_ok_and(|backend| backend == "metal") {
+        b::InstanceKind::UserIdInstances
+    } else {
+        b::InstanceKind::GpuUserIdInstances
+    }
+}
+
+pub(crate) fn triangle_strands_enabled() -> bool {
+    std::env::var_os("RAYS_PT_ANALYTIC_STRANDS").is_none()
+        && ogpu_core::impl_::backend().is_ok_and(|backend| matches!(backend.as_str(), "metal" | "vulkan"))
+}
+
+fn strand_prototypes(device: &Device, o: &mut OwnedResources, sides: &[u8]) -> Result<(Vec<Accel>, Vec<Buffer>), String> {
+    let mut structures = Vec::new();
+    let mut buffers = Vec::new();
+    for &sides in sides {
+        let cylinder = rays::mesh::view::strand_cylinder(usize::from(sides));
+        let mesh = rays::mesh::view::packed_view(&cylinder).map_err(|e| format!("strand cylinder: {e:?}"))?;
+        let mut bytes = vec![0; mesh.indices.len() * 12];
+        for (corner, &vertex) in mesh.indices.iter().enumerate() {
+            let vertex = vertex as usize;
+            for (axis, values) in [&mesh.vertices.x, &mesh.vertices.y, &mesh.vertices.z].into_iter().enumerate() {
+                put_f32(&mut bytes, 12 * corner + 4 * axis, values[vertex]);
+            }
+        }
+        let vertices = owned(device, o, &bytes, "pathtracer-strand-prototype")?;
+        structures.push(accel(device, o, AccelDescriptor::Blas { geometries: vec![Geometry::Triangles {
+            vertices: vertices.clone(), offset: 0, length: bytes.len() as i64,
+            vertex_stride: 12, vertex_count: mesh.indices.len() as i64,
+        }] })?);
+        buffers.push(vertices);
+    }
+    Ok((structures, buffers))
+}
+
+fn strand_instances(input: Buffer, count: i64, structures: Vec<Accel>) -> AccelDescriptor {
+    AccelDescriptor::TlasOf { instances: input, offset: 0, instance_count: count,
+        kind: instance_kind(), structures, motion_transforms: None }
+}
+
+fn host_triangle_strands(device: &Device, o: &mut OwnedResources, mesh: &mesh_data::MeshData) -> Result<(Accel, Vec<Buffer>, Vec<Accel>), String> {
+    use rays_math::vec3;
+    let e = &mesh.extras;
+    let count = e.segments as usize;
+    let mut sides: Vec<_> = (0..count).map(|k| strand_sides(mesh, k)).collect();
+    sides.sort_unstable();
+    sides.dedup();
+    let (structures, mut buffers) = strand_prototypes(device, o, &sides)?;
+    let mut records = Vec::with_capacity(count);
+    for segment in 0..count {
+        let first = i32_at(&e.indices, 4 * segment) as usize;
+        let point = |p| vec3::create(f32_at(&e.points, 12 * p), f32_at(&e.points, 12 * p + 4), f32_at(&e.points, 12 * p + 8));
+        let (a, end) = (point(first), point(first + 1));
+        let mut axis = vec3::sub(end, a);
+        let mut radius = f32_at(&e.radii, 4 * first);
+        let mut center = vec3::scale(vec3::add(a, end), 0.5);
+        let length = vec3::length(axis);
+        let valid = length.is_finite() && length > 0. && radius > 0.;
+        if !valid {
+            axis = vec3::unit_y();
+            radius = 1.;
+            center = vec3::scale(axis, 0.);
+        }
+        let y = vec3::normalize(axis);
+        let reference = if y.z.abs() < 0.9 { vec3::unit_z() } else { vec3::unit_x() };
+        let x = vec3::normalize(vec3::cross(y, reference));
+        let z = vec3::cross(x, y);
+        let transform = vec![radius*x.x, axis.x, radius*z.x, center.x,
+                             radius*x.y, axis.y, radius*z.y, center.y,
+                             radius*x.z, axis.z, radius*z.z, center.z];
+        let structure_index = sides.binary_search(&strand_sides(mesh, segment)).expect("cylinder prototype") as i64;
+        records.push(b::InstanceRecord { instance: b::Instance { transform, mask: if valid { 255 } else { 0 }, structure_index }, user_id: 0 });
+    }
+    let bytes = if instance_kind() == b::InstanceKind::UserIdInstances {
+        b::pack_instance_records(device, &records).map_err(gpu_err)?
+    } else {
+        let mut bytes = Vec::with_capacity(count * 64);
+        for r in records {
+            bytes.extend(r.instance.transform.iter().flat_map(|&f| (f as f32).to_le_bytes()));
+            for word in [0, r.instance.mask, 0, r.instance.structure_index] {
+                bytes.extend_from_slice(&(word as u32).to_le_bytes());
+            }
+        }
+        bytes
+    };
+    let input = owned(device, o, &bytes, "pathtracer-strand-instances")?;
+    let structure = accel(device, o, strand_instances(input.clone(), e.segments, structures.clone()))?;
+    buffers.push(input);
+    Ok((structure, buffers, structures))
+}
+
+pub(crate) fn refit_device_strands(queue: &Queue, gpu: &GpuMesh, mesh: &mesh_data::MeshData, materials: &[u8], source: &Buffer, pipeline: &b::Pipeline, profile: bool) -> Result<bool, String> {
+    let (Some(saved), Some((structure, inputs))) = (&gpu.device_strand_refit, &gpu.curves) else { return Ok(false) };
+    let sides = if gpu.shape.curve_method == Curves::TriangleInstances { strand_sides(mesh, 0) } else { 0 };
+    if sides != saved.triangle_sides || (sides > 0) != (mesh_shape(mesh).curve_method == Curves::Cylinder && triangle_strands_enabled())
+        || saved.keys.iter().zip(strand_refit_keys(mesh, materials)).any(|(old, new)| old.as_slice() != new) {
+        return Ok(false);
+    }
+    let receipt = strand_pack_dispatch(queue, pipeline, [source, &saved.edges, &gpu.tables.strands, &inputs[0]], mesh.extras.segments, sides, Some((structure, saved)))?;
+    wait(queue, receipt)?;
+    if profile && let Some(seconds) = b::gpu_duration(queue, receipt) {
+        eprintln!("pathtracer pass=refit_strands gpu_ms={:.4}", seconds * 1000.);
+    }
+    Ok(true)
+}
+
+fn pack_device_strands(device: &Device, queue: &Queue, o: &mut OwnedResources, mesh: &mesh_data::MeshData, materials: &[u8], source: &Buffer, pipeline: &b::Pipeline, native: bool, triangle_sides: u8, profile: bool) -> Result<(Accel, Vec<Buffer>, Vec<Accel>, Option<DeviceStrandRefit>), String> {
+    let extras = &mesh.extras;
     let count = extras.segments;
     let strands = extras.device_strands.as_ref().expect("device strands");
     let local = |label, bytes| buffer(Memory::DeviceLocal, vec![BufferUsage::Storage], device, label, bytes);
     let table = local("pathtracer-lisp-strands", count * 32)?;
     o.strand_table = Some(table.clone());
-    let input = local("pathtracer-strand-input", count * if native { 32 } else { 24 })?;
+    let stride = if triangle_sides > 0 {
+        if instance_kind() == b::InstanceKind::UserIdInstances { 68 } else { 64 }
+    } else if native { 32 } else { 24 };
+    let input_size = count * stride;
+    let input = buffer(if profile && !native && triangle_sides == 0 { Memory::Shared } else { Memory::DeviceLocal }, vec![BufferUsage::Storage], device, "pathtracer-strand-input", input_size)?;
     o.buffers.push(input.clone());
-    let edges = shared(device, "pathtracer-strand-edges", &strands.edges)?;
-    let encoded = (|| -> Result<(), String> {
-        let cmd = b::begin_commands(queue).map_err(gpu_err)?;
-        let dispatch = (|| -> Result<Receipt, ogpu_core::error::Error> {
-            let encoder = b::compute_encoder(&cmd)?;
-            b::set_pipeline(&encoder, pipeline)?;
-            for (slot, buffer) in [source, &edges, &table, &input].into_iter().enumerate() {
-                b::set_buffer(&encoder, slot as i64, buffer)?;
+    let edges = owned(device, o, &strands.edges, "pathtracer-strand-edges")?;
+    let receipt = strand_pack_dispatch(queue, pipeline, [source, &edges, &table, &input], count, triangle_sides.max(u8::from(native)), None)?;
+    wait(queue, receipt)?;
+    if profile && let Some(seconds) = b::gpu_duration(queue, receipt) {
+        eprintln!("pathtracer pass=pack_strands gpu_ms={:.4}", seconds * 1000.);
+    }
+    if profile && !native && triangle_sides == 0 {
+        let boxes = b::read_buffer(&input, 0, input_size).map_err(gpu_err)?;
+        let mut volume = 0.;
+        let mut overlap = 0.;
+        let mut neighbors = 0;
+        let mut previous: Option<([f64; 3], [f64; 3], f64, &[u8])> = None;
+        for (bounds, edge) in boxes.chunks_exact(24).zip(strands.edges.chunks_exact(16)) {
+            let get = |i: usize| f32::from_le_bytes(bounds[4 * i..4 * i + 4].try_into().unwrap()) as f64;
+            let lo = [get(0), get(1), get(2)];
+            let hi = [get(3), get(4), get(5)];
+            let size: f64 = (0..3).map(|i| hi[i] - lo[i]).product();
+            volume += size;
+            if let Some((plo, phi, psize, end)) = previous && end == &edge[..4] {
+                let shared: f64 = (0..3).map(|i| (hi[i].min(phi[i]) - lo[i].max(plo[i])).max(0.)).product();
+                overlap += shared / (size + psize - shared);
+                neighbors += 1;
             }
-            let mut params = [0; 8];
-            put_u32(&mut params, 0, count);
-            put_u32(&mut params, 4, i64::from(native));
-            b::set_bytes(&encoder, 4, &params)?;
-            b::dispatch_threads(&encoder, (count, 1, 1), (64, 1, 1))?;
-            b::end_compute(&encoder)?;
-            b::commit(&cmd)
-        })();
-        match dispatch {
-            Ok(receipt) => wait(queue, receipt),
-            Err(e) => {
-                let _ = b::abandon(&cmd);
-                Err(gpu_err(e))
-            }
+            previous = Some((lo, hi, size, &edge[4..8]));
         }
-    })();
-    let _ = b::destroy_buffer(&edges);
-    encoded?;
+        eprintln!("pathtracer segment_mean_aabb_volume={:.8e} segment_neighbor_mean_iou={:.6} segment_neighbor_pairs={neighbors}", volume / count as f64, overlap / f64::from(neighbors.max(1)));
+    }
     let mut inputs = vec![input.clone()];
     let keyframe = |offset| b::Keyframe { buffer: input.clone(), offset };
-    let geometry = if native {
-        let indices = owned(device, o, &extras.indices, "pathtracer-strand-indices")?;
-        inputs.push(indices.clone());
-        Geometry::Curves {
-            control_points: vec![keyframe(0)],
-            control_stride: 12,
-            control_point_count: extras.point_count,
-            radii: vec![keyframe(count * 24)],
-            radius_stride: 4,
-            indices,
-            index_offset: 0,
-            segment_count: count,
-            control_points_per_segment: 2,
-            curve_type: b::CurveType::RoundCurve,
-            basis: b::CurveBasis::LinearBasis,
-            caps: b::CurveCaps::SphereCaps,
-        }
+    let mut prototypes = vec![];
+    let descriptor = if triangle_sides > 0 {
+        let (structures, buffers) = strand_prototypes(device, o, &[triangle_sides])?;
+        inputs.extend(buffers);
+        prototypes = structures;
+        strand_instances(input, count, prototypes.clone())
     } else {
-        Geometry::BoundingBoxes { boxes: vec![keyframe(0)], stride: 24, count, options: b::DEFAULT_GEOMETRY_OPTIONS }
+        let geometry = if native {
+            let indices = owned(device, o, &extras.indices, "pathtracer-strand-indices")?;
+            inputs.push(indices.clone());
+            Geometry::Curves {
+                control_points: vec![keyframe(0)],
+                control_stride: 12,
+                control_point_count: extras.point_count,
+                radii: vec![keyframe(count * 24)],
+                radius_stride: 4,
+                indices,
+                index_offset: 0,
+                segment_count: count,
+                control_points_per_segment: 2,
+                curve_type: b::CurveType::RoundCurve,
+                basis: b::CurveBasis::LinearBasis,
+                caps: b::CurveCaps::SphereCaps,
+            }
+        } else {
+            Geometry::BoundingBoxes { boxes: vec![keyframe(0)], stride: 24, count, options: b::DEFAULT_GEOMETRY_OPTIONS }
+        };
+        AccelDescriptor::Blas { geometries: vec![geometry] }
     };
-    Ok((accel(device, o, AccelDescriptor::Blas { geometries: vec![geometry] })?, inputs))
+    let refittable = !native && b::capabilities(device).ray_tracing_refit;
+    let structure = b::create_accel(device, descriptor.clone(), refittable).map_err(gpu_err)?;
+    o.structures.push(structure.clone());
+    let refit = if refittable {
+        let scratch = local("pathtracer-strand-refit-scratch", b::accel_sizes(&structure).refit_scratch_size)?;
+        o.buffers.push(scratch.clone());
+        Some(DeviceStrandRefit { triangle_sides, keys: strand_refit_keys(mesh, materials).map(<[u8]>::to_vec), edges, descriptor, scratch })
+    } else {
+        o.buffers.retain(|b| b::buffer_id(b) != b::buffer_id(&edges));
+        let _ = b::destroy_buffer(&edges);
+        None
+    };
+    Ok((structure, inputs, prototypes, refit))
 }
 
 /// Stage one of a replacement build: upload the geometry, build the primitive structure, and write its
 /// compacted size, all without waiting. A reused prototype skips straight to the instance build.
-pub fn upload_mesh_async(reuse: Option<&GpuMesh>, material_data: &[u8], device: &Device, queue: &Queue, mesh: &mesh_data::MeshData, device_strands: Option<(&Buffer, &b::Pipeline)>) -> Result<MeshBuild, String> {
+pub fn upload_mesh_async(reuse: Option<&GpuMesh>, material_data: &[u8], device: &Device, queue: &Queue, mesh: &mesh_data::MeshData, device_strands: Option<(&Buffer, &b::Pipeline, bool)>) -> Result<MeshBuild, String> {
     let mut o = OwnedResources { buffers: vec![], structures: vec![], scratch: None, commands: None, strand_table: None };
     let result = upload_inner(&mut o, reuse, material_data, device, queue, mesh, device_strands);
     match result {
@@ -628,7 +899,7 @@ pub fn upload_mesh_async(reuse: Option<&GpuMesh>, material_data: &[u8], device: 
     }
 }
 
-fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: &[u8], device: &Device, queue: &Queue, mesh: &mesh_data::MeshData, device_strands: Option<(&Buffer, &b::Pipeline)>) -> Result<MeshBuild, String> {
+fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: &[u8], device: &Device, queue: &Queue, mesh: &mesh_data::MeshData, device_strands: Option<(&Buffer, &b::Pipeline, bool)>) -> Result<MeshBuild, String> {
     let midpoint;
     let mesh = if mesh_shape(mesh).motion && !b::capabilities(device).ray_tracing_motion {
         midpoint = mesh_data::shutter_midpoint(mesh)?;
@@ -636,14 +907,32 @@ fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: 
     } else {
         mesh
     };
-    let shape = mesh_shape(mesh);
+    let mut shape = mesh_shape(mesh);
+    let triangle_strands = shape.curve_method == Curves::Cylinder && triangle_strands_enabled();
+    if triangle_strands { shape.curve_method = Curves::TriangleInstances; }
     let extras = &mesh.extras;
     let capabilities = b::capabilities(device);
-    // without native curves scene/trace tests each strand segment as a capsule
-    let native_curves = shape.curves && capabilities.ray_tracing_curves;
-    let extra_key = || [extras.sphere_bytes.as_slice(), extras.points.as_slice(), mesh.colors.as_slice()].concat();
+    // Ribbons share a procedural acceleration structure with tubes in mixed scenes.
+    let native_curves = shape.curves && capabilities.ray_tracing_curves && shape.curve_method == Curves::Loop;
+    let extra_key = || {
+        let mut bytes = [extras.sphere_bytes.as_slice(), extras.points.as_slice(), mesh.colors.as_slice()].concat();
+        if shape.curves {
+            for values in [&extras.indices, &extras.radii, &extras.ids] {
+                bytes.extend_from_slice(&values.len().to_le_bytes());
+                bytes.extend_from_slice(values);
+            }
+            for material in &mesh.materials {
+                bytes.extend([match material.strand_method {
+                    Some(StrandMethod::Ribbon) => 1,
+                    Some(StrandMethod::Instanced) => 2,
+                    _ => 0,
+                }, material.strand_sides]);
+            }
+        }
+        bytes
+    };
     let reused: Option<(&GpuMesh, Accel)> = match (reuse, &mesh.instances) {
-        (Some(gpu), Some(_)) if mesh.scene.is_none() => match (&gpu.prototype_key, &gpu.primitive) {
+        (Some(gpu), Some(_)) if mesh.scene.is_none() && gpu.shape.curve_method == shape.curve_method && gpu.shape.curves == shape.curves => match (&gpu.prototype_key, &gpu.primitive) {
             (Some((positions, normals, ids, materials, key)), Some(primitive))
                 if *positions == mesh.positions && *normals == mesh.normals && *ids == mesh.ids && materials.as_slice() == material_data && *key == extra_key() =>
             {
@@ -653,6 +942,8 @@ fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: 
         },
         _ => None,
     };
+    let mut device_strand_refit = None;
+    let mut strand_blas = reused.as_ref().map(|(gpu, _)| gpu.strand_blas.clone()).unwrap_or_default();
     let (positions, normals, colors, materials, curves, primitive, scene_blas, build_primitive) = match &reused {
         Some((gpu, primitive)) => (gpu.positions.clone(), gpu.normals.clone(), gpu.colors.clone(), gpu.materials.clone(), gpu.curves.clone(), primitive.clone(), vec![], false),
         None => {
@@ -662,8 +953,16 @@ fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: 
             let materials = owned(device, o, material_data, "pathtracer-materials")?;
             let curves = if !shape.curves {
                 None
-            } else if let Some((source, pipeline)) = device_strands {
-                Some(pack_device_strands(device, queue, o, extras, source, pipeline, native_curves)?)
+            } else if let Some((source, pipeline, profile)) = device_strands {
+                let sides = if triangle_strands { strand_sides(mesh, 0) } else { 0 };
+                let (structure, inputs, prototypes, refit) = pack_device_strands(device, queue, o, mesh, material_data, source, pipeline, native_curves, sides, profile)?;
+                strand_blas = prototypes;
+                device_strand_refit = refit;
+                Some((structure, inputs))
+            } else if triangle_strands {
+                let (structure, buffers, prototypes) = host_triangle_strands(device, o, mesh)?;
+                strand_blas = prototypes;
+                Some((structure, buffers))
             } else if !native_curves {
                 // capsule candidates: one box per segment, the kernel resolves each against the strand records
                 let value = |bytes: &[u8], at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as f64;
@@ -672,14 +971,14 @@ fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: 
                 for segment in 0..segments {
                     let first = i32::from_le_bytes(extras.indices[4 * segment..4 * segment + 4].try_into().unwrap()) as usize;
                     let radius = value(&extras.radii, 4 * first).abs().max(value(&extras.radii, 4 * (first + 1)).abs());
+                    let at = segment * 4;
+                    let material = i32::from_le_bytes(extras.ids[at..at + 4].try_into().unwrap()) as usize;
+                    let flat_ends = matches!(mesh.materials[material].strand_method, Some(StrandMethod::Ribbon | StrandMethod::Instanced));
+                    let point = |p| std::array::from_fn(|axis| value(&extras.points, 12 * p + 4 * axis));
+                    let (lo, hi) = strand_bounds(point(first), point(first + 1), radius, flat_ends);
                     for axis in 0..3 {
-                        let a = value(&extras.points, 12 * first + 4 * axis);
-                        let b2 = value(&extras.points, 12 * (first + 1) + 4 * axis);
-                        let low = a.min(b2) - radius;
-                        let high = a.max(b2) + radius;
-                        let epsilon = 1e-5 * 1.0f64.max(low.abs().max(high.abs()));
-                        boxes[segment * 24 + axis * 4..segment * 24 + axis * 4 + 4].copy_from_slice(&((low - epsilon) as f32).to_le_bytes());
-                        boxes[segment * 24 + 12 + axis * 4..segment * 24 + 12 + axis * 4 + 4].copy_from_slice(&((high + epsilon) as f32).to_le_bytes());
+                        put_f32(&mut boxes, segment * 24 + axis * 4, lo[axis]);
+                        put_f32(&mut boxes, segment * 24 + 12 + axis * 4, hi[axis]);
                     }
                 }
                 let boxes = owned(device, o, &boxes, "pathtracer-strand-boxes")?;
@@ -768,7 +1067,7 @@ fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: 
             (Some(instance_buffer), motion_buffer)
         }
     };
-    let tables = upload_tables(material_data, device, mesh, o.strand_table.as_ref())?;
+    let tables = upload_tables(material_data, device, mesh, o.strand_table.as_ref(), triangle_strands)?;
     o.strand_table = None;
     o.buffers.extend(table_buffers(&tables));
     // Scene BLASes build side by side, each in its own 256-byte-aligned slice of one scratch buffer.
@@ -798,6 +1097,8 @@ fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: 
         colors,
         materials,
         curves: curves.clone(),
+        device_strand_refit,
+        strand_blas: strand_blas.clone(),
         native_curves: match &reused {
             Some((gpu, _)) => gpu.native_curves,
             None => native_curves,
@@ -830,6 +1131,19 @@ fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: 
         instances_built: false,
         proto_scratch: None,
     };
+    let curve_scratch = match curves.as_ref().filter(|_| build_primitive) {
+        None => None,
+        Some((c, _)) => {
+            let size = strand_blas.iter().chain(std::iter::once(c)).map(|a| b::accel_sizes(a).build_scratch_size).max().unwrap();
+            let scratch = buffer(Memory::DeviceLocal, vec![BufferUsage::Storage], device, "pathtracer-curve-scratch", size)?;
+            o.buffers.push(scratch.clone());
+            Some(scratch)
+        }
+    };
+    let build_curves = |encoder: &b::AccelEncoder, scratch: &Buffer, structure: &Accel| -> Result<(), String> {
+        for prototype in &strand_blas { b::build_accel(encoder, prototype, scratch, None).map_err(gpu_err)?; }
+        b::build_accel(encoder, structure, scratch, None).map_err(gpu_err)
+    };
     if !scene_blas.is_empty() {
         // each writes its compacted size, read once they are built
         let size_buffer = buffer(Memory::Shared, vec![BufferUsage::Storage, BufferUsage::CopySrc], device, "pathtracer-compacted-sizes", 8 * scene_blas.len() as i64)?;
@@ -837,6 +1151,7 @@ fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: 
         let command = b::begin_commands(queue).map_err(gpu_err)?;
         o.commands = Some(command.clone());
         let encoder = b::accel_encoder(&command).map_err(gpu_err)?;
+        if let (Some((c, _)), Some(scratch)) = (&curves, &curve_scratch) { build_curves(&encoder, scratch, c)?; }
         for (blas, offset) in scene_blas.iter().zip(&scratch_offsets) {
             b::build_accel(&encoder, blas, &work, Some(*offset)).map_err(gpu_err)?;
         }
@@ -845,21 +1160,16 @@ fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: 
         }
         b::end_accel(&encoder).map_err(gpu_err)?;
         let receipt = b::commit(&command).map_err(gpu_err)?;
-        Ok(building(gpu_mesh_, None, Some(size_buffer), receipt))
+        Ok(building(gpu_mesh_, curve_scratch, Some(size_buffer), receipt))
     } else if build_primitive {
         let size_buffer = buffer(Memory::Shared, vec![BufferUsage::Storage, BufferUsage::CopySrc], device, "pathtracer-compacted-size", 8)?;
         o.buffers.push(size_buffer.clone());
         let command = b::begin_commands(queue).map_err(gpu_err)?;
         o.commands = Some(command.clone());
-        // the curve structure builds beside the triangles, in its own scratch
-        let curve_scratch = match &curves {
-            None => None,
-            Some((c, _)) => Some(buffer(Memory::DeviceLocal, vec![BufferUsage::Storage], device, "pathtracer-curve-scratch", b::accel_sizes(c).build_scratch_size)?),
-        };
         let receipt = (|| -> Result<Receipt, String> {
             let encoder = b::accel_encoder(&command).map_err(gpu_err)?;
             if let (Some((c, _)), Some(scratch)) = (&curves, &curve_scratch) {
-                b::build_accel(&encoder, c, scratch, None).map_err(gpu_err)?;
+                build_curves(&encoder, scratch, c)?;
             }
             b::build_accel(&encoder, &primitive, &work, None).map_err(gpu_err)?;
             b::write_compacted_size(&encoder, &primitive, &size_buffer, None).map_err(gpu_err)?;

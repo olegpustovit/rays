@@ -483,8 +483,70 @@ fn gpu_rays_volume_sphere_and_beer_lambert() {
     render(&canvas_, None, &frame);
     require(snapshot(&canvas_) == first, "volume sphere replay pixels differed");
 
+    // An offscreen strand changes only the neutral volume's compositing route.
+    let (sphere, med, key, _) = sphere_frame();
+    let strand = mesh::view::create_owned(Some(mesh::Mode::Lines), None,
+        &[vec3::create(10., -1., 0.), vec3::create(10., 1., 0.)]).expect("offscreen strand");
+    let strand = mesh::view::with_strand_widths(strand, vec![0.01]).expect("strand width");
+    let sphere_scene = |nodes| d3::create(Some(vec![key.clone()]), Some(color::rgb(51, 51, 51)), None, None, nodes).expect("scene");
+    let volume = d3::volume(Some(med), sphere);
+    let bg = scene::clear(color::rgb(13, 13, 20));
+    render(&canvas_, None, &[bg.clone(), scene::view3d(None, &cam, sphere_scene(vec![volume.clone()]))]);
+    let two_pass = snapshot(&canvas_);
+    let line = mesh_node(material::unlit(color::white()), d3::Cull::CullNone, &strand);
+    render(&canvas_, None, &[bg, scene::view3d(None, &cam, sphere_scene(vec![line, volume]))]);
+    let one_pass = snapshot(&canvas_);
+    let worst = one_pass.iter().zip(&two_pass).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(worst <= 1, "neutral volume compositing differed by {worst}/255");
+
     let _ = canvas::destroy(&canvas_);
     assert_eq!(live_handles(), baseline, "volume native live-handle delta");
+}
+
+fn gpu_rays_resident_volume_bounds() {
+    if !common::gpu() { return; }
+    use ogpu_core::{backend, types::{BufferDescriptor, BufferUsage}};
+    thread_local! { static DENSITY: std::cell::RefCell<Option<backend::Buffer>> = const { std::cell::RefCell::new(None) }; }
+    struct Resident;
+    impl volume::DeviceVolume for Resident {
+        fn has_temperature(&self) -> bool { false }
+        fn read(&self) -> Result<(Arc<Vec<f64>>, Option<Arc<Vec<f64>>>), String> { panic!("raster materialized the density") }
+        fn buffers(&self) -> Option<Box<dyn std::any::Any>> {
+            let density = DENSITY.with(|cell| cell.borrow().as_ref().unwrap().clone());
+            Some(Box::new((density, None::<backend::Buffer>)))
+        }
+    }
+    let lease = rr::acquire_gpu().expect("GPU lease");
+    let device = rr::gpu_device(&lease);
+    let mut density = vec![0u8; 12 * 8 * 4 * 4];
+    let index = 4 * (5 + 12 * (4 + 8));
+    density[index..index + 4].copy_from_slice(&2f32.to_le_bytes());
+    let buffer = backend::create_buffer(&device, BufferDescriptor {
+        label: Some("sparse resident density".into()), size: density.len() as i64,
+        usage: vec![BufferUsage::Storage, BufferUsage::CopyDst],
+    }, None).expect("density buffer");
+    backend::write_buffer(&buffer, 0, &density).expect("write density");
+    DENSITY.with(|cell| cell.replace(Some(buffer.clone())));
+    let grid = volume::create_device([12, 8, 4], vec3::create(-1., -1., -1.), vec3::create(2., 2., 2.), Arc::new(Resident)).expect("resident grid");
+    let cam = camera::orthographic(2.4, vec3::create(0., 0., 3.), vec3::zero()).expect("camera");
+    let canvas_ = canvas::create(48, 48).expect("canvas");
+    let line = mesh::view::create_owned(Some(mesh::Mode::Lines), None,
+        &[vec3::create(10., -1., 0.), vec3::create(10., 1., 0.)]).expect("offscreen strand");
+    let line = mesh::view::with_strand_widths(line, vec![0.01]).expect("strand width");
+    let volume = d3::volume(Some(volume::smoke(1.0, 0.1, 0.0).unwrap()), grid);
+    let frame = |nodes| [scene::clear(color::white()), scene::view3d(None, &cam, scene_of(nodes))];
+    render(&canvas_, None, &frame(vec![volume.clone()]));
+    let original = snapshot(&canvas_);
+    let strand = mesh_node(material::unlit(color::white()), d3::Cull::CullNone, &line);
+    render(&canvas_, None, &frame(vec![strand, volume]));
+    let bounded = snapshot(&canvas_);
+    assert!(original.chunks_exact(4).any(|pixel| pixel[0] < 220));
+    let worst = original.iter().zip(bounded).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+    assert!(worst <= 1, "resident bounds lost visible density: {worst}/255");
+    canvas::destroy(&canvas_).expect("destroy canvas");
+    DENSITY.with(|cell| cell.replace(None));
+    backend::destroy_buffer(&buffer).expect("destroy density buffer");
+    rr::release_gpu(&lease);
 }
 
 
@@ -864,6 +926,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("gpu_rays_lowering_orbit_uploads", gpu_rays_lowering_orbit_uploads),
     ("gpu_rays_float32_attribute_stream", gpu_rays_float32_attribute_stream),
     ("gpu_rays_volume_sphere_and_beer_lambert", gpu_rays_volume_sphere_and_beer_lambert),
+    ("gpu_rays_resident_volume_bounds", gpu_rays_resident_volume_bounds),
     ("gpu_rays_volume_sphere_golden", gpu_rays_volume_sphere_golden),
     ("gpu_rays_volume_look_matches_cpu", gpu_rays_volume_look_matches_cpu),
     ("gpu_rays_volume_beer_lambert_and_depth", gpu_rays_volume_beer_lambert_and_depth),

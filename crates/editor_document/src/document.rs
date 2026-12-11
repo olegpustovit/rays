@@ -203,6 +203,7 @@ pub struct T {
     /// Scene surface inputs resolved for composition.
     pub scene_textures: IntMap<E>,
     pub scene_materials: IntMap<E>,
+    pub strand_methods: Arc<IntMap<(Arc<[u8]>, u8)>>,
     /// The authored document and its lowering.
     pub workspace: Workspace,
 }

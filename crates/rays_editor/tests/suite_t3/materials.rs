@@ -145,6 +145,66 @@ pub fn material_refs() {
     }
 }
 
+pub fn strand_material_methods() {
+    use rays::material::StrandMethod::{Ribbon, Tube};
+    use rdk_core::{geometry, packed};
+    let source = r#"(workspace methods
+      (graph silk :context material (material/strand :method "ribbon" :sides 8))
+      (graph wire :context material (material/strand :method "tube"))
+      (graph lines :context sop
+        (let* [a (sop/line :origin [-1.0 0.0 0.0] :direction [0.0 1.0 0.0] :points 2)
+               b (sop/line :origin [1.0 0.0 0.0] :direction [0.0 1.0 0.0] :points 2)
+               lines (sop/merge a b)
+               sized (sop/with_attr lines "width" (array/float (sop/count lines :points) 0.02) :owner "point" :type float)
+               grouped (sop/group_range sized :owner "Primitives" :name "wire" :start 1 :end_ 1)
+               silk_lines (sop/material grouped :material (ref silk))]
+          (sop/material silk_lines :group "wire" :material (ref wire))))
+      (graph scene :context scene (scene/root (scene/geometry (ref lines)))))"#;
+    let graphs = ok(rays_editor::workspace::sop_graphs(None, &load(source)));
+    let node = &graphs.iter().find(|(name, _)| name == "lines").unwrap().1;
+    let (one, four) = (geometry_of(&cook(1, node)), geometry_of(&cook(4, node)));
+    assert_eq!(signature(&one), signature(&four));
+    let refs = |g| match attr("material_strand_reference", g) {
+        rdk_core::attribute::Storage::Text(refs) => refs,
+        _ => fail("expected strand material references"),
+    };
+    assert_eq!(refs(&one), refs(&four));
+    let positions_of = |g| packed::float3::view::view(geometry::positions(g)).unwrap();
+    let (one, four) = (positions_of(&one), positions_of(&four));
+    assert!(one.x == four.x && one.y == four.y && one.z == four.z);
+    let frame = frame_at((0., 0.), vec![], 0);
+    let draw = |e: &editor::Editor| {
+        let g = &rays_editor::cook::pieces(&e.core.cook)[0].prepared.geometry;
+        let scene = e.rendered.as_ref().expect("cooked scene");
+        let (_, traced, _, _) = ok(rays_editor::editor_renderer::traced_scene(&rays_editor::editor_renderer::empty_meshes(), scene));
+        let methods: Vec<_> = traced.extras.ids.chunks_exact(4).map(|id| {
+            let slot = i32::from_le_bytes(id.try_into().unwrap()) as usize;
+            traced.materials[slot].strand_method.unwrap()
+        }).collect();
+        let mut sides = Vec::new();
+        rays::scene3::walk::iter_batches(&mut |d, _| {
+            if rays::mesh::view::strand_widths(&d.mesh).is_some() {
+                sides.push(d.material.strand_sides);
+            }
+        }, scene);
+        (packed::float3::data_id(geometry::positions(g)), methods, sides)
+    };
+    let e = editor::update(open(source), &frame);
+    let (positions, methods, sides) = draw(&e);
+    assert_eq!(sides, [8, 5]);
+    assert_eq!(methods, [Ribbon, Tube]);
+    let updated = ok(editor::edit(e, &fe::Op::SetArg {
+        node: vec!["silk".into(), "@result".into()], key: fe::ArgKey::Kw("method".into()), sub: vec![],
+        value: flow_syntax::syntax::make(flow_syntax::syntax::Draft::Str(b"tube".to_vec())),
+    }));
+    let updated = editor::update(updated, &frame);
+    let (edited_positions, methods, sides) = draw(&updated);
+    assert_eq!(sides, [8, 5]);
+    assert_eq!(methods, [Tube, Tube]);
+    assert_eq!(positions, edited_positions, "a method-only edit re-cooked strand positions");
+    editor::close(&updated);
+}
+
 const FOLLOW: &str = r##"(workspace follow
   (graph cobalt :context material
     (material/standard :name "cobalt blue" :color "#2670f5" :roughness 0.3))

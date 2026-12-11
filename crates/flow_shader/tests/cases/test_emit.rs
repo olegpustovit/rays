@@ -218,6 +218,25 @@ pub fn golden_kernels_match_byte_for_byte() {
     }
 }
 
+pub fn strand_stats_preserve_query_and_film_code() {
+    let program = tp::compile(r#"(map (fn [i]
+      (let* [h (scene/trace 1 [(float i) 0. 5.] [0. 0. -1.] 0. 100. t)
+             s (scene/trace 1 [(float i) 1. 5.] [0. 0. -1.] 0. 100. t)]
+        [h.t (if s.hit 1. 0.)])) (array/range 16 :type "int"))"#);
+    let options = Options { curves: Some(emit::Curves::Loop), spheres: false, skip_triangles: true, ..fast() };
+    let ordinary = emit::kernel(&options, &program).unwrap();
+    let profiled = emit::kernel(&Options { strand_stats: true, ..options }, &program).unwrap();
+    let mut source = profiled.source.replace(&profiled.entry, &ordinary.entry);
+    for counter in 0..5 {
+        let increment = format!("path_counts[{counter}]++;");
+        assert_eq!(source.matches(&increment).count(), 1, "counter {counter}");
+        source = source.replace(&increment, "");
+    }
+    assert_eq!(ordinary.source, source.replace("  uint path_counts[5]={};\n", "")
+        .replace("  for(uint c=0u;c<5u;c++) atomic_store_explicit(&status[1u+5u*i+c],path_counts[c],memory_order_relaxed);\n", ""));
+    assert_eq!(ordinary.interface, profiled.interface);
+}
+
 pub fn ordered_reductions_are_refused_with_the_shared_reason() {
     for source in [
         "(sum [x (array/range 1024)] (+ x t))",
@@ -289,6 +308,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("every_packed_operation_is_known", every_packed_operation_is_known),
     ("every_packed_operation_prints_or_is_refused", every_packed_operation_prints_or_is_refused),
     ("golden_kernels_match_byte_for_byte", golden_kernels_match_byte_for_byte),
+    ("strand_stats_preserve_query_and_film_code", strand_stats_preserve_query_and_film_code),
     ("ordered_reductions_are_refused_with_the_shared_reason", ordered_reductions_are_refused_with_the_shared_reason),
     ("fused_and_checked_arithmetic_is_emitted", fused_and_checked_arithmetic_is_emitted),
     ("only_inputs_and_outputs_are_finite_checked", only_inputs_and_outputs_are_finite_checked),

@@ -360,13 +360,16 @@ fn material_args(kind: &str, args: Vec<(Symbol, Value)>) -> Vec<(Symbol, Value)>
     let mut out = Vec::new();
     for arg in args {
         match &arg {
-            (name, Value::Struct(g)) if name == "material" && g.name == "material/standard" => {
+            (name, Value::Struct(g)) if name == "material" && matches!(g.name.as_str(), "material/standard" | "material/strand") => {
                 let fields = &g.fields;
                 let field = |n: &str, default: Value| fields.get_str(n).cloned().unwrap_or(default);
                 out.push(("material".into(), field("name", Value::Text(Vec::new().into()))));
                 out.push(("color".into(), field("color", Value::Vec3(1., 1., 1.))));
                 out.push(("roughness".into(), field("roughness", Value::Float(0.4))));
                 out.push(("emission".into(), field("emission", Value::Vec3(0., 0., 0.))));
+                if let Some(Value::Int(instance)) = fields.get_str("_strand_instance") {
+                    out.push(("strand_reference".into(), Value::Text(instance.to_string().into_bytes().into())));
+                }
             }
             _ => out.push(arg),
         }

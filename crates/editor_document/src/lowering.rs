@@ -504,7 +504,7 @@ fn item_of(lowered: &lower_mod::T, call: &Call) -> R<Item> {
     };
     let active = args.iter().find(|(n, _)| n == "active").map(|(_, v)| v) == Some(&E::Bool(true));
     let material = match args.get_str("material") {
-        Some(value @ E::Struct(fields)) if fields.name == "material/standard" => Some(value.clone()),
+        Some(value @ E::Struct(fields)) if matches!(fields.name.as_str(), "material/standard" | "material/strand") => Some(value.clone()),
         Some(_) => return Err(diag("E_LOWER", "A scene geometry uses a standard material.")),
         None => None,
     };
@@ -1255,6 +1255,23 @@ pub(crate) fn lower_workspace(options: &Options, factories: Option<&[Factory]>, 
             scene_materials.insert(*id, material.clone());
         }
     }
+    let strand_methods = lowered.plan.instances.iter().filter_map(|instance| {
+        let fields = instance.result.geo_fields()?;
+        let Some(E::Int(id)) = fields.get_str("_strand_instance") else { return None };
+        let method = match fields.get_str("method") {
+            Some(E::Text(name)) => name.clone(),
+            _ => b"ribbon".as_slice().into(),
+        };
+        let sides = match fields.get_str("sides") {
+            Some(E::Int(n)) if (3..=32).contains(n) => *n as u8,
+            _ => flow_check::op::STRAND_SIDES_DEFAULT,
+        };
+        Some((*id, (method, sides)))
+    }).collect::<document::IntMap<_>>();
+    let strand_methods = match previous {
+        Some(doc) if *doc.strand_methods == strand_methods => doc.strand_methods.clone(),
+        _ => Arc::new(strand_methods),
+    };
     let shell = editor.map(|e| shell_of(e, views, previous));
     let (fast_ws, fast_plan) = (workspace.clone(), lowered.plan.clone());
     let fast = document::LazyBool::new(Arc::new(move || match plan_window(&fast_ws, &fast_plan) {
@@ -1275,6 +1292,7 @@ pub(crate) fn lower_workspace(options: &Options, factories: Option<&[Factory]>, 
         scene_drives,
         scene_textures,
         scene_materials,
+        strand_methods,
         workspace: document::Workspace {
             ws: workspace,
             lowered: Arc::new(lowered),
