@@ -451,13 +451,14 @@ pub fn run_nested_inspector() {
     r.step(m, vec![]);
     check(r.dump("scope selected") == "g/b", &format!("op node not selected: {}", r.dump("scope selected")));
     let before = r.source();
-    let (ix, iy, _, _) = r.panes().inspector;
-    let at = |dy: i64, x: i64| ((ix + 200 + x) as f64, (iy + dy) as f64);
-    r.stepb(&[LB], at(281, 0), vec![Event::PointerPressed(LB, at(281, 0))]);
-    for x in [20, 40, 60, 80] {
-        r.stepb(&[LB], at(281, x), vec![]);
+    let ix = r.panes().inspector.0 as f32;
+    let row = inspector_row(&r.e.core.ui.borrow(), ix, "b.0");
+    let at = |dx: f64| (f64::from(row.x + row.w * 0.6) + dx, f64::from(row.y + row.h / 2.0));
+    r.stepb(&[LB], at(0.0), vec![Event::PointerPressed(LB, at(0.0))]);
+    for x in [20.0, 40.0, 60.0, 80.0] {
+        r.stepb(&[LB], at(x), vec![Event::PointerMoved(at(x))]);
     }
-    r.step(at(281, 90), vec![Event::PointerReleased(LB, at(281, 90))]);
+    r.step(at(90.0), vec![Event::PointerReleased(LB, at(90.0))]);
     r.step(m, vec![]);
     let after = r.source();
     check(after != before && has(&after, "(+ 2.0 (* ") && has(&after, "a 1.0") && has(&after, " a))") && !has(&after, "(* 3.0 a)"), &format!("the nested * input was not editable from the inspector: {after}"));
