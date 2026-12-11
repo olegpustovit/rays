@@ -178,6 +178,7 @@ pub struct PathTracer {
     pub kernels: Vec<(lisp_kernel::Facts, Rc<lisp_kernel::T>)>,
     /// a device mesh's corner gather, made on first use
     pub gather: Option<lisp_kernel::Gather>,
+    pub strand_pack: Option<(b::Library, b::Pipeline)>,
     /// device mesh updates refit in place
     pub refits: i64,
     /// the last frame accumulated, so the film is a preview's history
@@ -309,6 +310,7 @@ pub fn prepare_extras(first_material: i64, spheres: &[Sphere], strands: &[Strand
         }
     }
     Ok(mesh_data::Extras {
+        device_strands: None,
         sphere_bytes,
         sphere_material: first_material,
         sphere_count: spheres.len() as i64,
@@ -399,6 +401,48 @@ pub fn with_strands(mut mesh: Mesh, strands: &[Strand]) -> Result<Mesh, String> 
     Ok(mesh)
 }
 
+pub fn device_strands_supported() -> bool {
+    ogpu_core::impl_::backend().is_ok_and(|backend| backend == "metal")
+}
+
+/// Attach one untransformed line drawing. The tracer packs its registered positions and static
+/// edges directly into the analytic segment records and acceleration-structure input.
+pub fn with_device_strands(mut mesh: Mesh, source: &rays::mesh::Mesh, material: Material) -> Result<Mesh, String> {
+    use rays::mesh::{self, view};
+    let widths = view::strand_widths(source).ok_or("path tracer device strands require widths")?;
+    if widths.len() > (i32::MAX as usize / 2) {
+        return Err("path tracer device strands exceed the index range".to_owned());
+    }
+    if mesh.extras.segments != 0 || mesh.extras.sphere_count != 0 || mesh.device.is_some()
+        || mesh.scene.is_some() || view::device(source).is_none() || mesh::mode(source) != mesh::Mode::Lines
+    {
+        return Err("path tracer device strands need a flat mesh and registered line positions".to_owned());
+    }
+    let mut edges = Vec::with_capacity(widths.len() * 12);
+    let mut indices = Vec::with_capacity(widths.len() * 4);
+    let mut ids = Vec::with_capacity(widths.len() * 4);
+    for (ends, &width) in view::unread(source).indices.chunks_exact(2).zip(widths) {
+        if width == 0.0 { continue; }
+        edges.extend_from_slice(&ends[0].to_le_bytes());
+        edges.extend_from_slice(&ends[1].to_le_bytes());
+        add_f32(&mut edges, width * 0.5);
+        indices.extend_from_slice(&(((ids.len() / 4) as i32) * 2).to_le_bytes());
+        ids.extend_from_slice(&(mesh.materials.len() as i32).to_le_bytes());
+    }
+    if ids.is_empty() { return Ok(mesh); }
+    let segments = (ids.len() / 4) as i64;
+    mesh.extras = mesh_data::Extras {
+        device_strands: Some(mesh_data::DeviceStrands { source: source.clone(), edges }),
+        point_count: 2 * segments,
+        segments,
+        indices,
+        ids,
+        ..mesh_data::no_extras()
+    };
+    mesh.materials.push(material);
+    Ok(mesh)
+}
+
 pub fn moved_mesh(m: &Mesh, matrices: &[rays_math::mat4::T]) -> Result<Mesh, String> {
     mesh_data::moved_mesh(m, matrices)
 }
@@ -414,7 +458,7 @@ pub fn material_bytes(materials: &[Material]) -> Vec<u8> {
 }
 
 fn upload_mesh_async(reuse: Option<&GpuMesh>, device: &Device, queue: &Queue, m: &Mesh) -> Result<MeshBuild, String> {
-    crate::mesh_build::upload_mesh_async(reuse, &material_bytes(&m.materials), device, queue, m)
+    crate::mesh_build::upload_mesh_async(reuse, &material_bytes(&m.materials), device, queue, m, None)
 }
 
 fn upload_mesh(device: &Device, queue: &Queue, m: &Mesh) -> Result<GpuMesh, String> {
@@ -600,6 +644,7 @@ fn create_tracer(o: &CreateOptions, width: i64, height: i64, scene_: &Scene) -> 
             cell,
             kernels: vec![],
             gather: None,
+            strand_pack: None,
             refits: 0,
             from_accum: false,
             gpu: gpu_mesh_,
@@ -795,7 +840,7 @@ fn move_async(t: &PathTracer, moved: &Mesh) -> Result<MeshBuild, String> {
                 owned.push(instance_buffer.clone());
                 let scratch = frame_data::buffer(Memory::DeviceLocal, vec![BufferUsage::Storage], &t.device, "pathtracer-scratch", 1024)?;
                 owned.push(scratch.clone());
-                let tables = upload_tables(&material_bytes(&moved.materials), &t.device, moved)?;
+                let tables = upload_tables(&material_bytes(&moved.materials), &t.device, moved, None)?;
                 owned.extend(table_buffers(&tables));
                 let mut build = MeshBuild {
                     gpu: GpuMesh { instance_buffer: Some(instance_buffer), owns_prototype: false, tables, ..t.gpu.clone() },
@@ -992,7 +1037,7 @@ fn device_build(t: &PathTracer, o: &mut DeviceOwned, m: &Mesh, d: &mesh_data::De
     let soup_colors = local(t, o, "pathtracer-colors", if d.colored { 12 * corners } else { 12 })?;
     let materials = shared(&t.device, "pathtracer-materials", material_key)?;
     o.owned.push(materials.clone());
-    let tables = upload_tables(material_key, &t.device, &mesh_data::MeshData { ids: vec![0; 4], ..m.clone() })?;
+    let tables = upload_tables(material_key, &t.device, &mesh_data::MeshData { ids: vec![0; 4], ..m.clone() }, None)?;
     o.owned.extend(table_buffers(&tables));
     let blas = b::create_accel(&t.device, corner_triangles(&soup_positions, corners), true).map_err(gpu_err)?;
     o.structure = Some(blas.clone());
@@ -1054,6 +1099,18 @@ fn device_build(t: &PathTracer, o: &mut DeviceOwned, m: &Mesh, d: &mesh_data::De
 fn build_async(t: &mut PathTracer, m: &Mesh) -> Result<Option<MeshBuild>, String> {
     match &m.device {
         Some(d) => device_async(t, m, d),
+        None if let Some(strands) = &m.extras.device_strands => {
+            let (key, _) = rays::mesh::view::device(&strands.source).expect("registered strands");
+            let (positions, _, count) = renderer::renderer::gpu_positions(&t.lease, &key)
+                .filter(|(_, _, count)| *count == rays::mesh::vertex_count(&strands.source))
+                .ok_or("path tracer resident strand positions are stale")?;
+            debug_assert!(count > 0);
+            if t.strand_pack.is_none() {
+                t.strand_pack = Some(crate::mesh_build::strand_pack_pipeline(&t.device)?);
+            }
+            let packed = (&positions, &t.strand_pack.as_ref().unwrap().1);
+            crate::mesh_build::upload_mesh_async(None, &material_bytes(&m.materials), &t.device, &t.queue, m, Some(packed)).map(Some)
+        }
         None => upload_mesh_async(Some(&t.gpu), &t.device, &t.queue, m).map(Some),
     }
 }
@@ -1806,6 +1863,10 @@ pub fn destroy(t: &mut PathTracer) {
     trace("kernels");
     if let Some(g) = &t.gather {
         lisp_kernel::close_gather(g);
+    }
+    if let Some((library, pack)) = t.strand_pack.take() {
+        let _ = b::destroy_pipeline(&pack);
+        let _ = b::destroy_library(&library);
     }
     flow_gpu::pipelines::close(&t.flow_pipelines);
     trace("pipelines");

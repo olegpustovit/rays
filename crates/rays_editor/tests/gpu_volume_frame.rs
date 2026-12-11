@@ -315,8 +315,175 @@ fn gpu_render_seek_steps_solver() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+fn gpu_strand_cook_stays_resident() {
+    if !common::gpu() { return; }
+    let lease = common::lease();
+    let host = host::create(&|| 0.0, &lease);
+    let gpu = gpu::Config {
+        backend: Some(Arc::from(host::backend(&host))),
+        fast: true,
+        ..gpu::default()
+    };
+    let sketch = include_str!("../../../sketches/smoke_strands.rays");
+    let (_, strands) = sketch.split_once("  (graph strands :context sop").unwrap();
+    let strands = strands.split_once("  (graph scene").unwrap().0
+        .replace("(count : int 180)", "(count : int 5)")
+        .replace("(segments : int 140)", "(segments : int 7)")
+        .replace("(smooth_iters : int 18)", "(smooth_iters : int 4)");
+    let (_, helpers) = sketch.split_once("  ; Soft world-space deflection").unwrap();
+    let (helpers, _) = helpers.split_once("  ; Buoyant plume solved").unwrap();
+    let helpers = format!("(workspace strand_cook\n  ; Soft world-space deflection{helpers}");
+    let seed = r#"
+      (graph seed :context sop
+        (let* [s (volume_shape [8 16 8] [-1 -1.4 -1] [2 3 2])
+               density (grid_map s (fn [(p : vec3)] (+ 0.5 (* 0.25 p.y))))]
+          (sop/volume_pack {:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
+                            :density (exact density) :temperature (array/float (grid_count s) 0.0)
+                            :velocity (array/vec3 (grid_count s) [0.0 0.0 0.0])})))
+    "#;
+    // Zero dt and velocity leave the analytic seed intact while exercising the resident solver.
+    let device_volume = "(graph smoke :context sop (sop/smoke_solve (ref seed) (ref seed) :dt 0.0 :sweeps 1))";
+    let host_volume = "(graph smoke :context sop (ref seed))";
+    let reference = strands.split_once("           ; The second map gathers").unwrap().0;
+    let reference = reference.replace("strand_guide_step", "reference_guide_step");
+    let reference_guide = helpers[helpers.find("  (defn strand_guide_step").unwrap()..]
+        .split_once("  ; Compose all Taubin sweeps").unwrap().0
+        .replace("strand_guide_step", "reference_guide_step")
+        .replace("fluid_sample_float", "volume_sample")
+        .replace("fluid_sample_vec3", "volume_sample_vec3");
+    let reference = format!(r#"(graph reference :context sop{reference}]
+        (sop/curve_resample (sop/curve_smooth bent :iterations smooth_iters :mode "Taubin" :step 0.5 :pin_ends true)
+                            :segments segments :method_ "Catmull-Rom")))"#);
+    let lower = |source: &str, gpu| {
+        let forms = syntax::parse(source).unwrap();
+        ok(lower::workspace(None, vec![], lower::Options { gpu, ..Default::default() }, &forms))
+    };
+    let device = lower(&format!("{helpers}{seed}{device_volume} (graph strands :context sop{strands})"), gpu);
+    let cpu = lower(&format!("{helpers}{reference_guide}{seed}{host_volume} (graph strands :context sop{strands}{reference})"), gpu::default());
+    let root = |graph: &lower::T, name| lisp_sop::root(graph, graph.graphs.iter().find(|g| g.name == name).unwrap()).unwrap();
+    let profile = device.profile.clone();
+    let vol = root(&device, "smoke");
+    let strands = root(&device, "strands");
+    let reference = root(&cpu, "reference");
+    let cpu = root(&cpu, "strands");
+    let mut device_cook = session::create(32, 64 << 20).unwrap();
+    let context = |domains, frame| context::create(context::Options { domains: Some(domains), frame: Some(frame), ..Default::default() }).unwrap();
+    let positions = |output: &session::Output| {
+        let geo = payload::geometry(&output.payload).unwrap();
+        let view = rdk_core::packed::float3::view::view(rdk_core::geometry::positions(&geo)).unwrap();
+        [view.x.as_slice(), view.y.as_slice(), view.z.as_slice()].concat()
+    };
+    let cpu_positions = |root, domains| {
+        let mut session = session::create(32, 64 << 20).unwrap();
+        let p = positions(&ok(session::cook(&mut session, None, &context(domains, 0), root)));
+        session::close(&mut session);
+        p
+    };
+    let exact = cpu_positions(&cpu, 1);
+    assert_eq!(exact.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+               cpu_positions(&cpu, 8).iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+    let reference = cpu_positions(&reference, 1);
+    assert_eq!(exact.len(), reference.len());
+    assert!(exact.iter().zip(&reference).all(|(a, b)| (a - b).abs() <= 1e-12));
+    let mut error = 0.0_f64;
+    // Build the static curtain topology before measuring animated cooks.
+    ok(session::cook(&mut device_cook, Some(0), &context(8, 0), &strands));
+    for frame in 1..3 {
+        let cx = context(8, frame);
+        let cooked = ok(session::cook(&mut device_cook, None, &cx, &vol));
+        let volume = payload::volume(&cooked.payload).unwrap();
+        assert!(!volume::on_host(&volume), "frame {frame}: the fixture did not publish device grids ({:?})", host::stats(&host));
+        let before = host::stats(&host).readback_bytes;
+        let began = Instant::now();
+        let output = ok(session::cook(&mut device_cook, Some(0), &cx, &strands));
+        let cook = began.elapsed();
+        let read = host::stats(&host).readback_bytes - before;
+        println!("strand cook frame {frame}: {cook:?}, {read} readback bytes");
+        let fallbacks = flow_ir::fallback::seen();
+        assert_eq!(read, 0, "frame {frame}: {fallbacks:?}; volume on host: {}; placements: {:?}",
+            volume::on_host(&volume), flow_ir::flow_ir::profile::placements(&profile));
+        assert!(!volume::on_host(&volume));
+        let geo = payload::geometry(&output.payload).unwrap();
+        assert!(rdk_core::packed::float3::resident(rdk_core::geometry::positions(&geo)), "{fallbacks:?}");
+        let actual = positions(&output);
+        assert_eq!(actual.len(), 5 * 8 * 3);
+        assert_eq!(actual.len(), reference.len());
+        for (a, b) in actual.iter().zip(&reference) {
+            let distance = (a - b).abs();
+            assert!(distance.is_finite(), "non-finite strand position");
+            error = error.max(distance);
+        }
+    }
+    println!("strand cook max absolute CPU/Metal position difference {error:.3e}");
+    assert!(error <= 1e-5, "CPU/device strand position error {error:.3e}");
+    session::close(&mut device_cook);
+    host::close(&host);
+}
+
+fn gpu_strand_display_stays_resident() {
+    if !common::gpu() { return; }
+    use flow_native::workspace_gpu as wg;
+    use rays_editor::editor_renderer;
+    use rays_pathtracer::rays_pathtracer as trace;
+    use rdk_rays::surface;
+    use std::rc::Rc;
+
+    let gpu = wg::create(None);
+    wg::qualification(&gpu);
+    wg::with_backend(&gpu, true, &mut |config| {
+        let forms = syntax::parse(r#"(workspace strand_display
+          (graph g :context sop
+            (let* [line (sop/line :origin [0.0 -0.5 0.0] :length 1.0)
+                   sized (sop/with_attr line :width (array/float 2 0.14) :type float)
+                   shaded (sop/material sized :color [0.6 0.2 0.1] :roughness 0.5)]
+              (sop/with_attr shaded :P
+                (exact (map (fn [(p : vec3)] (+ p [t 0.0 0.0])) (sop/attr shaded :P)))))))"#).unwrap();
+        let lowered = ok(lower::workspace(None, vec![], lower::Options { gpu: config.clone(), ..Default::default() }, &forms));
+        let root = lisp_sop::root(&lowered, &lowered.graphs[0]).unwrap();
+        let mut session = session::create(16, 8 << 20).unwrap();
+        let cx = context::create(context::Options { time: Some(0.1), ..Default::default() }).unwrap();
+        let output = ok(session::cook(&mut session, Some(0), &cx, &root));
+        let geometry = payload::geometry(&output.payload).unwrap();
+        let before = wg::image_stats(&gpu).0.readback_bytes;
+        let surface = surface::of_geometry(None, &geometry).unwrap();
+        let bind = |g: &rdk_core::geometry::T| wg::display(&gpu, g).map(|(key, n, indices, width, keep)| (key, n, indices, width, Rc::from(keep)));
+        let device = surface::scene3_result(None, Some(&bind), &surface).unwrap();
+        rays::scene3::walk::iter_batches(&mut |d, _| assert!(rays::mesh::view::device(&d.mesh).is_some()), &device);
+        let camera = camera::perspective(None, None, None, vec3::create(0., 0., 2.), vec3::zero()).unwrap();
+        let canvas = canvas::create(32, 32).unwrap();
+        canvas::render(None, &canvas, &[scene::view3d(None, &camera, device.clone())]).unwrap();
+        assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
+        if trace::device_strands_supported() {
+            let trace_scene = |scene| {
+                let (_, mesh, first, _) = editor_renderer::traced_scene(&editor_renderer::empty_meshes(), scene).unwrap();
+                let input = trace::Scene {
+                    objects: vec![first], spheres: vec![], strands: vec![], lights: vec![],
+                    environment: trace::Environment { sky: trace::Linear_color::rgb(0.65, 0.65, 0.65), ground: trace::Linear_color::rgb(0.65, 0.65, 0.65), panels: vec![] },
+                };
+                let mut tracer = trace::create(&trace::CreateOptions { spp: Some(2), bounces: Some(1), ..Default::default() }, 32, 32, &input).unwrap();
+                trace::replace_mesh(&mut tracer, &mesh).unwrap();
+                trace::render(&mut tracer, &camera).unwrap();
+                trace::flush(&mut tracer).unwrap();
+                let bytes = rays::image::pixels(&trace::image(&tracer)).unwrap();
+                trace::destroy(&mut tracer);
+                bytes
+            };
+            let actual = trace_scene(&device);
+            assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
+            let host = surface::scene3_result(None, None, &surface).unwrap();
+            let expected = trace_scene(&host);
+            assert_eq!(actual, expected);
+        }
+        canvas::destroy(&canvas).unwrap();
+        session::close(&mut session);
+    });
+    wg::close(&gpu);
+}
+
 fn main() {
     common::window::run(&[
+        ("gpu_strand_cook_stays_resident", gpu_strand_cook_stays_resident),
+        ("gpu_strand_display_stays_resident", gpu_strand_display_stays_resident),
         ("gpu_render_seek_steps_solver", gpu_render_seek_steps_solver),
         ("gpu_volume_frame_stays_resident", gpu_volume_frame_stays_resident),
         ("gpu_volume_frame_bench_128_device", || bench(128, false)),

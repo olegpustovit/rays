@@ -1152,11 +1152,15 @@ pub fn display(t_: &WorkspaceGpu, geometry: &rdk_core::geometry::T) -> Option<(S
         buffer
     };
     let topology = rdk_core::geometry::topology(geometry);
+    let lines = !rdk_core::topology::resident(topology)
+        && rdk_core::topology::view::view(topology).is_ok_and(|view| {
+            !view.primitive_kinds.is_empty() && view.primitive_kinds.iter().all(|&kind| kind != 0)
+        });
     let stamp = Cell::new(0u64);
     let bound = (|| -> Result<(String, bool, Option<i64>, i64, Box<dyn Fn()>), String> {
         let buffer = pin(&positions)?;
         let normals = match rdk_core::geometry::find_attribute(rdk_core::attribute::Owner::Point, "N", geometry) {
-            None if rdk_core::geometry::primitive_count(geometry) == 0 => None,
+            None if lines || rdk_core::geometry::primitive_count(geometry) == 0 => None,
             None if rdk_core::topology::resident(topology) => return Err("Resident topology without authored normals requires the host display.".to_owned()),
             None if !rdk_core::topology::all_triangles(topology).unwrap_or(false) => return Err("Host polygon topology requires the host display.".to_owned()),
             None => {
@@ -1179,7 +1183,7 @@ pub fn display(t_: &WorkspaceGpu, geometry: &rdk_core::geometry::T) -> Option<(S
                 None => return Err("Point colours are not an unread resident float3/float4 stream.".to_owned()),
             },
         };
-        let indices = if rdk_core::geometry::primitive_count(geometry) == 0 {
+        let indices = if lines || rdk_core::geometry::primitive_count(geometry) == 0 {
             None
         } else {
             match flow_sop::topology_kernel::resident(geometry) {

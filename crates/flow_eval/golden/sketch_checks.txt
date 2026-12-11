@@ -2507,15 +2507,24 @@ D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
 D E_UNKNOWN_KIND: Unknown operator “grid_map”.
 D E_UNKNOWN_KIND: Unknown operator “grid_map”.
 D E_UNKNOWN_KIND: Unknown operator “grid_map”.
-D E_UNKNOWN_KIND: Unknown operator “volume_sample”. Did you mean sop/volume_resample?
-D E_UNKNOWN_KIND: Unknown operator “volume_sample_vec3”.
+D E_UNKNOWN_KIND: Unknown operator “fluid_sample_float”.
+D E_UNKNOWN_KIND: Unknown operator “fluid_sample_vec3”.
 D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
 D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
 D E_UNKNOWN_KIND: Unknown operator “sop/volume_shape”.
 D E_UNKNOWN_KIND: Unknown operator “sop/volume_grid”.
 D E_UNKNOWN_KIND: Unknown operator “sop/volume_grid”.
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “grid_count”.
+D E_UNKNOWN_KIND: Unknown operator “grid_count”.
+D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
+D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
+D E_UNKNOWN_KIND: Unknown operator “sop/attr”.
+D E_UNKNOWN_KIND: Unknown operator “sop/attr”.
 D E_UNKNOWN_KIND: Unknown operator “sop/attr”.
 D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
+D E_UNKNOWN_KIND: Unknown operator “sop/attr”.
 D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
 NONE
 FILE sop_gallery.rays

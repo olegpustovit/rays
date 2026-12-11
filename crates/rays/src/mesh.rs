@@ -487,8 +487,8 @@ pub mod view {
     }
 
     pub fn with_strand_widths(mut mesh: Mesh, widths: Vec<f64>) -> Result<Mesh, String> {
-        if mesh.mode != Mode::Lines || mesh.device.is_some() || mesh.indices.len() != 2 * widths.len() {
-            return Err("Strand widths require one value per host line segment".to_owned());
+        if mesh.mode != Mode::Lines || widths.len() != mesh.indices.len() / 2 || !mesh.indices.len().is_multiple_of(2) {
+            return Err("Strand widths require one value per line segment".to_owned());
         }
         if widths.iter().any(|&width| width != 0.0 && !(width > 0.0 && width <= f32::MAX as f64 && (width * 0.5) as f32 > 0.0)) {
             return Err("Strand width must be zero or a positive finite diameter representable in float32".to_owned());

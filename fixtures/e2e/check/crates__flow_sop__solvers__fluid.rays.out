@@ -1,8 +1,8 @@
 exit 1
 File "crates/flow_sop/solvers/fluid.rays", line 3, characters 0-31:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_map_cells.
-File "crates/flow_sop/solvers/fluid.rays", line 8, characters 0-48:
-Error [E_NAME]: Invalid, reserved or duplicate name: fluid_float_index_grid_fits.
+File "crates/flow_sop/solvers/fluid.rays", line 8, characters 0-42:
+Error [E_NAME]: Invalid, reserved or duplicate name: fluid_index_grid_fits.
 File "crates/flow_sop/solvers/fluid.rays", line 12, characters 0-92:
 Error [E_NAME]: Invalid, reserved or duplicate name: fluid_spacing.
 File "crates/flow_sop/solvers/fluid.rays", line 15, characters 0-137:
