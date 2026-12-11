@@ -216,6 +216,76 @@ fn gpu_volume_frame_stays_resident() {
     assert!(failures.is_empty(), "{}", failures.join("; "));
 }
 
+/// A resident one-slice volume uses a Texture3d and matches the host-uploaded image.
+/// Upload the grid directly to isolate the raster path from solver startup.
+fn gpu_one_slice_volume_frame_stays_resident() {
+    if !common::gpu() {
+        return;
+    }
+    use ogpu_core::types::{BufferDescriptor, BufferUsage, Memory};
+    use rays::volume as scene_volume;
+
+    thread_local! {
+        static SLICE: std::cell::RefCell<Option<ogpu::Buffer>> = const { std::cell::RefCell::new(None) };
+    }
+
+    struct Plane;
+
+    impl scene_volume::DeviceVolume for Plane {
+        fn has_temperature(&self) -> bool { true }
+
+        fn read(&self) -> Result<(Arc<Vec<f64>>, Option<Arc<Vec<f64>>>), String> {
+            panic!("the raster path read the resident slice")
+        }
+
+        fn buffers(&self) -> Option<Box<dyn std::any::Any>> {
+            SLICE.with_borrow(|buffer| buffer.as_ref().map(|b| Box::new((b.clone(), Some(b.clone()))) as Box<dyn std::any::Any>))
+        }
+    }
+
+    let lease = common::lease();
+    let device = renderer::renderer::gpu_device(&lease);
+    let shape = [32, 32, 1];
+    let origin = vec3::create(-1., -1., -1.);
+    let size = vec3::create(2., 2., 2.);
+    let samples: Vec<f64> = (0..1024).map(|i| {
+        let x = (i % 32) as f64 / 16. - 1.;
+        let y = (i / 32) as f64 / 16. - 1.;
+        (1. - 2. * (x * x + y * y).sqrt()).max(0.)
+    }).collect();
+    let bytes: Vec<u8> = samples.iter().flat_map(|&v| (v as f32).to_le_bytes()).collect();
+    let buffer = ogpu::create_buffer(&device, BufferDescriptor {
+        label: Some("resident single slice regression".into()),
+        size: bytes.len() as i64,
+        usage: vec![BufferUsage::Storage],
+    }, Some(Memory::Shared)).unwrap();
+    ogpu::write_buffer(&buffer, 0, &bytes).unwrap();
+    SLICE.replace(Some(buffer.clone()));
+    let resident = scene_volume::create_device(shape, origin, size, Arc::new(Plane)).unwrap();
+    let samples = Arc::new(samples);
+    let reference = scene_volume::create(shape, origin, size, samples.clone(), Some(samples)).unwrap();
+    let c = canvas::create(160, 120).expect("canvas");
+    let compare = (|| -> Result<_, String> {
+        let fills = canvas::private::native_stats(&c).map_or(0, |s| s.device_volume_fills);
+        canvas::render(None, &c, &frame_with(&resident, glowing())).map_err(|e| e.to_string())?;
+        let fills = canvas::private::native_stats(&c).map_or(0, |s| s.device_volume_fills) - fills;
+        let actual = pixels(&c);
+        canvas::render(None, &c, &frame_with(&reference, glowing())).map_err(|e| e.to_string())?;
+        let expected = pixels(&c);
+        let worst = actual.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(255);
+        let lit = actual.chunks_exact(4).filter(|p| i16::from(p[0]) - i16::from(p[1]) > 20).count();
+        Ok((fills, worst, lit))
+    })();
+    canvas::destroy(&c).unwrap();
+    SLICE.take();
+    ogpu::destroy_buffer(&buffer).unwrap();
+    let (fills, worst, lit) = compare.unwrap();
+    println!("single slice: {fills} device fill(s), max channel difference {worst}/255, {lit} glowing pixels");
+    assert_eq!(fills, 1);
+    assert!(worst <= 3, "one-slice resident image differs by {worst}/255");
+    assert!(lit > 100, "one-slice emission must be visible ({lit} pixels)");
+}
+
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[((sorted.len() - 1) as f64 * p).round() as usize]
 }
@@ -521,6 +591,7 @@ fn main() {
         ("gpu_strand_display_stays_resident", gpu_strand_display_stays_resident),
         ("gpu_render_seek_steps_solver", gpu_render_seek_steps_solver),
         ("gpu_volume_frame_stays_resident", gpu_volume_frame_stays_resident),
+        ("gpu_one_slice_volume_frame_stays_resident", gpu_one_slice_volume_frame_stays_resident),
         ("gpu_volume_frame_bench_128_device", || bench(128, false)),
         ("gpu_volume_frame_bench_128_host", || bench(128, true)),
         ("gpu_volume_frame_bench_256_device", || bench(256, false)),

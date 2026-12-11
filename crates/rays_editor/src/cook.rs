@@ -1100,8 +1100,8 @@ pub fn pick_material(piece: &Piece, origin: vec3::T, direction: vec3::T) -> Opti
 }
 
 /// A cooked SOP volume whose grids a device holds, as a scene volume: the renderer packs its
-/// texture from the grids' device buffers (on this, the device's thread); a CPU consumer (the path
-/// tracer, an inspector) reads them to the host once.
+/// texture from the grids' buffers on the device thread. CPU consumers such as the inspector
+/// materialize them on first access.
 struct SopDeviceVolume(sop::volume::T);
 
 impl SopDeviceVolume {

@@ -198,9 +198,9 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   counts already known to the host. On M1 the median host gap fell from 67.7 to 48.8 ms for donor and
   from 161.2 to 71.2 ms for limited ink on the animated 192×336×192 fixture. Warm ink still needs two
   submissions. The host chooses the transport substep count from the projected flux's maximum Courant number.
-- **The path tracer reads the device volume back per written frame** (`traced_scene`) and re-uploads it.
+- **Traced volume residency.** `eb017fd37` prepares majorants on the device and binds resident solver density. Host-backed volume sources still use the host upload path.
 - **Session accounting charges device grids as host f64**; the 4 GiB editor ceiling is a ponytail (editor_setup.rs).
-- **Solver lowering 3.3 s (smoke) / 4.6 s (ink)** in release; render startup ~4 s.
+- **Solver lowering.** Earlier release baseline was 3.3 s for smoke and 4.6 s for ink. `126c0886f` avoids a second qualification walk for callable zones.
 - **Ink centre-line streak at 192×272×192.** `71c17ac0d` removes the red-black phase bias in the
   closed tier-B pressure solve. Isolated projection of the compact seed then had 1.07e-6 reflected speed
   error. The remaining bias came from the MacCormack clamp. On a cell plane it included a neighbour

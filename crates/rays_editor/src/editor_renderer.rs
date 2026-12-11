@@ -216,12 +216,12 @@ pub fn device_drawing(scene: &d3::Scene3) -> Option<walk::Drawing> {
 }
 
 
-type Traced = (MeshCache, p::Mesh, (mesh::Mesh, p::Material), Option<p::Volume>);
+type Traced = (MeshCache, p::Mesh, (mesh::Mesh, p::Material), Option<p::SceneVolume>);
 
 /// Placement remains in the tracer's instance structure, so an orbit does not convert geometry.
 /// The scene's first mesh and material are the bootstrap for a new tracer.
 pub fn traced_scene(meshes: &MeshCache, scene: &d3::Scene3) -> Result<Traced, String> {
-    let volume = rays_pathtracer::volume::from_scene(scene).map_err(|e| e.to_string())?;
+    let volume = rays_pathtracer::volume::scene_volume(scene).map_err(|e| e.to_string())?;
     let empty = || -> Result<_, String> {
         // Acceleration creation expects a triangle. A zero-area primitive cannot be hit.
         let empty = mesh::view::create_owned(Some(mesh::Mode::Triangles), None, &[rays_math::vec3::zero(); 3])?;
@@ -564,7 +564,7 @@ fn settle(state: &State, plan: &Plan, is_chosen: bool, meshes: &mut MeshCache) -
                     }
                 };
                 if let Some((mesh_, _, volume)) = &mesh_ {
-                    p::set_volume(&mut tracer.borrow_mut(), volume.as_ref())?;
+                    p::set_scene_volume(&mut tracer.borrow_mut(), volume.as_ref())?;
                     p::queue_mesh(&mut tracer.borrow_mut(), mesh_)?;
                 }
                 if prior.tracer.is_none() || walk::lights(&prior.scene) != walk::lights(scene) {

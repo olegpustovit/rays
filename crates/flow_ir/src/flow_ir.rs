@@ -731,7 +731,6 @@ struct Tables {
 }
 
 struct Walker {
-    collect: bool,
     t: Tables,
     called: HashMap<i64, Vec<(Term, Path)>>,
     /// Bodies already found equal to a stored one under an owner.
@@ -747,13 +746,36 @@ impl Walker {
         }
     }
 
+    fn collect_callables(&mut self, root: &Term, visited: &mut HashMap<u64, Vec<bool>>) {
+        use w::Node;
+
+        let arena = root.arena();
+        let seen = visited.entry(root.identity().0).or_insert_with(|| vec![false; arena.rows().len()]);
+        let mut pending = vec![root.row_id()];
+        while let Some(id) = pending.pop() {
+            if std::mem::replace(&mut seen[id.0 as usize], true) { continue; }
+            match arena.row(id).node {
+                Node::Bypass(call) => pending.extend(arena.bypass_input(call)),
+                Node::Fn(function) => {
+                    let function = arena.function(function);
+                    let zone = arena.path(function.zone).iter().map(|&name| arena.symbol(name)).collect();
+                    self.callable(&zone, arena, function.body);
+                    pending.extend(arena.children(id));
+                }
+                _ => pending.extend(arena.children(id)),
+            }
+        }
+    }
+
     fn add(&mut self, owner: &Path, arena: &flow_check::term_arena::TermArena, id: flow_check::term_arena::TermId) {
         let term = arena.row(id);
         let form = arena.syntax().row(term.form);
         let mut producers: Paths = Paths::new();
-        for (key, path) in self.t.roots.get(&form.id).map(|v| v.as_slice()).unwrap_or(&[]) {
+        let Some(roots) = self.t.roots.get(&form.id) else { return };
+        for (key, path) in roots {
             if key_same(key, form) { producers.insert(path.clone()); }
         }
+        if producers.is_empty() { return; }
         let producer_path = term.path.and_then(|path| producers.iter().find(|candidate| {
             let names = arena.path(path);
             names.len() == candidate.len() && names.iter().zip(candidate.iter()).all(|(&name, part)| arena.symbol(name) == *part)
@@ -775,13 +797,11 @@ impl Walker {
         let term = arena.row(id);
         let path = term.path.map(|path| arena.path(path).iter().map(|&name| arena.symbol(name)).collect());
         let owner = path.as_ref().unwrap_or(owner);
-        if !self.collect {
-            match term.node {
-                Node::Hof(hof) if matches!(arena.hof(hof).kind, w::HofKind::Map | w::HofKind::Reduce) => self.add(owner, arena, id),
-                Node::Loop(_) => self.add(owner, arena, id),
-                Node::Op(op) if matches!(arena.name(arena.op(op).op), "array/sum" | "image/map") => self.add(owner, arena, id),
-                _ => {}
-            }
+        match term.node {
+            Node::Hof(hof) if matches!(arena.hof(hof).kind, w::HofKind::Map | w::HofKind::Reduce) => self.add(owner, arena, id),
+            Node::Loop(_) => self.add(owner, arena, id),
+            Node::Op(op) if matches!(arena.name(arena.op(op).op), "array/sum" | "image/map") => self.add(owner, arena, id),
+            _ => {}
         }
         match term.node {
             Node::Loop(loop_id) => {
@@ -791,7 +811,6 @@ impl Walker {
             Node::Fn(fn_id) => {
                 let function = arena.function(fn_id);
                 let zone = arena.path(function.zone).iter().map(|&name| arena.symbol(name)).collect();
-                if self.collect { self.callable(&zone, arena, function.body); }
                 if let Some(capture) = function.capture { self.walk(owner, arena, capture); }
                 self.walk(&zone, arena, function.body);
             }
@@ -1063,23 +1082,27 @@ pub fn qualify_workspace(options: &QualifyOptions, workspace: &w::Workspace) -> 
         roots.entry(form.id).or_default().push((key_of_form(form), path.clone()));
     }
     let mut walker = Walker {
-        collect: true,
         t: Tables { roots, index: HashMap::new(), callable_owners: HashMap::new() },
         called: HashMap::new(),
         called_seen: HashMap::new(),
     };
     for graph in workspace.defs.iter() { walker.callable(&vec![format!("def:{}", graph.name).into()], graph.body.arena(), graph.body.row_id()); }
-    for collect in [true, false] {
-        walker.collect = collect;
-        walker.called.clear();
-        walker.called_seen.clear();
-        for (i, graph) in workspace.graphs.iter().chain(workspace.defs.iter()).enumerate() {
-            let owner: Path = if i >= workspace.graphs.len() { vec![format!("def:{}", graph.name).into()] } else { vec![graph.name.clone().into()] };
-            for (_, _, term) in &graph.inputs {
-                if let Some(term) = term { walker.walk(&owner, term.arena(), term.row_id()); }
+    {
+        // Callable ownership depends on the function's authored zone, not its caller.
+        let mut visited = HashMap::new();
+        for graph in workspace.graphs.iter().chain(workspace.defs.iter()) {
+            for (_, _, input) in &graph.inputs {
+                if let Some(term) = input { walker.collect_callables(term, &mut visited); }
             }
-            walker.walk(&owner, graph.body.arena(), graph.body.row_id());
+            walker.collect_callables(&graph.body, &mut visited);
         }
+    }
+    for (i, graph) in workspace.graphs.iter().chain(workspace.defs.iter()).enumerate() {
+        let owner: Path = if i >= workspace.graphs.len() { vec![format!("def:{}", graph.name).into()] } else { vec![graph.name.clone().into()] };
+        for (_, _, term) in &graph.inputs {
+            if let Some(term) = term { walker.walk(&owner, term.arena(), term.row_id()); }
+        }
+        walker.walk(&owner, graph.body.arena(), graph.body.row_id());
     }
     drop(index_phase);
     let q = Arc::new(Qualifier {
@@ -3211,7 +3234,6 @@ mod tests {
         let arena = builder.freeze();
         let owner = p(&["g"]);
         let mut walker = Walker {
-            collect: false,
             t: Tables { roots: HashMap::new(), index: HashMap::new(), callable_owners: HashMap::new() },
             called: HashMap::new(),
             called_seen: HashMap::new(),

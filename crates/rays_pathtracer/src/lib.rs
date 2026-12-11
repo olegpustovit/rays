@@ -11,6 +11,7 @@ pub mod mesh_build;
 pub mod mesh_data;
 pub mod rays_pathtracer;
 pub mod volume;
+mod volume_prepare;
 mod wavefront;
 mod wavefront_lisp;
 mod wavefront_scatter;
