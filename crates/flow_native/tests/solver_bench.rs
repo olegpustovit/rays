@@ -124,10 +124,18 @@ fn solver_parity(solver: &str, tier_b: bool) {
 }
 
 fn smoke_outlet_parity(tier_b: bool) {
-    let source = confined_smoke_source([8; 3], tier_b).replace(
-        ":confinement 12.0",
-        ":confinement 12.0 :open_top true :cooling 0.8 :dissipation 0.35 :turbulence 9.0 :turbulence_scale 0.28",
-    );
+    let source = if tier_b {
+        confined_smoke_source([8; 3], true).replace(
+            ":confinement 12.0",
+            ":confinement 12.0 :open_top true :cooling 0.8 :dissipation 0.35 :turbulence 9.0 :turbulence_scale 0.28",
+        )
+    } else {
+        // Put a density gradient directly under the open top of the rising box.
+        solver_source("smoke", [8; 3], 3, false)
+            .replace(" :solid (array/float n 0.0)", "")
+            .replace(":density (array/float n k)", ":density (exact (grid_map s (fn [(p : vec3)] (* k p.y))))")
+            .replace(":dt 0.04", ":dt 0.04 :open_top true :cooling 0.8 :dissipation 0.35")
+    };
     solver_parity_source("smoke_outlet", tier_b, &source);
 }
 
