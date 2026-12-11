@@ -201,14 +201,15 @@ Vulkan ICB re-encoding rebinds its slot. Open:
 - **The path tracer reads the device volume back per written frame** (`traced_scene`) and re-uploads it.
 - **Session accounting charges device grids as host f64**; the 4 GiB editor ceiling is a ponytail (editor_setup.rs).
 - **Solver lowering 3.3 s (smoke) / 4.6 s (ink)** in release; render startup ~4 s.
-- **Ink centre-line streak at 192×272×192.** `71c17ac0d` fixes the reflection bias in the closed tier-B
-  pressure solve: reflection across an even axis swapped the red and black update order. The peak reflected
-  velocity error in the pressure regression fell from 0.007014 to 1.36e-16. The compact symmetric drop on
-  Metal already has peak reflected density error 0.06424 after its first step (was 0.10522). At frame 26 it
-  is 0.03778 (was 0.05643), and at frame 32 it is 0.04319 (was 0.05578). The zero-timestep control has
-  zero reflected density error. The positively stepped projected speed already has 0.18867 peak error
-  before dye transport. Isolating velocity advection from projection on this input and connecting the
-  remaining error to the wake streak are open.
+- **Ink centre-line streak at 192×272×192.** `71c17ac0d` removes the red-black phase bias in the
+  closed tier-B pressure solve. Isolated projection of the compact seed then had 1.07e-6 reflected speed
+  error. The remaining bias came from the MacCormack clamp. On a cell plane it included a neighbour
+  on the positive side whose interpolation weight was zero. `71246fb66` excludes these neighbours
+  from the unmasked limiter. The four-step regression checks dye and reflected velocity within 1e-5.
+  In the 24×34×24 advection probe, reflected speed error fell from 0.0809 to 2.98e-7.
+  The compact Metal render at frame 32 shows no visible wake streak at 640×360 and 96 samples.
+  Peak reflected density error was 1.69e-5 after one step and 8.05e-6 after four steps. At frame 32 it
+  fell from 0.04319 to 7.80e-4. The remaining long-run numerical error and Vulkan qualification are open.
 - **A failing GPU parity assert hangs to the 60 s cap; one solver .rays parse error silently drops the node library.**
 - **smoke_strands' strand bend uses the density gradient (scales with 1/dx)**; at 192^3 `spread` needs x dx ratio.
 - **Warm solver device allocations** fixed on M1 by `d7fb693ea`. The animated 192×336×192 ink case
