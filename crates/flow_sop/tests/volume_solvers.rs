@@ -424,6 +424,31 @@ fn multigrid_reduces_closed_box_face_divergence_below_the_bound() {
 }
 
 #[test]
+fn closed_box_projection_preserves_ink_reflections() {
+    let rows = probe(
+        "(let* [s (volume_shape [12 8 8] [-6 -4 -4] [12 8 8])
+                solid (array/float (grid_count s) 0.0)
+                faces (fluid_faces s solid)
+                velocity (grid_map s (fn [(p : vec3)]
+                           [0.0 (* scale (max 0.0 (- 1.0 (* 0.2 (length (- p [0 1 0])))))) 0.0]))
+                flux (fluid_at_faces s velocity faces)
+                projected (fluid_project_step s false faces flux 8 true)
+                centres (fluid_at_centres s projected)]
+          (fluid_map_cells s (fn [(i : int)]
+            (let* [x (int/mod i s.nx) row (int/div i s.nx)
+                   y (int/mod row s.ny) z (int/div row s.ny)
+                   a (array/nth centres i)
+                   b (array/nth centres (grid_index s (int/sub 11 x) y z))
+                   c (array/nth centres (grid_index s x y (int/sub 7 z)))]
+              [(length (- a (* b [-1 1 1]))) (length (- a (* c [1 1 -1]))) (length a)]))))",
+    );
+    let (error, speed) = rows.iter().fold((0.0f64, 0.0f64), |(error, speed), &(x, z, v)| {
+        (error.max(x).max(z), speed.max(v))
+    });
+    assert!(speed > 0.1 && error < 1e-10, "peak reflected velocity error {error:e}, peak speed {speed:e}");
+}
+
+#[test]
 fn fused_centred_projection_matches_projected_faces() {
     let rows = probe(
         "(let* [s (volume_shape [5 3 2] [0 0 0] [2 3 4])
