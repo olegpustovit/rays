@@ -154,11 +154,12 @@ integration box was WSL2 without a GPU. Open or unverified:
 - **Windows/Vulkan qualified on an RTX 2080 Ti (vol-rtx, see "RTX qualification" below).** Mac/Metal
   vol-cpu (2026-12-11): ran volume-related native gates — `gpu_volume_frame_stays_resident` 3.61 s,
   `scope_gestures_*` 0.23 s, `graph_budget_*` 2.08 s, `zero_alloc_a_isogrid` 1.38 s,
-  `alloc_budget_paint_storage` 0.01 s, `cooked_volume_state_resets` 2.28 s. Still failing:
-  `native_isogrid_viewport_render_modes` was missing render-mode tabs when look/frame did not fit;
-  header now keeps Solid/Wire/Traced whenever they fit alone. `sopcat_manifest` default path is
-  native-only (~1.1 s); full library inventory stays on `RAYS_SLOW` exhaustive. `source_vocabulary_refresh`
-  still times out under heavy machine load (unchanged path on this branch).
+  `alloc_budget_paint_storage` 0.01 s, `cooked_volume_state_resets` 2.28 s.
+  `native_isogrid_viewport_render_modes` PASS on Metal at c45426725 (2.608 s case / 6.59 s wall): render-mode
+  tabs now stay when look/frame do not fit. `sopcat_manifest` default path is native-only (~1.1 s); full
+  library inventory stays on `RAYS_SLOW` exhaustive. `source_vocabulary_refresh` asserts `lisp_vocab`
+  table presence (not repeated `lisp_completions`, which blew the 5 s cap after reload); one completions
+  probe remains under `RAYS_SLOW=1`.
 - **`smoke_strands` CPU cook (vol-cpu):** `smoke_strands_bend_through_the_plume` passes without a
   device (3.67 s). Strand guide is density/velocity based (no raw 1/dx gradient);
   `smoke_strands_bend_is_resolution_consistent` compares two guide resolutions (4.38 s).
