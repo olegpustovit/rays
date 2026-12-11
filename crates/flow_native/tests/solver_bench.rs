@@ -155,20 +155,18 @@ fn ink_limited_parity() {
 
 /// Test-only probe. Set RAYS_TEST_FORCE_PARITY_FAIL=1 to panic after GPU close in
 /// solver_parity_source, verifying a mismatch cannot hang cargo-t on device Drop.
+fn force_parity_armed_from(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 fn force_parity_armed() -> bool {
-    std::env::var("RAYS_TEST_FORCE_PARITY_FAIL").as_deref() == Ok("1")
+    force_parity_armed_from(std::env::var("RAYS_TEST_FORCE_PARITY_FAIL").ok().as_deref())
 }
 
 fn force_parity_probe_contract() {
-    let previous = std::env::var_os("RAYS_TEST_FORCE_PARITY_FAIL");
-    std::env::remove_var("RAYS_TEST_FORCE_PARITY_FAIL");
-    assert!(!force_parity_armed(), "probe must be off without the env");
-    std::env::set_var("RAYS_TEST_FORCE_PARITY_FAIL", "1");
-    assert!(force_parity_armed(), "probe must arm from RAYS_TEST_FORCE_PARITY_FAIL=1");
-    match previous {
-        Some(v) => std::env::set_var("RAYS_TEST_FORCE_PARITY_FAIL", v),
-        None => std::env::remove_var("RAYS_TEST_FORCE_PARITY_FAIL"),
-    }
+    assert!(!force_parity_armed_from(None));
+    assert!(!force_parity_armed_from(Some("0")));
+    assert!(force_parity_armed_from(Some("1")));
 }
 
 fn solver_parity_source(solver: &str, tier_b: bool, source: &str) {
