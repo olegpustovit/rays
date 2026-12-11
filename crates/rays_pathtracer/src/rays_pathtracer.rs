@@ -1755,7 +1755,15 @@ pub fn render(t: &mut PathTracer, camera: &Camera) -> Result<(), String> {
         && ogpu_core::impl_::backend().as_deref() == Ok("metal");
     // Wavefront stage IDs use exact float integers and dispatch along one axis.
     let size = t.width * t.height;
-    let wavefront = t.wavefront_mode.selects(t.gpu.shape.curves, t.volume.is_some())
+    let volume = t.volume.is_some();
+    // RTX measurements favor fused traversal for isolated native triangle strands.
+    let fused_native_strands = t.wavefront_mode == WavefrontMode::Auto
+        && !volume
+        && t.gpu.shape.curves_only
+        && !t.gpu.shape.spheres
+        && t.gpu.shape.curve_method == flow_shader::trace::Curves::TriangleInstances
+        && ogpu_core::impl_::backend().as_deref() == Ok("vulkan");
+    let wavefront = !fused_native_strands && t.wavefront_mode.selects(t.gpu.shape.curves, volume)
         && size <= 65_535 * 256
         && t.gpu.tables.id_count <= 1 << 24
         && t.gpu.tables.sphere_count < 1 << 24
@@ -1763,7 +1771,6 @@ pub fn render(t: &mut PathTracer, camera: &Camera) -> Result<(), String> {
     let facts = lisp_facts(t);
     let kernels = lisp_kernels(t, &facts)?;
     if wavefront && !t.moving {
-        let volume = t.volume.is_some();
         let classes = lisp_kernel::class_queues(&facts);
         let split = if t.wavefront_mode == WavefrontMode::SplitShadows && !volume { lisp_kernel::surface_split_mask(&kernels)? } else { 0 };
         let packing = if volume {

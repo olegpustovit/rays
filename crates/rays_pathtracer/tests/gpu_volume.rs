@@ -305,7 +305,7 @@ fn strand_scene() -> (p::Scene, rays::camera::Camera) {
     (scene(vec![floor], strands, environment([0.3, 0.35, 0.45], [0.1, 0.1, 0.1]), vec![light]), looking([0., 0.7, 3.], [0., 0.6, 0.], 0.7))
 }
 
-fn wavefront_selection() {
+fn wavefront_selection(with_strands: bool) {
     if !common::gpu() { return; }
     let (mut scene, camera) = strand_scene();
     let strands = std::mem::take(&mut scene.strands);
@@ -313,22 +313,19 @@ fn wavefront_selection() {
     let mut tracer = get(p::create(&options, 16, 12, &scene));
     let volume = smoke_sphere(8, [-1., 0., -1.]);
     get(p::set_volume(&mut tracer, Some(&volume)));
-    let mut check = |mode, expected| {
-        p::private::set_wavefront_override(&mut tracer, mode);
-        pt::frames(&mut tracer, &camera, 2);
-        assert_eq!(p::private::wavefront_active(&tracer), expected, "volume-only with {mode:?}");
-    };
-    check(None, false);
-    check(Some("1"), true);
+    if with_strands {
+        let mesh = get(p::mesh(None, Some(&strands), &scene.objects));
+        get(p::replace_mesh(&mut tracer, &mesh));
+    }
 
-    let mesh = get(p::mesh(None, Some(&strands), &scene.objects));
-    get(p::replace_mesh(&mut tracer, &mesh));
     p::private::set_wavefront_override(&mut tracer, None);
     pt::frames(&mut tracer, &camera, 2);
-    assert!(p::private::wavefront_active(&tracer), "installed strands select wavefront");
-    p::private::set_wavefront_override(&mut tracer, Some("0"));
-    pt::frame(&mut tracer, &camera);
-    assert!(!p::private::wavefront_active(&tracer), "fused override wins with strands");
+    assert_eq!(p::private::wavefront_active(&tracer), with_strands, "automatic selection with strands={with_strands}");
+
+    let (mode, frames) = if with_strands { ("0", 1) } else { ("1", 2) };
+    p::private::set_wavefront_override(&mut tracer, Some(mode));
+    pt::frames(&mut tracer, &camera, frames);
+    assert_eq!(p::private::wavefront_active(&tracer), !with_strands, "override {mode} with strands={with_strands}");
     p::destroy(&mut tracer);
 }
 
@@ -397,7 +394,8 @@ pub const CASES: &[(&str, fn())] = &[
     ("medium_smoke_emission", smoke_emission),
     ("medium_determinism", determinism),
     ("wavefront_medium_determinism", wavefront_medium_determinism),
-    ("wavefront_selection", wavefront_selection),
+    ("wavefront_selection_volume", || wavefront_selection(false)),
+    ("wavefront_selection_strands_in_volume", || wavefront_selection(true)),
     ("strand_parity", strands),
     ("strand_parity_smoke", strands_in_smoke),
     ("strand_order", strand_order),
