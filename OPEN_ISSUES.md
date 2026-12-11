@@ -178,7 +178,7 @@ integration box was WSL2 without a GPU. Open or unverified:
   indirectly. Inactive outputs are cleared and pressure remains dense. The initial step is dense.
   The one-tile halo defines where sources contribute on a warm step. Refined ink still uses its
   separate coarse and fine grids.
-- On the RTX 2080 Ti (Vulkan), the 256? smoke fixture measured 44.865 ms dense and 10.144 ms sparse
+- On the RTX 2080 Ti (Vulkan), the 256? smoke fixture measured 29.693 ms dense and 10.134 ms sparse
   in GPU time on frame one, with three indirect passes. The seed occupies at most 10? of 32? tiles
   with its halo. Frame one also compiled the sparse kernels, so its CPU wall time included pipeline
   startup.

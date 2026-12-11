@@ -204,13 +204,16 @@ fn check_solver(source: &str, factories: &[sop::edit_graph::Factory]) -> flow_ch
     let forms = syntax::parse(source).unwrap();
     // Load the authored solvers and their volume primitives without unrelated SOP definitions.
     let solver = if source.contains("sop/ink_solve") {
-        [include_str!("../../flow_sop/nodes/volume_solve_ink.rays"), include_str!("../../flow_sop/solvers/ink.rays")]
+        [
+            include_str!("../../flow_sop/nodes/volume_solve_ink.rays").split_once("(defnode sop/ink_solve_refined").unwrap().0,
+            include_str!("../../flow_sop/solvers/ink.rays").split_once("(defn ink_restrict_dye").unwrap().0,
+        ]
     } else {
         [include_str!("../../flow_sop/nodes/volume_solve_smoke.rays"), include_str!("../../flow_sop/solvers/smoke.rays")]
     };
     let library = [
         include_str!("../../flow_sop/nodes/volume.rays"),
-        include_str!("../../flow_sop/nodes/volume_create.rays"),
+        include_str!("../../flow_sop/nodes/volume_create.rays").split_once("(defn vol_valid_box").unwrap().0,
         include_str!("../../flow_sop/solvers/fluid.rays"),
         solver[0], solver[1],
     ].join("\n");
@@ -226,97 +229,105 @@ fn lower_solver(checked: &flow_check::workspace::Workspace, factories: Vec<sop::
     lisp_sop::root(&workspace, &workspace.graphs[0]).unwrap()
 }
 
-fn sparse_solver_roots(source: &str, factories: Vec<sop::edit_graph::Factory>, config: gpu::Config, threshold: f32) -> (node::T, node::T) {
-    let checked = check_solver(source, &factories);
-    let dense = lower_solver(&checked, factories.clone(), config.clone());
-    let sparse = lower_solver(&checked, factories, gpu::Config { volume_sparse_threshold: Some(threshold), ..config });
-    (dense, sparse)
-}
-
-fn sparse_solver_all_active(solver: &str) {
+fn sparse_solver_case(solver: &str, halo: bool, all_active: bool) {
+    use context::dependencies::{self as deps, Fact};
     let (host, _, config) = native();
-    let scope = host::resident_exact(&host);
-    let mut factories = lisp_sop::factories();
     let smoke = solver == "smoke";
-    factories.push(solver_fixture::fixture(scope.executor().as_ref(), "bench_seed", [16,8,8], smoke, 1.0));
-    factories.push(solver_fixture::fixture(scope.executor().as_ref(), "bench_source", [16,8,8], smoke, 0.5));
-    scope.executor().close();
-    drop(scope);
-    let source = format!(r#"(workspace sparse_all_active (graph simulation :context sop
-        (sop/{solver}_solve (sop/bench_seed) (sop/bench_source) :sweeps 1 :dt 0.04)))"#);
-    let (dense, sparse) = sparse_solver_roots(&source, factories, config, 0.0);
-    let mut dense_session = session::create(8, 32 << 20).unwrap();
-    let mut sparse_session = session::create(8, 32 << 20).unwrap();
-    for frame in [0, 1] {
-        let sparse_before = host::sparse_volume_dispatches(&host);
-        let got = payload::volume(&cook(&mut sparse_session, &sparse, frame).payload).unwrap();
-        let want = payload::volume(&cook(&mut dense_session, &dense, frame).payload).unwrap();
-        if frame > 0 {
-            assert!(host::sparse_volume_dispatches(&host) > sparse_before, "no sparse solver kernels dispatched");
+    let nx = if all_active { 16 } else { 32 };
+    let resolution = [nx, 8, 8];
+    let size = resolution.map(|n| n as f64);
+    let cells = (nx * 64) as usize;
+    let make_volume = move |initial: bool, frame: i64| {
+        let signal: Vec<f64> = (0..cells).map(|i| {
+            let x = i as i64 % nx;
+            let on = if initial { all_active || x < 4 }
+                else { halo && ((frame == 1 && x == 12) || (frame == 2 && x == 20)) };
+            if on { 1.0 } else { 0.0 }
+        }).collect();
+        let velocity = (0..cells).flat_map(|i| {
+            [if initial && !all_active && !halo && (i as i64 % nx) < 4 { 0.1 } else { 0.0 }, 0.0, 0.0]
+        }).collect();
+        let mut grids = vec![("velocity".to_owned(), ok(volume::grid(3, velocity)))];
+        if smoke {
+            grids.push(("density".into(), ok(volume::grid(1, signal))));
+            grids.push(("temperature".into(), ok(volume::grid(1, vec![0.0; cells]))));
+        } else {
+            let dye = signal.into_iter().flat_map(|x| [x, 0.5 * x, 0.0]).collect();
+            grids.push(("dye".into(), ok(volume::grid(3, dye))));
         }
-        if frame == 0 { continue; }
-        volume::materialise(&want).unwrap();
-        volume::materialise(&got).unwrap();
-        for (name, want) in volume::grids(&want) {
-            let got = volume::find(&got, name).unwrap();
-            assert!(want.values.iter().map(|x| x.to_bits()).eq(got.values.iter().map(|x| x.to_bits())),
-                "{solver} frame {frame} {name} differs from dense");
-        }
-    }
-    session::close(&mut dense_session);
-    session::close(&mut sparse_session);
-    host::close(&host);
-}
-
-fn sparse_smoke_fixture(halo: bool) {
-    let (host, _, config) = native();
-    let (seed_velocity, source_density) = if halo {
-        ("[0 0 0]", "(if (or (and (int/eq (frame/index) 1) (and (> p.x 12.0) (< p.x 13.0)))
-                          (and (int/eq (frame/index) 2) (and (> p.x 20.0) (< p.x 21.0)))) 1.0 0.0)")
-    } else {
-        ("(if (< p.x 4.0) [0.1 0 0] [0 0 0])", "0.0")
+        ok(volume::create(resolution, [0.0; 3], size, grids))
     };
-    let source = format!(r#"(workspace sparse_smoke
-      (defn seed :context value [(initial : bool)]
-        (let* [s (volume_shape [32 8 8] [0 0 0] [32 8 8])
-               density (grid_map s (fn [(p : vec3)]
-                 (if initial (if (< p.x 4.0) 1.0 0.0) {source_density})))
-               velocity (grid_map s (fn [(p : vec3)] (if initial {seed_velocity} [0 0 0])))]
-          (assoc (assoc (assoc s :density (exact density)) :velocity (exact velocity))
-            :temperature (array/float (grid_count s) 0.0))))
-      (graph simulation :context sop
-        (sop/smoke_solve (sop/volume_pack (seed true)) (sop/volume_pack (seed false))
-          :dt 0.1 :buoyancy 0.0 :sweeps 1)))"#);
-    let (dense, sparse) = sparse_solver_roots(&source, lisp_sop::factories(), config, 0.02);
-    let mut dense_session = session::create(8, 32 << 20).unwrap();
+    let seed = Arc::new(std::sync::Mutex::new(make_volume(true, 0)));
+    let factory = |name, dependency, cook: node::CookFn| {
+        let args = node::build::Args { dependencies: deps::one(dependency), ..node::build::args(name) };
+        let node = node::build::make(args, None, cook);
+        sop::edit_graph::with_output(sop::edit_graph::factory(
+            sop::edit_graph::factory_args(name, name, &["Benchmark"]), 0, Arc::new(move |_| Ok(node.clone())),
+        ), "volume")
+    };
+    let mut factories = lisp_sop::factories();
+    factories.push(factory("bench_seed", Fact::CookState, Arc::new({
+        let seed = seed.clone();
+        move |_, _, _| Ok(node::Cooked { payload: payload::T::Volume(seed.lock().unwrap().clone()), instances: None })
+    })));
+    factories.push(factory("bench_source", Fact::Frame, Arc::new(move |_, ctx, _| {
+        Ok(node::Cooked { payload: payload::T::Volume(make_volume(false, context::frame(ctx))), instances: None })
+    })));
+    let forces = if smoke && all_active { ":buoyancy 0.0 :confinement 1.0" }
+        else if smoke { ":buoyancy 0.0" } else { ":weight 0.0" };
+    let source = format!(r#"(workspace sparse_check (graph simulation :context sop
+        (sop/{solver}_solve (sop/bench_seed) (sop/bench_source) :sweeps 1 :dt 0.1 {forces})))"#);
+    let checked = check_solver(&source, &factories);
+    let root = lower_solver(&checked, factories, gpu::Config {
+        volume_sparse_threshold: Some(if all_active { 0.0 } else { 0.02 }), ..config
+    });
+    let frames = if all_active { 2 } else { 3 };
     let mut sparse_session = session::create(8, 32 << 20).unwrap();
-    for frame in 0..3 {
-        let sparse_before = host::sparse_volume_dispatches(&host);
-        let want = payload::volume(&cook(&mut dense_session, &dense, frame).payload).unwrap();
-        let got = payload::volume(&cook(&mut sparse_session, &sparse, frame).payload).unwrap();
+    let sparse: Vec<_> = (0..frames).map(|frame| {
+        let before = host::sparse_volume_dispatches(&host);
+        let got = payload::volume(&cook(&mut sparse_session, &root, frame).payload).unwrap();
         if frame > 0 {
-            assert!(host::sparse_volume_dispatches(&host) > sparse_before, "no sparse solver kernels dispatched");
+            let expected = if smoke && all_active { 5 } else { 1 };
+            assert!(host::sparse_volume_dispatches(&host) - before >= expected, "missing sparse solver kernels");
         }
+        got
+    }).collect();
+    session::close(&mut sparse_session);
+
+    // Re-seed each dense step with the preceding dense result. The epoch reset forces the
+    // normal cold (dense) route and lets the same lowered solver do both runs.
+    let mut dense_session = session::create(8, 32 << 20).unwrap();
+    for (frame, got) in sparse.iter().enumerate() {
+        let ctx = context::create(context::Options {
+            frame: Some(frame as i64), state_epoch: Some(frame as i64 + 1), ..Default::default()
+        }).unwrap();
+        let before = host::sparse_volume_dispatches(&host);
+        let output = ok(session::cook(&mut dense_session, None, &ctx, &root));
+        assert_eq!(host::sparse_volume_dispatches(&host), before);
+        let want = payload::volume(&output.payload).unwrap();
+        *seed.lock().unwrap() = want.clone();
         volume::materialise(&want).unwrap();
-        volume::materialise(&got).unwrap();
-        let expected = volume::find(&want, "density").unwrap();
-        let actual = volume::find(&got, "density").unwrap();
+        volume::materialise(got).unwrap();
+        for (name, want) in volume::grids(&want) {
+            let actual = volume::find(got, name).unwrap();
+            assert_eq!(actual.values.len(), want.values.len());
+            if all_active {
+                assert!(want.values.iter().map(|x| x.to_bits()).eq(actual.values.iter().map(|x| x.to_bits())),
+                    "{solver} frame {frame} {name} differs from dense");
+            } else {
+                let tolerance = if name == "velocity" { 0.07 } else { 0.01 };
+                let max_error = actual.values.iter().zip(want.values.iter()).map(|(a, b)| {
+                    let error = (a - b).abs();
+                    if error.is_finite() { error } else { f64::INFINITY }
+                }).fold(0.0, f64::max);
+                assert!(max_error <= tolerance, "{name} on frame {frame}: {max_error} exceeds {tolerance}");
+            }
+        }
         if halo && frame == 2 {
-            assert!(actual.values[20] > 0.09, "newly active halo did not receive inflow on frame two");
+            assert!(volume::find(got, "density").unwrap().values[20] > 0.09, "newly active halo did not receive inflow");
         }
-        for (name, tolerance) in [("density", 0.01), ("velocity", 0.07)] {
-            let want = volume::find(&want, name).unwrap();
-            let got = volume::find(&got, name).unwrap();
-            let maximum = want.values.iter().zip(got.values.iter()).map(|(a, b)| {
-                let error = (a - b).abs();
-                if error.is_finite() { error } else { f64::INFINITY }
-            }).fold(0.0, f64::max);
-            assert!(maximum <= tolerance, "{name} on frame {frame}: {maximum} exceeds {tolerance}");
-        }
-        assert_eq!(expected.values.len(), actual.values.len());
     }
     session::close(&mut dense_session);
-    session::close(&mut sparse_session);
     host::close(&host);
 }
 
@@ -971,10 +982,10 @@ fn main() {
         ("gpu_open_smoke_a_step_native_parity", || smoke_outlet_parity(false)),
         ("gpu_open_smoke_b_step_native_parity", || smoke_outlet_parity(true)),
         ("gpu_ink_limited_step_native_parity", ink_limited_parity),
-        ("sparse_smoke_all_active", || sparse_solver_all_active("smoke")),
-        ("sparse_ink_all_active", || sparse_solver_all_active("ink")),
-        ("sparse_smoke_plume", || sparse_smoke_fixture(false)),
-        ("sparse_smoke_new_halo_inflow", || sparse_smoke_fixture(true)),
+        ("sparse_smoke_all_active", || sparse_solver_case("smoke", false, true)),
+        ("sparse_ink_all_active", || sparse_solver_case("ink", false, true)),
+        ("sparse_smoke_plume", || sparse_solver_case("smoke", false, false)),
+        ("sparse_smoke_new_halo_inflow", || sparse_solver_case("smoke", true, false)),
         ("plume_256_dense", || sparse_plume_bench(false)),
         ("plume_256_sparse", || sparse_plume_bench(true)),
         ("volume_from_resident_points", || volume_from_resident_points(false)),
