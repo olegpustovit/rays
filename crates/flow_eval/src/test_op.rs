@@ -100,7 +100,7 @@ fn result_of(e: &Eval, g: &str) -> Value { e.results.iter().find(|(n, _)| n == g
 
 #[test]
 fn every_operator_shape_and_arithmetic() {
-    assert_eq!(op::all().len(), 202);
+    assert_eq!(op::all().len(), 203);
     for id in 0..10 { ray_host::register(id, Arc::new(|_| ray_host::MISS)); }
     let repr = find("text/repr", context::value());
     let mut every = Vec::new(); for c in 0..=255u8 { every.push(c); }
