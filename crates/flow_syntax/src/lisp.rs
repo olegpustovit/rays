@@ -161,7 +161,7 @@ fn core_flat_into(form: &Syntax, text: &mut String) {
                 text.push_str(raw);
             }
         }
-        Node::Str(bytes) => text.push_str(&quote_string(form.bytes(*bytes))),
+        Node::Str(bytes) => quote_string_into(form.bytes(*bytes), text),
         Node::List(_) => join('(', ')', text),
         Node::Vec(_) => join('[', ']', text),
         Node::Map(_) => join('{', '}', text),
@@ -495,11 +495,14 @@ fn core(form: &Syntax, indent: usize) -> String {
                         text.push('\n'); push_spaces(&mut text, column);
                         if unit.len() == 2 {
                             let key = &form.child(unit[0]); let value = &form.child(unit[1]);
-                            text.push_str(&note_at(key, column)); text.push_str(&flat_(key));
+                            text.push_str(&note_at(key, column));
+                            let start = text.len();
+                            flat_into(key, &mut text);
+                            let key_width = visible_width(&text[start..]);
                             if !value.notes().is_empty() {
                                 text.push('\n'); push_spaces(&mut text, column + 2); text.push_str(&note_at(value, column + 2)); text.push_str(&pp(value, column + 2));
                             } else {
-                                text.push(' '); text.push_str(&pp(value, column + visible_width(&flat_(key)) + 1));
+                                text.push(' '); text.push_str(&pp(value, column + key_width + 1));
                             }
                         } else {
                             let child = &form.child(unit[0]); text.push_str(&note_at(child, column)); text.push_str(&pp(child, column));
@@ -511,7 +514,11 @@ fn core(form: &Syntax, indent: usize) -> String {
                     if column > indent + 18 { column = indent + 4; }
                     let render_unit = |unit: &[SyntaxId]| {
                         if unit.len() == 2 {
-                            format!("{} {}", flat_(&form.child(unit[0])), pp(&form.child(unit[1]), column + visible_width(&flat_(&form.child(unit[0]))) + 1))
+                            let mut text = flat_(&form.child(unit[0]));
+                            let key_width = visible_width(&text);
+                            text.push(' ');
+                            text.push_str(&pp(&form.child(unit[1]), column + key_width + 1));
+                            text
                         } else { pp(&form.child(unit[0]), column) }
                     };
                     let first = render_unit(&units[0]);
@@ -680,7 +687,7 @@ pub fn flat_id(id: SyntaxId, builder: &SyntaxBuilder) -> String {
             Node::Sym(name) => text.push_str(builder.name(name)),
             Node::Kw(name) => { text.push(':'); text.push_str(builder.name(name)); }
             Node::Num(name) => text.push_str(&number(builder.name(name))),
-            Node::Str(bytes) => text.push_str(&quote_string(builder.raw_bytes(bytes))),
+            Node::Str(bytes) => quote_string_into(builder.raw_bytes(bytes), text),
             Node::Quote(kind, child) => { text.push_str(prefix(kind)); append(child, builder, text); }
             node @ (Node::List(range) | Node::Vec(range) | Node::Map(range)) => {
                 let (open, close) = match node { Node::List(_) => ('(', ')'), Node::Vec(_) => ('[', ']'), _ => ('{', '}') };
