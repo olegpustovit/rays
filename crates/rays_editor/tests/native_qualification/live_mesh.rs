@@ -254,7 +254,11 @@ fn sea_frames() {
         let frame=rays::frame::Frame {input:input::Frame {dt:1./60.,frame:tick,tick,size:(320,240),pointer:(-100.,-100.),..input::at_time(tick as f64/60.)},pixel_scale:(1.,1.),fps:60.,mouse_delta:(0.,0.)};
         editor=editor::update(editor,&frame);
         assert!(editor.core.cook.error.is_none(),"{:?}",editor.core.cook.error);
-        let geometry=&editor.core.cook.pieces[0].prepared.geometry;
+        let piece = &editor.core.cook.pieces[0];
+        // Bounds are lazy for a resident display. Request them explicitly on each frame to
+        // exercise the device reduction and its 24-byte readback without materializing P.
+        assert!(rays_editor::cook::piece_bounds(piece).is_some());
+        let geometry = &piece.prepared.geometry;
         assert_eq!(g::point_count(geometry),1_000_000);
         assert_eq!(g::primitive_count(geometry),1_996_002);
         assert!(p::resident(g::positions(geometry)),"sea positions left the GPU");

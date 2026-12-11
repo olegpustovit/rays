@@ -712,6 +712,8 @@ fn resident_dimensions() {
 
 /// Resident Canvas failed publication: resized candidates close once, prior allocation retained until owner close.
 fn failed_publication() {
+    // Start the handle ledger after the preceding case's retired textures have been released.
+    common::release_keepalive();
     if !common::gpu() {
         return;
     }

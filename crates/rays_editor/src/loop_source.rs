@@ -360,7 +360,10 @@ fn prepare_recovery(value: &mut LoopModel, doc: &editor_document::document::T, v
         return Ok(());
     }
     let body = preset::recovery_body(doc)?;
-    let view_line = preset::print_view(view)?;
+    let view_line = match &value.recovery_print {
+        Some(cache) if cache.view == view.identity() => cache.view_line.clone(),
+        _ => preset::print_view(view)?.into(),
+    };
     let ws = &doc.workspace.ws;
     // ponytail: leave room for one small panel entry. Larger layout changes grow the buffers.
     let mut layout = String::new();
@@ -377,7 +380,7 @@ fn prepare_recovery(value: &mut LoopModel, doc: &editor_document::document::T, v
         doc_settings: doc.settings.clone(),
         fragment: ws.fragment,
         view: view.identity(),
-        view_line: view_line.into(),
+        view_line,
         target: Arc::new((editor_setup::state_directory(&value.core), value.core.state_name.clone())),
         written: String::with_capacity(capacity),
     });

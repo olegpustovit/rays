@@ -161,7 +161,7 @@ fn core_flat_into(form: &Syntax, text: &mut String) {
                 text.push_str(raw);
             }
         }
-        Node::Str(bytes) => text.push_str(&quote_string(form.bytes(*bytes))),
+        Node::Str(bytes) => quote_string_into(form.bytes(*bytes), text),
         Node::List(_) => join('(', ')', text),
         Node::Vec(_) => join('[', ']', text),
         Node::Map(_) => join('{', '}', text),
@@ -495,11 +495,14 @@ fn core(form: &Syntax, indent: usize) -> String {
                         text.push('\n'); push_spaces(&mut text, column);
                         if unit.len() == 2 {
                             let key = &form.child(unit[0]); let value = &form.child(unit[1]);
-                            text.push_str(&note_at(key, column)); text.push_str(&flat_(key));
+                            text.push_str(&note_at(key, column));
+                            let start = text.len();
+                            flat_into(key, &mut text);
+                            let key_width = visible_width(&text[start..]);
                             if !value.notes().is_empty() {
                                 text.push('\n'); push_spaces(&mut text, column + 2); text.push_str(&note_at(value, column + 2)); text.push_str(&pp(value, column + 2));
                             } else {
-                                text.push(' '); text.push_str(&pp(value, column + visible_width(&flat_(key)) + 1));
+                                text.push(' '); text.push_str(&pp(value, column + key_width + 1));
                             }
                         } else {
                             let child = &form.child(unit[0]); text.push_str(&note_at(child, column)); text.push_str(&pp(child, column));
@@ -511,7 +514,11 @@ fn core(form: &Syntax, indent: usize) -> String {
                     if column > indent + 18 { column = indent + 4; }
                     let render_unit = |unit: &[SyntaxId]| {
                         if unit.len() == 2 {
-                            format!("{} {}", flat_(&form.child(unit[0])), pp(&form.child(unit[1]), column + visible_width(&flat_(&form.child(unit[0]))) + 1))
+                            let mut text = flat_(&form.child(unit[0]));
+                            let key_width = visible_width(&text);
+                            text.push(' ');
+                            text.push_str(&pp(&form.child(unit[1]), column + key_width + 1));
+                            text
                         } else { pp(&form.child(unit[0]), column) }
                     };
                     let first = render_unit(&units[0]);
@@ -616,6 +623,55 @@ pub fn text(forms: &[Syntax]) -> String {
     render(forms, None)
 }
 
+/// Serialize recovery source and its comments without allocating formatted fragments or spans.
+pub fn recovery_text(forms: &[Syntax]) -> Result<String, diagnostic::Diagnostic> {
+    fn comments(lines: &[String], out: &mut String) {
+        for line in lines {
+            out.push_str("\n; ");
+            out.push_str(line);
+        }
+        if !lines.is_empty() { out.push('\n'); }
+    }
+
+    fn emit(form: &Syntax, out: &mut String) {
+        comments(form.notes(), out);
+        push_meta(form, out);
+        let join = |open, close, out: &mut String| {
+            out.push(open);
+            for (i, child) in kids(form).iter().enumerate() {
+                if i >= 2 && open == '(' && head(form) == "workspace" {
+                    out.push_str("\n  ");
+                } else if i > 0 {
+                    out.push(' ');
+                }
+                emit(&form.child(*child), out);
+            }
+            comments(form.tail(), out);
+            out.push(close);
+        };
+        match form.node {
+            Node::Sym(raw) | Node::Num(raw) => out.push_str(form.name(raw)),
+            Node::Kw(raw) => { out.push(':'); out.push_str(form.name(raw)); }
+            Node::Str(bytes) => quote_string_into(form.bytes(bytes), out),
+            Node::List(_) => join('(', ')', out),
+            Node::Vec(_) => join('[', ']', out),
+            Node::Map(_) => join('{', '}', out),
+            Node::Quote(kind, child) => { out.push_str(prefix(kind)); emit(&form.child(child), out); }
+        }
+        if !matches!(form.node, Node::List(_) | Node::Vec(_) | Node::Map(_)) {
+            comments(form.tail(), out);
+        }
+    }
+
+    let mut out = String::new();
+    for form in forms {
+        emit(form, &mut out);
+        out.push('\n');
+    }
+    diagnostic::check_source_len(out.len())?;
+    Ok(out)
+}
+
 pub fn flat(form: &Syntax) -> String {
     finish(&flat_(form), None)
 }
@@ -631,7 +687,7 @@ pub fn flat_id(id: SyntaxId, builder: &SyntaxBuilder) -> String {
             Node::Sym(name) => text.push_str(builder.name(name)),
             Node::Kw(name) => { text.push(':'); text.push_str(builder.name(name)); }
             Node::Num(name) => text.push_str(&number(builder.name(name))),
-            Node::Str(bytes) => text.push_str(&quote_string(builder.raw_bytes(bytes))),
+            Node::Str(bytes) => quote_string_into(builder.raw_bytes(bytes), text),
             Node::Quote(kind, child) => { text.push_str(prefix(kind)); append(child, builder, text); }
             node @ (Node::List(range) | Node::Vec(range) | Node::Map(range)) => {
                 let (open, close) = match node { Node::List(_) => ('(', ')'), Node::Vec(_) => ('[', ']'), _ => ('{', '}') };
@@ -725,6 +781,27 @@ pub fn patch_atoms(current: &(String, Spans), values: &[Syntax]) -> Option<(Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recovery_text_preserves_source_and_comments() {
+        let source = r#"; opening
+(workspace demo
+  (graph g :context value
+    ^:example (list ["escaped\" value" -0.5]
+      ; keep this note
+      {:name 'x}
+      ; keep this tail
+    )))
+; between
+(settings :fps 60)
+; end
+"#;
+        let original = crate::syntax::parse(source).unwrap();
+        let recovered = super::recovery_text(&original).unwrap();
+        let parsed = crate::syntax::parse(&recovered).unwrap();
+        assert_eq!(parsed.len(), original.len());
+        assert!(original.iter().zip(&parsed).all(|(a, b)| crate::syntax::equal(a, b)), "{recovered}");
+    }
+
     use super::{flat, float, patch_atoms, print};
     use crate::syntax::{self, parse, Node, Syntax};
     use crate::arena::{SyntaxBuilder, SyntaxId};

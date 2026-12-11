@@ -295,8 +295,9 @@ fn membership() {
     let mut unique = keys.clone();
     unique.sort();
     unique.dedup();
-    check(keys.len() == 180 && unique.len() == 180, &format!("combined SOP registry has a missing or duplicate factory key ({} / {})", keys.len(), unique.len()));
+    check(keys.len() == 181 && unique.len() == 181, &format!("combined SOP registry has a missing or duplicate factory key ({} / {})", keys.len(), unique.len()));
     check(keys.iter().any(|k| k == "material"), "SOP editor catalog is missing material");
+    check(keys.iter().any(|k| k == "volume_flow_map"), "SOP editor catalog is missing volume_flow_map");
     for gone in ["delete_attribute", "bounding_box", "rename_group", "rename_attribute", "group_promote", "promote_attribute"] {
         check(!keys.iter().any(|k| k == gone), &format!("duplicate {gone} factory remains registered"));
     }

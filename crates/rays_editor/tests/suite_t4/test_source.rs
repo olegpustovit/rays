@@ -365,6 +365,7 @@ pub fn autosave() {
     r.step(vec![Event::PointerMoved((200., 300.)), Event::Scrolled((0., -2.))]);
     let eye = |e: &editor::Editor| rays::camera::position(&rays::easy_camera::camera(&editor::camera(e)).unwrap());
     let saved_eye = eye(r.e());
+    let saved_source = source_text(r.e());
     r.d.close();
     assert!(has(&read(&state), ":radius 1.25") && has(&read(&state), "; the header") && has(&read(&state), "(view"), "close did not flush the edited document and viewport");
     assert!(read(&file) == text0, "autosave rewrote the source file");
@@ -392,6 +393,7 @@ pub fn autosave() {
     r.step(vec![meta_k('/'), meta_k('b')]);
     r.step(vec![Event::KeyPressed(Key::Enter)]);
     assert!(has(&source_text(r.e()), ":radius 1.25") && editor::undo_label(r.e()) == Some("Restore last edited state".to_string()), "/ b did not restore the last edited state as one undo entry: {:?}; {}; {}", editor::undo_label(r.e()), cook_line(r.e()), source_text(r.e()));
+    assert_eq!(source_text(r.e()), saved_source, "recovery changed the edited source or its comments");
     assert!(rays_math::vec3::nearly_equal(saved_eye, eye(r.e()), 1e-9), "recovery did not restore the viewport");
     assert!(editor::renderer(r.e()) == rays_editor::editor_renderer::Mode::Wireframe, "recovery did not restore the shared renderer choice");
     r.keys(&[Key::Meta], vec![meta('z')]);

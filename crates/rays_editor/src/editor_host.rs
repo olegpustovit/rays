@@ -143,7 +143,11 @@ pub fn host_edit(value: &mut EditorModel, label: &str, gesture: Option<String>, 
     let guard = SampleGuard::start_arc(value.clock.clone());
     let result = edited(Some(&value.factories), &value.doc)
         .map(|doc| {
+            let recook = !Arc::ptr_eq(&value.doc.workspace.lowered, &doc.workspace.lowered);
             install(value, doc, label, gesture.map(Merge::Gesture).unwrap_or(Merge::Step));
+            if recook {
+                Rc::make_mut(&mut value.cook).force = true;
+            }
         })
         .map_err(|d| rays_diagnostic::to_string(&d));
     if result.is_ok() {

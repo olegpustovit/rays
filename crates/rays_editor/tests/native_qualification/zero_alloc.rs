@@ -169,7 +169,8 @@ fn check(name: &str, rust: u64, native: u64, (max_rust, max_native): (u64, u64))
     eprintln!("{name}: {rust} rust/unit (ceil {max_rust}), {native} native/unit (ceil {max_native})");
     if rust > max_rust || (mem_sys::TRACE && native > max_native) {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if mem_sys::TRACE {
+        // Symbolication can outlast the test deadline and hide the failing counts.
+        if mem_sys::TRACE && std::env::var("RAYS_ALLOC_SITES").as_deref() == Ok("1") {
             let report = mem_sys::trace::report(15);
             eprint!("top sites:\n{}", mem_sys::trace::format_sites(&report.sites, 15));
         }
@@ -240,35 +241,33 @@ fn a_isogrid() {
 }
 
 fn find_node(p: &mut P) -> ((f64, f64), (f64, f64)) {
-    let mut node = None;
-    let mut empty = None;
-    let step = if std::env::var("RAYS_SLOW").as_deref() == Ok("1") { 16 } else { 24 };
-    'scan: for y in (40..440).step_by(step) {
-        for x in (890..1270).step_by(step) {
-            let q = (x as f64, y as f64);
-            p.step(&[], [Event::PointerMoved(q)], q);
-            p.step(
-                &[],
-                [
-                    Event::PointerPressed(MouseButton::LeftButton, q),
-                    Event::PointerReleased(MouseButton::LeftButton, q),
-                ],
-                q,
-            );
-            p.idle(2, q);
-            let s = p.selected();
-            if s > 0 && node.is_none() {
-                node = Some(q);
+    use flow_graph::projection::Item;
+    use rays_graph::scope_frame::{sx, sy};
+
+    let (node, empty) = {
+        let graph = p.graph();
+        let bounds = |x, y, w, h| (sx(graph, x), sy(graph, y), sx(graph, x + w), sy(graph, y + h));
+        let in_view = |(x, y): (f64, f64)| {
+            x > graph.x as f64 + 12. && x < (graph.x + graph.width) as f64 - 12.
+                && y > graph.y as f64 + 30. && y < (graph.y + graph.height) as f64 - 12.
+        };
+        let node = graph.geo.items.iter().filter_map(|(card, x, y)| {
+            if !matches!(&card.item, Item::Input(input) if input.name == "resolution") {
+                return None;
             }
-            if s == 0 && empty.is_none() {
-                empty = Some(q);
-            }
-            if node.is_some() && empty.is_some() {
-                break 'scan;
-            }
-        }
-    }
-    let (node, empty) = (node.expect("no node found"), empty.expect("no empty point"));
+            let at = (sx(graph, x + card.w / 2.), sy(graph, y + card.h.min(20.) / 2.));
+            in_view(at).then_some(at)
+        }).next().expect("no visible isogrid resolution input");
+        let empty = (0..graph.height).step_by(24).flat_map(|y| {
+            (0..graph.width).step_by(24).map(move |x| ((graph.x + x) as f64, (graph.y + y) as f64))
+        }).find(|&(x, y)| {
+            in_view((x, y)) && graph.geo.items.iter().all(|(card, ax, ay)| {
+                let (x0, y0, x1, y1) = bounds(*ax, *ay, card.w, card.h);
+                x < x0 - 8. || x > x1 + 8. || y < y0 - 8. || y > y1 + 8.
+            })
+        }).expect("no empty point in the graph");
+        (node, empty)
+    };
     p.step(&[], [Event::PointerMoved(node)], node);
     p.step(
         &[],
@@ -398,88 +397,103 @@ fn d_typing() {
     eprintln!("D_typing wall {:.2}s", started.elapsed().as_secs_f64());
 }
 
-fn e_click_toggle() {
+// Measure each phase in its own case so that every phase keeps its original
+// warmup, sample count and allocation ceilings under the per-case time limit.
+fn e_click(settled: bool) {
     let started = Instant::now();
     let mut p = P::new(&sk("isogrid.rays"));
+    // Keep the native geometry and the graph controls under test, but do not cook a
+    // different animation frame during every selection or layout measurement.
+    std::rc::Rc::make_mut(&mut p.e.as_mut().unwrap().core).timeline.mode = rays_editor::timeline::Mode::Paused;
     p.idle(20, IDLE_AT);
     let (node, empty) = find_node(&mut p);
     p.idle(warm_n(), node);
     let rounds = action_rounds();
-    for (phase, ceil) in [(0, E_CLICK_KEY), (1, E_CLICK_SETTLED)] {
-        let name = if phase == 0 { "E_click_key" } else { "E_click_settled" };
-        let mut acc = Acc::new();
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if mem_sys::TRACE {
-            mem_sys::trace::start();
-            mem_sys::trace::stop();
-        }
-        for i in 0..rounds {
-            let q = if i % 2 == 0 { empty } else { node };
-            let before = p.selected();
-            p.step(&[], [Event::PointerMoved(q)], q);
-            p.idle(10, q);
-            if phase == 0 {
-                acc.on();
-            }
-            p.step(
-                &[],
-                [
-                    Event::PointerPressed(MouseButton::LeftButton, q),
-                    Event::PointerReleased(MouseButton::LeftButton, q),
-                ],
-                q,
-            );
-            if phase == 0 {
-                acc.off();
-            }
-            // REST_FRAMES=2: still climbs 0,1,2 across three idles so the measured frame can rest.
-            p.idle(3, q);
-            if phase == 1 {
-                acc.on();
-            }
-            p.idle(1, q);
-            if phase == 1 {
-                acc.off();
-            }
-            assert_ne!(before, p.selected(), "click did not change selection");
-            p.idle(6, q);
-        }
-        check(name, acc.n / rounds, native_total(rounds), ceil);
+    let (name, ceil) = if settled { ("E_click_settled", E_CLICK_SETTLED) } else { ("E_click_key", E_CLICK_KEY) };
+    let mut acc = Acc::new();
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if mem_sys::TRACE {
+        mem_sys::trace::start();
+        mem_sys::trace::stop();
     }
-    let ch = Key::KeyChar;
-    for (phase, ceil) in [(0, E_TOGGLE_KEY), (1, E_TOGGLE_SETTLED)] {
-        let name = if phase == 0 { "E_toggle_key" } else { "E_toggle_settled" };
-        let mut acc = Acc::new();
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if mem_sys::TRACE {
-            mem_sys::trace::start();
-            mem_sys::trace::stop();
+    for i in 0..rounds {
+        let q = if i % 2 == 0 { empty } else { node };
+        let before = p.selected();
+        p.step(&[], [Event::PointerMoved(q)], q);
+        p.idle(10, q);
+        if !settled {
+            acc.on();
         }
-        for _ in 0..rounds {
-            p.idle(10, IDLE_AT);
-            p.step(&[], [Event::KeyPressed(ch('/'))], IDLE_AT);
-            if phase == 0 {
-                acc.on();
-            }
-            p.step(&[], [Event::KeyPressed(ch('g'))], IDLE_AT);
-            if phase == 0 {
-                acc.off();
-            }
-            // REST_FRAMES=2. Settled also waits out graph zoom-rest `repaint_after(0.1)` (~6 frames)
-            // so wants_frame is clear (else ~2/20 SLOW rounds wake into a full update).
-            p.idle(if phase == 1 { 8 } else { 3 }, IDLE_AT);
-            if phase == 1 {
-                acc.on();
-            }
-            p.idle(1, IDLE_AT);
-            if phase == 1 {
-                acc.off();
-            }
+        p.step(
+            &[],
+            [
+                Event::PointerPressed(MouseButton::LeftButton, q),
+                Event::PointerReleased(MouseButton::LeftButton, q),
+            ],
+            q,
+        );
+        if !settled {
+            acc.off();
         }
-        check(name, acc.n / rounds, native_total(rounds), ceil);
+        // REST_FRAMES=2: still climbs 0,1,2 across three idles so the measured frame can rest.
+        p.idle(3, q);
+        if settled {
+            acc.on();
+        }
+        p.idle(1, q);
+        if settled {
+            acc.off();
+        }
+        assert_ne!(before, p.selected(), "click did not change selection");
+        p.idle(6, q);
     }
+    check(name, acc.n / rounds, native_total(rounds), ceil);
     p.close();
-    eprintln!("E_click_toggle wall {:.2}s", started.elapsed().as_secs_f64());
+    eprintln!("{name} wall {:.2}s", started.elapsed().as_secs_f64());
+}
+
+fn e_toggle(settled: bool) {
+    let started = Instant::now();
+    let mut p = P::new(&sk("isogrid.rays"));
+    // Keep the native geometry and the graph controls under test, but do not cook a
+    // different animation frame during every selection or layout measurement.
+    std::rc::Rc::make_mut(&mut p.e.as_mut().unwrap().core).timeline.mode = rays_editor::timeline::Mode::Paused;
+    p.idle(20, IDLE_AT);
+    let (node, _) = find_node(&mut p);
+    p.idle(warm_n(), node);
+    let rounds = action_rounds();
+    let ch = Key::KeyChar;
+    let (name, ceil) = if settled { ("E_toggle_settled", E_TOGGLE_SETTLED) } else { ("E_toggle_key", E_TOGGLE_KEY) };
+    let mut acc = Acc::new();
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if mem_sys::TRACE {
+        mem_sys::trace::start();
+        mem_sys::trace::stop();
+    }
+    for _ in 0..rounds {
+        p.idle(10, IDLE_AT);
+        p.step(&[], [Event::KeyPressed(ch('/'))], IDLE_AT);
+        if !settled {
+            acc.on();
+        }
+        p.step(&[], [Event::KeyPressed(ch('g'))], IDLE_AT);
+        if !settled {
+            acc.off();
+        }
+        // REST_FRAMES=2. Settled also waits out graph zoom-rest `repaint_after(0.1)` (~6 frames)
+        // so wants_frame is clear (else ~2/20 SLOW rounds wake into a full update).
+        p.idle(if settled { 8 } else { 3 }, IDLE_AT);
+        if settled {
+            acc.on();
+        }
+        p.idle(1, IDLE_AT);
+        if settled {
+            acc.off();
+        }
+    }
+    check(name, acc.n / rounds, native_total(rounds), ceil);
+    p.close();
+    eprintln!("{name} wall {:.2}s", started.elapsed().as_secs_f64());
 }
 
 fn static_basic() -> String {
@@ -582,7 +596,10 @@ pub fn cases() -> Vec<(&'static str, fn())> {
         ("zero_alloc_c_pan_zoom", c_pan_zoom),
         ("zero_alloc_c_noop_input", c_noop_input),
         ("zero_alloc_d_typing", d_typing),
-        ("zero_alloc_e_click_toggle", e_click_toggle),
+        ("zero_alloc_e_click_toggle_key", || e_click(false)),
+        ("zero_alloc_e_click_toggle_settled", || e_click(true)),
+        ("zero_alloc_e_click_toggle_layout_key", || e_toggle(false)),
+        ("zero_alloc_e_click_toggle_layout_settled", || e_toggle(true)),
         ("zero_alloc_f_basic_static", f_basic_static),
         ("zero_alloc_may_rest_basic_clock", may_rest_basic_clock),
     ]

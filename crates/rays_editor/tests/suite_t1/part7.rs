@@ -349,6 +349,7 @@ pub fn run_op_inspector() {
     (graph g :context value (let* [a 0.6 b (* 3.0 a)] (+ a b)))
     (graph editor :context editor (ui/workspace (ui/split "horizontal" (ui/graph "g") (ui/inspector)))))"#;
     let mut r = Run::new(editor(text));
+    r.e.core.ui.borrow_mut().set_a11y(true);
     let m = (450., 300.);
     r.step(m, vec![]);
     r.step(m, vec![]);
@@ -361,19 +362,20 @@ pub fn run_op_inspector() {
     r.step(m, vec![]);
     check(r.dump("scope selected") == "g/b", &format!("op node not selected: {}", r.dump("scope selected")));
     let before = r.source();
-    // the first row (a, 3.0) is a slider 186 points under the panel body's top
-    let (ix, iy, _, _) = r.panes().inspector;
-    let at = |x: i64| ((ix + 200 + x) as f64, (iy + 186) as f64);
+    let ix = r.panes().inspector.0 as f32;
+    let row = inspector_row(&r.e.core.ui.borrow(), ix, "a");
+    let at = |x: i64| (f64::from(row.x + row.w * 0.6) + x as f64, f64::from(row.y + row.h / 2.0));
     r.stepb(&[LB], at(0), vec![Event::PointerPressed(LB, at(0))]);
     for x in [20, 40, 60, 80] {
-        r.stepb(&[LB], at(x), vec![]);
+        r.stepb(&[LB], at(x), vec![Event::PointerMoved(at(x))]);
     }
     r.step(at(90), vec![Event::PointerReleased(LB, at(90))]);
     r.step(m, vec![]);
     check(r.source() != before && !has(&r.source(), "(* 3.0 a)") && has(&r.source(), "(* "), &format!("the inspector showed no editable input row of a * node: {}", r.source()));
     let label = r.undo_label();
     let authored = r.source();
-    click(&mut r, ((ix + 210) as f64, (iy + 210) as f64));
+    let wire = inspector_row(&r.e.core.ui.borrow(), ix, "b");
+    click(&mut r, (f64::from(wire.x + wire.w * 0.6), f64::from(wire.y + wire.h / 2.0)));
     r.step(m, vec![]);
     check(r.dump("scope selected") == "g/a" && editor::private::inspector_subject(&r.e) == Some(vec!["g".into(), "a".into()]), &format!("a wired inspector value did not select its source: {}", r.dump("scope selected")));
     check(r.source() == authored && r.undo_label() == label, "following a wire edited the document");

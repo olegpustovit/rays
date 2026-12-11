@@ -138,16 +138,18 @@ pub fn run_lisp_inspector() {
     (graph editor :context editor
       (ui/workspace (ui/split "horizontal" (ui/graph "g") (ui/inspector)))))"#;
     let mut r = Run::new(editor(text));
+    r.e.core.ui.borrow_mut().set_a11y(true);
     r.e = reduce::select_path(r.e.clone(), &["g".into(), "card".into()]);
     let m = (450., 300.);
     r.step(m, vec![]);
     r.step(m, vec![]);
     check(editor::private::inspector_subject(&r.e) == Some(vec!["g".into(), "card".into()]), "Lisp card did not reach the inspector");
-    let (ix, iy, _, _) = r.panes().inspector;
-    let at = |x: i64| ((ix + 200 + x) as f64, (iy + 186) as f64);
+    let ix = r.panes().inspector.0 as f32;
+    let row = inspector_row(&r.e.core.ui.borrow(), ix, "distance");
+    let at = |x: i64| (f64::from(row.x + row.w * 0.6) + x as f64, f64::from(row.y + row.h / 2.0));
     r.stepb(&[LB], at(0), vec![Event::PointerPressed(LB, at(0))]);
     for x in [20, 40, 60, 80] {
-        r.stepb(&[LB], at(x), vec![]);
+        r.stepb(&[LB], at(x), vec![Event::PointerMoved(at(x))]);
     }
     r.step(at(90), vec![Event::PointerReleased(LB, at(90))]);
     r.step(m, vec![]);

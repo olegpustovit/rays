@@ -462,9 +462,9 @@ fn lower_with(factories: &[sop::edit_graph::Factory], ws: &wd::T) -> editor_docu
     editor_document::lowering::of_workspace(&editor_document::lowering::Options { factories: Some(factories.to_vec()), ..Default::default() }, ws).unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)))
 }
 
-fn inspector_drag_from(body: (i64, i64, i64, i64)) -> ((f64, f64), (f64, f64)) {
-    let (ix, iy, iw, _) = body;
-    let from = (ix as f64 + 96f64.max(150f64.min(iw as f64 * 0.34)) + 10., (iy + 190) as f64);
+fn inspector_drag_from(editor: &Ed, body: (i64, i64, i64, i64)) -> ((f64, f64), (f64, f64)) {
+    let row = crate::support::shell::inspector_row(&editor.core.ui.borrow(), body.0 as f32, "value");
+    let from = (f64::from(row.x + row.w * 0.6), f64::from(row.y + row.h / 2.0));
     (from, (from.0 + 50., from.1))
 }
 
@@ -475,6 +475,7 @@ fn named_inspector() {
     (graph editor :context editor
       (ui/workspace (ui/split_at "horizontal" 0.6 (ui/graph "g") (ui/inspector)))))"#,
         |e, _ws, factories| {
+            e.core.ui.borrow_mut().set_a11y(true);
             let (x, y, w, _) = editor::node_box(e, &s(&["g", "a"])).expect("node box");
             let p = ((x + w / 2) as f64, (y + 10) as f64);
             upd(e, |e| editor::update(e, &frame_at(p, click_events(p), 2)));
@@ -482,7 +483,7 @@ fn named_inspector() {
             assert!(editor::level(e).is_none(), "fixture left the scene level");
             let doc = lower_with(factories, &editor::workspace(e));
             let g = layout::geometry(None, Some(&[Panel::Timeline]), &shell(&doc).tree, &frame(1));
-            let (from, to) = inspector_drag_from(layout::find(&g, &Panel::Inspector).cloned().expect("inspector").body);
+            let (from, to) = inspector_drag_from(e, layout::find(&g, &Panel::Inspector).cloned().expect("inspector").body);
             upd(e, |e| editor::update(e, &frame_full(&[MouseButton::LeftButton], &[], (0., 0.), from, vec![Event::PointerPressed(MouseButton::LeftButton, from)], 4)));
             upd(e, |e| editor::update(e, &frame_full(&[MouseButton::LeftButton], &[], (0., 0.), to, vec![Event::PointerMoved(to)], 5)));
             upd(e, |e| editor::update(e, &frame_at(to, vec![Event::PointerReleased(MouseButton::LeftButton, to)], 6)));
@@ -499,6 +500,7 @@ fn stale_inspector_draft() {
       (ui/split_at "horizontal" 0.6
         (ui/split_at "vertical" 0.5 (ui/graph "g") (ui/lisp)) (ui/inspector)))))"#,
         |e, _ws, factories| {
+            e.core.ui.borrow_mut().set_a11y(true);
             let count = std::cell::Cell::new(0);
             let update = |e: &mut Ed, keys: &[Key], buttons: &[MouseButton], p: (f64, f64), events: Vec<Event>| {
                 count.set(count.get() + 1);
@@ -515,7 +517,7 @@ fn stale_inspector_draft() {
             update(e, &[], &[], area, click_events(area));
             update(e, &[Key::Meta], &[], area, vec![Event::KeyPressed(Key::KeyChar('a'))]);
             update(e, &[], &[], area, vec![Event::TextInput("(let* [a (sop/test_source :value 2)] a)".into())]);
-            let (from, to) = inspector_drag_from(layout::find(&panes, &Panel::Inspector).cloned().expect("inspector").body);
+            let (from, to) = inspector_drag_from(e, layout::find(&panes, &Panel::Inspector).cloned().expect("inspector").body);
             let before = editor::workspace(e);
             update(e, &[], &[MouseButton::LeftButton], from, vec![Event::PointerPressed(MouseButton::LeftButton, from)]);
             update(e, &[], &[MouseButton::LeftButton], to, vec![Event::PointerMoved(to)]);
