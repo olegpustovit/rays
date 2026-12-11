@@ -704,6 +704,13 @@ pub mod workspace {
             let first = frame;
             let profiling = std::env::var_os("RAYS_RENDER_PROFILE");
             let profile_passes = profiling.as_deref() == Some(std::ffi::OsStr::new("passes"));
+            let max_batch = match std::env::var("RAYS_RENDER_MAX_BATCH") {
+                Ok(value) => value.parse::<i64>().ok().filter(|n| (1..=8).contains(n))
+                    .ok_or_else(|| fail("RAYS_RENDER_MAX_BATCH must be an integer from 1 to 8.".into()))?,
+                Err(std::env::VarError::NotPresent) => 8,
+                Err(std::env::VarError::NotUnicode(_)) => return Err(fail("RAYS_RENDER_MAX_BATCH must be an integer from 1 to 8.".into())),
+            };
+            let batch = (1..=max_batch).rev().find(|n| samples % n == 0);
             let mut raster_canvas: Option<rays::canvas::Canvas> = None;
             let mut tracer_slot: Option<trace::PathTracer> = None;
             let rendered = (|| -> Result<(), Diagnostic> {
@@ -783,7 +790,6 @@ pub mod workspace {
                 continue;
             }
             let (_, mesh, first, volume) = crate::editor_renderer::traced_scene(&crate::editor_renderer::empty_meshes(), scene).map_err(fail)?;
-            let batch = (1..=8).rev().find(|n| samples % n == 0);
             let options = trace::CreateOptions {
                 spp: batch, bounces: Some(core.doc.root.bounces),
                 exposure: Some(2f64.powf(core.doc.root.film.exposure)),
@@ -801,6 +807,9 @@ pub mod workspace {
             if tracer_slot.is_none() {
                 tracer_slot = Some(trace::create(&options, width, height, &scene_input).map_err(fail)?);
                 RENDER_TARGETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if profiling.is_some() {
+                    eprintln!("render samples_per_batch={}", batch.unwrap_or(1));
+                }
             }
             let tracer = tracer_slot.as_mut().expect("tracer");
             let result = (|| {
