@@ -244,3 +244,31 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   Limited/donor moved from 2.30× to 1.33× by GPU median (1.47× at p90). The full limited-ink solver
   parity and 256³ pressure cases still hit the 5 s timeout before they report a result. The focused Metal
   transport parity case passes, and the 128³ Metal pressure gate reports mean absolute divergence 0.00334.
+
+## Ink hero studies (vol-ink-hero)
+
+- `sketches/ink_dark.rays` and `sketches/ink_plume.rays` use a 256×448×256 closed tank,
+  a textured dye jet, limited transport, and confinement. A 120-frame RTX 2080 Ti Vulkan
+  density probe saw distinct folds and rolls by frame 96. Editor cook wall time was 37.5 s
+  on frame 0, then 667 ms median and 819 ms p90 over frames 4–119. These cook times exclude
+  the diagnostic readback and slice export. At about 2.38 s of simulation, the jet's peak raw
+  density gradient was 206 per world unit. The earlier finite-drop study measured 87 per world
+  unit at the same age and had fewer overlapping rolls in the mid-plane slice. The peak
+  includes the nozzle and uses forward differences where all three neighbors exist.
+- The path tracer accepts RGB absorption and a shared scattering coefficient. The scenes use
+  blue-channel albedo 0.95 and RGB absorption for the color. Raster uses its three-octave
+  shadowed scattering approximation. Independent dye refinement remains a separate qualification
+  target because the refined node lacks the limited face-flux transport and confinement controls.
+  A two-frame Vulkan probe exported at 2× dye refinement (64×112×64 fine grid).
+  Full-size refined throughput and device residency remain unmeasured.
+- The Vulkan PNG export of traced frames requires PXUI `971dfd1b` or later with the
+  premultiplied pipeline fix. The earlier PXUI pin completes tracing and then fails the
+  canvas copy with an invalid render pipeline descriptor.
+- The 1920×1080, 256 spp dark and white stills trace in 128.2 s and 31.8 s, respectively,
+  after cooking and uploading the frame. The white plume has a narrower core and more
+  translucent outer sheets than the reference photograph. The 480×270 raster preview
+  preserves the major creases, with a darker result than the traced dark still.
+- The white plume's 120-frame, 1920×1080 sequence at 64 spp took 643 s wall time.
+  Warm editor cook median/p90 was 659/847 ms and trace median/p90 was 3.74/5.47 s.
+  The Windows artifact directory `D:/rays-vol-out/hero` has the JPEGs, comparisons,
+  iterations, density slices, and per-frame CSVs.
