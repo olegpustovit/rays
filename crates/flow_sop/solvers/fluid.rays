@@ -4,6 +4,12 @@
   `(let* [shape# ~s]
      (map ~f (array/range (grid_count shape#) :type int))))
 
+; The authored binding marks transport kernels for the optional native tile list.
+(defmacro fluid_map_sparse_cells [s f]
+  `(let* [shape# ~s
+          sparse_volume_pass# (map ~f (array/range (grid_count shape#) :type int))]
+     sparse_volume_pass#))
+
 ; A packed vec3 grid must fit in uint32 words. Divide first to avoid overflow.
 (defn fluid_index_grid_fits :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})]
@@ -76,7 +82,7 @@
       (* (array/nth faces c) (* 0.5 (+ (array/nth velocity c) [x.x y.y z.z])))))))
 
 (defn fluid_at_centres :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (flux : (array vec3))]
-  (fluid_map_cells s (fn [(c : int)] (* 0.5 (+ (array/nth flux c) (fluid_face_lower s flux c))))))
+  (fluid_map_sparse_cells s (fn [(c : int)] (* 0.5 (+ (array/nth flux c) (fluid_face_lower s flux c))))))
 
 (defn fluid_divergence :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (flux : (array vec3))]
   (let* [h (fluid_spacing s)]
@@ -311,7 +317,7 @@
     (* h [(max (taps 1 0 0) 1.0) (max (taps 0 1 0) 1.0) (max (taps 0 0 1) 1.0)])))
 
 (defn fluid_curl :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (velocity : (array vec3))]
-  (fluid_map_cells s (fn [(c : int)]
+  (fluid_map_sparse_cells s (fn [(c : int)]
     (let* [h (fluid_central_span s c)
            diff (fn [(i : int) (j : int) (k : int)]
                   (- (array/nth velocity (fluid_neighbour s c i j k))
@@ -332,7 +338,7 @@
          spacing (fluid_spacing s)
          dx (/ (+ spacing.x (+ spacing.y spacing.z)) 3.0)
          gain (* strength_dt dx)]
-    (fluid_map_cells s (fn [(c : int)]
+    (fluid_map_sparse_cells s (fn [(c : int)]
       (let* [h (fluid_central_span s c)
              diff (fn [(i : int) (j : int) (k : int)]
                     (- (grid_neighbour s spin c i j k)
@@ -434,7 +440,7 @@
           depart# (fn [(i# : int) (dt# : float)]
                     (fluid_departure shape# (array/nth velocity# i#) solid# masked# i# dt#))
           pass# (fn [(q# : (array ~kind)) (dt# : float) (emit# : bool)]
-                  (fluid_map_cells shape# (fn [(i# : int)]
+                  (fluid_map_sparse_cells shape# (fn [(i# : int)]
                     (let* [a# (if (if masked# (>= (array/nth solid# i#) 0.5) false)
                       ~zero
                       (let* [dep# (depart# i# dt#) p# (get dep# :p)]
@@ -447,7 +453,7 @@
           forward# (pass# grid# step# (not sharp#))]
      (if sharp#
        (let* [reverse# (pass# forward# (- 0.0 step#) false)]
-         (fluid_map_cells shape# (fn [(i# : int)]
+         (fluid_map_sparse_cells shape# (fn [(i# : int)]
            (finish# i# (if (if masked# (>= (array/nth solid# i#) 0.5) false)
              ~zero
              (let* [dep# (depart# i# step#) advected# (array/nth forward# i#)]
@@ -467,11 +473,11 @@
 ; cubic path, the eight-tap sample fits alongside the limiter without a reverse grid.
 (defmacro fluid_linear_correct_boundary [kind linear s g velocity dt open_top finish]
   `(let* [shape# ~s grid# ~g flow# ~velocity step# ~dt open_top# ~open_top finish# ~finish
-          forward# (fluid_map_cells shape# (fn [(i# : int)]
+          forward# (fluid_map_sparse_cells shape# (fn [(i# : int)]
                      (let* [pos# (grid_position shape# i#) vel# (array/nth flow# i#)]
                        (let* [p# (+ pos# (* (- 0.0 step#) vel#)) q# (~linear shape# grid# p#)]
                          (if open_top# (* (fluid_top_weight shape# p#) q#) q#)))))]
-     (fluid_map_cells shape# (fn [(i# : int)]
+     (fluid_map_sparse_cells shape# (fn [(i# : int)]
        (let* [pos# (grid_position shape# i#) vel# (array/nth flow# i#)
               departure# (+ pos# (* (- 0.0 step#) vel#))
               arrival# (+ pos# (* (- 0.0 (- 0.0 step#)) vel#))
@@ -493,7 +499,7 @@
           depart# (fn [(i# : int) (dt# : float)]
                     (fluid_departure_boundary shape# (array/nth velocity# i#) solid# masked# i# dt# open_top#))
           pass# (fn [(q# : (array ~kind)) (dt# : float) (emit# : bool)]
-                  (fluid_map_cells shape# (fn [(i# : int)]
+                  (fluid_map_sparse_cells shape# (fn [(i# : int)]
                     (let* [a# (if (if masked# (>= (array/nth solid# i#) 0.5) false)
                       ~zero
                       (let* [dep# (depart# i# dt#) p# (get dep# :p)]
@@ -507,7 +513,7 @@
           forward# (pass# grid# step# (not sharp#))]
      (if sharp#
        (let* [reverse# (pass# forward# (- 0.0 step#) false)]
-         (fluid_map_cells shape# (fn [(i# : int)]
+         (fluid_map_sparse_cells shape# (fn [(i# : int)]
            (finish# i# (if (if masked# (>= (array/nth solid# i#) 0.5) false)
              ~zero
              (let* [dep# (depart# i# step#) advected# (array/nth forward# i#)]
@@ -748,7 +754,7 @@
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})
    (faces : (array vec3)) (velocity : (array vec3)) (pressure : (array float)) (masked : bool) (open_top : bool)]
   (let* [h (fluid_spacing s)]
-    (fluid_map_cells s (fn [(c : int)]
+    (fluid_map_sparse_cells s (fn [(c : int)]
       (let* [p (array/nth pressure c) pc [p p p] flux (fluid_velocity_faces_boundary s velocity faces c masked open_top)
              top (and open_top (int/eq (fluid_neighbour s c 0 1 0) c))
              w [flux.upper_mask.x (if top (* 2.0 flux.upper_mask.y) flux.upper_mask.y) flux.upper_mask.z]

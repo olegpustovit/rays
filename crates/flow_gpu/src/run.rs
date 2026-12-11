@@ -832,6 +832,8 @@ pub struct Options {
     pub into: Option<(Buffer, Buffer)>,
     /// with `into`, the buffers of the outputs past the first
     pub into_more: Vec<Buffer>,
+    /// An 8³ tile list and its indirect dispatch arguments for a sparse shader.
+    pub sparse_tiles: Option<(Buffer, Buffer)>,
     pub scene: Option<Scene>,
     pub extras: Option<Extras>,
     /// the bottom-level structures an instanced scene references, declared read so they stay resident
@@ -849,6 +851,12 @@ enum SceneTail {
 pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: BoundTable, values: &flow_ir::packed::host::Inputs) -> Result<Output, Diagnostic> {
     let d = &*t.0;
     let kernel = &d.kernel;
+    let sparse = kernel.sparse_shape;
+    if sparse.is_some() != o.sparse_tiles.is_some() || sparse.is_some_and(|shape| {
+        o.count.is_some() || shape.map(i64::from).into_iter().product::<i64>() != values.count
+    }) {
+        return Err(e_gpu("Sparse tiled shaders require a tile list and a fixed dense output extent."));
+    }
     let wait = o.wait.unwrap_or(true);
     let reset_status = o.reset_status.unwrap_or(true);
     let explicit_input_f = |i: i64| explicit_input.and_then(|f| f(i));
@@ -1127,6 +1135,16 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
             None => gpu(b::compute_encoder(commands))?,
         };
         let result = (|| -> Result<(), Diagnostic> {
+            if o.sparse_tiles.is_some() {
+                for (output, &width) in outputs.iter().zip(&kernel.output_widths) {
+                    if buffers.iter().any(|(_, input)| b::buffer_id(input) == b::buffer_id(output))
+                        || gathers.iter().any(|input| b::buffer_id(input) == b::buffer_id(output))
+                    {
+                        return Err(e_gpu("Sparse outputs must not alias their inputs."));
+                    }
+                    encode_float_fill(&encoder, &d.pipelines, output, values.count, &[0.0; 4][..width as usize])?;
+                }
+            }
             // a device count sizes the grid on the device: groups of 256 to it, not the capacity
             let groups = match (&counted, &o.count, &groups_buffer) {
                 (Some((cell, _)), Some((_, mul, div)), Some(groups)) => {
@@ -1177,6 +1195,11 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
             }
             if let Some(tag) = o.profile_tag {
                 gpu(b::profile_next_dispatch(&encoder, tag))?;
+            }
+            if let Some((tiles, args)) = &o.sparse_tiles {
+                gpu(b::set_buffer(&encoder, flow_shader::emit::SPARSE_TILE_BINDING, tiles))?;
+                gpu(b::set_buffer(&encoder, flow_shader::emit::SPARSE_ARGUMENTS_BINDING, args))?;
+                return gpu(b::dispatch_threadgroups_indirect(&encoder, args, 0, (512, 1, 1)));
             }
             match groups {
                 Some(groups) => gpu(b::dispatch_threadgroups_indirect(&encoder, &groups, 0, (256, 1, 1))),
@@ -2422,6 +2445,13 @@ pub fn encode_active_volume_tiles(
     encoder: &ComputeEncoder, pipelines: &pipelines::T, shape: [u32; 3],
     signal: &Buffer, velocity: &Buffer, threshold: f32, output: ActiveVolumeTiles<'_>,
 ) -> Result<(), Diagnostic> {
+    encode_active_volume_tiles_with_channels(encoder, pipelines, shape, signal, 1, velocity, threshold, output)
+}
+
+pub fn encode_active_volume_tiles_with_channels(
+    encoder: &ComputeEncoder, pipelines: &pipelines::T, shape: [u32; 3],
+    signal: &Buffer, channels: u8, velocity: &Buffer, threshold: f32, output: ActiveVolumeTiles<'_>,
+) -> Result<(), Diagnostic> {
     const GROUP: i64 = 64;
     const ROW: i64 = 32768;
     let cells = shape.map(i64::from).into_iter().try_fold(1, i64::checked_mul)
@@ -2430,8 +2460,8 @@ pub fn encode_active_volume_tiles(
     let tiles = shape.map(|n| n.div_ceil(8));
     let count = tiles.map(i64::from).into_iter().product::<i64>();
     let buffers = [signal, velocity, output.flags, output.tiles, output.arguments];
-    if threshold < 0.0 || !threshold.is_finite() || count > 65_535 * GROUP
-        || buffers.iter().zip([cells, 3 * cells, count, count, 4]).any(|(buffer, words)| b::buffer_size(buffer) / 4 < words)
+    if threshold < 0.0 || !threshold.is_finite() || !matches!(channels, 1 | 3) || count > 65_535 * GROUP
+        || buffers.iter().zip([i64::from(channels) * cells, 3 * cells, count, count, 4]).any(|(buffer, words)| b::buffer_size(buffer) / 4 < words)
     {
         return Err(e_gpu("Active volume tiles require a finite threshold and bounded input and output buffers."));
     }
@@ -2449,6 +2479,7 @@ pub fn encode_active_volume_tiles(
     for (i, word) in shape.into_iter().chain([0]).chain(tiles).chain([threshold.to_bits()]).enumerate() {
         params[4*i..4*i + 4].copy_from_slice(&word.to_le_bytes());
     }
+    params[13] = channels;
     let groups = (GROUP, 1, 1);
     let work = [(count.min(ROW) * GROUP, (count + ROW - 1) / ROW, 1), (count, 1, 1), (GROUP, 1, 1)];
     for (phase, threads) in work.into_iter().enumerate() {

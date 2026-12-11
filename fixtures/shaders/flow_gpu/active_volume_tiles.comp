@@ -13,7 +13,8 @@ uvec3 expand(uint i, uvec3 n) { return uvec3(i % n.x, (i / n.x) % n.y, i / (n.x 
 
 void main() {
     uvec3 shape = shape_pass.xyz;
-    uint phase = shape_pass.w;
+    uint phase = shape_pass.w & 255u;
+    uint channels = shape_pass.w >> 8;
     uvec3 tile_shape = tiles_threshold.xyz;
     uint count = tile_shape.x * tile_shape.y * tile_shape.z;
     uint lane = gl_LocalInvocationID.x;
@@ -32,7 +33,9 @@ void main() {
             if (any(greaterThanEqual(p, shape))) continue;
             uint j = flatten(p, shape);
             vec3 v = vec3(velocity[3*j], velocity[3*j + 1], velocity[3*j + 2]);
-            if (abs(signal[j]) > threshold || length(v) > threshold) {
+            float activity = abs(signal[channels*j]);
+            if (channels == 3u) activity = max(activity, max(abs(signal[3*j + 1]), abs(signal[3*j + 2])));
+            if (activity > threshold || length(v) > threshold) {
                 atomicOr(hit, 1);
                 break;
             }
@@ -53,7 +56,7 @@ void main() {
                         return;
                     }
     } else if (gl_GlobalInvocationID.x == 0) {
-        args[0] = min(args[3], 32768u);
+        args[0] = max(1u, min(args[3], 32768u));
         args[1] = max(1u, (args[3] + 32767u) / 32768u);
         args[2] = 1;
     }

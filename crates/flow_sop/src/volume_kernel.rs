@@ -476,9 +476,6 @@ pub fn node(
             if let Some((_, payload)) = cooked.last.as_ref().filter(|(previous, _)| frame == *previous) {
                 return Ok(Cooked { payload: payload.clone(), instances: None });
             }
-            // The step replaces the last frame's payload: let go of it first, so its device grids
-            // are not held across the step (a held state grid is read to the host to keep it).
-            cooked.last = None;
             let scope = if gpu.fast && !reference {
                 let fallback = options.resolve.clone().expect("volume resolver");
                 let vols = vols.clone();
@@ -496,6 +493,20 @@ pub fn node(
             } else {
                 None
             };
+            // Classify the previous post-step grids before releasing the cached payload.
+            if let (Some(scope), Some(threshold), Some((_, payload::T::Volume(previous)))) =
+                (&scope, gpu.volume_sparse_threshold, &cooked.last)
+            {
+                let device_grid = |name| volume::device(previous).iter().find(|(key, _)| key == name)
+                    .map(|(_, grid)| Value::Floats(grid.components, grid.handle.clone()));
+                if let (Some(density), Some(velocity)) = (device_grid("dye").or_else(|| device_grid("density")), device_grid("velocity")) {
+                    if let Err(error) = scope.volume_tiles(volume::resolution(previous).map(|n| n as u32), &density, &velocity, threshold) {
+                        scope.executor().close();
+                        return Err(error);
+                    }
+                }
+            }
+            cooked.last = None;
             options.resident = scope.as_ref().map(|s| s.executor().clone());
             options.state = Some(cooked.state.clone());
             let mut result = None;

@@ -2943,6 +2943,7 @@ fn resident_count(e: &mut Emitter, layout: &kernel_layout::T, index: i64, buffer
 #[derive(Clone, Debug)]
 pub struct Options {
     pub tiled: bool,
+    pub sparse_shape: Option<[u32; 3]>,
     pub fast: bool,
     pub instanced: bool,
     pub motion: bool,
@@ -2963,6 +2964,7 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             tiled: false,
+            sparse_shape: None,
             fast: false,
             instanced: false,
             motion: false,
@@ -2988,6 +2990,51 @@ fn grid_index(e: &mut Emitter, gid: i64, tiled: bool) -> i64 {
     let width = e.u(crate::emit::NATIVE_ROW_THREADS);
     let row = e.result(uint, 132, &[y, width]);
     e.result(uint, 128, &[x, row])
+}
+
+fn sparse_grid_index(e: &mut Emitter, gid: i64, [nx, ny, nz]: [u32; 3], tiles: i64, args: i64) -> i64 {
+    let uint = e.uint;
+    let x = e.result(uint, 81, &[gid, 0]);
+    let y = e.result(uint, 81, &[gid, 1]);
+    let binary = |e: &mut Emitter, op, a, b| e.result(uint, op, &[a, b]);
+    let with = |e: &mut Emitter, op, a, b: u32| {
+        let b = e.u(i64::from(b));
+        binary(e, op, a, b)
+    };
+    let group = with(e, 134, x, 512);
+    let row = with(e, 132, y, 32768);
+    let slot = binary(e, 128, group, row);
+    let count_word = e.u(3);
+    let active = e.load_uint(args, count_word);
+    let slot_valid = e.compare(176, slot, active);
+    let zero = e.u(0);
+    let safe_slot = e.result(uint, 169, &[slot_valid, slot, zero]);
+    let tile = e.load_uint(tiles, safe_slot);
+    let lane = with(e, 137, x, 512);
+    let bx = nx.div_ceil(8);
+    let by = ny.div_ceil(8);
+    let bx_index = with(e, 137, tile, bx);
+    let by_base = with(e, 134, tile, bx);
+    let by_index = with(e, 137, by_base, by);
+    let bz_index = with(e, 134, tile, bx * by);
+    let ly_base = with(e, 134, lane, 8);
+    let local = [with(e, 137, lane, 8), with(e, 137, ly_base, 8), with(e, 134, lane, 64)];
+    let mut valid = slot_valid;
+    let mut coordinates = [0; 3];
+    for (axis, (brick, n)) in [bx_index, by_index, bz_index].into_iter().zip([nx, ny, nz]).enumerate() {
+        let start = with(e, 132, brick, 8);
+        let cell = binary(e, 128, start, local[axis]);
+        let bound = e.u(i64::from(n));
+        let in_axis = e.compare(176, cell, bound);
+        valid = e.result(e.boolean, 167, &[valid, in_axis]);
+        coordinates[axis] = cell;
+    }
+    let slice = with(e, 132, coordinates[2], ny);
+    let row = binary(e, 128, slice, coordinates[1]);
+    let row = with(e, 132, row, nx);
+    let i = binary(e, 128, row, coordinates[0]);
+    let invalid = e.u(i64::from(u32::MAX));
+    e.result(uint, 169, &[valid, i, invalid])
 }
 
 struct Module {
@@ -3126,6 +3173,17 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
         let output = m.bind(uint_storage, 12, layout.count_base + 1, BindingKind::StorageBuffer);
         (input, output)
     });
+    let sparse = if let Some(shape) = options.sparse_shape {
+        if !options.tiled || !fast || options.unfold.is_some() || layout.scene_binding.is_some()
+            || layout.count_base + 2 > crate::emit::SPARSE_TILE_BINDING
+            || shape.into_iter().try_fold(1u32, u32::checked_mul).is_none_or(|n| n == 0)
+        {
+            return Err(fail_d("Sparse dispatch needs a bounded tiled fast kernel without scene or unfolding."));
+        }
+        let tiles = m.bind(uint_storage, 12, crate::emit::SPARSE_TILE_BINDING, BindingKind::StorageBuffer);
+        let args = m.bind(uint_storage, 12, crate::emit::SPARSE_ARGUMENTS_BINDING, BindingKind::StorageBuffer);
+        Some((shape, tiles, args))
+    } else { None };
     let scene = match layout.scene_binding {
         None => None,
         Some(binding) => {
@@ -3246,10 +3304,14 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
         (vars, pass)
     });
     let gid = e.result(vector3, 61, &[invocation]);
-    let index = grid_index(&mut e, gid, options.tiled);
+    let dense = grid_index(&mut e, gid, options.tiled);
+    let index = match sparse {
+        Some((shape, tiles, args)) => sparse_grid_index(&mut e, gid, shape, tiles, args),
+        None => dense,
+    };
     let body = e.words.id();
     let finish = e.words.id();
-    let count = resident_count(&mut e, &layout, index, counts);
+    let count = resident_count(&mut e, &layout, dense, counts);
     let within = e.compare(176, index, count);
     e.body(247, &[finish, 0]);
     e.body(250, &[within, body, finish]);
@@ -3357,7 +3419,7 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
         ep.extend(m.globals.iter().copied());
     }
     instruction(&mut module_bytes, 15, &ep);
-    instruction(&mut module_bytes, 16, &[main, 17, 256, 1, 1]);
+    instruction(&mut module_bytes, 16, &[main, 17, if sparse.is_some() { 512 } else { 256 }, 1, 1]);
     module_bytes.extend_from_slice(&words.annotations);
     module_bytes.extend_from_slice(&words.declarations);
     module_bytes.extend_from_slice(&words.body);

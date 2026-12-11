@@ -172,9 +172,16 @@ integration box was WSL2 without a GPU. Open or unverified:
 - Fixed on vol-rtx: solver nodes keep state and output on the device (zero warm readback), and `scene/volume`
   consumes the device grids directly.
 - `161dc51a1` traces volumes in the moving-camera preview and resets accumulation on camera changes.
-- **Not implemented:** sparse smoke and ink stepping. The active-tile pass flags 8³ tiles, expands a
-  full one-tile halo and writes a compact list and indirect launch arguments on the device.
-  The advection, force and dye kernels still use dense dispatches, so the 256³ sparse comparison is open.
+- **Opt-in sparse smoke and ink transport.** Set `RAYS_SPARSE_VOLUME_THRESHOLD` to a nonnegative
+  threshold. Each warm step classifies the previous resident density or dye and velocity on the GPU,
+  expands active 8? tiles by one tile in every direction, and dispatches transport and confinement
+  indirectly. Inactive outputs are cleared and pressure remains dense. The initial step is dense.
+  The one-tile halo defines where sources contribute on a warm step. Refined ink still uses its
+  separate coarse and fine grids.
+- On the RTX 2080 Ti (Vulkan), the 256? smoke fixture measured 44.865 ms dense and 10.144 ms sparse
+  in GPU time on frame one, with three indirect passes. The seed occupies at most 10? of 32? tiles
+  with its halo. Frame one also compiled the sparse kernels, so its CPU wall time included pipeline
+  startup.
 - Spectral volume scattering and flow maps are on the Mac lane `vol-spectral`. The current renderer
   uses RGB ratio tracking.
 - Fast `sop/volume_from_points` bins resident positions and resident float or vec3 attributes on the

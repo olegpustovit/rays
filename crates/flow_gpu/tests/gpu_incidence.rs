@@ -122,7 +122,7 @@ fn active_volume_tiles() {
         let receipt = b::commit(&commands).unwrap();
         b::complete_through(&queue, receipt.epoch).unwrap();
         let count = expected.len();
-        assert_eq!(read(&arguments, 4), [count as u32, 1, 1, count as u32]);
+        assert_eq!(read(&arguments, 4), [(count as u32).max(1), 1, 1, count as u32]);
         let mut compacted = read(&tiles, count);
         compacted.sort_unstable();
         assert_eq!(compacted, expected);

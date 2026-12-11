@@ -149,6 +149,9 @@ pub mod gpu {
         fn point_bins(&self, _grid: PointBinGrid, _positions: &super::Value, _count: i64, _weights: Option<&super::Value>) -> Result<Option<super::Value>, Diagnostic> {
             Ok(None)
         }
+        fn volume_tiles(&self, _resolution: [u32; 3], _density: &super::Value, _velocity: &super::Value, _threshold: f32) -> Result<bool, Diagnostic> {
+            Ok(false)
+        }
         /// May be called after closing the executor; its retained input streams own the data.
         fn incidence(&self) -> IncidenceBuilder;
         /// point_count, vertices, offsets, kinds, max_polygon_size
@@ -178,6 +181,8 @@ pub mod gpu {
     pub struct Config {
         pub backend: Option<Arc<dyn Backend>>,
         pub fast: bool,
+        /// Opt into sparse smoke/ink transport, using the previous step's resident fields.
+        pub volume_sparse_threshold: Option<f32>,
         pub policy: Policy,
         /// Seconds to move one float between device and host, measured on this device. `None`
         /// keeps the M1-fitted `Cost::table`, which unified memory matches.
@@ -188,7 +193,7 @@ pub mod gpu {
     }
 
     /// Exact CPU execution with no device backend.
-    pub fn default() -> Config { Config { backend: None, fast: false, policy: Policy::Measured, readback_per_float: None, evidence: Arc::default() } }
+    pub fn default() -> Config { Config { backend: None, fast: false, volume_sparse_threshold: None, policy: Policy::Measured, readback_per_float: None, evidence: Arc::default() } }
 
     /// The recent cooks of one whole-chain write site: seconds per output float with the output size
     /// they had, per route.

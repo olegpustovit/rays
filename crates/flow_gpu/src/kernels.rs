@@ -45,6 +45,7 @@ pub fn compaction() -> &'static Kernel {
         let (source, bytes) = shader!("compact");
         Kernel {
             tiled: false,
+            sparse_shape: None,
             source: source.to_owned(),
             spirv: spirv(bytes, &range(6)),
             entry: "compact_mask".to_owned(),

@@ -22,7 +22,7 @@
          steps (max 1 (ceil (* dt rate)))
          ratio (/ (/ dt (float steps)) h)]
     (iterate steps dye (fn [(g : (array vec3))]
-      (fluid_map_cells s (fn [(c : int)]
+      (fluid_map_sparse_cells s (fn [(c : int)]
         (let* [centre (array/nth g c)
                ; Preserve the dye type during provisional inference of an outer iterate.
                dc [centre.x centre.y centre.z]
@@ -56,7 +56,7 @@
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})
    (g : (array vec3)) (flux : (array vec3)) (ratio : vec3) (rates : (array float)) (step : float)
    (original : (array vec3)) (correct : bool)]
-  (fluid_map_cells s (fn [(c : int)]
+  (fluid_map_sparse_cells s (fn [(c : int)]
     (let* [q (array/nth g c)
            zero (fn [(d : vec3)] (= (+ (abs d.x) (+ (abs d.y) (abs d.z))) 0.0))
            at (fn [(i : int) (j : int) (k : int)] (fluid_neighbour s c i j k))
@@ -130,7 +130,7 @@
    (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (cubic : bool) (confinement : float) (limited : bool)]
   (let* [flux (ink_project_flux_step v source.velocity v.dye solid dt weight sweeps tier_b cubic confinement)
          transported (if limited (ink_transport_limited v v.dye flux dt) (ink_transport v v.dye flux dt))
-         dye (fluid_map_cells v (fn [(c : int)]
+         dye (fluid_map_sparse_cells v (fn [(c : int)]
                (if (< (array/nth solid c) 0.5)
                  (+ (array/nth transported c) (* dt (array/nth source.dye c))) [0.0 0.0 0.0])))]
     {:nx v.nx :ny v.ny :nz v.nz :origin v.origin :size v.size

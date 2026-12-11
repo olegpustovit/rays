@@ -9,7 +9,7 @@ fn ok<T>(result: Result<T, rays_diagnostic::Diagnostic>) -> T {
     result.unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)))
 }
 
-fn constant_grid(resident: &dyn Resident, n: i64, ty: Ty, value: Value) -> volume::DeviceGrid {
+pub fn constant_grid(resident: &dyn Resident, n: i64, ty: Ty, value: Value) -> volume::DeviceGrid {
     let filled = ok(resident.fill(&Ty::Array(Box::new(ty)), n, &value)).expect("native grid fill");
     let held = ok(resident.keep(&filled)).expect("resident grid fill");
     let Value::Floats(components, handle) = &held else { panic!("native float grid fill") };
@@ -23,6 +23,10 @@ fn constant_grid(resident: &dyn Resident, n: i64, ty: Ty, value: Value) -> volum
 }
 
 pub fn fixture(resident: &dyn Resident, name: &str, resolution: [i64; 3], smoke: bool, k: f64) -> edit_graph::Factory {
+    sized_fixture(resident, name, resolution, [1.0; 3], smoke, k)
+}
+
+pub fn sized_fixture(resident: &dyn Resident, name: &str, resolution: [i64; 3], size: [f64; 3], smoke: bool, k: f64) -> edit_graph::Factory {
     let n = ok(volume::cell_count(resolution)) as i64;
     let velocity = constant_grid(resident, n, Ty::Vec3, Value::Vec3(0.0, k * 0.1, 0.0));
     let mut grids = vec![("velocity".to_owned(), velocity)];
@@ -34,7 +38,11 @@ pub fn fixture(resident: &dyn Resident, name: &str, resolution: [i64; 3], smoke:
         let dye = constant_grid(resident, n, Ty::Vec3, Value::Vec3(k, k * 0.5, 0.0));
         grids.push(("dye".to_owned(), dye));
     }
-    let payload = payload::T::Volume(ok(volume::create_device(resolution, [0.0; 3], [1.0; 3], grids)));
+    volume_factory(name, resolution, size, grids)
+}
+
+pub fn volume_factory(name: &str, resolution: [i64; 3], size: [f64; 3], grids: Vec<(String, volume::DeviceGrid)>) -> edit_graph::Factory {
+    let payload = payload::T::Volume(ok(volume::create_device(resolution, [0.0; 3], size, grids)));
     let node = build::make(build::args(name), None, Arc::new(move |_, _, _| {
         Ok(node::Cooked { payload: payload.clone(), instances: None })
     }));

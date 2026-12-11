@@ -16,7 +16,8 @@ kernel void active_volume_tiles(
     uint3 gid [[thread_position_in_grid]])
 {
     uint3 shape = params[0].xyz;
-    uint phase = params[0].w;
+    uint phase = params[0].w & 255u;
+    uint channels = params[0].w >> 8;
     uint3 tile_shape = params[1].xyz;
     uint count = tile_shape.x * tile_shape.y * tile_shape.z;
     threadgroup atomic_uint hit;
@@ -35,7 +36,9 @@ kernel void active_volume_tiles(
             if (any(p >= shape)) continue;
             uint j = flatten(p, shape);
             float3 v(velocity[3*j], velocity[3*j + 1], velocity[3*j + 2]);
-            if (abs(signal[j]) > threshold || length(v) > threshold) {
+            float activity = abs(signal[channels*j]);
+            if (channels == 3u) activity = max(activity, max(abs(signal[3*j + 1]), abs(signal[3*j + 2])));
+            if (activity > threshold || length(v) > threshold) {
                 atomic_fetch_or_explicit(&hit, 1u, memory_order_relaxed);
                 break;
             }
@@ -57,7 +60,7 @@ kernel void active_volume_tiles(
                     }
     } else if (gid.x == 0) {
         uint active = atomic_load_explicit(&args[3], memory_order_relaxed);
-        atomic_store_explicit(&args[0], min(active, 32768u), memory_order_relaxed);
+        atomic_store_explicit(&args[0], max(1u, min(active, 32768u)), memory_order_relaxed);
         atomic_store_explicit(&args[1], max(1u, (active + 32767u) / 32768u), memory_order_relaxed);
         atomic_store_explicit(&args[2], 1u, memory_order_relaxed);
     }
