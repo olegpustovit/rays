@@ -160,7 +160,10 @@ index sources (`specification/volume.md`, "Tiers").
 - (V8) Device particle binning should match `(ink_bin_particles shape points mass)`. Sort validated x-fastest cell IDs with `flow_gpu::run::encode_cell_order`, gather each cell in stable input order, and divide the channel sums by cell volume. `(ink_particles_step flow shape points mass dt)` returns advected `:points` plus a V0 `:volume`. Particles on the high boundary bin into the last cell.
 - (V4) R16Float storage and explicit one-slice Texture3d creation are available in PXUI (060eae80 and 9901c1ae).
   Rays keeps one-slice solver grids resident without duplicating slices.
-- (V7) Device point binning should match `rdk_ops::volume_raster::from_points`: half-open box, x fastest, stable input order within each cell, float/vec3 sums or counts when no attribute is selected.
+- (V7) The fast `sop/volume_from_points` path takes resident positions and resident float or vec3
+  weights, or counts points when no attribute is selected. It bins a half-open box, with x-fastest
+  cell keys and stable input order within each cell. The cooked volume keeps the packed f32 result
+  on the device until a CPU consumer asks for it. Host inputs use `rdk_ops::volume_raster::from_points`.
 ### V5
 - (V6) Scene-command integration can install or clear one medium through `rays_pathtracer::rays_pathtracer::set_volume(&mut PathTracer, Option<&Volume>)`. Pass V0 bounds and x-fastest density, RGB absorption, scalar scattering, HG `anisotropy`, and optional `Temperature { grid, emission }`. For V5, use `from_scene` to preserve the `max(0, temperature - threshold) * emission` law. Direct tracer callers can set the temperature threshold to `None` for `density * temperature * emission`.
 - (V4) The fragment intrinsics are `(gpu/sample_3d texture uvw)` and `(gpu/read_3d texture texel)`. The first takes normalized vec3 coordinates and samples mip zero. The second takes a vec3 of in-bounds texel coordinates and loads mip zero. Both return vec4. A sampled texture t needs sampler t + 1 in the direct binding model, or resource IDs 0 (texture) and 1 (sampler) in the Metal argument buffer.
@@ -170,7 +173,9 @@ index sources (`specification/volume.md`, "Tiers").
 ### V7
 - (V4) The native order primitive is `flow_gpu::run::encode_cell_order(encoder, pipelines, cell_count, (keys, point_count), sorted, scratch, blocks)`. Give it validated uint32 keys in `0..cell_count`. Binary-search `keys[sorted[i]]` to find a cell's interval, then gather attributes in the resulting original point order. Scratch requires one u32 per point, and blocks requires `run::compact_blocks(point_count) + 4` bytes. All four buffers are distinct. Encode gathers after the sort in the same compute encoder to avoid a host wait.
 ### V8
-- Sparse CPU reference in `crates/flow_sop/solvers/ink.rays`. `(ink_pack_sparse_dye shape dye)` emits sorted x-fastest brick IDs in `:active` and contiguous padded 512-cell bricks in `:tiles`. `(ink_sparse_dye_at shape sparse cell_ids)` queries linear indices and gives zero for inactive bricks. Sparse stepping still needs an active neighbour expansion pass.
+- Sparse CPU reference in `crates/flow_sop/solvers/ink.rays`. `(ink_pack_sparse_dye shape dye)` emits sorted x-fastest brick IDs in `:active` and contiguous padded 512-cell bricks in `:tiles`. `(ink_sparse_dye_at shape sparse cell_ids)` queries linear indices and gives zero for inactive bricks.
+  `flow_gpu::run::encode_active_volume_tiles` selects 8³ tiles, expands a one-tile halo and emits
+  compact IDs and indirect group counts. The smoke and ink transport kernels still need to consume that list.
 - (V4) `PackedHalfGrid::create(device, samples)` allocates raw storage for a device writer, and `PackedHalfGrid::upload(device, values)` creates initialized storage. Read the buffer as uint32 words. Sample 2i is in the low lane of word i, 2i+1 in the high lane. Include `flow_gpu::volume_grid::PACKED_HALF_RAYS` and call `(packed_half_get words index)` over an integer gather with 32-bit word storage. Values must be finite half floats, and index must be in bounds. Device-side repacking from f32 and solver integration remain open.
 ### V9
 

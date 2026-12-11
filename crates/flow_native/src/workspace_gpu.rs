@@ -642,6 +642,11 @@ impl G::Residency for ProxyResidency {
         let values = values.clone();
         in_scope(&self.shared, &self.guard, move |r| r.pack_planes(&values))
     }
+    fn point_bins(&self, shape: G::PointBinGrid, points: &Value, count: i64, weights: Option<&Value>) -> Result<Option<Value>, Diagnostic> {
+        let points = points.clone();
+        let weights = weights.cloned();
+        in_scope(&self.shared, &self.guard, move |r| r.point_bins(shape, &points, count, weights.as_ref()))
+    }
     fn incidence(&self) -> G::IncidenceBuilder {
         self.incidence.clone()
     }

@@ -784,6 +784,51 @@ impl Scope {
         run::pack_planes(&self.queue, &self.t.0.pipelines, [&planes[0].buffer.0, &planes[1].buffer.0, &planes[2].buffer.0], &buffer.0, count)?;
         Ok(Some(made))
     }
+
+    fn point_bins(&self, shape: G::PointBinGrid, points: &Value, count: i64, weights: Option<&Value>) -> Result<Option<Value>, Diagnostic> {
+        let input = |value| {
+            let (buffer, length, _, unpin) = run::pin(float_array(value)?)?;
+            if length != count {
+                unpin();
+                return None;
+            }
+            self.s.borrow_mut().on_close.push(Box::new(move || unpin()));
+            Some(buffer)
+        };
+        let Some(points) = input(points) else { return Ok(None) };
+        let values = match weights {
+            Some(value) => {
+                let Some(buffer) = input(value) else { return Ok(None) };
+                Some((buffer, kind_of(value)))
+            }
+            None => None,
+        };
+        let cells = shape.resolution.map(i64::from).into_iter().try_fold(1, i64::checked_mul)
+            .filter(|&n| (1..=i64::from(u32::MAX / 3)).contains(&n))
+            .ok_or_else(|| value::fail("E_GPU", "Point-bin grid exceeds uint32 addressing."))?;
+        let width = values.as_ref().map_or(1, |(_, width)| *width);
+        let slot = self.range_slot();
+        if !self.s.borrow().extra_slots.iter().any(|s| Rc::ptr_eq(s, &slot)) {
+            self.s.borrow_mut().extra_slots.push(slot.clone());
+        }
+        let scratch = |bytes| -> Result<Buffer, Diagnostic> {
+            let slot_buffer = self.alloc(&slot, bytes)?;
+            let buffer = slot_buffer.0.clone();
+            slot.spent.borrow_mut().push(slot_buffer);
+            Ok(buffer)
+        };
+        let [keys, order, work, blocks] = [4 * count, 4 * count, 4 * count, run::compact_blocks(count) + 4]
+            .map(|bytes| scratch(bytes.max(4)));
+        let (keys, order, work, blocks) = (keys?, order?, work?, blocks?);
+        let grid = self.alloc(&slot, cells * width * 4)?;
+        let ty = Ty::Array(Box::new(if width == 3 { Ty::Vec3 } else { Ty::Float }));
+        let made = self.placeholder(false, true, i64::MAX, None, &slot, &ty, grid.clone(), None, cells);
+        let (_, encoder) = self.commands()?;
+        run::encode_volume_point_bins(&encoder, &self.t.0.pipelines, shape.resolution, shape.origin, shape.size,
+            (&points, count), values.as_ref().map(|(buffer, width)| (buffer, *width as u32)),
+            run::VolumePointBins { keys: &keys, order: &order, scratch: &work, blocks: &blocks, grid: &grid.0 })?;
+        Ok(Some(made))
+    }
     fn live_ok(&self) -> bool {
         live(&self.t)
     }
@@ -2795,6 +2840,9 @@ impl G::Residency for HostResidency {
     }
     fn pack_planes(&self, v: &[Value; 3]) -> Result<Option<Value>, Diagnostic> {
         scope_of(&self.guard).map_or(Ok(None), |s| s.pack_planes(v))
+    }
+    fn point_bins(&self, shape: G::PointBinGrid, points: &Value, count: i64, weights: Option<&Value>) -> Result<Option<Value>, Diagnostic> {
+        scope_of(&self.guard).map_or(Ok(None), |scope| scope.point_bins(shape, points, count, weights))
     }
     fn incidence(&self) -> G::IncidenceBuilder {
         let id = self.id;

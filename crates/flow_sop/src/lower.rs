@@ -3957,6 +3957,10 @@ impl CookServices {
         };
         let factory = if key == "image_noise" {
             sop::image_nodes::noise_factory()
+        } else if key == "volume_from_points" && self.o.gpu.fast && !self.o.reference
+            && self.o.gpu.backend.is_some()
+        {
+            sop::volume_raster_nodes::volume_from_points_with_device(crate::volume_kernel::point_binner(self.o.gpu.clone()))
         } else {
             match self.checked.nodes.iter().position(|d| d.kind.qualified == kind) {
                 Some(_) if self.o.defer_body_errors && node.error.is_none() && self.checked.graphs.iter().any(|g| node.site.as_slice() == [flow_syntax::symbol::intern(&g.name), flow_syntax::symbol::intern("@result")]) => {

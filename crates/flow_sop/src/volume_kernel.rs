@@ -250,6 +250,45 @@ fn pack_record(fields: &V::Record) -> Result<volume::T, Diagnostic> {
     volume::create(resolution, origin, size, grids)
 }
 
+pub(crate) fn point_binner(gpu: gpu::Config) -> sop::volume_raster_nodes::DevicePointBinner {
+    Arc::new(move |geometry, bounds, attribute, name| {
+        let Some(points) = ak::resident_vec3(geometry, "P") else { return Ok(None) };
+        let weights = if attribute.is_empty() {
+            None
+        } else {
+            let Some(weights) = ak::resident_point_weights(geometry, attribute) else { return Ok(None) };
+            Some(weights)
+        };
+        let [nx, ny, nz] = bounds.resolution;
+        if bounds.resolution.iter().any(|&n| u32::try_from(n).is_err())
+            || matches!(name, "nx" | "ny" | "nz" | "origin" | "size")
+        {
+            return Ok(None);
+        }
+        let grid = gpu::PointBinGrid {
+            resolution: [nx as u32, ny as u32, nz as u32],
+            origin: bounds.origin.map(|x| x as f32),
+            size: bounds.size.map(|x| x as f32),
+        };
+        let Some(scope) = gpu.backend.as_ref().and_then(|b| b.residency(true)) else { return Ok(None) };
+        let executor = scope.executor();
+        let cooked = (|| {
+            let points = Value::Floats(3, points);
+            let count = rdk_core::geometry::point_count(geometry);
+            let Some(values) = scope.point_bins(grid, &points, count, weights.as_ref())? else { return Ok(None) };
+            let Some(held) = executor.keep(&values)?.filter(E::device::held_by_device) else { return Ok(None) };
+            let vec3 = |[x, y, z]: [f64; 3]| Value::Vec3(x, y, z);
+            let fields = vec![
+                ("nx".into(), Value::Int(nx)), ("ny".into(), Value::Int(ny)), ("nz".into(), Value::Int(nz)),
+                ("origin".into(), vec3(bounds.origin)), ("size".into(), vec3(bounds.size)), (name.into(), held),
+            ];
+            pack_record(&fields.into()).map(Some)
+        })();
+        executor.close();
+        cooked
+    })
+}
+
 fn with_grid(base: &volume::T, name: &str, values: &Value) -> Result<volume::T, Diagnostic> {
     let new_grid = match values {
         Value::Floats(1, xs) => volume::grid(1, (**xs).clone())?,

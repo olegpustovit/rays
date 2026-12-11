@@ -700,6 +700,69 @@ fn pressure_projection_native(resolution: u32) {
     host::close(&host);
 }
 
+fn volume_from_resident_points(weighted: bool) {
+    if !common::gpu() { return; }
+    let (host, _, config) = native();
+    let source = r#"(workspace bins
+      (graph points :context sop
+        (sop/mesh :points (exact (map (fn [(i : int)]
+                     [(+ (+ (float (int/mod i 4)) 0.25) t) 0.5 0.5])
+                    (array/range 4096 :type int)))
+          :vertex_points (array/int 0) :primitive_offsets (array/int 1 0) :kinds (array/int 0)))
+      (graph bins :context sop
+        (sop/volume_from_points (ref points) :resolution [4 2 1] :origin [0 0 0] :size [4 2 1])))"#;
+    let weighted_source;
+    let source = if weighted {
+        weighted_source = source.replace("(ref points) :resolution", r#"
+          (sop/with_attr (ref points) :dye
+            (exact (map (fn [(i : int)]
+                           [(float (int/mod i 3)) t 1.0])
+                         (array/range 4096 :type int))) :type vec3)
+          :attribute "dye" :resolution"#);
+        &weighted_source
+    } else {
+        source
+    };
+    let forms = flow_syntax::syntax::parse(source).unwrap();
+    let root = |gpu| {
+        let lowered = flow_sop::lower::workspace(None, vec![], flow_sop::lower::Options {
+            gpu, defer: true, record: false, ..Default::default()
+        }, &forms).unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+        let graph = lowered.graphs.iter().find(|g| g.name == "bins").unwrap();
+        flow_sop::lisp_sop::root(&lowered, graph).unwrap()
+    };
+    let device = root(config);
+    let reference = root(flow_ir::flow_ir::gpu::default());
+    let points = node::inputs(&device).pop().expect("point bins have a geometry input");
+    let mut device_session = sop::session::create(4, 8 << 20).unwrap();
+    let mut cpu_session = sop::session::create(4, 8 << 20).unwrap();
+    for frame in [0, 1] {
+        let frame = sop::context::create(sop::context::Options { frame: Some(frame), time: Some(frame as f64 * 0.25), ..Default::default() }).unwrap();
+        let cook = |session, root| {
+            let cooked = sop::session::cook(session, None, &frame, root)
+                .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+            sop::payload::volume(&cooked.payload).unwrap()
+        };
+        sop::session::cook(&mut device_session, None, &frame, &points)
+            .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+        let before = flow_gpu::host::stats(&host);
+        let actual = cook(&mut device_session, &device);
+        assert_eq!(sop::volume::device(&actual).len(), 1);
+        let after = flow_gpu::host::stats(&host);
+        assert_eq!(
+            (after.readback_bytes, after.status_readback_bytes, after.count_readback_bytes, after.validation_readback_bytes),
+            (before.readback_bytes, before.status_readback_bytes, before.count_readback_bytes, before.validation_readback_bytes),
+        );
+        let expected = cook(&mut cpu_session, &reference);
+        sop::volume::materialise(&actual).unwrap();
+        assert_eq!(sop::volume::find(&actual, "density").unwrap().values.as_slice(),
+                   sop::volume::find(&expected, "density").unwrap().values.as_slice());
+    }
+    sop::session::close(&mut device_session);
+    sop::session::close(&mut cpu_session);
+    flow_gpu::host::close(&host);
+}
+
 fn main() {
     common::window::run(&[
         ("gpu_pressure_128_divergence", || pressure_projection_native(128)),
@@ -728,6 +791,8 @@ fn main() {
         ("gpu_open_smoke_a_step_native_parity", || smoke_outlet_parity(false)),
         ("gpu_open_smoke_b_step_native_parity", || smoke_outlet_parity(true)),
         ("gpu_ink_limited_step_native_parity", ink_limited_parity),
+        ("volume_from_resident_points", || volume_from_resident_points(false)),
+        ("volume_from_resident_points_weighted", || volume_from_resident_points(true)),
         ("gpu_ink_limited_transport_native_parity", ink_limited_transport_native_parity),
         ("force_parity_probe_contract", force_parity_probe_contract),
         ("gpu_ink_a_step_native_parity", || solver_parity("ink", false)),

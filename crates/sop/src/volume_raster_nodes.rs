@@ -100,6 +100,13 @@ fn mesh_operator(label: &str, values: &Values<'_>, inputs: &[Option<node::T>]) -
 }
 
 fn points_operator(label: &str, values: &Values<'_>, inputs: &[Option<node::T>]) -> Result<node::T, String> {
+    points_operator_with(None, label, values, inputs)
+}
+
+pub type DevicePointBinner = Arc<dyn Fn(&rdk_core::geometry::T, GridBox, &str, &str) ->
+    Result<Option<volume::T>, rays_diagnostic::Diagnostic> + Send + Sync>;
+
+fn points_operator_with(device: Option<DevicePointBinner>, label: &str, values: &Values<'_>, inputs: &[Option<node::T>]) -> Result<node::T, String> {
     let b = GridBox {
         resolution: resolution(values)?,
         origin: ORIGIN.map(|name| decl::float(&values[name])),
@@ -110,8 +117,14 @@ fn points_operator(label: &str, values: &Values<'_>, inputs: &[Option<node::T>])
     Ok(build::make(
         generator(POINTS.key, label, inputs[0].clone().unwrap()),
         None,
-        Arc::new(move |_, cx, inputs| {
+        Arc::new(move |node_id, cx, inputs| {
             let geometry = payload::geometry(&inputs[0])?;
+            if !context::device_refused(cx, node_id)
+                && let Some(device) = &device
+                && let Some(volume) = device(&geometry, b, &attribute, &name)?
+            {
+                return Ok(Cooked { payload: payload::T::Volume(volume), instances: None });
+            }
             let (components, data) =
                 volume_raster::from_points(&geometry, b, &attribute, Some(context::cancel_token(cx)))
                     .map_err(|e| support::structured_rdk_error(&e))?;
@@ -131,6 +144,17 @@ pub fn volume_from_geometry() -> Factory {
 }
 
 pub fn volume_from_points() -> Factory {
+    let specs = point_specs();
+    decl::native(&POINTS, specs, points_operator)
+}
+
+pub fn volume_from_points_with_device(device: DevicePointBinner) -> Factory {
+    decl::native_bound(&POINTS, point_specs(), points_operator, Some(Arc::new(move |label, values, inputs| {
+        points_operator_with(Some(device.clone()), label, values, inputs)
+    })))
+}
+
+fn point_specs() -> Vec<Spec> {
     let specs = vec_specs("resolution", RESOLUTION, 32.0, 1.0, 256.0)
         .chain(vec_specs("origin", ORIGIN, -1.0, -10.0, 10.0))
         .chain(vec_specs("size", SIZE, 2.0, 0.01, 10.0))
@@ -145,5 +169,5 @@ pub fn volume_from_points() -> Factory {
             },
         ])
         .collect();
-    decl::native(&POINTS, specs, points_operator)
+    specs
 }

@@ -172,8 +172,13 @@ integration box was WSL2 without a GPU. Open or unverified:
 - Fixed on vol-rtx: solver nodes keep state and output on the device (zero warm readback), and `scene/volume`
   consumes the device grids directly.
 - `161dc51a1` traces volumes in the moving-camera preview and resets accumulation on camera changes.
-- **Not implemented:** spectral volume scattering (RGB ratio tracking only), flow maps, sparse
-  stepping (needs an active-neighbour expansion), and device particle binning.
+- **Not implemented:** sparse smoke and ink stepping. The active-tile pass flags 8³ tiles, expands a
+  full one-tile halo and writes a compact list and indirect launch arguments on the device.
+  The advection, force and dye kernels still use dense dispatches, so the 256³ sparse comparison is open.
+- Spectral volume scattering and flow maps are on the Mac lane `vol-spectral`. The current renderer
+  uses RGB ratio tracking.
+- Fast `sop/volume_from_points` bins resident positions and resident float or vec3 attributes on the
+  device. The separate `ink_particles_step` Lisp helper still needs a device gather.
 - Sketches `ink_drop` and `plume` were written on vol-rtx.
 - **Cases near the 5 s cap (vol-cpu remeasure):** `tier_b_smoke_linear` 2.58 s, `tier_b_ink_linear`
   3.65 s, `smoke_solve_node_matches_direct_steps` 4.69 s, `ink_solve_node_matches_direct_steps`

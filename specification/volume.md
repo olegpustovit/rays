@@ -192,5 +192,5 @@ For appearance alone, `scene/volume` applies `density_scale`, then `density_floo
 
 - Device-side repacking of solver state into half-float grids and qualification of a
   512³ refined dye grid on the RTX 2080 Ti.
-- Sparse solver dispatch and device point-binning integration.
+- Sparse smoke and ink transport dispatch and device binning for the V8 Lisp particle step.
 - Spectral volume scattering and flow maps. See `OPEN_ISSUES.md` for current status.
