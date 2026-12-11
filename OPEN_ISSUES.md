@@ -415,3 +415,33 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   warm GPU times of 26.8-33.7 ms and final density 1.160000.
 - The confined-smoke Vulkan parity case also timed out at the unchanged
   5 s cap on origin/vol-rtx4.
+
+### RTX 2080 Ti binary16 smoke storage
+
+- `b12c2624f`, `33cf5e3db`, and `2277413df` add opt-in
+  `:storage :half` for smoke density and temperature. The default is
+  f32. Vulkan binary16 buffers use two bytes per scalar and widen on
+  reads. The shared buffer pool now caps reuse by the requested capacity
+  class for compact buffers.
+- A standalone Vulkan 32^3 run completed three confined multigrid
+  steps, with uniform density 1.058594 against the 1.060000 f32
+  reference. Its warm GPU times were 3.132 and 3.141 ms, and the
+  full invocation took 7.278 s. The two automated cases compare each
+  density and temperature cell against the same three-step analytic
+  reference, using absolute tolerances of 0.0025 for half and 0.00001
+  for f32. Both cases exceeded the 5 s cap on Windows. The automated
+  parity gate remains open.
+- The guarded 512^3 Tier A run used 40 pressure sweeps and zero
+  confinement, with three planned steps and timing-only output. Step 0
+  completed in 662.542 ms GPU and 2423.994 ms wall. Its post-step
+  allocation was 9,126,811,448 bytes. The highest observed allocation
+  sample was 10,737,424,952 bytes. Step 1 requested 11.01 GB against
+  the 10.98 GB budget and returned E_ARRAY_MEMORY. The process took
+  10.706 s and peaked at 11,941,466,112 sampled private bytes.
+  Both fixture scalars had 268,435,456-byte buffers, while the
+  retained step scalars showed 536,870,912-byte buffers. Retaining
+  binary16 output at this scale and completing warm steps remain
+  open. The earlier confined Tier B probe also hit the device budget.
+- Benchmark logs and allocation samples are in
+  D:/rays-vol-out/vol-rtx7-grid512-pool and
+  D:/rays-vol-out/vol-rtx7-grid32-scalars.
