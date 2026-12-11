@@ -251,6 +251,9 @@ pub enum PipelineFamily {
 }
 use PipelineFamily::*;
 
+/// The World uniform's word 75 marks an opaque, untextured strand draw.
+pub const WORLD_OPAQUE_STRAND: f32 = -3.0;
+
 /// Every level holds `width * height` texels of 4, 8 or 16 bytes (the size level 0 implies):
 /// `Rgba8_unorm`, `Rgba16_float` or `Rgba32_float`.
 #[derive(Clone)]
@@ -669,6 +672,7 @@ struct PreparedRun {
 #[derive(Clone, PartialEq)]
 struct AutomaticSignature {
     family: PipelineFamily,
+    opaque_strand: bool,
     blend: Blend,
     samples: i64,
     state: State,
@@ -690,6 +694,7 @@ struct AutomaticSignature {
 #[derive(Clone)]
 struct PlanDraw {
     _instance_matrices: Option<Rc<InstanceMatrices>>,
+    opaque_strand: bool,
     draw: BatchDraw,
     textures: Vec<(ShaderStage, i64, Texture)>,
     samplers: Vec<(ShaderStage, i64, Sampler)>,
@@ -893,6 +898,8 @@ struct SunMap {
     key: String,
 }
 
+pub type StrandVisibilityFactory = fn(&Device) -> Result<(Pipeline, Pipeline), Error>;
+
 pub type SunFactory = Rc<dyn Fn(&Device) -> Result<Pipeline, Error>>;
 pub type VolumeLightFactory = Rc<dyn Fn(&Device) -> Result<(backend::Library, Pipeline), Error>>;
 pub type VolumePreviewFactory = fn(&Device) -> Result<(Pipeline, Pipeline), Error>;
@@ -968,6 +975,8 @@ pub struct SceneExecution {
     icb_stats: IcbStats,
     uploaded: i64,
     swept_unregistered: i64,
+    strand_visibility_factory: Option<StrandVisibilityFactory>,
+    strand_visibility: Option<(Pipeline, Pipeline)>,
     sun_factory: Option<SunFactory>,
     sun: Option<SunMap>,
     sun_passes: i64,
@@ -1329,6 +1338,7 @@ pub fn create(
     gpu_vertices: Option<GpuVerticesOwner>,
     sun_depth: Option<SunFactory>,
     volume_factories: Option<(SunFactory, VolumeLightFactory, Option<VolumePreviewFactory>)>,
+    strand_visibility_factory: Option<StrandVisibilityFactory>,
     offscreen: bool,
     driver: Box<dyn backend::Driver>,
     configuration: &Configuration,
@@ -1447,6 +1457,8 @@ pub fn create(
                 },
                 uploaded: 0,
                 swept_unregistered: 0,
+                strand_visibility_factory,
+                strand_visibility: None,
                 sun_factory: sun_depth,
                 sun: None,
                 sun_passes: 0,
@@ -2730,6 +2742,12 @@ fn auxiliary_signature(entry: &(Rc<AuxiliaryResource>, CachedAuxiliaryRef, Cache
     )
 }
 
+fn is_opaque_strand(slot: &PreparedSlot) -> bool {
+    slot.family == Scene3World && slot.blend == Blend::Replace
+        && slot.state.as_ref().and_then(|state| state.transform_uniforms.as_ref())
+            .is_some_and(|b| b.get(75 * 4..76 * 4) == Some(&WORLD_OPAQUE_STRAND.to_le_bytes()))
+}
+
 /// Submission signatures share the affine bytes, which are immutable, so a caller reusing its own
 /// buffer cannot turn into a false cache hit. Completed ring slices may be replayed when the whole uniform set is
 /// unchanged. A changed set gets a different page and offsets.
@@ -2737,7 +2755,7 @@ fn automatic_signature(slot: &PreparedSlot) -> AutomaticSignature {
     let mut signature_state = slot.state.clone().expect("slot state");
     if let Some(ui) = &slot.ui {
         return AutomaticSignature {
-            family: slot.family, blend: slot.blend, samples: slot.samples, state: signature_state, texture: None,
+            family: slot.family, opaque_strand: false, blend: slot.blend, samples: slot.samples, state: signature_state, texture: None,
             auxiliary: None, environment: None, buffer: 0, index_offset: 0, gpu_vertices: None, vertex_attributes: None, instance_matrices: None,
             uniform_buffer: None, uniform_offset: None, vertex_count: 0, index_count: 0, ui: Some(ui.identity()),
         };
@@ -2748,6 +2766,7 @@ fn automatic_signature(slot: &PreparedSlot) -> AutomaticSignature {
     }
     AutomaticSignature {
         family: slot.family,
+        opaque_strand: is_opaque_strand(slot),
         blend: slot.blend,
         samples: slot.samples,
         state: signature_state,
@@ -2774,6 +2793,7 @@ fn same_plan_shape(left: &[AutomaticSignature], right: &[AutomaticSignature]) ->
     left.len() == right.len()
         && left.iter().zip(right.iter()).all(|(a, b)| {
             a.family == b.family
+                && a.opaque_strand == b.opaque_strand
                 && a.blend == b.blend
                 && a.samples == b.samples
                 && a.state.viewport == b.state.viewport
@@ -3408,6 +3428,24 @@ fn encode_batch(value: &mut SceneExecution, encoder: &backend::RenderEncoder, co
         if !batch.resources.is_empty() {
             backend::use_resources(&encoder, &batch.resources)?;
         }
+        if let (Some(make), Some(draw)) = (value.strand_visibility_factory, strand_visibility_draw(batch)) {
+            if value.strand_visibility.is_none() {
+                value.strand_visibility = Some(make(&value.device)?);
+            }
+            let (tag, shade) = value.strand_visibility.as_ref().expect("strand visibility pipelines");
+            let bd = &draw.draw;
+            backend::set_render_pipeline(encoder, tag)?;
+            for (stage, index, buffer, offset) in &bd.buffers {
+                if *stage == ShaderStage::Vertex {
+                    backend::set_stage_buffer(encoder, *stage, *index, Some(*offset), buffer)?;
+                }
+            }
+            let (index_type, indices, offset, count) = bd.index.as_ref().expect("indexed strands");
+            backend::draw_indexed(encoder, bd.primitive, *index_type, indices, *offset, *count, Some(bd.instances))?;
+            backend::set_depth_state(encoder, Some(DepthState { depth_compare: Comparison::Equal, depth_write: false }))?;
+            encode_direct_draw(encoder, draw, shade)?;
+            return Ok(reopened);
+        }
         let icb = batch.icb.borrow().clone();
         match icb {
             Some(icb) => {
@@ -3420,40 +3458,62 @@ fn encode_batch(value: &mut SceneExecution, encoder: &backend::RenderEncoder, co
                     backend::draw_batch(&encoder, &batch.driver_draws)?;
                 } else {
                     for draw in &batch.draws {
-                        let bd = &draw.draw;
-                        backend::set_render_pipeline(&encoder, &bd.pipeline)?;
-                        for (stage, index, buffer, offset) in &bd.buffers {
-                            backend::set_stage_buffer(&encoder, *stage, *index, Some(*offset), buffer)?;
-                        }
-                        for (stage, index, texture) in &draw.textures {
-                            backend::set_stage_texture(&encoder, *stage, *index, texture)?;
-                        }
-                        for (stage, index, sampler) in &draw.samplers {
-                            backend::set_stage_sampler(&encoder, *stage, *index, sampler)?;
-                        }
-                        match (&bd.index, &draw.indirect) {
-                            (Some((index_type, buffer, offset, _)), Some((arguments, arguments_offset))) => {
-                                backend::draw_indexed_indirect(&encoder, bd.primitive, *index_type, buffer, *offset, arguments, *arguments_offset)?
-                            }
-                            (None, _) => {
-                                backend::draw(&encoder, bd.primitive, bd.vertex_start, bd.vertex_count, Some(bd.instances))?
-                            }
-                            (Some((index_type, buffer, offset, count)), None) => backend::draw_indexed(
-                                &encoder,
-                                bd.primitive,
-                                *index_type,
-                                buffer,
-                                *offset,
-                                *count,
-                                Some(bd.instances),
-                            )?,
-                        }
+                        encode_direct_draw(encoder, draw, &draw.draw.pipeline)?;
                     }
                 }
             }
         }
     }
     Ok(reopened)
+}
+
+fn encode_direct_draw(encoder: &backend::RenderEncoder, draw: &PlanDraw, pipeline: &Pipeline) -> Result<(), Error> {
+    let bd = &draw.draw;
+    backend::set_render_pipeline(encoder, pipeline)?;
+    for (stage, index, buffer, offset) in &bd.buffers {
+        backend::set_stage_buffer(encoder, *stage, *index, Some(*offset), buffer)?;
+    }
+    for (stage, index, texture) in &draw.textures {
+        backend::set_stage_texture(encoder, *stage, *index, texture)?;
+    }
+    for (stage, index, sampler) in &draw.samplers {
+        backend::set_stage_sampler(encoder, *stage, *index, sampler)?;
+    }
+    match (&bd.index, &draw.indirect) {
+        (Some((index_type, buffer, offset, _)), Some((arguments, arguments_offset))) => {
+            backend::draw_indexed_indirect(encoder, bd.primitive, *index_type, buffer, *offset, arguments, *arguments_offset)?
+        }
+        (None, _) => {
+            backend::draw(encoder, bd.primitive, bd.vertex_start, bd.vertex_count, Some(bd.instances))?
+        }
+        (Some((index_type, buffer, offset, count)), None) => backend::draw_indexed(
+            encoder,
+            bd.primitive,
+            *index_type,
+            buffer,
+            *offset,
+            *count,
+            Some(bd.instances),
+        )?,
+    }
+    Ok(())
+}
+
+fn strand_visibility_draw(batch: &BatchPlan) -> Option<&PlanDraw> {
+    let [draw] = batch.draws.as_slice() else { return None };
+    if !draw.opaque_strand || batch.samples != 1 || batch.state.depth_compare != Comparison::Less
+        || !batch.state.depth_write || batch.state.depth_load != Load::Clear || batch.state.depth_clear != 1.0
+        || draw.indirect.is_some()
+    {
+        return None;
+    }
+    let (_, _, _, count) = draw.draw.index.as_ref()?;
+    // Pack the winning primitive and instance into the existing color attachment's 24 RGB bits.
+    match draw.draw.primitive {
+        Primitive::LineList if draw.draw.instances == 1 && *count / 2 <= 1 << 24 => Some(draw),
+        Primitive::TriangleList if *count / 3 <= 64 && draw.draw.instances <= 1 << 18 => Some(draw),
+        _ => None,
+    }
 }
 
 fn encode_icb(icb: &Icb, draws: &[PlanDraw]) -> Result<(), Error> {
@@ -3619,7 +3679,11 @@ fn encode_frame(value: &mut SceneExecution, frame: &Acquired, clear: (f64, f64, 
                     let pass = if preview_composite.is_some() && open_pass_start == index {
                         "volume_reconstruct"
                     } else if open_pass_start == index {
-                        raster_pass_name(batch)
+                        if value.strand_visibility_factory.is_some() && strand_visibility_draw(batch).is_some() {
+                            "strand_visibility_draw"
+                        } else {
+                            raster_pass_name(batch)
+                        }
                     } else if batches[open_pass_start..=index].iter().all(|joined| joined.family == Scene3Volume) {
                         "volume_march"
                     } else {
@@ -4430,6 +4494,7 @@ fn assoc(table: &[(i64, i64)], slot: i64) -> i64 {
 /// One draw's plan: the bindings its pipeline's Lisp declaration order expects.
 fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Error> {
     let slot = &value.prepared_scratch.slots[index];
+    let opaque_strand = is_opaque_strand(slot);
     let family = slot.family;
     let blend = slot.blend;
     let samples = slot.samples;
@@ -4512,6 +4577,7 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
         let driver_pipeline = value.pipelines[variant].pipeline.clone();
         return Ok(PlanDraw {
             _instance_matrices: None,
+            opaque_strand: false,
             draw: BatchDraw {
                 pipeline: driver_pipeline,
                 buffers,
@@ -4724,6 +4790,7 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
     let driver_pipeline = value.pipelines[variant].pipeline.clone();
     Ok(PlanDraw {
         _instance_matrices: instance_matrices,
+        opaque_strand,
         draw: BatchDraw {
             pipeline: driver_pipeline,
             buffers,
@@ -5554,6 +5621,10 @@ pub fn destroy(value: &mut SceneExecution) -> Result<(), Error> {
     }
     for (_, sampler) in std::mem::take(&mut value.samplers) {
         record(backend::destroy_sampler(&sampler), &mut first);
+    }
+    if let Some((tag, shade)) = value.strand_visibility.take() {
+        record(backend::destroy_pipeline(&shade), &mut first);
+        record(backend::destroy_pipeline(&tag), &mut first);
     }
     if let Some(sun) = value.sun.take() {
         record(backend::destroy_texture(&sun.color), &mut first);

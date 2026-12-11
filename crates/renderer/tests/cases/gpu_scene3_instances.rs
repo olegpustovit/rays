@@ -211,18 +211,50 @@ fn gpu_scene3_strand_world_area_light_matches_mesh() {
         e.family = PipelineFamily::Scene3World;
         e.auxiliary = Some(world.clone());
         e.texture = Some(Rc::new(texture.clone()));
-        render(&runtime, vec![e])
+        e
     };
     for (mode, texture) in [(-1., texture("test-world-tinted", [170, 210, 230, 160])), (-2., texture("test-world-white", [255; 4]))] {
-        let reference = draw(0., &texture);
+        let reference = render(&runtime, vec![draw(0., &texture)]);
         assert!(reference[0] > 8 && reference[0] < 250, "the area light should contribute visible RGB");
-        let strand = draw(mode, &texture);
+        let strand = render(&runtime, vec![draw(mode, &texture)]);
         for row in 0..4 {
             for (pixel, expected) in strand[row * 256..][..16].chunks_exact(4).zip(reference[row * 256..][..16].chunks_exact(4)) {
                 assert!(pixel[..3].iter().zip(&expected[..3]).all(|(a, b)| a.abs_diff(*b) <= 1));
                 assert_eq!(pixel[3], expected[3]);
             }
         }
+    }
+    let white = texture("test-world-white", [255; 4]);
+    let overlapping = |mode: f32, layers: usize| {
+        let mut draw = draw(mode, &white);
+        draw.draw.state.depth_compare = Comparison::Less;
+        draw.draw.state.depth_write = true;
+        let mut vertices = f.vertices.repeat(layers);
+        let mut attributes = f.attributes.repeat(layers);
+        let mut indices = vec![0; layers * 12];
+        for (layer, (z, color)) in [(0.5, 0xff0000ff), (0.25, 0x00ff00ff), (0.25, 0x0000ffff)].into_iter().take(layers).enumerate() {
+            for i in layer * 3..(layer + 1) * 3 {
+                set(&mut vertices, i * 6 + 2, z);
+                set_u32(&mut attributes, i * 3, color);
+                set_u32(&mut indices, i, i as u32);
+            }
+        }
+        draw.draw.mesh = Mesh {
+            key: MeshKey::Host(format!("strand-depth-{layers}")),
+            vertices: new_bytes(vertices),
+            vertex_count: (layers * 3) as i64,
+            indices: new_bytes(indices),
+            index_count: (layers * 3) as i64,
+            ..f.mesh.clone()
+        };
+        draw.vertex_attributes = Some((format!("strand-depth-attributes-{layers}"), new_bytes(attributes)));
+        render(&runtime, vec![draw])
+    };
+    let nearest = overlapping(-2., 2);
+    assert_ne!(nearest, overlapping(-2., 1));
+    assert_eq!(nearest, overlapping(-2., 3), "strict depth keeps the first coplanar winner");
+    for _ in 0..3 {
+        assert_eq!(nearest, overlapping(scene_execution::WORLD_OPAQUE_STRAND, 3));
     }
     renderer::destroy(&runtime).unwrap();
 }

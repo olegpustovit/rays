@@ -1712,6 +1712,11 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
                                 if width_ == 0 && packed.vertex_attributes.1.is_empty() { -1. } else { width_ as f64 },
                             );
                         }
+                        if widths.is_some() && world_here.is_some() && d.texture.is_none()
+                            && d.material.diffuse.a == 255 && packed.opaque
+                        {
+                            put32(&mut transform_uniforms, 75, f64::from(se::WORLD_OPAQUE_STRAND));
+                        }
                         let state = se::State {
                             viewport: (x, y, width, height),
                             scissor: (x, y, width, height),
