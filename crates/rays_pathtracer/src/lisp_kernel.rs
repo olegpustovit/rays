@@ -124,6 +124,7 @@ pub fn table_types(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
         ("voldensity", array_of(Ty::Float)),
         ("volmajorants", array_of(Ty::Float)),
     ]).into_iter().flatten()).chain((f.volume && f.volume_emission).then(|| ("voltemperature", array_of(Ty::Float))))
+    .chain((f.volume && f.volume_flow).then(|| ("volflow", array_of(Ty::Float))))
 }
 
 fn inputs(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
@@ -132,11 +133,12 @@ fn inputs(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
         ("volorigin", Ty::Vec3),
         ("volsize", Ty::Vec3),
         ("volabsorption", Ty::Vec3),
-        ("volscattering", Ty::Float),
+        ("volscattering", Ty::Vec3),
         ("volg", Ty::Float),
     ]).into_iter().flatten()).chain((f.volume && f.volume_emission).then_some([("volemission", Ty::Vec3), ("volthreshold", Ty::Float), ("volemitdirect", Ty::Int)]).into_iter().flatten())
     .chain((f.volume && f.volume_remap).then_some([("volfloor", Ty::Float), ("volgamma", Ty::Float)]).into_iter().flatten())
     .chain((f.volume && f.volume_emission && f.volume_blackbody).then_some(("volkelvin", Ty::Float)))
+    .chain((f.volume && f.volume_flow).then_some([("volflowsize", Ty::Vec3), ("volflowfreq", Ty::Float), ("volflowphase", Ty::Float), ("volflowstrength", Ty::Float)]).into_iter().flatten())
     .chain((f.volume && f.volume_dual).then_some([("volgback", Ty::Float), ("volmix", Ty::Float)]).into_iter().flatten())
 }
 
@@ -208,6 +210,8 @@ pub struct Facts {
     pub spheres: bool,
     pub skip_triangles: bool,
     pub volume: bool,
+    pub volume_spectral: bool,
+    pub volume_flow: bool,
     pub volume_emission: bool,
     /// the medium's look (`rays::volume::Look`): density remap, blackbody emission, dual-lobe phase
     pub volume_remap: bool,
@@ -259,7 +263,8 @@ fn text_set(f: &Facts, preview_set: bool, wave: bool) -> Result<String, String> 
         let kelvin = if blackbody { "volkelvin" } else { "0." };
         let (gback, mix) = if f.volume_dual { ("volgback", "volmix") } else { ("0.", "0.") };
         let look = format!("{{:remap {} :floor {floor} :gamma {gamma} :blackbody {blackbody} :kelvin {kelvin} :dual {} :g2 {gback} :mix {mix}}}", f.volume_remap, f.volume_dual);
-        format!(" :medium {{:shape (volume_shape volres volorigin volsize) :density voldensity :majorants volmajorants :absorption volabsorption :scattering volscattering :g volg :emits {} :temperature {temperature} :emission {emission} :threshold {threshold} :emit-direct {direct} :look {look}}}", f.volume_emission)
+        let flow = if f.volume_flow { "{:active true :offsets volflow :size volflowsize :frequency volflowfreq :phase volflowphase :strength volflowstrength}" } else { "(medium-plain-flow voldensity)" };
+        format!(" :medium {{:shape (volume_shape volres volorigin volsize) :density voldensity :majorants volmajorants :absorption volabsorption :scattering volscattering :spectral {} :g volg :emits {} :temperature {temperature} :emission {emission} :threshold {threshold} :emit-direct {direct} :flow {flow} :look {look}}}", f.volume_spectral, f.volume_emission)
     } else {
         String::new()
     };
@@ -528,6 +533,8 @@ fn check_sketch_here() -> Result<(), String> {
         spheres: false,
         skip_triangles: false,
         volume: false,
+        volume_spectral: false,
+        volume_flow: false,
         volume_emission: false,
         volume_remap: false,
         volume_blackbody: false,

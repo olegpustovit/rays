@@ -160,6 +160,7 @@ struct VolumeTables {
     density: Buffer,
     majorants: Buffer,
     temperature: Option<Buffer>,
+    flow: Option<Buffer>,
     // Keeps a borrowed solver temperature buffer alive through the last trace.
     source: Option<rays::volume::Volume>,
 }
@@ -169,6 +170,7 @@ impl VolumeTables {
         let _ = b::destroy_buffer(&self.density);
         let _ = b::destroy_buffer(&self.majorants);
         if self.source.is_none() && let Some(t) = &self.temperature { let _ = b::destroy_buffer(t); }
+        if let Some(flow) = &self.flow { let _ = b::destroy_buffer(flow); }
     }
 }
 
@@ -1419,6 +1421,8 @@ fn lisp_facts(t: &PathTracer) -> lisp_kernel::Facts {
         spheres: t.gpu.tables.sphere_count > 0,
         skip_triangles: t.gpu.shape.curves_only,
         volume: t.volume.is_some(),
+        volume_flow: t.volume.as_ref().is_some_and(|v| v.flow.is_some()),
+        volume_spectral: t.volume.as_ref().is_some_and(|v| v.description.tracks_spectrally()),
         volume_emission: t.volume.as_ref().is_some_and(|v| v.temperature.is_some()),
         volume_remap: t.volume.as_ref().is_some_and(|v| v.description.look.remaps()),
         volume_blackbody: t.volume.as_ref().is_some_and(|v| v.description.look.ramp == rays::volume::Ramp::Blackbody),
@@ -1535,7 +1539,7 @@ fn lisp_words(t: &PathTracer, camera: &Camera, fov: f64, lo: i64, hi: i64) -> Ve
             ("volorigin", v.origin.to_vec()),
             ("volsize", v.size.to_vec()),
             ("volabsorption", v.absorption.to_vec()),
-            ("volscattering", vec![v.scattering]),
+            ("volscattering", v.scattering.to_vec()),
             ("volg", vec![v.anisotropy]),
         ]);
         if let Some(t) = &v.temperature {
@@ -1547,6 +1551,14 @@ fn lisp_words(t: &PathTracer, camera: &Camera, fov: f64, lo: i64, hi: i64) -> Ve
             if v.look.ramp == rays::volume::Ramp::Blackbody {
                 result.push(("volkelvin", vec![v.look.kelvin]));
             }
+        }
+        if let Some(flow) = &v.flow {
+            result.extend([
+                ("volflowsize", flow.size.to_vec()),
+                ("volflowfreq", vec![flow.frequency]),
+                ("volflowphase", vec![flow.phase.rem_euclid(1.)]),
+                ("volflowstrength", vec![flow.strength]),
+            ]);
         }
         if v.look.remaps() {
             result.extend([("volfloor", vec![v.look.density_floor]), ("volgamma", vec![v.look.density_gamma])]);
@@ -1585,11 +1597,12 @@ fn lisp_table(t: &PathTracer, tables: &crate::mesh_build::Tables, geo: &Buffer, 
         "cols" => (t.gpu.colors.clone(), count(&t.gpu.colors, 12)),
         "uvs" => (tables.uv.clone(), count(&tables.uv, 8)),
         "texels" => (tables.textures.clone(), count(&tables.textures, 4)),
-        "voldensity" | "volmajorants" | "voltemperature" => {
+        "voldensity" | "volmajorants" | "voltemperature" | "volflow" => {
             let v = t.volume.as_ref().expect("volume table");
             let table = match name {
                 "voldensity" => &v.density,
                 "volmajorants" => &v.majorants,
+                "volflow" => v.flow.as_ref().expect("flow map table"),
                 _ => v.temperature.as_ref().expect("temperature table"),
             };
             (table.clone(), count(table, 4))
@@ -1953,7 +1966,17 @@ pub fn set_volume(t: &mut PathTracer, volume: Option<&Volume>) -> Result<(), Str
                 return Err(error);
             }
         };
-        Some(VolumeTables { description: v.clone(), density, majorants, temperature, source: None })
+        let flow = v.flow.as_ref().filter(|flow| {
+            flow.strength > 0. && flow.frequency > 0. && flow.offsets.iter().any(|&v| v != 0.)
+        });
+        let flow = match flow.map(|flow| upload("pathtracer-flow-map", &flow.offsets)).transpose() {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                VolumeTables { description: v.clone(), density, majorants, temperature, flow: None, source: None }.destroy();
+                return Err(error);
+            }
+        };
+        Some(VolumeTables { description: v.clone(), density, majorants, temperature, flow, source: None })
     } else if t.volume.is_some() {
         None
     } else {
@@ -1973,6 +1996,9 @@ fn install_volume(t: &mut PathTracer, next: Option<VolumeTables>) {
 /// Install a scene medium, using its resident scalar buffers when available.
 pub fn set_scene_volume(t: &mut PathTracer, volume: Option<&SceneVolume>) -> Result<(), String> {
     let Some(volume) = volume else { return set_volume(t, None) };
+    if volume.description.flow.is_some() {
+        return set_volume(t, Some(&volume.materialize()));
+    }
     let buffers = rays::volume::device(&volume.source)
         .and_then(|source| source.buffers())
         .and_then(|buffers| buffers.downcast::<(Buffer, Option<Buffer>)>().ok());
@@ -2001,6 +2027,7 @@ pub fn set_scene_volume(t: &mut PathTracer, volume: Option<&SceneVolume>) -> Res
         density,
         majorants,
         temperature,
+        flow: None,
         source: Some(volume.source.clone()),
     }));
     Ok(())

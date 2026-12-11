@@ -4693,6 +4693,7 @@ impl Lowerer {
                         break E::residual::residual_binding(id, name)?;
                     }
                     Node::Get(get) => term = term.child(arena.get(get).value),
+                    Node::Assoc(assoc) => term = term.child(arena.assoc(assoc).value),
                     Node::Expanded(expanded) => term = term.child(arena.expanded(expanded).body),
                     Node::Op(op) if term.name(arena.op(op).op) == "exact" =>
                         term = term.child(arena.fields(arena.op(op).args).first()?.term),

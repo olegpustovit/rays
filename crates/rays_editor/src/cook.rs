@@ -1136,8 +1136,9 @@ impl rays::volume::DeviceVolume for SopDeviceVolume {
 pub fn volume_of_sop(v: &sop::volume::T) -> Result<rays::volume::Volume, String> {
     let [ox, oy, oz] = sop::volume::origin(v);
     let [sx, sy, sz] = sop::volume::size(v);
-    if !sop::volume::on_host(v) && !sop::volume::device(v).is_empty() {
-        let types = sop::volume::grid_types(v);
+    let types = sop::volume::grid_types(v);
+    let flow_type = types.iter().find(|(name, _)| name == "flow_map").map(|(_, c)| *c);
+    if flow_type.is_none() && !sop::volume::on_host(v) && !sop::volume::device(v).is_empty() {
         let scalar = |name: &str| types.iter().find(|(n, _)| n == name).map(|(_, c)| *c == 1);
         if scalar("density") != Some(true) {
             return Err("scene/volume requires a scalar density grid".to_owned());
@@ -1147,20 +1148,28 @@ pub fn volume_of_sop(v: &sop::volume::T) -> Result<rays::volume::Volume, String>
         }
         return rays::volume::create_device(sop::volume::resolution(v), vec3::create(ox, oy, oz), vec3::create(sx, sy, sz), Arc::new(SopDeviceVolume(v.clone())));
     }
-    let density = sop::volume::find(v, "density")
+    let grids = sop::volume::materialise(v).map_err(|d| rays_diagnostic::error_to_string(&d))?;
+    let grid = |name| grids.iter().find(|(n, _)| n == name).map(|(_, grid)| grid);
+    let density = grid("density")
         .filter(|g| g.components == 1)
         .ok_or_else(|| "scene/volume requires a scalar density grid".to_owned())?;
-    let temperature = match sop::volume::find(v, "temperature") {
+    let temperature = match grid("temperature") {
         Some(g) if g.components == 1 => Some(g.values.clone()),
         Some(_) => return Err("scene/volume requires a scalar temperature grid when present".to_owned()),
         None => None,
     };
-    rays::volume::create(
+    let flow_map = match grid("flow_map") {
+        Some(g) if g.components == 3 => Some(g.values.clone()),
+        Some(_) => return Err("scene/volume requires a vec3 flow_map grid when present".to_owned()),
+        None => None,
+    };
+    rays::volume::create_with_flow_map(
         sop::volume::resolution(v),
         vec3::create(ox, oy, oz),
         vec3::create(sx, sy, sz),
         density.values.clone(),
         temperature,
+        flow_map,
     )
 }
 

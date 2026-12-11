@@ -52,7 +52,7 @@
         (sop/volume_pack (assoc s :dye (exact (grid_map s (fn [(p : vec3)] (* (* 4.5 (jet p)) [0.15 0.55 0.95])))))))))
 
   ; Positive weight makes the dye sink. The hero grid has uniform cell sizes.
-  (graph ink :context sop [(nx : float 256.0) (ny : float 448.0) (nz : float 256.0) (weight : float 4.0) (sweeps : int 8) (dt : float 0.022) (confinement : float 14.0)]
+  (graph ink :context sop [(nx : float 256.0) (ny : float 448.0) (nz : float 256.0) (weight : float 4.0) (sweeps : int 8) (dt : float 0.022) (confinement : float 14.0) (detail : bool false)]
     (let* [res [nx ny nz]
            coarse (* 0.5 res)
            origin [-0.8 -1.8 -0.8]
@@ -66,13 +66,18 @@
                              :confinement confinement
                              :sweeps sweeps
                              :tier_b true
-                             :dye_advection "limited")))
+                             :dye_advection "limited"
+                             :flow_cycle (if detail 0.18 0.0))))
 
-  (graph scene :context scene
+  (graph scene :context scene [(spectral : bool false)]
     (let* [tank (scene/volume (ref ink)
                               :name "ink"
                               :absorption [9.8 2.4 0.42]
                               :scattering [8.0 8.0 8.0]
+                              :spectral spectral
+                              :flow_strength 0.85
+                              :flow_frequency 1400.0
+                              :flow_phase (* t 3.0)
                               :phase 0.32
                               :density_scale 13.0
                               :density_floor 2.0

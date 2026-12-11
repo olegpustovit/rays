@@ -41,6 +41,32 @@
   (medium-track-look s density majorants sigma scatter emits temperature emission threshold emit-direct
     (medium-plain-look) o d limit rng))
 
+; Three 80 nm bands from blue to red (420–660 nm). A cubic crossfade across each
+; 40 nm overlap gives a nonnegative, neutral-preserving RGB basis. The weights
+; sum to one, so the largest RGB coefficient also bounds its spectrum.
+(defn medium-spectral-blend :context value [(x : float)]
+  (let* [u (min 1. (max 0. (+ 0.5 (* 2. x))))]
+    (* (* u u) (- 3. (* 2. u)))))
+
+(defn medium-spectrum :context value [(rgb : vec3) (w : float)]
+  (if (< w 1.5)
+    (let* [u (medium-spectral-blend (- w 1.))]
+      (+ (* (- 1. u) rgb.z) (* u rgb.y)))
+    (let* [u (medium-spectral-blend (- w 2.))]
+      (+ (* (- 1. u) rgb.y) (* u rgb.x)))))
+
+; The uniformly sampled hero's fractional band coordinate gives one wavelength
+; in each band. Their box-filter averages are the tracer's linear red, green and
+; blue observations. Lights and surfaces supply band-constant RGB radiance.
+(defn medium-packet :context value [(rgb : vec3) (hero : float)]
+  (let* [w (- hero (float (floor hero)))]
+    [(medium-spectrum rgb (+ w 2.)) (medium-spectrum rgb (+ w 1.)) (medium-spectrum rgb w)]))
+
+(defn medium-hero :context value [(enabled : bool) (rng : int)]
+  (if enabled
+    (let* [r (draw rng)] {:w (* 3. r.v) :next r.next})
+    {:w 0. :next rng}))
+
 ; The look of scene_core::volume::Look the tracer honours. The flags are kernel facts (literals), so
 ; a medium without a look compiles to the kernels it had before looks existed.
 (defn medium-plain-look :context value []
@@ -69,6 +95,45 @@
    (emits : bool) (temperature : (array float)) (emission : vec3) (threshold : float) (emit-direct : bool)
    (look : {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float})
    (o : vec3) (d : vec3) (limit : float) (rng : int)]
+  (medium-track-packet s density majorants sigma [scatter scatter scatter] false emits temperature emission
+                       threshold emit-direct look (medium-plain-flow density) o d limit rng))
+
+; Periodic two-phase reset. The half-cycle offset lets each advection reset
+; at zero weight. Subtract the unadvected pattern so stagnant cells stay exact.
+(defn medium-flow-pattern :context value [(p : vec3)]
+  (* (* (sin (+ p.x (* 0.41 p.y))) (sin (+ p.y (* 0.63 p.z)))) (sin (+ p.z (* 0.57 p.x)))))
+
+(defn medium-flow-detail :context value [(p : vec3) (offset : vec3) (phase : float) (strength : float)]
+  (let* [a (- phase (float (floor phase))) phase-b (+ a 0.5)
+         b (- phase-b (float (floor phase-b)))
+         ramp (- 1. (abs (- (* 2. a) 1.)))
+         weight (* (* ramp ramp) (- 3. (* 2. ramp)))
+         base (medium-flow-pattern p)
+         da (- (medium-flow-pattern (- p (* offset a))) base)
+         db (- (medium-flow-pattern (- p (* offset b))) base)]
+    (+ 1. (* (* 0.5 strength) (+ (* weight da) (* (- 1. weight) db))))))
+
+(defn medium-flow-offset :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (offsets : (array float)) (p : vec3)]
+  (let* [c (volume_corners s p)
+         at (fn [(i : int) (j : int) (k : int)]
+              (let* [base (int/mul 3 (int/add i (int/mul s.nx (int/add j (int/mul s.ny k)))))]
+                [(array/nth offsets base) (array/nth offsets (int/add base 1)) (array/nth offsets (int/add base 2))]))
+         mix (fn [(a : vec3) (b : vec3) (w : float)] (+ a (* w (- b a))))
+         y0 (mix (mix (at c.i c.j c.k) (at c.i1 c.j c.k) c.tx) (mix (at c.i c.j1 c.k) (at c.i1 c.j1 c.k) c.tx) c.ty)
+         y1 (mix (mix (at c.i c.j c.k1) (at c.i1 c.j c.k1) c.tx) (mix (at c.i c.j1 c.k1) (at c.i1 c.j1 c.k1) c.tx) c.ty)]
+    (mix y0 y1 c.tz)))
+
+(defn medium-plain-flow :context value [(density : (array float))]
+  {:active false :offsets density :size [1. 1. 1.] :frequency 0. :phase 0. :strength 0.})
+
+(defn medium-track-packet :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float))
+   (majorants : (array float)) (sigma : vec3) (scatter : vec3) (spectral : bool)
+   (emits : bool) (temperature : (array float)) (emission : vec3) (threshold : float) (emit-direct : bool)
+   (look : {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float})
+   (flow : {:active bool :offsets (array float) :size vec3 :frequency float :phase float :strength float})
+   (o : vec3) (d : vec3) (limit : float) (rng : int)]
   (let* [n [(float s.nx) (float s.ny) (float s.nz)]
          q (* (/ (- o s.origin) s.size) n) v (* (/ d s.size) n)
          x (medium-slab q.x v.x n.x limit) y (medium-slab q.y v.y n.y limit) z (medium-slab q.z v.z n.z limit)
@@ -76,11 +141,17 @@
          nx (int/add 1 (int/div (int/sub s.nx 1) 8))
          ny (int/add 1 (int/div (int/sub s.ny 1) 8))
          nz (int/add 1 (int/div (int/sub s.nz 1) 8))
-         extinction (+ scatter (max sigma.x (max sigma.y sigma.z)))
+         scatter-max (max scatter.x (max scatter.y scatter.z))
+         extinction (+ scatter-max (max sigma.x (max sigma.y sigma.z)))
          ; Emission also needs events in transparent gas. A unit coefficient keeps their rate
          ; proportional to the density bound even when the absorption coefficient is zero.
          proposal (if emits (max extinction 1.) extinction)
-         scatters (> scatter 0.)
+         scatters (> scatter-max 0.)
+         ; Balance MIS over the three hero strategies. At each tentative event,
+         ; choosing a uniform strategy and drawing its Bernoulli is equivalent
+         ; to drawing one Bernoulli at the mean. Divide each spectral integrand
+         ; by that mixture probability, for both scattering and continuation.
+         scatter-proposal (if spectral (dot scatter [0.3333333333333333 0.3333333333333333 0.3333333333333333]) scatter.x)
          white [1. 1. 1.] zero [0. 0. 0.]]
     (if (and (< entry exit) (> proposal 0.))
       (let* [p (+ q (* v entry)) length (- exit entry)
@@ -94,7 +165,8 @@
                         tz (medium-wall a.k n.z p.z v.z length)
                         wall (min tx (min ty tz)) end (min wall length)
                         brick (int/add a.i (int/mul nx (int/add a.j (int/mul ny a.k))))
-                        density-bound (array/nth majorants brick)
+                        base-bound (array/nth majorants brick)
+                        density-bound (if flow.active (* base-bound (+ 1. flow.strength)) base-bound)
                         ; ponytail: direct temperature emission uses a unit floor on every brick.
                         ; Build a temperature occupancy table if empty emissive bricks dominate the walk.
                         bound (if (and emits emit-direct) (max 1. density-bound) density-bound)
@@ -105,9 +177,15 @@
                         flight (if active (/ (- 0. (log (max 0.0000000298023223876953125 r.v))) rate) 0.)
                         candidate (+ a.t flight) event (and active (< candidate end))]
                    (if event
-                     (let* [pos (+ p (* v candidate)) rho (medium-remap look (max 0. (medium-grid sample-shape density pos)))
+                     (let* [pos (+ p (* v candidate))
+                            base-rho (medium-remap look (max 0. (medium-grid sample-shape density pos)))
+                            rho (if (and flow.active (> base-rho 0.))
+                                  (* base-rho (medium-flow-detail (* (* (/ pos n) flow.size) flow.frequency)
+                                                (* (medium-flow-offset sample-shape flow.offsets pos) flow.frequency)
+                                                flow.phase flow.strength))
+                                  base-rho)
                             fraction (min 1. (/ rho bound)) accept (draw r.next)
-                            real (/ (* scatter fraction) proposal)
+                            real (/ (* scatter-proposal fraction) proposal)
                             hit (and scatters (< accept.v real))
                             ; Poisson event estimator of Tr * j / rate, before this event updates Tr.
                             light (if emits
@@ -117,9 +195,13 @@
                                                      (if look.blackbody (* emission (medium-blackbody (* heat look.kelvin))) (* emission heat)))))
                                     a.light)
                             kept (- white (* sigma (/ fraction proposal)))
-                            tr (* a.tr (if scatters (/ (- kept real) (max 0.0000001 (- 1. real))) kept))]
+                            null (- kept (* scatter (/ fraction proposal)))
+                            tr (* a.tr (if spectral
+                                         (if hit (/ scatter scatter-proposal)
+                                           (/ [(max 0. null.x) (max 0. null.y) (max 0. null.z)] (- 1. real)))
+                                         (if hit white (if scatters (/ (- kept real) (max 0.0000001 (- 1. real))) kept))))]
                        {:i a.i :j a.j :k a.k :t candidate :rng (if scatters accept.next r.next)
-                        :tr (if hit a.tr tr) :light light :hit hit :done hit})
+                        :tr tr :light light :hit hit :done hit})
                      (let* [i (if (<= tx wall) (int/add a.i (if (> v.x 0.) 1 -1)) a.i)
                             j (if (<= ty wall) (int/add a.j (if (> v.y 0.) 1 -1)) a.j)
                             k (if (<= tz wall) (int/add a.k (if (> v.z 0.) 1 -1)) a.k)
@@ -159,12 +241,12 @@
 
 (defn medium-shadow :context value
   [(m : {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float)
-         :majorants (array float) :absorption vec3 :scattering float :g float
+         :majorants (array float)
+         :flow {:active bool :offsets (array float) :size vec3 :frequency float :phase float :strength float}
          :look {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}})
-   (visible : bool) (o : vec3) (d : vec3) (limit : float) (rng : int)]
+   (sigma : vec3) (visible : bool) (o : vec3) (d : vec3) (limit : float) (rng : int)]
   (if visible
-    (let* [sigma (+ m.absorption [m.scattering m.scattering m.scattering])
-           trans (medium-track-look m.shape m.density m.majorants sigma 0. false m.density [0. 0. 0.] 0. false m.look o d limit rng)]
+    (let* [trans (medium-track-packet m.shape m.density m.majorants sigma [0. 0. 0.] false false m.density [0. 0. 0.] 0. false m.look m.flow o d limit rng)]
       {:tr trans.tr :rng trans.rng})
     {:tr [1. 1. 1.] :rng rng}))
 

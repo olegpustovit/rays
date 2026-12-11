@@ -2123,16 +2123,16 @@ evaluated instance. Derived auxiliary objects are read-only; their inspector nam
 edit route, and shared reconciliation refuses write-back with the viewport identity. Editing
 reference overrides remains the authored route.
 
-Light `:intensity` and `:color` retain residual expressions and resolve at the editor
+Light `:intensity` and `:color` and volume `:flow_phase` retain residual expressions and resolve at the editor
 timeline's `t` during composition, including independent preview overrides. The saved document
 stays at its checked source-derived state; object and panel identities, SOP networks and
 prepared geometry stay unchanged. Only recorded live fields are evaluated, using checked port
 descriptors. One resolved scene is cached by authored scene, drives and time. A failed or
-non-finite field evaluation keeps that light's last successful values while healthy siblings
+non-finite field evaluation keeps that object's last successful values while healthy siblings
 advance, reports `E_CONTEXT_LIVE` with object, view and field attribution, and clears on
 recovery. Intensity and color use the schema's ordinary hard-bound normalization.
 
-Time-dependent fields in scene, World, settings, editor and material structs are refused when
+Other time-dependent fields in scene, World, settings, editor and material structs are refused when
 installing the document or reading startup configuration, with `E_CONTEXT_TIME` naming the
 graph and field; they are never silently evaluated at zero. Live SOP and value drives remain
 supported, including scene references to time-driven geometry. Startup window settings and

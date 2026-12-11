@@ -349,6 +349,42 @@ fn live_sop_arguments_lower_for_transform_grid_sin() {
 }
 
 #[test]
+fn volume_flow_map_and_spectral_controls_are_editable() {
+    let ws = ws_of_text(r#"(workspace volume_detail
+      (graph smoke :context sop
+        (let* [d (sop/volume :field (fn [p] 0.5))
+               f (sop/volume :field (fn [p] 0.0))
+               mapped (sop/volume_flow_map d d :cycle 0.25)] mapped))
+      (graph scene :context scene
+        (let* [fog (scene/volume (ref smoke) :flow_phase (* t 3.0))] fog)))"#);
+    let cat = catalog();
+    let scope = flow_graph::projection::of_graph(&cat, &ws.checked, "smoke").unwrap();
+    let card = scope.nodes.iter().find(|node| node.head == "sop/volume_flow_map").unwrap();
+    assert_eq!(card.rows.iter().filter(|row| row.ty == Some(flow_syntax::ty::volume())).count(), 2);
+    let scope = flow_graph::projection::of_graph(&cat, &ws.checked, "scene").unwrap();
+    let card = scope.nodes.iter().find(|node| node.head == "scene/volume").unwrap();
+    assert!(card.rows.iter().any(|row| row.key == ArgKey::Kw("spectral".into()) && row.ty == Some(flow_syntax::ty::Ty::Bool)));
+    let ops = [
+        Op::Connect { node: names(&["smoke", "mapped"]), key: ArgKey::Pos(1), src: "f".into(), iter: false },
+        Op::SetArg { node: names(&["smoke", "mapped"]), key: ArgKey::Kw("cycle".into()), sub: vec![], value: parse1("0.5") },
+        Op::SetArg { node: names(&["scene", "fog"]), key: ArgKey::Kw("spectral".into()), sub: vec![], value: parse1("true") },
+    ];
+    let mut doc = lower(None, &ws);
+    for op in ops {
+        let ws = workspace_doc::edit(&cat, &doc.workspace.ws, &op).unwrap();
+        doc = lower(Some(&doc), &ws);
+    }
+    let text = source(&doc);
+    assert!(text.contains("sop/volume_flow_map d f :cycle 0.5"), "{text}");
+    let scene = document::scene_graph(&doc);
+    let id = crate::objects::ids("volume", &scene).next().unwrap();
+    assert!(crate::objects::volume::to_medium(kg::find(&scene, id).unwrap()).unwrap().spectral);
+    let (animated, errors) = lowering::resolve_scene(None, None, None, &doc, 0.25);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(crate::objects::volume::to_medium(kg::find(&animated, id).unwrap()).unwrap().flow_phase, 0.75);
+}
+
+#[test]
 fn scene_volume_lowers_with_medium_and_matches_manifest() {
     let text = r#"(workspace volume_scene
   (graph smoke :context sop (sop/volume :resolution [4 4 4] :field (fn [p] 0.5)))

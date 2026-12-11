@@ -96,7 +96,9 @@ fn uniform(resolution: [usize; 3], origin: [f64; 3], size: [f64; 3], absorption:
         size,
         density: Arc::new(vec![1.; resolution.iter().product()]),
         absorption,
-        scattering,
+        scattering: [scattering; 3],
+        spectral: false,
+        flow: None,
         anisotropy: 0.,
         temperature: None,
     }
@@ -121,7 +123,9 @@ pub fn smoke_sphere(n: usize, origin: [f64; 3]) -> p::Volume {
         size: [2.; 3],
         density: Arc::new(density),
         absorption: [0.4, 0.8, 1.6],
-        scattering: 3.,
+        scattering: [3.; 3],
+        spectral: false,
+        flow: None,
         anisotropy: 0.3,
         temperature: None,
     }
@@ -270,9 +274,40 @@ fn determinism() {
     p::destroy(&mut fresh);
 }
 
-fn wavefront_medium_determinism() {
+fn spectral_grey_is_identical() {
     if !common::gpu() { return; }
-    let (scene, volume, camera) = smoke_scene();
+    let mut volume = uniform([9, 1, 1], [-1., -2., -2.], [2., 4., 4.], [0.25; 3], 0.5);
+    let scene = scene(vec![hidden()], vec![], environment([0.6; 3], [0.6; 3]), vec![]);
+    let camera = looking([-3., 0., 0.], [0., 0., 0.], 0.4);
+    let options = p::CreateOptions { spp: Some(2), bounces: Some(3), ..Default::default() };
+    let mut tracer = get(p::create(&options, 16, 12, &scene));
+    let capture = |tracer: &mut p::PathTracer, volume: &p::Volume| {
+        get(p::set_volume(tracer, Some(volume)));
+        p::reset(tracer);
+        pt::frame(tracer, &camera);
+        pt::pixels(tracer)
+    };
+    let rgb = capture(&mut tracer, &volume);
+    volume.spectral = true;
+    let spectral = capture(&mut tracer, &volume);
+    p::destroy(&mut tracer);
+    assert_eq!(rgb, spectral, "spectral toggle changed a grey medium");
+}
+
+fn wavefront_medium_determinism(spectral: bool) {
+    if !common::gpu() { return; }
+    let (scene, mut volume, camera) = smoke_scene();
+    if spectral {
+        volume.spectral = true;
+        volume.scattering = [0.8, 2.5, 4.];
+        volume.flow = Some(rays_pathtracer::volume::FlowMap {
+            offsets: Arc::new([0.1, 0.02, -0.07].repeat(volume.density.len())),
+            size: volume.size,
+            frequency: 120.,
+            phase: 0.37,
+            strength: 0.8,
+        });
+    }
     let options = p::CreateOptions { spp: Some(2), bounces: Some(3), ..Default::default() };
     let mut tracer = get(p::create(&options, 24, 18, &scene));
     get(p::set_volume(&mut tracer, Some(&volume)));
@@ -287,6 +322,7 @@ fn wavefront_medium_determinism() {
     let wavefront = capture(&mut tracer);
     assert!(p::private::wavefront_active(&tracer));
     let worst = fused.iter().zip(&wavefront).map(|(&a, &b)| a.abs_diff(b)).max().unwrap();
+    println!("fused/wavefront worst channel delta: {worst}/255");
     assert!(worst <= 2, "wavefront medium differs by {worst}/255");
     assert_eq!(capture(&mut tracer), wavefront);
     p::destroy(&mut tracer);
@@ -349,7 +385,7 @@ fn strands_in_smoke() {
     }
     let (s, camera) = strand_scene();
     let mut v = smoke_sphere(16, [-1., 0., -1.]);
-    v.scattering = 0.6;
+    v.scattering = [0.6; 3];
     v.absorption = [0.1, 0.2, 0.3];
     let r = run("strands in smoke", &s, Some(&v), &camera, (32, 24), 2, 4, 2);
     assert_strands(&r);
@@ -430,12 +466,14 @@ pub const CASES: &[(&str, fn())] = &[
     ("moving_camera_volume_preview", moving_camera_volume_preview),
     ("medium_transmission", transmission),
     ("medium_furnace", furnace),
+    ("spectral_grey_is_identical", spectral_grey_is_identical),
     ("medium_shadow", shadow),
     ("medium_emission", emission),
     ("medium_smoke", smoke),
     ("medium_smoke_emission", smoke_emission),
     ("medium_determinism", determinism),
-    ("wavefront_medium_determinism", wavefront_medium_determinism),
+    ("wavefront_medium_determinism", || wavefront_medium_determinism(false)),
+    ("wavefront_spectral_flow_determinism", || wavefront_medium_determinism(true)),
     ("wavefront_selection_volume", || wavefront_selection(false)),
     ("wavefront_selection_strands_in_volume", || wavefront_selection(true)),
     ("strand_parity", strands),
