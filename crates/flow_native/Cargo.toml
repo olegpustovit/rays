@@ -33,6 +33,7 @@ mem = { path = "../mem" }
 rays_diagnostic = { path = "../rays_diagnostic" }
 
 [dev-dependencies]
+flow_web = { path = "../flow_web" }
 flow_ir = { path = "../flow_ir" }
 
 [target.'cfg(any(windows, target_os = "linux"))'.dev-dependencies]

@@ -162,6 +162,7 @@ dependencies = [
  "flow_shader",
  "flow_sop",
  "flow_syntax",
+ "flow_web",
  "input",
  "mem",
  "mem_sys",
