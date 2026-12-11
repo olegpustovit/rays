@@ -1068,17 +1068,20 @@ pub fn qualify_workspace(options: &QualifyOptions, workspace: &w::Workspace) -> 
         called: HashMap::new(),
         called_seen: HashMap::new(),
     };
-    for graph in workspace.defs.iter() { walker.callable(&vec![format!("def:{}", graph.name).into()], graph.body.arena(), graph.body.row_id()); }
-    for collect in [true, false] {
-        walker.collect = collect;
-        walker.called.clear();
-        walker.called_seen.clear();
-        for (i, graph) in workspace.graphs.iter().chain(workspace.defs.iter()).enumerate() {
-            let owner: Path = if i >= workspace.graphs.len() { vec![format!("def:{}", graph.name).into()] } else { vec![graph.name.clone().into()] };
-            for (_, _, term) in &graph.inputs {
-                if let Some(term) = term { walker.walk(&owner, term.arena(), term.row_id()); }
+    // A library-only workspace evaluates no graph, so no producers can be observed.
+    if !workspace.graphs.is_empty() {
+        for graph in workspace.defs.iter() { walker.callable(&vec![format!("def:{}", graph.name).into()], graph.body.arena(), graph.body.row_id()); }
+        for collect in [true, false] {
+            walker.collect = collect;
+            walker.called.clear();
+            walker.called_seen.clear();
+            for (i, graph) in workspace.graphs.iter().chain(workspace.defs.iter()).enumerate() {
+                let owner: Path = if i >= workspace.graphs.len() { vec![format!("def:{}", graph.name).into()] } else { vec![graph.name.clone().into()] };
+                for (_, _, term) in &graph.inputs {
+                    if let Some(term) = term { walker.walk(&owner, term.arena(), term.row_id()); }
+                }
+                walker.walk(&owner, graph.body.arena(), graph.body.row_id());
             }
-            walker.walk(&owner, graph.body.arena(), graph.body.row_id());
         }
     }
     drop(index_phase);

@@ -263,13 +263,39 @@ fn set_color() {
     session::close(&mut s);
 }
 
+fn inventory_keys() -> Vec<String> {
+    let native = sop::nodes::factories();
+    catalog::with_library(native.iter().map(catalog::descriptor).collect())
+        .into_iter()
+        .map(|entry| entry.qualified.strip_prefix("sop/").unwrap().to_owned())
+        .collect()
+}
+
+fn membership_factories(shard: usize) {
+    // Check library factories in smaller groups. Transitive dependencies may
+    // also be built, but must be registered once and belong to the same catalog.
+    let mut keys = inventory_keys();
+    keys.sort();
+    let expected: Vec<_> = keys.iter().skip(shard).step_by(8).map(String::as_str).collect();
+    let built = factories_for(&expected);
+    let mut actual = std::collections::BTreeSet::new();
+    for factory in &built {
+        let name = edit::factory_key(factory);
+        assert!(keys.iter().any(|key| key == name), "unexpected factory {name}");
+        assert!(actual.insert(name), "duplicate factory {name}");
+    }
+    for name in expected {
+        assert!(actual.contains(name), "missing factory {name}");
+    }
+}
+
 fn membership() {
-    let keys: Vec<String> = registered_factories().iter().map(|f| edit::factory_key(f).to_owned()).collect();
-    // 162 SOP nodes and the three native carriers of ported ones (image_texels, pack_instances, subdivide_cracks)
+    let keys = inventory_keys();
+    // The full inventory includes the native carriers and the embedded volume nodes.
     let mut unique = keys.clone();
     unique.sort();
     unique.dedup();
-    check(keys.len() == 165 && unique.len() == 165, &format!("combined SOP registry has a missing or duplicate factory key ({} / {})", keys.len(), unique.len()));
+    check(keys.len() == 180 && unique.len() == 180, &format!("combined SOP registry has a missing or duplicate factory key ({} / {})", keys.len(), unique.len()));
     check(keys.iter().any(|k| k == "material"), "SOP editor catalog is missing material");
     for gone in ["delete_attribute", "bounding_box", "rename_group", "rename_attribute", "group_promote", "promote_attribute"] {
         check(!keys.iter().any(|k| k == gone), &format!("duplicate {gone} factory remains registered"));
@@ -764,6 +790,14 @@ pub fn cases() -> Vec<(&'static str, fn())> {
         ("sopcat_motion", motion),
         ("sopcat_set_color", set_color),
         ("sopcat_membership", membership),
+        ("sopcat_membership_factories_0", || membership_factories(0)),
+        ("sopcat_membership_factories_1", || membership_factories(1)),
+        ("sopcat_membership_factories_2", || membership_factories(2)),
+        ("sopcat_membership_factories_3", || membership_factories(3)),
+        ("sopcat_membership_factories_4", || membership_factories(4)),
+        ("sopcat_membership_factories_5", || membership_factories(5)),
+        ("sopcat_membership_factories_6", || membership_factories(6)),
+        ("sopcat_membership_factories_7", || membership_factories(7)),
         ("sopcat_manifest", manifest_default),
         ("sopcat_graph_edits", run_body),
         ("sopcat_morph_sketch", morph_sketch),
