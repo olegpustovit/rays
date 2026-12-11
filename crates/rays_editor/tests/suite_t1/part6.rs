@@ -24,6 +24,7 @@ pub fn run_studio_keywords() {
         return;
     }
     let mut r = Run::new(editor(&studio_text()));
+    r.e.core.ui.borrow_mut().set_a11y(true);
     let click = |r: &mut Run, p: (f64, f64)| {
         big(r, &[], p, vec![Event::PointerMoved(p)]);
         big(r, &[LB], p, vec![Event::PointerPressed(LB, p)]);
@@ -68,14 +69,18 @@ pub fn run_studio_keywords() {
     click(&mut r, ((x + w / 2) as f64, (y + 1.max(h / 2)) as f64));
     check(r.dump("scope selected") == "editor/studio", &format!("the studio card is not where the test clicks: {}", r.dump("scope selected")));
     // Dismiss in the status strip: the graph background now clears selection.
-    let pick = |r: &mut Run, dy: f64| {
+    let pick = |r: &mut Run, name| {
         click(r, (700., 887.));
-        click(r, (1390., 217.));
-        click(r, (1390., 217. + dy));
+        let row = pxui::testing::find(&r.e.core.ui.borrow(), pxui::Role::Label, "Size")
+            .expect("Size inspector row");
+        click(r, (f64::from(row.x + row.w * 0.75), f64::from(row.y + row.h / 2.0)));
+        let item = pxui::testing::find(&r.e.core.ui.borrow(), pxui::Role::MenuItem, name)
+            .expect("split size option");
+        click(r, (f64::from(item.x + item.w / 2.0), f64::from(item.y + item.h / 2.0)));
     };
-    pick(&mut r, 27.);
+    pick(&mut r, "By ratio");
     check(has(&r.source(), "studio (ui/split_at \"horizontal\" 0.1505 outline work)") && r.undo_label() == Some("Resize panel".into()), &format!("the Size row did not size the split by its ratio: {}", r.source()));
-    pick(&mut r, 75.);
+    pick(&mut r, "Second side fixed");
     check(has(&r.source(), "studio (ui/split \"horizontal\" outline work :second_size 1223)"), &format!("the Size row did not fix the second side at its points: {}", r.source()));
     r.close();
 }
