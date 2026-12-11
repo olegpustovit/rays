@@ -223,3 +223,45 @@ Vulkan ICB re-encoding rebinds its slot. Open:
 - **sketches/ still carry the old look.** The vol-smoke final scenes live in rays-vol-out/smoke/scenes; porting them to
   sketches/plume.rays, ink_drop.rays, smoke_strands.rays needs the fmt fixtures and showcase tests updated with them.
 - **Debug-profile ink step timings** not taken (GPU held for final renders).
+
+## RTX 2080 Ti Vulkan follow-up (vol-rtx2)
+
+- Fixed in PXUI `971dfd1b`, pinned by Rays `2748c5541`: the Vulkan Rust validator accepts
+  premultiplied rendering. Before the fix, Vulkan rejected mode 6 and both raster and
+  path-traced PNG export failed with an invalid pipeline descriptor. The blend-pixel test and
+  path-traced image emission passed after the fix.
+- Qualified in `e2f6e9f29`: GPU-authored native triangle strands traced and refit on Vulkan
+  after a geometry change. The focused case passed in 1.687 s, including host/device pixel
+  parity and zero geometry readback. The standalone smoke-strand cook passed in 4.013 s.
+  Ribbon/tube parity and forced procedural instancing passed. The resident editor cook
+  parity case and the resident raster display case still time out at 5 s when run alone.
+- Qualified in `e2f6e9f29`: open-top projection at 192x512x192 executed 229 GPU dispatches
+  with 18,874,368 cells, mean absolute divergence 0.007582671 and top-layer mean
+  0.003151832 (both below 0.01). GPU time was 34.657 ms. The 512^3 uint32 index test passed
+  in 0.238 s and sampled across 2^24 and at the tail.
+- Open: the same pressure fixture at 192x464x192 and physical size [2.6, 6.2833, 2.6]
+  produced whole-grid mean absolute divergence 0.073553321 while its outlet layer stayed
+  below the bound at 0.003135970. The reason for the resolution sensitivity is unisolated.
+  Reproduce by adding that dimension and size to `open_pressure_projection_native` in
+  `solver_bench`. The real scene's outlet divergence remains open as well.
+- Open: a full 512^3 tier-A smoke probe using `workload("smoke", [512; 3], false)` with
+  `RAYS_BENCH=1` and `RAYS_BENCH_PROBE=1` timed out before it reported a completed step.
+  The command took 252.9 s including build, and the runner recorded 160.0 s for the
+  timed-out process. VRAM fit and finite solver output remain unverified.
+- Fixed in `5ff8fdef6`: on Vulkan, automatic mode uses fused tracing for isolated
+  native triangle strands. At 1080p and 64 spp, warm fused/wavefront mean times were
+  529/757 ms for native strands, 307/754 ms for smoke only, and 1914/949 ms for
+  native strands plus smoke. All nine benchmark PNG pairs matched byte for byte.
+  Auto-selection and wavefront determinism passed under the existing 5 s case limit.
+- Fixed in `e2f6e9f29`: the Windows `run_movers` test clicks the actual accessibility
+  button and passed in 0.265 s. Other Windows editor UI, inspector, and allocation
+  failures remain open. The unsharded `gpu_editor` and `flow_sop --lib` runs hit the
+  60 s cap. PXUI `a40c2fd1`, pinned by Rays `40ace9b12`, adds `cargo t --shard N/M`
+  to run the same cases across capped invocations. Separate cases still need fixes
+  where their assertions fail or their individual runtimes exceed 5 s.
+- Fixed in `68bbaeb4b`: regenerated the flow manifest with the shipped
+  `sop/material` strand reference. `node_goldens_3` passed after regeneration.
+- Three consecutive frames per checked-in sketch (plume 22-24, ink_drop 60-62,
+  smoke_strands 30-32) completed at 1080p in raster and at 256 spp path traced.
+  The 18 verified JPEG copies, PNGs, per-frame measurements, and NVIDIA telemetry
+  are in `D:\rays-vol-out\final\vol-rtx2`.
