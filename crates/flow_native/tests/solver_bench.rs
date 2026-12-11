@@ -133,7 +133,11 @@ fn smoke_outlet_parity(tier_b: bool) {
 
 fn ink_limited_parity() {
     let source = solver_source("ink", [8; 3], 3, true)
-        .replace(":dt 0.04", r#":dt 0.04 :dye_advection "limited" :confinement 16.0"#)
+        .replace(":dt 0.04", r#":dt 0.06 :dye_advection "limited" :confinement 16.0"#)
+        .replace(
+            ":velocity (array/vec3 n [0.0 (* k 0.1) 0.0])",
+            ":velocity (exact (grid_map s (fn [(p : vec3)] [0.0 (* k (* 3.0 (sin (* p.x 6.283185307179586)))) 0.0])))",
+        )
         .replace(
             ":dye (array/vec3 n [k (* k 0.5) 0.0])",
             ":dye (exact (grid_map s (fn [(p : vec3)] [(* k p.x) (* k p.y) (* k p.z)])))",
@@ -353,11 +357,14 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
 
 // RAYS_BENCH_SCENE=<file.rays> [RAYS_BENCH_GRAPH=smoke] [RAYS_BENCH_FRAMES=61]: a scene's solver graph
 // cooked through this bench's session, per step: the reference for the editor's `rays render` route.
-// RAYS_BENCH_DIAGNOSTICS=<stride> reads the grids after timing for stability diagnostics.
+// RAYS_BENCH_DIAGNOSTICS=<stride> reads grids after timing for stability diagnostics.
+// RAYS_BENCH_KERNELS=1 profiles dispatches at frame 3 or RAYS_BENCH_KERNEL_FRAME.
 fn scene_workload() {
     let Some(path) = std::env::var_os("RAYS_BENCH_SCENE") else { return };
     let graph = std::env::var("RAYS_BENCH_GRAPH").unwrap_or_else(|_| "smoke".to_owned());
     let frames: i64 = std::env::var("RAYS_BENCH_FRAMES").ok().and_then(|f| f.parse().ok()).unwrap_or(61);
+    let profile = std::env::var("RAYS_BENCH_KERNELS").as_deref() == Ok("1");
+    let profile_at: i64 = std::env::var("RAYS_BENCH_KERNEL_FRAME").ok().and_then(|f| f.parse().ok()).unwrap_or(3);
     let diagnostics = std::env::var("RAYS_BENCH_DIAGNOSTICS").ok()
         .and_then(|s| s.parse::<i64>().ok()).filter(|&stride| stride > 0);
     let (host, queue, config) = native();
@@ -369,6 +376,10 @@ fn scene_workload() {
     for frame in 0..frames {
         let before = host::stats(&host);
         let timing = ogpu::gpu_timing(&queue);
+        let profile_frame = profile && frame == profile_at;
+        if profile_frame {
+            host::start_dispatch_profile(&host);
+        }
         let started = Instant::now();
         let output = cook(&mut session, &root, frame);
         let submitted = ogpu::gpu_timing(&queue).submitted_epoch;
@@ -379,6 +390,21 @@ fn scene_workload() {
         sample_line(&format!("scene step {frame}: wall {:.1} ms, GPU {:.1} ms, {} submissions, {} payload bytes",
             started.elapsed().as_secs_f64() * 1e3, (after.gpu_seconds - timing.gpu_seconds) * 1e3,
             after.submitted_epoch - timing.submitted_epoch, host::stats(&host).payload_readback_bytes - before.payload_readback_bytes));
+        if profile_frame {
+            let names = host::finish_dispatch_profile(&host);
+            let samples = ogpu::take_dispatch_timings(&queue);
+            assert_eq!(samples.len() as i64, host::stats(&host).resident_dispatches - before.resident_dispatches);
+            let mut regions = std::collections::BTreeMap::<_, (usize, f64)>::new();
+            for sample in samples {
+                let (name, _) = &names[sample.tag as usize - 1];
+                let region = regions.entry(name).or_default();
+                region.0 += 1;
+                region.1 += sample.seconds * 1_000.0;
+            }
+            for (name, (count, ms)) in regions {
+                sample_line(&format!("scene frame {frame}: kernel {name}, {count} dispatches, {ms:.3} GPU ms"));
+            }
+        }
         if diagnostics.is_some_and(|stride| frame % stride == 0) {
             let v = payload::volume(&output.payload).unwrap();
             let velocity = &volume::find(&v, "velocity").unwrap().values;
