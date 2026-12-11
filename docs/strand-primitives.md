@@ -34,3 +34,69 @@ The December 11, 2026 run on the 16 GB Apple M1 used `smoke_strands.rays` at 192
 | Resolve, sum of 8 dispatches | 13.667 ms | 13.483 ms | 12.270 ms |
 
 For each ablation, remove the other object from `scene/merge` and render frame 1. Removing either object changes the rays and shading paths, so the columns cannot be subtracted to isolate a function’s time. Strand BVH storage was 2,253,568 bytes, mean segment AABB volume was 1.490×10⁻⁶ world units³, and mean neighbouring AABB overlap was 0.1511 across 25,440 pairs. The separately submitted profile differed from the ordinary export in 14 of 8,294,400 channel bytes, with a maximum difference of 9.
+
+## Material methods
+
+The comparison keeps the baseline scene and shading values. A material graph
+supplies the method through `sop/material`. Frames 1 and 2 are the warm pair.
+Raster GPU time is the renderer's queue time. Raster plus PNG is the CLI's
+wall time for those two stages, including waiting for the instance map.
+
+| Method | Path trace warm (s) | Raster GPU warm (ms) | Raster plus PNG warm (ms) |
+| --- | ---: | ---: | ---: |
+| Tube | 9.598 / 9.734 | 41.18 / 42.75 | 109.97 / 111.76 |
+| Ribbon | 9.948 / 10.078 | 41.15 / 40.43 | 108.28 / 107.37 |
+| Instanced, 5 raster sides | 9.342 / 9.477 | 47.85 / 47.44 | 125.52 / 123.99 |
+| Instanced, 3 raster sides | Same analytic cylinder | 45.98 / 47.26 | 115.39 / 116.33 |
+| Instanced, 8 raster sides | Same analytic cylinder | 49.17 / 49.89 | 118.82 / 119.48 |
+
+Removing the volume leaves the raster lines at 6.69 / 6.67 ms and the five-sided
+instance draw at 9.97 / 9.97 ms on the renderer's queue. The merged sketch at
+`cfb76c123` uses revised guide resampling and traces with the unassigned default
+in 9.623 / 9.770 s. The warm frames remain above the one-second target.
+Instanced traces about 2.7% faster than capsules in this sweep. The capsule
+default preserves round joins for existing curves. Raster defaults to lines
+based on the warm GPU and wall times.
+
+Before removing the dummy triangle query, tube took 10.290 / 10.463 s and
+instanced took 10.341 / 10.476 s. The strand-only specialization removes that
+query for each ray on a scene with only strands and the degenerate triangle
+used for initial acceleration allocation. Scenes with real triangles retain
+both queries.
+
+| Full scene, detailed frame 0 | Tube | Ribbon | Instanced |
+| --- | ---: | ---: | ---: |
+| Pack resident segments (ms) | 0.038 | 0.037 | 0.040 |
+| Mesh setup including pack (ms) | 4.329 | 3.774 | 4.277 |
+| Primary geometry (ms) | 7.751 | 6.445 | 7.524 |
+| Trace, sum of 8 dispatches (ms) | 9,133.685 | 9,464.859 | 8,885.948 |
+| Resolve, sum of 8 dispatches (ms) | 12.211 | 13.488 | 11.265 |
+| Mean segment AABB volume (world units³) | 1.471×10⁻⁶ | 1.103×10⁻⁶ | 1.103×10⁻⁶ |
+| Mean neighbouring AABB intersection over union | 0.151800 | 0.001763 | 0.001763 |
+| Driver strand BVH allocation (bytes) | 2,253,568 | 2,253,568 | 2,253,568 |
+
+The path tracer computes a tight world AABB for each flat-ended segment and
+refits the procedural structure when resident positions change with stable
+topology and material data. Instanced intersection uses the inverse axial row
+of the unit-cylinder frame. Circular symmetry removes the need to store the
+other two rotation rows. The hardware structure still uses world AABBs. The
+pinned PXUI backend admits refit of a primitive structure and restricts
+instance-structure refit.
+
+Frame 1 of all three trace methods shows rounded-looking silk and the same
+curtain displaced around the plume. Compared with the tube still, the whole
+1920×1080 frame's mean absolute RGB error is 2.99/255 for ribbon and 0.081/255
+for instanced. The raster instanced still shows wider, shaded strands with
+stronger moiré, visible around the left side and the plume. The stills are in
+`/Users/snowbear/projects/rays-mac-renders/strands/` under `final-*_0001.png`
+and `raster-*_0001.png`.
+
+
+The 320×180, 8-sample volume-only comparison produced byte-identical PNGs
+from the baseline and the new renderer in both modes. Tests cover analytic
+ribbon and cylinder hits in one mixed frame, tube image agreement at a lit-region
+mean RGB error below 25/255, bounds reduction, one- versus four-domain cooked
+strand equality, material edits with stable cooked positions, resident refit,
+and the GPU raster instance matrix against the ordinary transformed cylinder
+within one RGB level. The emitted SPIR-V validated with `spirv-val`. GPU images
+and timings were verified on Metal.
