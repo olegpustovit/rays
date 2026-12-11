@@ -287,6 +287,7 @@ fn facts() -> lisp_kernel::Facts {
         motion: false,
         curves: None,
         spheres: false,
+        skip_triangles: false,
         volume: false,
         volume_emission: false,
         volume_remap: false,
@@ -712,6 +713,15 @@ fn mixed_scene_strand_shaders() {
     let (kernel, _, _) = lisp_kernel::print_kernel(&t, "trace").unwrap();
     assert!(kernel.source.contains("instance_acceleration_structure"));
     assert!(kernel.source.contains("assume_curve_type(curve_type::round)"));
+
+    scene.curves = Some(emit::Curves::Mixed);
+    scene.instanced = false;
+    scene.skip_triangles = true;
+    let t = lisp_kernel::compile(&scene).unwrap();
+    let (kernel, _, _) = lisp_kernel::print_kernel(&t, "trace").unwrap();
+    assert!(!kernel.source.contains(" scene [[buffer("));
+    assert!(kernel.source.contains("rays_curve_intersect(r.origin"));
+    validate_spirv(&kernel, "strands_without_triangles", "vulkan1.1spv1.4");
 }
 
 fn ribbon_aabb_volume() {

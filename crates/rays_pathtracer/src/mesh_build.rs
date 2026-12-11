@@ -15,6 +15,7 @@ pub struct Shape {
     pub motion: bool,
     pub spheres: bool,
     pub curves: bool,
+    pub curves_only: bool,
     pub curve_method: Curves,
     pub scene: bool,
 }
@@ -314,6 +315,9 @@ pub fn mesh_shape(mesh: &mesh_data::MeshData) -> Shape {
         motion: matches!(&mesh.instances, Some(i) if i.motion_transforms.is_some()),
         spheres: mesh.extras.sphere_count > 0,
         curves: mesh.extras.segments > 0,
+        // A strand-only editor scene carries one zero-area triangle to allocate the bootstrap BVH.
+        curves_only: mesh.extras.segments > 0 && (mesh.triangles == 0
+            || (mesh.triangles == 1 && mesh.positions.as_slice() == [0; 36])),
         curve_method: match strand_modes { 0 | 1 => Curves::Loop, 2 => Curves::Ribbon, 4 => Curves::Cylinder, _ => Curves::Mixed },
         scene: mesh.scene.is_some(),
     }

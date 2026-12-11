@@ -2917,6 +2917,7 @@ pub struct Options {
     pub curves: bool,
     pub strand_variant: Option<trace::Curves>,
     pub spheres: bool,
+    pub skip_triangles: bool,
     pub uint32_scalars: bool,
     /// uint32 words hold a signed 32-bit Int: an output below zero is exact, not a range error
     pub signed_words: bool,
@@ -2936,6 +2937,7 @@ impl Default for Options {
             curves: false,
             strand_variant: None,
             spheres: true,
+            skip_triangles: false,
             uint32_scalars: false,
             signed_words: false,
             uint32_outputs: vec![],
@@ -2989,7 +2991,7 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
             Some(mode) => mode,
         })
     } else { None };
-    let (program, back) = noise::helpers(options.instanced, options.motion, strand_variant, options.spheres, program)?;
+    let (program, back) = noise::helpers(options.instanced, options.motion, strand_variant, options.spheres, options.skip_triangles, program)?;
     let layout = noise::checked(
         &back,
         kernel_layout::plan(

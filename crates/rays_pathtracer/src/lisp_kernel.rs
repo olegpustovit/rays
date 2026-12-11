@@ -205,6 +205,7 @@ pub struct Facts {
     pub motion: bool,
     pub curves: Option<Curves>,
     pub spheres: bool,
+    pub skip_triangles: bool,
     pub volume: bool,
     pub volume_emission: bool,
     /// the medium's look (`rays::volume::Look`): density remap, blackbody emission, dual-lobe phase
@@ -442,6 +443,7 @@ fn check_sketch_here() -> Result<(), String> {
         motion: false,
         curves: None,
         spheres: false,
+        skip_triangles: false,
         volume: false,
         volume_emission: false,
         volume_remap: false,
@@ -490,6 +492,7 @@ fn front(job: &mut FrontJob, name: &str) -> Result<FrontResult, String> {
         motion: job.facts.motion,
         curves: job.facts.curves,
         spheres: job.facts.spheres,
+        skip_triangles: job.facts.skip_triangles,
         ..Default::default()
     };
     let msl = emit::kernel(&options, &template).map_err(|d| format!("{name}: {}", rays_diagnostic::to_string(&d)))?;

@@ -83,6 +83,7 @@ pub struct Options {
     pub motion: bool,
     pub curves: Option<Curves>,
     pub spheres: bool,
+    pub skip_triangles: bool,
     pub uint32_scalars: bool,
     /// uint32 words hold a signed 32-bit Int: an output below zero is exact, not a range error
     pub signed_words: bool,
@@ -102,6 +103,7 @@ impl Default for Options {
             motion: false,
             curves: None,
             spheres: true,
+            skip_triangles: false,
             uint32_scalars: false,
             signed_words: false,
             uint32_outputs: vec![],
@@ -419,6 +421,7 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<Kernel, Diagnost
                     curves: o.curves.is_some(),
                     strand_variant: o.curves,
                     spheres: o.spheres,
+                    skip_triangles: o.skip_triangles,
                     uint32_scalars: o.uint32_scalars,
                     signed_words: o.signed_words,
                     uint32_outputs: o.uint32_outputs.clone(),
@@ -1411,7 +1414,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
         return Err(reason);
     }
     let fast = o.fast;
-    let (program, back) = if raster.is_some() { (program.clone(), Back::identity()) } else { noise::helpers(o.instanced, o.motion, o.curves, o.spheres, program)? };
+    let (program, back) = if raster.is_some() { (program.clone(), Back::identity()) } else { noise::helpers(o.instanced, o.motion, o.curves, o.spheres, o.skip_triangles, program)? };
     let layout = noise::checked(
         &back,
         kernel_layout::plan(
@@ -1571,7 +1574,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
                 all.push((false, "device const float4* scene_strands".to_owned(), s, "scene_strands["));
                 all.push((true, "primitive_acceleration_structure scene_curves".to_owned(), s + 1, "scene_curves"));
             }
-            all.into_iter().filter(|(_, _, _, name)| body.contains(name)).map(|(accel, declaration, binding, _)| (accel, declaration, binding)).collect()
+            all.into_iter().filter(|(_, _, binding, name)| !(o.skip_triangles && *binding == b) && body.contains(name)).map(|(accel, declaration, binding, _)| (accel, declaration, binding)).collect()
         }
     };
     let output_name = |k: usize| if outputs == 1 { "output".to_owned() } else { format!("output{k}") };

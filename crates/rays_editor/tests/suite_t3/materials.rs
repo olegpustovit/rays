@@ -160,6 +160,18 @@ pub fn strand_material_methods() {
                silk_lines (sop/material grouped :material (ref silk))]
           (sop/material silk_lines :group "wire" :material (ref wire))))
       (graph scene :context scene (scene/root (scene/geometry (ref lines)))))"#;
+    let graphs = ok(rays_editor::workspace::sop_graphs(None, &load(source)));
+    let node = &graphs.iter().find(|(name, _)| name == "lines").unwrap().1;
+    let (one, four) = (geometry_of(&cook(1, node)), geometry_of(&cook(4, node)));
+    assert_eq!(signature(&one), signature(&four));
+    let refs = |g| match attr("material_strand_reference", g) {
+        rdk_core::attribute::Storage::Text(refs) => refs,
+        _ => fail("expected strand material references"),
+    };
+    assert_eq!(refs(&one), refs(&four));
+    let positions_of = |g| packed::float3::view::view(geometry::positions(g)).unwrap();
+    let (one, four) = (positions_of(&one), positions_of(&four));
+    assert!(one.x == four.x && one.y == four.y && one.z == four.z);
     let frame = frame_at((0., 0.), vec![], 0);
     let draw = |e: &editor::Editor| {
         let g = &rays_editor::cook::pieces(&e.core.cook)[0].prepared.geometry;

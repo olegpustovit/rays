@@ -79,8 +79,8 @@
 ; The nearest of the triangles, the strands and the spheres (none in a scene without them), as
 ; scene/trace reports it.
 (defn trace-hit :context value [(o : vec3) (d : vec3) (tmin : float) (tmax : float) (time : float)
-                                (instanced : bool) (motion : bool) (kind : int) (spheres : bool)]
-  (let* [dn (tunit d) h (strands (triangles o dn tmin tmax time instanced motion) o dn tmin tmax kind)]
+                                (instanced : bool) (motion : bool) (kind : int) (spheres : bool) (skip_triangles : bool)]
+  (let* [dn (tunit d) h (strands (if skip_triangles (miss) (triangles o dn tmin tmax time instanced motion)) o dn tmin tmax kind)]
     (if spheres
       (fold [near h] [k (range (gpu/scene_spheres))]
         (let* [s (sphere-t o dn tmin k)]
@@ -90,9 +90,9 @@
       h)))
 ; Whether anything lies in [tmin, tmax]: any triangle, then any strand, then the spheres until one does.
 (defn trace-occluded :context value [(o : vec3) (d : vec3) (tmin : float) (tmax : float) (time : float)
-                                     (kind : int) (spheres : bool)]
+                                     (kind : int) (spheres : bool) (skip_triangles : bool)]
   (let* [dn (tunit d)]
-    (if (gpu/trace_any o dn tmin tmax time)
+    (if (if skip_triangles false (gpu/trace_any o dn tmin tmax time))
       true
       (if (if (int/eq kind 0) false (gpu/trace_curves_any o dn tmin tmax))
         true

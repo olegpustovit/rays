@@ -1369,6 +1369,7 @@ fn lisp_facts(t: &PathTracer) -> lisp_kernel::Facts {
             Some(t.gpu.shape.curve_method)
         },
         spheres: t.gpu.tables.sphere_count > 0,
+        skip_triangles: t.gpu.shape.curves_only,
         volume: t.volume.is_some(),
         volume_emission: t.volume.as_ref().is_some_and(|v| v.temperature.is_some()),
         volume_remap: t.volume.as_ref().is_some_and(|v| v.description.look.remaps()),

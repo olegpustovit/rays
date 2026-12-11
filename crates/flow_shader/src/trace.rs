@@ -137,19 +137,19 @@ pub fn rebuild(program: &packed::T, mut code: Vec<Instruction>, back: Vec<i64>, 
 }
 
 type Variant = Result<(packed::T, Vec<(i64, i64)>), Diagnostic>;
-static VARIANTS: LazyLock<Mutex<HashMap<(bool, bool, i64, bool, bool), Variant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static VARIANTS: LazyLock<Mutex<HashMap<(bool, bool, i64, bool, bool, bool), Variant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The helper of one scene variant: trace-hit's fields t, prim, u, v, normal, hit and instance (the
 /// host's Trace fields 0 to 8), or trace-occluded's hit, as (output, component) of its program.
-fn helper(instanced: bool, motion: bool, strands: i64, spheres: bool, occluded: bool) -> Variant {
+fn helper(instanced: bool, motion: bool, strands: i64, spheres: bool, skip_triangles: bool, occluded: bool) -> Variant {
     let mut variants = VARIANTS.lock().unwrap();
-    if let Some(compiled) = variants.get(&(instanced, motion, strands, spheres, occluded)) {
+    if let Some(compiled) = variants.get(&(instanced, motion, strands, spheres, skip_triangles, occluded)) {
         return compiled.clone();
     }
     let call = if occluded {
-        format!("{{:hit (trace-occluded o d tmin tmax time {strands} {spheres})}}")
+        format!("{{:hit (trace-occluded o d tmin tmax time {strands} {spheres} {skip_triangles})}}")
     } else {
-        format!("(trace-hit o d tmin tmax time {instanced} {motion} {strands} {spheres})")
+        format!("(trace-hit o d tmin tmax time {instanced} {motion} {strands} {spheres} {skip_triangles})")
     };
     let declarations =
         format!("{SOURCE}(defn trace-entry :context value [(o : vec3) (d : vec3) (tmin : float) (tmax : float) (time : float)] {call})");
@@ -184,7 +184,7 @@ fn helper(instanced: bool, motion: bool, strands: i64, spheres: bool, occluded: 
             Ok((program, fields))
         }
     });
-    variants.insert((instanced, motion, strands, spheres, occluded), compiled.clone());
+    variants.insert((instanced, motion, strands, spheres, skip_triangles, occluded), compiled.clone());
     compiled
 }
 
@@ -193,7 +193,7 @@ type RayKey = (i64, Vec<(i64, bool)>, Vec<i64>);
 /// The program with each ray (its Trace fields of one guard set, in one loop) replaced by its helper,
 /// spliced before the ray's first field, and `back`: the original slot of each new register (-1 for a
 /// helper's), which names the host's frame values.
-pub fn expand(instanced: bool, motion: bool, curves: Option<Curves>, spheres: bool, program: &packed::T) -> Result<(packed::T, Back), Diagnostic> {
+pub fn expand(instanced: bool, motion: bool, curves: Option<Curves>, spheres: bool, skip_triangles: bool, program: &packed::T) -> Result<(packed::T, Back), Diagnostic> {
     let code: Vec<Instruction> = (*program.code).clone();
     let n = code.len();
     if !code.iter().any(|i| matches!(flat(i).1, Instruction::Trace(..))) {
@@ -254,7 +254,7 @@ pub fn expand(instanced: bool, motion: bool, curves: Option<Curves>, spheres: bo
         if let Some((key, fields)) = starts.get(&slot) {
             let r = &key.2;
             let occluded = fields.iter().all(|f| *f == 7);
-            let (helper_program, outputs) = helper(instanced, motion, strands, spheres, occluded)?;
+            let (helper_program, outputs) = helper(instanced, motion, strands, spheres, skip_triangles, occluded)?;
             let guards: Vec<(i64, bool)> = key.1.iter().map(|(c, yes)| (map[*c as usize], *yes)).collect();
             let mut hm = vec![-1i64; helper_program.code.len()];
             // elements o, d, tmin, tmax, time are the trace's operands after its scene
