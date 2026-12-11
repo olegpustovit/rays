@@ -1,4 +1,6 @@
 ; Parallel vertical strands displaced by a buoyant smoke plume from sop/smoke_solve, path traced over a dark studio.
+; Open-top plume resampled to a 16x24x16 guide field and Taubin/Catmull-Rom smoothed strands.
+; Hero render resolution: nx 64, ny 96, nz 64 (raise in the smoke graph before hero renders).
 (workspace smoke_strands
 
   ; Initial resting domain for sop/smoke_solve: warm puff near the base ready to rise and curl.
@@ -45,16 +47,14 @@
 
   ; Soft world-space deflection driven by density and velocity (no raw 1/dx gradient).
   ; One RK-style substep of the guide field; scale is resolution-independent.
-  (defn strand_guide_step :context value
-    [(shape : {:nx int :ny int :nz int :origin vec3 :size vec3})
-     (density : (array float)) (velocity : (array vec3))
-     (push : float) (spread : float) (drift : float) (amount : float) (p : vec3)]
+  (defn strand_guide_step :context value [(shape : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float)) (velocity : (array vec3)) (push : float) (spread : float) (drift : float) (amount : float) (p : vec3)]
     (let* [d (volume_sample shape density p)
            v (volume_sample_vec3 shape velocity p)
            ; Height along the 3-unit curtain (base y=-1.45); taper deflection to 0 over the top 15%.
            along (max 0.0 (min 1.0 (/ (- p.y -1.45) 3.0)))
            top_taper (min 1.0 (/ (max 0.0 (- 0.85 along)) 0.15))
-           fade (* top_taper (max 0.0 (min 1.0 (* (- 2.1 (abs (- p.y 0.15))) 1.15))))
+           fade (* top_taper
+                   (max 0.0 (min 1.0 (* (- 2.1 (abs (- p.y 0.15))) 1.15))))
            u (max 0.0 (min 1.0 (* d 0.75)))
            w (* fade (* u (* u (- 3.0 (* 2.0 u)))))
            soft_x (/ p.x (+ (abs p.x) 0.22))
@@ -64,11 +64,10 @@
            dz (+ (* push w) (* drift (* fade v.z)))]
       (+ p [(* amount dx) (* amount dy) (* amount dz)])))
 
-  ; Buoyant plume solved with V3's clamped MacCormack + 3-level multigrid V-cycle (tier_b = true on multiples of 4).
+  ; Open-top buoyant plume; default 12x16x12 keeps CPU regressions fast (hero: 64x96x64).
   ; sop/smoke_solve advances one step per cooked frame from the seed; play the timeline to evolve the plume.
-  ; Open-top plume (vol-smoke solver): smoke leaves +Y so f60 does not form a lid shelf under the strands.
-  (graph smoke :context sop [(buoyancy : float 3.6) (confinement : float 16.0) (sweeps : int 6)]
-    (let* [res [12.0 16.0 12.0]
+  (graph smoke :context sop [(nx : float 12.0) (ny : float 16.0) (nz : float 12.0) (buoyancy : float 3.6) (confinement : float 16.0) (sweeps : int 6)]
+    (let* [res [nx ny nz]
            origin [-1.0 -1.4 -1.0]
            size [2.0 3.0 2.0]
            seed (sop/volume_pack (smoke_seed res origin size))
@@ -88,9 +87,7 @@
 
   ; Vertical curtain of strands softly parted by smoke density and plume velocity, then curve-smoothed.
   ; Open polylines with a point float `width` (world-space diameter) are traced as strands.
-  (graph strands :context sop
-    [(count : int 160) (segments : int 160) (push : float 0.72) (spread : float 0.28)
-     (drift : float 0.2) (width : float 0.007) (smooth_iters : int 22)]
+  (graph strands :context sop [(count : int 180) (segments : int 140) (push : float 0.72) (spread : float 0.28) (drift : float 0.2) (width : float 0.0065) (smooth_iters : int 18)]
     (let* [anchors (sop/line :kind "Points"
                              :origin [-1.55 -1.45 0.0]
                              :direction [1.0 0.0 0.0]
@@ -103,21 +100,42 @@
                                 :segments segments)
            curtain (sop/copy_to_points strand anchors)
            plume (ref smoke)
-           shape (sop/volume_shape plume)
-           density (sop/volume_grid plume "density" :type "float")
-           velocity (sop/volume_grid plume "velocity" :type "vec3")
+           ; Coarse guide field (preferred over vertex-only smooth): low-pass density/velocity before deflect.
+           guide_d (sop/volume_resample plume
+                       :resolution [16.0 24.0 16.0]
+                       :grid "density")
+           guide_v (sop/volume_resample plume
+                       :resolution [16.0 24.0 16.0]
+                       :grid "velocity")
+           shape (sop/volume_shape guide_d)
+           density (sop/volume_grid guide_d "density" :type "float")
+           velocity (sop/volume_grid guide_v "velocity" :type "vec3")
            ; One full soft deflection (world-space; no 1/dx gradient), then curve smooth/resample.
            guided (exact (map (fn [(p : vec3)]
-                                (strand_guide_step shape density velocity push spread drift 1.0 p))
+                                (strand_guide_step shape
+                                    density
+                                    velocity
+                                    push
+                                    spread
+                                    drift
+                                    1.0
+                                    p))
                               (sop/attr curtain "P")))
            bent (sop/with_attr curtain "P" guided :owner "point" :type "vec3")
-           smoothed (sop/curve_smooth bent :iterations smooth_iters :mode "Taubin" :step 0.5 :pin_ends true)
-           refined (sop/curve_resample smoothed :segments segments :method_ "Catmull-Rom")]
+           smoothed (sop/curve_smooth bent
+                                      :iterations smooth_iters
+                                      :mode "Taubin"
+                                      :step 0.5
+                                      :pin_ends true)
+           refined (sop/curve_resample smoothed
+                       :segments segments
+                       :method_ "Catmull-Rom")]
       (sop/material (sop/with_attr refined
-                                 "width"
-                                 (exact (map (fn [(p : vec3)] width) (sop/attr refined "P")))
-                                 :owner "point"
-                                 :type float)
+                                   "width"
+                                   (exact (map (fn [(p : vec3)] width)
+                                               (sop/attr refined "P")))
+                                   :owner "point"
+                                   :type float)
                     :material "smoke_strand"
                     :color [0.85 0.87 0.9]
                     :roughness 0.38)))
