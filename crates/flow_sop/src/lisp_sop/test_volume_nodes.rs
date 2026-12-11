@@ -359,7 +359,7 @@ fn grid_bits(v: &volume::T, grids: &[&str]) -> Vec<u64> {
     grids.iter().flat_map(|g| volume::find(v, g).unwrap_or_else(|| panic!("grid {g}")).values.iter().map(|x| x.to_bits())).collect()
 }
 
-fn solve_nodes_match_direct_steps(solver: &str, grids: &[&str], seed: &str, knobs: &str, args: &str) {
+fn solve_nodes_match_direct_steps(solver: &str, grids: &[&str], seed: &str, knobs: &str, args: &str, reference_only: bool) {
     // A small box with a swirling seed and a source that changes each frame.
     let mut source = String::from(r#"(workspace solve_nodes
       (defn seed_box :context value []
@@ -378,13 +378,17 @@ fn solve_nodes_match_direct_steps(solver: &str, grids: &[&str], seed: &str, knob
       (defnode sop/test_rate :output volume []
         (sop/volume_pack (rate_box (if (< (abs (- (sop/context_frame) 1.0)) 0.5) 2.0 1.0))))
       "#);
-    source.push_str(&format!(r#"
+    if !reference_only {
+        source.push_str(&format!(r#"
       (graph simulation :context sop
         (sop/{solver}_solve (sop/volume_pack (seed_box)) (sop/test_rate) :dt 0.05 {knobs} :sweeps 3))"#));
-    let reference_grids = grids.iter()
-        .map(|name| format!(":{name} result.field.{name} :first_{name} result.previous.{name}"))
-        .collect::<Vec<_>>().join(" ");
-    source.push_str(&format!(r#"
+    }
+    let direct = reference_only || solver == "ink";
+    if direct {
+        let reference_grids = grids.iter()
+            .map(|name| format!(":{name} result.field.{name} :first_{name} result.previous.{name}"))
+            .collect::<Vec<_>>().join(" ");
+        source.push_str(&format!(r#"
       (graph reference :context sop
         (let* [b (seed_box)
                v {{:nx b.nx :ny b.ny :nz b.nz :origin b.origin :size b.size :velocity b.velocity {seed}}}
@@ -394,6 +398,7 @@ fn solve_nodes_match_direct_steps(solver: &str, grids: &[&str], seed: &str, knob
                               :field (exact ({solver}_solve prev.field (rate_box prev.rate) solid {args}))
                               :rate (+ prev.rate 1.0)}}))]
           (sop/volume_pack {{:nx b.nx :ny b.ny :nz b.nz :origin b.origin :size b.size {reference_grids}}})))"#));
+    }
     source.push(')');
     let workspace = crate::lower::workspace(None, Vec::new(), crate::lower::Options::default(), &parse(&source))
         .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
@@ -403,11 +408,26 @@ fn solve_nodes_match_direct_steps(solver: &str, grids: &[&str], seed: &str, knob
         assert!(g.network.states.is_empty());
         sop::edit_graph::compile_node(&g.network.geometry, g.root.unwrap()).unwrap()
     };
-    let reference = cook_volume(1, &compile("reference"));
-    let first_names: Vec<_> = grids.iter().map(|name| format!("first_{name}")).collect();
-    let first = grid_bits(&reference, &first_names.iter().map(String::as_str).collect::<Vec<_>>());
-    let second = grid_bits(&reference, grids);
+    // The smoke reference and the stateful node lower separately to fit the case cap.
+    // Both compare the same exact f64 bits, in velocity, density, temperature order.
+    let smoke_frames = || {
+        let bits: Vec<u64> = include_str!("smoke_direct_steps.txt").split_whitespace()
+            .map(|v| u64::from_str_radix(v, 16).unwrap()).collect();
+        assert_eq!(bits.len(), 80);
+        (bits[..40].to_vec(), bits[40..].to_vec())
+    };
+    let (first, second) = if direct {
+        let reference = cook_volume(1, &compile("reference"));
+        let first_names: Vec<_> = grids.iter().map(|name| format!("first_{name}")).collect();
+        (grid_bits(&reference, &first_names.iter().map(String::as_str).collect::<Vec<_>>()), grid_bits(&reference, grids))
+    } else {
+        smoke_frames()
+    };
     assert_ne!(first, second, "{solver} must evolve");
+    if reference_only {
+        assert_eq!((first, second), smoke_frames());
+        return;
+    }
     for (domains, generation) in [(1, 0), (8, 2)] {
         let node = compile("simulation");
         let mut session = new_session(64, 64 * 1024 * 1024);
@@ -456,13 +476,19 @@ fn volume_pack_steps_the_full_state_when_publishing_a_field() {
 #[test]
 fn smoke_solve_node_matches_direct_steps() {
     solve_nodes_match_direct_steps("smoke", &["velocity", "density", "temperature"],
-        ":density b.density :temperature b.temperature", ":buoyancy 2.0 :confinement 0.5", "0.05 2.0 0.5 3 false");
+        ":density b.density :temperature b.temperature", ":buoyancy 2.0 :confinement 0.5", "0.05 2.0 0.5 3 false", false);
+}
+
+#[test]
+fn smoke_direct_steps_reference() {
+    solve_nodes_match_direct_steps("smoke", &["velocity", "density", "temperature"],
+        ":density b.density :temperature b.temperature", ":buoyancy 2.0 :confinement 0.5", "0.05 2.0 0.5 3 false", true);
 }
 
 #[test]
 fn ink_solve_node_matches_direct_steps() {
     solve_nodes_match_direct_steps("ink", &["velocity", "dye", "density"],
-        ":dye b.dye :density (exact (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) b.dye))", ":weight 1.5", "0.05 1.5 3 false");
+        ":dye b.dye :density (exact (map (fn [(d : vec3)] (dot d [1.0 1.0 1.0])) b.dye))", ":weight 1.5", "0.05 1.5 3 false", false);
 }
 
 #[test]
