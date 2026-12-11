@@ -4,6 +4,11 @@
   `(let* [shape# ~s]
      (map ~f (array/range (grid_count shape#) :type int))))
 
+; Divide before multiplying so an oversized shape cannot wrap.
+(defn fluid_float_index_grid_fits :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})]
+  (<= s.nx (int/div (int/div 16777216 s.ny) s.nz)))
+
 (defn fluid_spacing :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})]
   (/ s.size [(float s.nx) (float s.ny) (float s.nz)]))
 
