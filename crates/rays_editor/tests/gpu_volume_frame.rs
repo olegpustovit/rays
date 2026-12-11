@@ -420,7 +420,7 @@ fn gpu_strand_cook_stays_resident() {
     host::close(&host);
 }
 
-fn gpu_strand_display_stays_resident() {
+fn gpu_strand_display_stays_resident(trace_display: bool) {
     if !common::gpu() { return; }
     use flow_native::workspace_gpu as wg;
     use rays_editor::editor_renderer;
@@ -450,10 +450,32 @@ fn gpu_strand_display_stays_resident() {
         let device = surface::scene3_result(None, Some(&bind), &surface).unwrap();
         rays::scene3::walk::iter_batches(&mut |d, _| assert!(rays::mesh::view::device(&d.mesh).is_some()), &device);
         let camera = camera::perspective(None, None, None, vec3::create(0., 0., 2.), vec3::zero()).unwrap();
-        let canvas = canvas::create(32, 32).unwrap();
-        canvas::render(None, &canvas, &[scene::view3d(None, &camera, device.clone())]).unwrap();
-        assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
-        if trace::device_strands_supported() {
+        let instanced = |scene: &rays::scene3::Scene3| rays::scene3::walk::map_materials(&|material| {
+            let mut material = material.clone();
+            material.strand_method = Some(rays::material::StrandMethod::Instanced);
+            material.emissive = rays_math::color::white();
+            material
+        }, scene);
+        let instanced_supported = trace::device_strand_method_supported(Some(rays::material::StrandMethod::Instanced));
+        if !trace_display {
+            let canvas = canvas::create(32, 32).unwrap();
+            canvas::render(None, &canvas, &[scene::view3d(None, &camera, device.clone())]).unwrap();
+            assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
+            if instanced_supported {
+                let raster = |scene| {
+                    canvas::render(None, &canvas, &[scene::view3d(None, &camera, scene)]).unwrap();
+                    canvas::pixels(&canvas).unwrap()
+                };
+                let gpu_pixels = raster(instanced(&device));
+                assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
+                let host = surface::scene3_result(None, None, &surface).unwrap();
+                let host_pixels = raster(instanced(&host));
+                assert!(gpu_pixels.iter().any(|pixel| pixel.r > 128), "the strand should be visible");
+                assert!(gpu_pixels.iter().zip(&host_pixels).all(|(a, b)| a.r.abs_diff(b.r) <= 1 && a.g.abs_diff(b.g) <= 1 && a.b.abs_diff(b.b) <= 1 && a.a == b.a),
+                    "the GPU instance should match the ordinary draw of the transformed cylinder");
+            }
+            canvas::destroy(&canvas).unwrap();
+        } else if trace::device_strands_supported() || instanced_supported {
             let trace_scene = |scene: &rays::scene3::Scene3, moved: Option<&rays::scene3::Scene3>| {
                 let (_, mesh, first, _) = editor_renderer::traced_scene(&editor_renderer::empty_meshes(), scene).unwrap();
                 let input = trace::Scene {
@@ -481,35 +503,21 @@ fn gpu_strand_display_stays_resident() {
             let moved = ok(session::cook(&mut session, Some(0), &later, &root));
             let moved = surface::of_geometry(None, &payload::geometry(&moved.payload).unwrap()).unwrap();
             let moved = surface::scene3_result(None, Some(&bind), &moved).unwrap();
-            let actual = trace_scene(&device, Some(&moved));
+            let actual = trace::device_strands_supported().then(|| trace_scene(&device, Some(&moved)));
             assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
-            let instanced = |scene: &rays::scene3::Scene3| rays::scene3::walk::map_materials(&|material| {
-                let mut material = material.clone();
-                material.strand_method = Some(rays::material::StrandMethod::Instanced);
-                material.emissive = rays_math::color::white();
-                material
-            }, scene);
-            let raster = |scene| {
-                canvas::render(None, &canvas, &[scene::view3d(None, &camera, scene)]).unwrap();
-                canvas::pixels(&canvas).unwrap()
-            };
-            let gpu_pixels = raster(instanced(&device));
-            assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
-            let native = trace_scene(&instanced(&device), Some(&instanced(&moved)));
+            let native = instanced_supported.then(|| trace_scene(&instanced(&device), Some(&instanced(&moved))));
             assert_eq!(wg::image_stats(&gpu).0.readback_bytes, before);
             let host = surface::scene3_result(None, None, &surface).unwrap();
-            let host_pixels = raster(instanced(&host));
-            assert!(gpu_pixels.iter().any(|pixel| pixel.r > 128), "the strand should be visible");
-            assert!(gpu_pixels.iter().zip(&host_pixels).all(|(a, b)| a.r.abs_diff(b.r) <= 1 && a.g.abs_diff(b.g) <= 1 && a.b.abs_diff(b.b) <= 1 && a.a == b.a),
-                "the GPU instance should match the ordinary draw of the transformed cylinder");
-            let expected = trace_scene(&host, None);
-            assert_eq!(actual, expected);
-            let expected_native = trace_scene(&instanced(&host), None);
-            assert!(native.chunks_exact(4).any(|p| p[0] > 128), "the instanced strand should be visible");
-            assert!(native.iter().zip(&expected_native).all(|(&a, &b)| a.abs_diff(b) <= 1),
-                "native Metal instances from device and host positions should match");
+            if let Some(actual) = actual {
+                assert_eq!(actual, trace_scene(&host, None));
+            }
+            if let Some(traced) = native {
+                let expected_native = trace_scene(&instanced(&host), None);
+                assert!(traced.chunks_exact(4).any(|p| p[0] > 128), "the instanced strand should be visible");
+                assert!(traced.iter().zip(&expected_native).all(|(&a, &b)| a.abs_diff(b) <= 1),
+                    "native triangle instances from device and host positions should match");
+            }
         }
-        canvas::destroy(&canvas).unwrap();
         session::close(&mut session);
     });
     wg::close(&gpu);
@@ -518,7 +526,8 @@ fn gpu_strand_display_stays_resident() {
 fn main() {
     common::window::run(&[
         ("gpu_strand_cook_stays_resident", gpu_strand_cook_stays_resident),
-        ("gpu_strand_display_stays_resident", gpu_strand_display_stays_resident),
+        ("gpu_strand_display_stays_resident", || gpu_strand_display_stays_resident(false)),
+        ("gpu_strand_trace_stays_resident", || gpu_strand_display_stays_resident(true)),
         ("gpu_render_seek_steps_solver", gpu_render_seek_steps_solver),
         ("gpu_volume_frame_stays_resident", gpu_volume_frame_stays_resident),
         ("gpu_volume_frame_bench_128_device", || bench(128, false)),

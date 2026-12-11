@@ -471,6 +471,7 @@ pub fn run_movers() {
     }
     let text = "(workspace w (graph g :context sop (let* [widths (list 1 2 3) r (for [i (range 2)] (sop/box :size [(nth widths i) 1 1]))] (sop/merge r))))";
     let mut r = Run::new(editor(text));
+    r.e.core.ui.borrow_mut().set_a11y(true);
     let m = (450., 300.);
     r.step(m, vec![]);
     r.step(m, vec![]);
@@ -488,11 +489,10 @@ pub fn run_movers() {
     r.step(c, vec![Event::PointerPressed(L, c)]);
     r.step(c, vec![Event::PointerReleased(L, c)]);
     r.step(c, vec![]);
-    let (ix, _, iw, _) = r.panes().inspector;
-    let q = ((ix + iw / 2) as f64, 210.);
-    r.step(q, vec![Event::PointerMoved(q)]);
-    r.step(q, vec![Event::PointerPressed(L, q)]);
-    r.step(q, vec![Event::PointerReleased(L, q)]);
+    let (ix, _, _, _) = r.panes().inspector;
+    let row = inspector_row(&r.e.core.ui.borrow(), ix as f32, "Move item 2 up");
+    let q = (f64::from(row.x + row.w * 0.5), f64::from(row.y + row.h * 0.5));
+    r.click(q);
     r.step(q, vec![]);
     let label = r.undo_label();
     let moved = has(&r.source(), "(list 1 3 2") || has(&r.source(), "(list 2 1 3");
