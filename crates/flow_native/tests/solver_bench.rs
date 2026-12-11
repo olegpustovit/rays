@@ -174,7 +174,8 @@ fn smoke_outlet_parity(tier_b: bool) {
 }
 
 fn ink_limited_parity() {
-    let source = solver_source("ink", [8; 3], 3, true)
+    // Six cells still exercise a coarse level and a CFL above one with this seed.
+    let source = solver_source("ink", [6; 3], 3, true)
         .replace(":dt 0.04", r#":dt 0.06 :dye_advection "limited" :confinement 16.0"#)
         .replace(
             ":velocity (array/vec3 n [0.0 (* k 0.1) 0.0])",
@@ -184,7 +185,7 @@ fn ink_limited_parity() {
             ":dye (array/vec3 n [k (* k 0.5) 0.0])",
             ":dye (exact (grid_map s (fn [(p : vec3)] [(* k p.x) (* k p.y) (* k p.z)])))",
         );
-    solver_parity_source("ink_limited", true, &source);
+    solver_parity_source_shared("ink_limited", true, &source);
 }
 
 fn ink_limited_transport_native_parity() {
@@ -222,6 +223,55 @@ fn force_parity_probe_contract() {
     assert!(force_parity_armed_from(Some("1")));
 }
 
+// The limited ink fixture has the same typed graph on the CPU and GPU.
+// Switch the resident executor between cooks so checking and lowering are shared.
+struct ParityBackend {
+    native: Arc<dyn gpu::Backend>,
+    enabled: std::sync::atomic::AtomicBool,
+}
+
+impl gpu::Backend for ParityBackend {
+    fn residency_with_resolver(&self, fast: bool, resolve: Option<flow_ir::core_exec::ResolveFn>) -> Option<Box<dyn gpu::Residency>> {
+        if self.enabled.load(std::sync::atomic::Ordering::Relaxed) {
+            self.native.residency_with_resolver(fast, resolve)
+        } else {
+            None
+        }
+    }
+
+    fn prepare(&self, fast: bool, packed: &flow_ir::flow_ir::Packed) -> Result<Arc<dyn gpu::Kernel>, rays_diagnostic::Diagnostic> {
+        self.native.prepare(fast, packed)
+    }
+}
+
+fn solver_parity_source_shared(solver: &str, tier_b: bool, source: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (host, _, mut config) = native();
+    let backend = Arc::new(ParityBackend { native: config.backend.take().unwrap(), enabled: AtomicBool::new(false) });
+    config.backend = Some(backend.clone());
+    let simulation = root(source, "simulation", config);
+    let mut cpu_session = session::create(8, 8 << 20).unwrap();
+    let before = host::stats(&host).resident_dispatches;
+    let reference = [0, 1].map(|frame| payload::volume(&cook(&mut cpu_session, &simulation, frame).payload).unwrap());
+    assert_eq!(host::stats(&host).resident_dispatches, before);
+    assert!(reference.iter().all(|v| volume::device(v).is_empty()));
+    session::close(&mut cpu_session);
+
+    backend.enabled.store(true, Ordering::Relaxed);
+    let mut device_session = session::create(8, 8 << 20).unwrap();
+    let mut frames = Vec::new();
+    for (frame, want) in [0, 1].into_iter().zip(reference) {
+        let before = host::stats(&host).resident_dispatches;
+        let got = payload::volume(&cook(&mut device_session, &simulation, frame).payload).unwrap();
+        volume::materialise(&want).unwrap();
+        volume::materialise(&got).unwrap();
+        frames.push((frame, want, got, host::stats(&host).resident_dispatches > before));
+    }
+    session::close(&mut device_session);
+    host::close(&host);
+    assert_parity(solver, tier_b, frames);
+}
+
 fn solver_parity_source(solver: &str, tier_b: bool, source: &str) {
     let (host, _, config) = native();
     let cpu = root(source, "simulation", gpu::default());
@@ -244,6 +294,10 @@ fn solver_parity_source(solver: &str, tier_b: bool, source: &str) {
     session::close(&mut cpu_session);
     session::close(&mut device_session);
     host::close(&host);
+    assert_parity(solver, tier_b, frames);
+}
+
+fn assert_parity(solver: &str, tier_b: bool, frames: Vec<(i64, volume::T, volume::T, bool)>) {
     // Test-only probe: RAYS_TEST_FORCE_PARITY_FAIL=1 panics after GPU close so a mismatch
     // cannot hang cargo-t on device Drop. See force_parity_probe_panics_when_armed.
     if force_parity_armed() {
@@ -521,9 +575,31 @@ fn scene_workload() {
     host::close(&host);
 }
 
-fn pressure_probe_source(resolution: u32) -> String {
-    include_str!("../../../fixtures/volume/pressure_probe.rays")
-        .replace("(manufactured_rhs 64)", &format!("(manufactured_rhs {resolution})"))
+// The RHS is separable. Precompute its three one-dimensional waves so the 256^3
+// case measures the native pressure solve without millions of fixture trig calls.
+fn pressure_rhs_fixture(resolution: u32) -> sop::edit_graph::Factory {
+    use sop::edit_graph as edit;
+    let cells = resolution as usize;
+    let n = f64::from(resolution);
+    let wave = |frequency: f64, weight: f64| {
+        let angle = frequency * std::f64::consts::PI;
+        let amplitude = n * (angle / n).sin();
+        (0..cells).map(|i| weight * (amplitude * (angle * ((i as f64 + 0.5) / n)).cos())).collect::<Vec<_>>()
+    };
+    let (x, y, z) = (wave(1.0, 1.0), wave(2.0, 0.4), wave(3.0, 0.2));
+    let mut rhs = Vec::with_capacity(cells.pow(3));
+    for z in z {
+        for &y in &y {
+            rhs.extend(x.iter().map(|x| (x + y) + z));
+        }
+    }
+    let density = ok(volume::grid(1, rhs));
+    let volume = ok(volume::create([i64::from(resolution); 3], [0.0; 3], [1.0; 3], vec![("density".into(), density)]));
+    let name = "pressure_rhs_fixture";
+    let node = node::build::make(node::build::args(name), None, Arc::new(move |_, _, _| {
+        Ok(node::Cooked { payload: payload::T::Volume(volume.clone()), instances: None })
+    }));
+    edit::with_output(edit::factory(edit::factory_args(name, name, &["Benchmark"]), 0, Arc::new(move |_| Ok(node.clone()))), "volume")
 }
 
 fn open_pressure_probe_source([nx, ny, nz]: [u32; 3], [sx, sy, sz]: [f64; 3]) -> String {
@@ -606,7 +682,14 @@ fn pressure_projection_native(resolution: u32) {
     if !enabled() { return; }
     flow_ir::fallback::reset();
     let (host, queue, config) = native();
-    let root = root(&pressure_probe_source(resolution), "simulation", config);
+    let source = include_str!("../../../fixtures/volume/pressure_probe.rays")
+        .replace("(sop/volume_pack (manufactured_rhs 64))", "(sop/pressure_rhs_fixture)");
+    let mut factories = lisp_sop::factories();
+    factories.push(pressure_rhs_fixture(resolution));
+    let forms = syntax::parse(&source).unwrap();
+    let options = lower::Options { gpu: config, ..Default::default() };
+    let workspace = ok(lower::workspace(Some(factories), vec![], options, &forms));
+    let root = lisp_sop::root(&workspace, &workspace.graphs[0]).unwrap();
     let mut session = session::create(8, 2 << 30).unwrap();
     let before = host::stats(&host);
     let timing = ogpu::gpu_timing(&queue);
