@@ -8,7 +8,8 @@
 ; Word 122 selects what the kernel does for a device-resident volume (renderer render_device_volumes):
 ; 1 packs buffer 1 (density) and, when word 123 is set, buffer 3 (temperature) into an Rg16Float
 ; texel buffer (one word a texel, rows padded to word 124 texels), 2 reduces it to the brick table (maximum over each 8^3 brick and
-; a one-cell apron, scene_core::volume::brick_maxima), 0 bakes the lights.
+; a one-cell apron, scene_core::volume::brick_maxima), 3 appends six occupied cell faces for
+; small grids, and 0 bakes the lights.
 ;
 ; Buffer 0: params (same 456-float layout as volume.rays).
 ; Buffer 1: the brick table, then density from word params[102] (nx * ny * nz floats, x fastest).
@@ -186,10 +187,40 @@
         (gpu/store out (int/add (int/mul id 2) (if temperature 1 0)) m))
       0)))
 
+; Six face searches bound the support of trilinear density on small device grids.
+(defn density-bound :context value [(id : int) (params : (array float)) (g : (array float)) (out : (array float))]
+  (if (int/lt id 6)
+    (let* [axis (int/mod id 3) u (int/mod (int/add axis 1) 3) v (int/mod (int/add axis 2) 3)
+           dims (fn [(a : int)] (int (array/nth params (int/add 72 a))))
+           nx (dims 0) ny (dims 1) n (dims axis) nu (dims u) nv (dims v)
+           stride (fn [(a : int)] (if (= a 0) 1 (if (= a 1) nx (int/mul nx ny))))
+           sa (stride axis) su (stride u) sv (stride v)
+           upper (int/ge id 3)
+           last (int/sub n 1)
+           result (iterate n {:i 0 :found false}
+                         (fn [s]
+                           (let* [cell (if upper (int/sub last s.i) s.i)
+                                  base (int/mul cell sa)
+                                  present (fold [inside false] [j (range nv)]
+                                            (let* [row (int/add base (int/mul j sv))]
+                                              (fold [hit inside] [i (range nu)]
+                                                (or hit (> (array/nth g (int/add row (int/mul i su))) 0.)))))]
+                             {:i (int/add s.i 1) :found present}))
+                         :until (fn [prev next] next.found))
+           start (int/sub result.i 1)
+           face (if result.found
+                  (if upper (min (float n) (+ 2. (float (int/sub last start))))
+                      (max 0. (- (float start) 1.)))
+                  (if upper 0. (float n)))
+           bricks (int (* (array/nth params 99) (* (array/nth params 100) (array/nth params 101))))]
+      (gpu/store out (int/add (int/mul bricks 2) id) face))
+    0))
+
 (defn volume-light :context value
   [(id : int) (params : (array float)) (density : (array float)) (out : (array float)) (temperature : (array float)) (group-size : int)]
   (let* [mode (array/nth params 122)]
     (cond
+      (> mode 2.5) (density-bound id params density out)
       (> mode 1.5) (brick-max id params density out)
       (> mode 0.5) (pack-cell id params density temperature out)
       :else (bake-light id params density out))))

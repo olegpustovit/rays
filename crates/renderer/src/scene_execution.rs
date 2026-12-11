@@ -1257,7 +1257,7 @@ const BLENDS: [Blend; 6] = [Blend::Replace, Blend::Alpha, Blend::Add, Blend::Mul
 
 const FAMILIES: [PipelineFamily; 10] = [Scene2, Scene2Textured, Scene3, Scene3Points, Scene3Textured, Scene3World, Scene3Volume, Ui, Marks, MarksFill];
 
-const BLEND_COUNT: i64 = 6;
+const BLEND_COUNT: i64 = 7;
 const PIPELINE_VARIANTS_PER_SAMPLE: i64 = 10 * BLEND_COUNT;
 
 fn pipeline_slot(family: PipelineFamily, blend: Blend, samples: i64) -> i64 {
@@ -1280,6 +1280,7 @@ fn pipeline_slot(family: PipelineFamily, blend: Blend, samples: i64) -> i64 {
         Blend::Multiply => 3,
         Blend::Screen => 4,
         Blend::Subtract => 5,
+        Blend::Premultiplied => 6,
     };
     let samples = match samples {
         1 => 0,
@@ -1361,7 +1362,7 @@ pub fn create(
     let samples = sample_counts(&device);
     let mut pipelines: Vec<PipelineVariant> = Vec::new();
     for family in FAMILIES {
-        for blend in BLENDS {
+        for blend in BLENDS.into_iter().chain((family == Scene3Volume).then_some(Blend::Premultiplied)) {
             for sample in &samples {
                 match make(&device, family, blend, *sample) {
                     Ok(pipeline) => pipelines.push(PipelineVariant { family, blend, samples: *sample, pipeline, argument: None }),
@@ -4009,8 +4010,11 @@ pub fn device_volume_fills(value: &SceneExecution) -> i64 {
     value.device_volume_fills
 }
 
+/// Maximum preview grid size for six face searches. Larger grids need a parallel reduction.
+pub const DEVICE_VOLUME_BOUNDS_MAX_CELLS: i64 = 4096;
+
 /// Packs each device-resident volume of the frame not packed yet into its Rgba32Float texture and
-/// brick table, on the device: two `volume_light` modes per channel, then a blit. A texture of the
+/// brick table and small-grid bounds, on the device, then blits the packed texels. A texture of the
 /// same shape whose volume left the frame is reused, so a solver frame allocates nothing.
 fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
     let mut requests: Vec<(String, [i64; 3], Bytes, DeviceVolumeSource)> = Vec::new();
@@ -4054,7 +4058,7 @@ fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
                     usage: vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst],
                 })?;
                 let buffer = |label: &str, size: i64, usage: Vec<BufferUsage>| backend::create_buffer(&value.device, BufferDescriptor { label: Some(label.to_owned()), size, usage }, None);
-                let bricks = match buffer("scene-volume-device-bricks", (bx * by * bz * 8).max(16), vec![BufferUsage::Storage]) {
+                let bricks = match buffer("scene-volume-device-bricks", bx * by * bz * 8 + 24, vec![BufferUsage::Storage]) {
                     Ok(b) => b,
                     Err(e) => {
                         let _ = backend::destroy_texture(&texture);
@@ -4099,6 +4103,12 @@ fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
                 backend::set_buffer(&encoder, 2, &target.bricks)?;
                 backend::set_buffer(&encoder, 3, source)?;
                 backend::dispatch_threads(&encoder, (bricks, 1, 1), (256, 1, 1))?;
+            }
+            if nx * ny * nz <= DEVICE_VOLUME_BOUNDS_MAX_CELLS {
+                backend::set_bytes(&encoder, 0, &fill_params(params, 3.0, 0.0, pitch))?;
+                backend::set_buffer(&encoder, 1, &device.density)?;
+                backend::set_buffer(&encoder, 2, &target.bricks)?;
+                backend::dispatch_threads(&encoder, (6, 1, 1), (256, 1, 1))?;
             }
         }
         backend::end_compute(&encoder)?;
@@ -4384,6 +4394,7 @@ fn plan_entry(value: &mut SceneExecution, index: usize) -> Result<PlanDraw, Erro
         let buffers = vec![
             (vertex_stage, 0, item.buffer.clone(), 0),
             (vertex_stage, 1, uniform.buffer.clone(), uniform.offset),
+            (vertex_stage, 2, bricks.clone(), 0),
             (fragment_stage, 1, uniform.buffer.clone(), uniform.offset),
             (fragment_stage, 2, bricks, 0),
         ];

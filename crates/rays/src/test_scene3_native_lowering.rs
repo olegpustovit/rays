@@ -354,5 +354,26 @@ fn scene3_volume_lowering_abi_and_light_cache_reuse() {
             s_a.scene3[0].entries[1].auxiliary.as_ref().unwrap().volume_light,
             s_b.scene3[0].entries[1].auxiliary.as_ref().unwrap().volume_light
         );
+
+        let line = mesh::create_owned_full(Some(mesh::Mode::Lines), None, None, None, None,
+            &[vec3::create(0., -0.5, 0.), vec3::create(0., 0.5, 0.)]).expect("line");
+        let line = mesh::view::with_strand_widths(line, vec![0.01]).expect("strand");
+        let sphere = volume::fixture_sphere([8, 8, 8]).expect("sphere");
+        let stage_strands = |medium| {
+            let scene = scene_of(vec![plain(&m), plain(&line), d3::volume(Some(medium), sphere.clone())]);
+            layer::stage_native(32, 32, &[scene::view3d(None, &cam_a, scene)]).expect("stage strands")
+        };
+        let neutral = stage_strands(smoke);
+        let neutral = &neutral.scene3[0].entries;
+        assert_eq!(neutral.len(), 3);
+        assert_eq!(neutral[2].blend, ogpu_core::pipeline::Blend::Premultiplied);
+        let params = neutral[2].draw.state.transform_uniforms.as_ref().unwrap();
+        assert_eq!(word32(params, 89), 3.0);
+        assert_eq!(word32(params, 90), 1.0);
+        let colored = stage_strands(volume::ink(vec3::create(2.1, 6.0, 0.4), 0.5).expect("scattering ink"));
+        let colored = &colored.scene3[0].entries;
+        assert_eq!(colored.len(), 4);
+        assert_eq!(colored[2].blend, ogpu_core::pipeline::Blend::Multiply);
+        assert_eq!(colored[3].blend, ogpu_core::pipeline::Blend::Add);
     });
 }

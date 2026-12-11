@@ -51,15 +51,30 @@
 ; Buffer 1: params (128-float header + up to 16 lights x 20 floats + 8 look words = 456 floats).
 ; Buffer 2: bricks, then density: per 8^3 brick (x fastest, counts at words 99..101) the maximum
 ;   density and temperature over its cells and a one-cell apron (scene_core::volume::brick_maxima).
+;   Small resident grids carry six occupied cell faces after the brick table (word 121 = 2).
 ; Texture 4 (sampler 5): 3D Rgba16Float volume texture (R = density, G = temperature).
 ; Texture 6: 24-bit RGBA8 scene depth texture (read by texel).
 ; Texture 7 (sampler 8): 3D Rgba32Float light texture (volume_light.rays): per light, stacked
 ;   along z, its radiance times the transmittance toward it on the light grid (words 111..113).
 
-(defn volume-vertex :context value [(vid : int) (vertices : (array float)) (params : (array float))]
+(defn device-bounds-offset :context value [(counts : vec3)]
+  (int (* 2. (* counts.x (* counts.y counts.z)))))
+
+(defn volume-vertex :context value [(vid : int) (vertices : (array float)) (params : (array float)) (bricks : (array float))]
   (let* [at (int/mul vid 3)
-         local [(array/nth vertices at) (array/nth vertices (int/add at 1)) (array/nth vertices (int/add at 2)) 1.]]
-    {:position (transform params 0 local)}))
+         local (at3 vertices at)
+         covered (if (> (array/nth params 121) 1.5)
+                   (let* [bmin (at3 params 64)
+                          cell (/ (at3 params 68) (at3 params 72))
+                          offset (device-bounds-offset (at3 params 99))
+                          lo (at3 bricks offset) raw-hi (at3 bricks (int/add offset 3))
+                          hi [(max lo.x raw-hi.x) (max lo.y raw-hi.y) (max lo.z raw-hi.z)]
+                          corner [(if (= local.x bmin.x) lo.x hi.x)
+                                  (if (= local.y bmin.y) lo.y hi.y)
+                                  (if (= local.z bmin.z) lo.z hi.z)]]
+                     (fma3 corner cell bmin))
+                   local)]
+    {:position (transform params 0 [covered.x covered.y covered.z 1.])}))
 
 (defn hg-phase :context value [(cos-theta : float) (g : float)]
   (let* [g2 (* g g)
@@ -147,7 +162,7 @@
   [(params : (array float))
    (m : {:inv-res vec3 :half vec3 :lhalf vec3 :lz float :layers float :density-scale float
          :emit-scale float :emit-thresh float :emit-color vec3 :scattering vec3 :sigma-t vec3
-         :phase-g float :ambient vec3 :ray-dir-w vec3 :has-temp bool :only-trans bool :light-count int
+         :phase-g float :ambient vec3 :ray-dir-w vec3 :has-temp bool :only-trans bool :neutral bool :light-count int
          :remap bool :floor float :gamma float :kelvin float :back float :mix float :octaves int :falloff float})
    (acc-l : vec3) (acc-t : vec3) (u : vec3) (p-world : vec3) (dt-world : float)]
   (let* [unit (* u m.inv-res)
@@ -192,12 +207,16 @@
                  emitted (if (> m.kelvin 0.)
                            (* m.emit-color (* (blackbody (* heat m.kelvin)) m.emit-scale))
                            (* m.emit-color emit-t))
-                 source (+ emitted (* (* m.scattering rho) scatter))
-                 ir (integrate-step-channel source.x st.x dt-world)
-                 ig (integrate-step-channel source.y st.y dt-world)
-                 ib (integrate-step-channel source.z st.z dt-world)]
-            {:l [(fma acc-t.x ir.x acc-l.x) (fma acc-t.y ig.x acc-l.y) (fma acc-t.z ib.x acc-l.z)]
-             :t [(* acc-t.x ir.y) (* acc-t.y ig.y) (* acc-t.z ib.y)]}))))))
+                 source (+ emitted (* (* m.scattering rho) scatter))]
+            (if m.neutral
+              (let* [step (integrate-step-channel 1. st.x dt-world)
+                     l (* source step.x) tr (* acc-t.x step.y)]
+                {:l (fma3 acc-t l acc-l) :t [tr tr tr]})
+              (let* [ir (integrate-step-channel source.x st.x dt-world)
+                     ig (integrate-step-channel source.y st.y dt-world)
+                     ib (integrate-step-channel source.z st.z dt-world)]
+                {:l [(fma acc-t.x ir.x acc-l.x) (fma acc-t.y ig.x acc-l.y) (fma acc-t.z ib.x acc-l.z)]
+                 :t [(* acc-t.x ir.y) (* acc-t.y ig.y) (* acc-t.z ib.y)]}))))))))
 
 (defn recip :context value [(x : float)] (if (= x 0.) 0. (/ 1. x)))
 
@@ -263,7 +282,7 @@
                 :emit-color (at3 params 84) :scattering scattering :sigma-t (+ (at3 params 76) scattering)
                 :phase-g (array/nth params 71) :ambient (* (at3 params 96) 0.07957747154594767)
                 :ray-dir-w ray-dir-w :has-temp has-temp
-                :only-trans (and (> pass-mode 0.5) (< pass-mode 1.5)) :light-count light-count
+                :only-trans (and (> pass-mode 0.5) (< pass-mode 1.5)) :neutral (> pass-mode 2.5) :light-count light-count
                 ; words 448..455: the look (scene_core::volume::Look); kelvin 0 is the constant ramp
                 :remap (> (array/nth params 450) 0.5) :floor (array/nth params 448) :gamma (array/nth params 449)
                 :kelvin (array/nth params 451) :back (array/nth params 452) :mix (array/nth params 453)
@@ -275,14 +294,18 @@
              ; density (and no emission) adds nothing, and neither does any later sample before
              ; the ray leaves that brick, so k jumps past the brick's exit. The march ends at the
              ; range's end or once every channel's transmittance is below 0.01.
-             range (if (> (array/nth params 121) 0.5)
-                     (let* [lo (at3 params 115) hi (at3 params 118)
+             bounds (array/nth params 121)
+             range (if (> bounds 0.5)
+                     (let* [device (> bounds 1.5)
+                            at (device-bounds-offset counts)
+                            lo (if device (at3 bricks at) (at3 params 115))
+                            hi (if device (at3 bricks (int/add at 3)) (at3 params 118))
                             ex (slab-axis ou.x du.x lo.x hi.x)
                             ey (slab-axis ou.y du.y lo.y hi.y)
                             ez (slab-axis ou.z du.z lo.z hi.z)
                             ta (max ex.x (max ey.x ez.x))
                             tb (min ex.y (min ey.y ez.y))]
-                       (if (< ta tb)
+                       (if (and (< ta tb) (and (<= lo.x hi.x) (and (<= lo.y hi.y) (<= lo.z hi.z))))
                          [(max 0. (ceil (- (/ (- ta t-near) dt-local) (+ jitter 0.001))))
                           (min steps-f (+ (floor (+ (- (/ (- tb t-near) dt-local) jitter) 0.001)) 1.))]
                          [0. 0.]))
@@ -326,6 +349,7 @@
                    marched.l)]
         (cond
           m.only-trans [marched.t.x marched.t.y marched.t.z alpha]
+          (> pass-mode 2.5) [rad.x rad.y rad.z alpha]
           (> pass-mode 1.5) [rad.x rad.y rad.z 0.]
           :else (let* [inv-a (if (> alpha 1e-5) (/ 1. alpha) 0.)]
                   [(* rad.x inv-a) (* rad.y inv-a) (* rad.z inv-a) alpha]))))))

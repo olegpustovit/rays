@@ -1599,6 +1599,7 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
         }
     };
     let mut cacheable = true;
+    let mut has_strands = false;
     let mut failure: Option<Error> = None;
     let mut entries: Vec<Draw> = Vec::new();
     if let Some(w) = &world
@@ -1637,9 +1638,12 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
             if failure.is_some() || !nonempty {
                 return;
             }
+            let widths = mesh::view::strand_widths(&d.mesh).filter(|widths| !widths.is_empty());
+            has_strands |= d.mode != scene3::RenderMode::Vertices
+                && widths.is_some_and(|widths| widths.iter().any(|width| *width > 0.));
             let strand_widths = if d.mode == scene3::RenderMode::Faces && transforms.is_none()
                 && d.material.strand_method == Some(material::StrandMethod::Instanced) {
-                mesh::view::strand_widths(&d.mesh).filter(|widths| !widths.is_empty())
+                widths
             } else {
                 None
             };
@@ -1861,37 +1865,34 @@ pub(crate) fn prepare(resources: &Resources, cam: &camera::Camera, viewport: Vie
                 depth_clear: scene3::walk::depth_clear(scene),
                 transform_uniforms: Some(new_bytes(uniforms)),
             };
-            // ponytail: two draws using Blend::Multiply (per-channel Beer-Lambert transmittance) +
-            // Blend::Add (premultiplied in-scattered and emitted radiance) give exact per-channel
-            // compositing without modifying OGPU's Blend enum; upgrade to single-pass dual-source
-            // blend or Blend::Premultiplied + scene copy when OGPU adds it.
-            entries.push(Rc::new(SampledDraw { instance_matrices: None,
-                ui: None,
-                family: PipelineFamily::Scene3Volume,
-                blend: Blend::Multiply,
-                texture: assets.texture_3d.clone(),
-                auxiliary: Some(auxiliary.clone()),
-                vertex_attributes: None,
-                samples: scene3::walk::samples(scene),
-                draw: GeometryDraw { mesh: assets.box_mesh.clone(), state: make_state(trans_u.clone()) },
-            }));
-            let has_radiance = vd.medium.scattering.x > 0.0
-                || vd.medium.scattering.y > 0.0
-                || vd.medium.scattering.z > 0.0
-                || vd.medium.emission.scale > 0.0;
-            if has_radiance {
-                let mut add_u = trans_u;
-                put32(&mut add_u, 89, 2.0);
+            let a = vd.medium.absorption;
+            let s = vd.medium.scattering;
+            let extinction = [a.x as f32 + s.x as f32, a.y as f32 + s.y as f32, a.z as f32 + s.z as f32];
+            let has_radiance = s.x > 0.0 || s.y > 0.0 || s.z > 0.0 || vd.medium.emission.scale > 0.0;
+            // Neutral extinction fits one RGBA blend. Keep the two-pass quantization in strand-free views.
+            let add = |blend, mode, mut uniforms: Vec<u8>, entries: &mut Vec<Draw>| {
+                put32(&mut uniforms, 89, mode);
                 entries.push(Rc::new(SampledDraw { instance_matrices: None,
                     ui: None,
                     family: PipelineFamily::Scene3Volume,
-                    blend: Blend::Add,
+                    blend,
                     texture: assets.texture_3d.clone(),
-                    auxiliary: Some(auxiliary),
+                    auxiliary: Some(auxiliary.clone()),
                     vertex_attributes: None,
                     samples: scene3::walk::samples(scene),
-                    draw: GeometryDraw { mesh: assets.box_mesh.clone(), state: make_state(add_u) },
+                    draw: GeometryDraw { mesh: assets.box_mesh.clone(), state: make_state(uniforms) },
                 }));
+            };
+            if has_strands && has_radiance && extinction[0].is_finite() && extinction[0] == extinction[1] && extinction[0] == extinction[2] {
+                if assets.device.is_some() && !lights_empty && volume::cells(&vd.volume) as i64 <= se::DEVICE_VOLUME_BOUNDS_MAX_CELLS {
+                    put32(&mut trans_u, 121, 2.0);
+                }
+                add(Blend::Premultiplied, 3.0, trans_u, &mut entries);
+            } else if has_radiance {
+                add(Blend::Multiply, 1.0, trans_u.clone(), &mut entries);
+                add(Blend::Add, 2.0, trans_u, &mut entries);
+            } else {
+                add(Blend::Multiply, 1.0, trans_u, &mut entries);
             }
         },
         scene,
