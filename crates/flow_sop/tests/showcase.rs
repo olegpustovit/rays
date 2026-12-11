@@ -155,14 +155,15 @@ fn ink_dark_injects_a_thin_ribbon() {
         volume_bits(&one[1], &["density", "dye"]),
         volume_bits(&eight[1], &["density", "dye"]),
     );
-    let (m0, _) = density_mass_and_com_y(&one[0], res);
-    let (m1, _) = density_mass_and_com_y(&one[1], res);
+    let dye_mass = |v| volume::find(v, "dye").unwrap().values.iter().sum::<f64>();
+    let m0 = dye_mass(&one[0]);
+    let m1 = dye_mass(&one[1]);
     assert!(m0 > 0.0 && m1 > m0, "source mass {m0} -> {m1}");
-    let density = &volume::find(&one[0], "density").unwrap().values;
+    let dye = &volume::find(&one[0], "dye").unwrap().values;
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
-    for (i, &d) in density.iter().enumerate() {
-        if d > 0.0 {
+    for (i, color) in dye.chunks_exact(3).enumerate() {
+        if color[2] > 0.0 {
             let p = volume::position(&one[0], i as i64);
             for axis in 0..3 {
                 lo[axis] = lo[axis].min(p[axis]);

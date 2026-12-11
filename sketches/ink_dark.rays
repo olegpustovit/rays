@@ -6,35 +6,41 @@
       (if flow (sop/volume_pack (assoc s :velocity zero))
         (sop/volume_pack (assoc s :dye zero)))))
 
-  ; Two elongated slits feed thin dye ribbons. The flow accelerates along the
-  ; slit, with opposing transverse shear on the two sides of the ribbon.
+  (defn slit_field :context value [(p : vec3) (centre : vec3) (tilt : float)]
+    (let* [q (- p centre)
+           envelope (max 0.0 (- 1.0 (+ (* 24.0 (* q.x q.x)) (* 85.0 (* q.y q.y)))))
+           depth (- q.z (* tilt q.x))]
+      [envelope depth]))
+
+  ; Offset slit jets feed two steady counter-rotating currents below the inlet.
   (defn ink_source :context sop [(res : vec3) (origin : vec3) (size : vec3) (flow : bool)]
     (let* [s (volume_shape res origin size)
-           field (fn [(p : vec3)]
-                   (let* [x p.x y (- p.y 0.43)
-                          envelope (max 0.0 (- 1.0 (+ (* 10.0 (* x x)) (* 85.0 (* y y)))))
-                          centre (+ 0.015 (* 0.035 (sin (+ (* 16.0 x) (* 19.0 y)))))
-                          z (- p.z centre)]
-                     [envelope z]))
+           left (fn [(p : vec3)] (slit_field p [-0.12 0.44 0.10] 0.32))
+           right (fn [(p : vec3)] (slit_field p [0.11 0.38 -0.085] -0.26))
+           acceleration (fn [(q : vec2) (side : float) (speed : float)]
+                           (let* [w (* q.x (max 0.0 (- 1.0 (/ (abs q.y) 0.105))))
+                                  shear (max -1.0 (min 1.0 (/ q.y 0.042)))]
+                             (* w [(+ (* 0.55 side) (* 0.65 shear))
+                                   (* speed (- 1.0 (* 0.48 (abs shear))))
+                                   (* -0.26 side)])))
+           rate (fn [(q : vec2)] (* q.x (max 0.0 (- 1.0 (/ (abs q.y) 0.03)))))
+           roll (fn [(p : vec3) (center : vec3) (strength : float)]
+                   (let* [q (- p center)
+                          w (* strength (exp (- 0.0 (* 23.0 (dot q q)))))]
+                     (* w [(* 0.23 q.y) (- 0.0 q.z) (- q.y (* 0.23 q.x))])))
            velocity (fn [(p : vec3)]
-                      (let* [q (field p)
-                             w (* q.x (max 0.0 (- 1.0 (/ (abs q.y) 0.14))))
-                             shear (max -1.0 (min 1.0 (/ q.y 0.055)))]
-                        (* w [(+ (* 5.0 shear) (* 1.0 (sin (* p.x 23.0))))
-                              (* -18.0 (- 1.0 (* 0.42 (abs shear))))
-                              (* 2.4 (sin (+ (* 19.0 p.x) (* 13.0 p.y))))])))
+                      (+ (+ (acceleration (left p) 1.0 -4.5)
+                            (acceleration (right p) -1.0 -3.2))
+                         (+ (roll p [-0.15 -0.14 -0.19] 15.0)
+                            (roll p [0.19 -0.49 0.15] -16.0))))
            dye (fn [(p : vec3)]
-                 (let* [q (field p)
-                        first (max 0.0 (- 1.0 (/ (abs q.y) 0.03)))
-                        offset (+ 0.105 (* 0.027 (sin (+ (* 34.0 p.x) (* 21.0 p.y)))))
-                        second (max 0.0 (- 1.0 (/ (abs (- q.y offset)) 0.035)))
-                        w (* q.x (max first (* 0.85 second)))]
-                   (* (* 6.5 w) [0.15 0.55 0.95])))]
+                  (* (+ (* 4.5 (rate (left p))) (* 4.1 (rate (right p))))
+                     [0.15 0.55 0.95]))]
       (if flow (sop/volume_pack (assoc s :velocity (exact (grid_map s velocity))))
         (sop/volume_pack (assoc s :dye (exact (grid_map s dye)))))))
 
   ; The fine dye grid has twice as many cells per axis as the velocity grid.
-  (graph ink :context sop [(nx : float 320.0) (ny : float 560.0) (nz : float 320.0) (weight : float 1.1) (sweeps : int 8) (dt : float 0.022) (confinement : float 0.8)]
+  (graph ink :context sop [(nx : float 320.0) (ny : float 560.0) (nz : float 320.0) (weight : float 0.45) (sweeps : int 8) (dt : float 0.022) (viscosity : float 0.0015)]
     (let* [res [nx ny nz]
            coarse (* 0.5 res)
            origin [-0.56 -1.25 -0.54]
@@ -45,7 +51,9 @@
                             (ink_source res origin size false)
                             :dt dt
                             :weight weight
-                            :confinement confinement
+                            :viscosity viscosity
+                            :density_threshold 0.095
+                            :density_transition 0.05
                             :sweeps sweeps
                             :tier_b true
                             :dye_advection "limited")))
@@ -53,34 +61,32 @@
   (graph scene :context scene
     (let* [tank (scene/volume (ref ink)
                               :name "ink"
-                              :absorption [7.6 2.2 0.26]
-                              :scattering [8.8 8.8 8.8]
+                              :absorption [3.13 1.28 0.095]
+                              :scattering [9.4 9.4 9.4]
                               :phase 0.23
-                              :density_scale 8.5
-                              :density_floor 1.65
-                              :density_gamma 1.36
+                              :density_scale 20.0
                               :scatter_octaves 3
                               :light_resolution 128
                               :steps 160
                               :light_steps 96)
            camera (scene/camera :name "main"
-                                :eye [0.76 -0.40 0.99]
-                                :target [0.065 -0.66 0.02]
-                                :fov 0.37
-                                :focus_distance 1.03
-                                :aperture 0.0025)
+                                :eye [0.17 -0.43 0.95]
+                                :target [0.015 -0.54 0.03]
+                                :fov 0.25
+                                :focus_distance 0.86
+                                :aperture 0.0015)
            portrait (scene/camera :name "portrait"
-                                  :eye [0.76 -0.40 0.99]
-                                  :target [0.065 -0.66 0.02]
-                                  :fov 0.46
-                                  :focus_distance 1.03
-                                  :aperture 0.0025)
+                                  :eye [0.17 -0.43 0.95]
+                                  :target [0.015 -0.54 0.03]
+                                  :fov 0.51
+                                  :focus_distance 0.86
+                                  :aperture 0.0015)
            key (scene/light :name "key"
                             :shape "Area"
                             :translate [-0.83 0.46 1.15]
                             :target [0.0 -0.66 0.0]
-                            :color "#e1e9fa"
-                            :intensity 4.0
+                            :color "#c6daff"
+                            :intensity 2.45
                             :width 1.25
                             :height 1.65)
            sky (scene/world (ref world) :name "studio"
@@ -102,7 +108,7 @@
                     :sharpness 1))
 
   (graph grade :context material
-    (material/film :saturation 0.67))
+    (material/film :saturation 0.93))
 
   (graph settings :context settings
     (settings/config :title "Ink dark" :width 1920 :height 1080)))
