@@ -352,3 +352,36 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   The 256^3 control with the same backtrace probe threshold scaled by grid
   size (64 MiB) completed three steps with no payload readback. Its warm GPU
   times were 37.815 and 34.967 ms, with 76.426 and 73.822 ms step wall.
+
+### RTX 2080 Ti resident solver memory
+
+- `246de30a7` avoids dense solid and face grids when the domain has no
+  obstacles. Coarse multigrid levels compute their box boundary weights
+  during restriction. The odd-grid regression compares explicit and
+  analytic weights for both closed and open-top domains.
+- `b9a65fc75` releases dead resident locals and reuses their device
+  buffers across dispatched regions. Buffer reuse requires all value
+  handles to be released. The 32^3 cold/warm zero host-grid-allocation
+  regression also gates peak resident scratch at 3,145,728 bytes and
+  measured 2,658,760 bytes.
+- The 256^3 RTX three-step run dropped from 3,336,278,040 to
+  2,080,556,088 device bytes after the cold step and from 4,007,366,680
+  to 2,684,535,864 bytes after the last warm step. All grids were finite
+  with density 1.060000. On kyiv-win the before and after per-buffer
+  ledgers are in the vol-rtx5-grid256-before and vol-rtx5-grid256-final
+  output directories under D:/rays-vol-out.
+- Windows qualification still has open test results. The confined-smoke
+  Vulkan parity case hit the existing 5 s cap. The flow_ir library suite
+  reported 12 failures. The stateful-slice failure independently
+  reproduced with the vol-rtx4 executor and the same expected and
+  observed values.
+- **512^3 remains open.** The committed path reached full-resolution
+  pressure correction, then refused an allocation that would have taken
+  the ledger to 11.03 GB against the 10.98 GB budget. The driver reported
+  4.83 GB of process private memory before stepping and sampled private
+  memory reached 11.73 GB. An additional experiment that freed idle
+  current-scope buffers advanced through the next red pressure pass.
+  The black pass still needed another full-resolution scalar and was
+  refused at 11.50 GB requested. The experiment is recorded in
+  D:/rays-vol-out/vol-rtx5-grid512-idle. Cold and warm 512^3 timings and
+  the private-memory target remain open.
