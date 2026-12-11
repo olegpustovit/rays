@@ -484,8 +484,9 @@ fn wavefront_strand_determinism(split_shadows: bool, mixed_materials: bool) {
     let camera = get(rays::camera::perspective(Some(0.5), None, None, vec3::create(0., 0., 4.), vec3::zero()));
     let options = p::CreateOptions { spp: Some(2), bounces: Some(2), ..Default::default() };
     let mut tracer = get(p::create(&options, 40, 40, &scene));
+    p::private::set_wavefront_override(&mut tracer, Some("0"));
     let fused = capture(&mut tracer, &camera, 2);
-    p::private::enable_wavefront(&mut tracer, split_shadows);
+    p::private::set_wavefront_override(&mut tracer, Some(if split_shadows { "split" } else { "1" }));
     let wavefront = capture(&mut tracer, &camera, 2);
     assert!(p::private::wavefront_active(&tracer));
     assert_eq!(p::private::wavefront_shadows_split(&tracer), split_shadows);
@@ -499,8 +500,9 @@ fn wavefront_strand_determinism(split_shadows: bool, mixed_materials: bool) {
     scene.strands.clear();
     scene.objects = lit_scene().scene.objects;
     let mut tracer = get(p::create(&options, 16, 16, &scene));
+    p::private::set_wavefront_override(&mut tracer, Some("0"));
     let fused = capture(&mut tracer, &camera, 1);
-    p::private::enable_wavefront(&mut tracer, split_shadows);
+    p::private::set_wavefront_override(&mut tracer, Some(if split_shadows { "split" } else { "1" }));
     assert_eq!(capture(&mut tracer, &camera, 1), fused);
     assert!(!p::private::wavefront_active(&tracer));
     p::destroy(&mut tracer);

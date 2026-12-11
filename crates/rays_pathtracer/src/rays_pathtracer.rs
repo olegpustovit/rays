@@ -170,6 +170,33 @@ impl VolumeTables {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WavefrontMode {
+    Auto,
+    Fused,
+    Wavefront,
+    SplitShadows,
+}
+
+impl WavefrontMode {
+    fn from_override(value: Option<&str>) -> Self {
+        match value {
+            Some("0" | "off") => Self::Fused,
+            Some("1") => Self::Wavefront,
+            Some("split") => Self::SplitShadows,
+            _ => Self::Auto,
+        }
+    }
+
+    fn selects(self, strands: bool, volume: bool) -> bool {
+        match self {
+            Self::Auto => strands,
+            Self::Fused => false,
+            Self::Wavefront | Self::SplitShadows => strands || volume,
+        }
+    }
+}
+
 pub struct PathTracer {
     pub lease: renderer::renderer::Gpu,
     pub device: Device,
@@ -185,8 +212,7 @@ pub struct PathTracer {
     pub gather: Option<lisp_kernel::Gather>,
     pub strand_pack: Option<(b::Library, b::Pipeline)>,
     wavefront: Option<crate::wavefront::Scratch>,
-    wavefront_enabled: bool,
-    wavefront_split_shadows: bool,
+    wavefront_mode: WavefrontMode,
     /// device mesh updates refit in place
     pub refits: i64,
     /// the last frame accumulated, so the film is a preview's history
@@ -667,8 +693,7 @@ fn create_tracer(o: &CreateOptions, width: i64, height: i64, scene_: &Scene) -> 
             gather: None,
             strand_pack: None,
             wavefront: None,
-            wavefront_enabled: matches!(std::env::var("RAYS_PT_WAVEFRONT").as_deref(), Ok("1" | "split")),
-            wavefront_split_shadows: std::env::var("RAYS_PT_WAVEFRONT").as_deref() == Ok("split"),
+            wavefront_mode: WavefrontMode::from_override(std::env::var("RAYS_PT_WAVEFRONT").ok().as_deref()),
             refits: 0,
             from_accum: false,
             gpu: gpu_mesh_,
@@ -1730,7 +1755,7 @@ pub fn render(t: &mut PathTracer, camera: &Camera) -> Result<(), String> {
         && ogpu_core::impl_::backend().as_deref() == Ok("metal");
     // Wavefront stage IDs use exact float integers and dispatch along one axis.
     let size = t.width * t.height;
-    let wavefront = t.wavefront_enabled && (t.volume.is_some() || t.gpu.shape.curves)
+    let wavefront = t.wavefront_mode.selects(t.gpu.shape.curves, t.volume.is_some())
         && size <= 65_535 * 256
         && t.gpu.tables.id_count <= 1 << 24
         && t.gpu.tables.sphere_count < 1 << 24
@@ -1740,7 +1765,7 @@ pub fn render(t: &mut PathTracer, camera: &Camera) -> Result<(), String> {
     if wavefront && !t.moving {
         let volume = t.volume.is_some();
         let classes = lisp_kernel::class_queues(&facts);
-        let split = if t.wavefront_split_shadows && !volume { lisp_kernel::surface_split_mask(&kernels)? } else { 0 };
+        let split = if t.wavefront_mode == WavefrontMode::SplitShadows && !volume { lisp_kernel::surface_split_mask(&kernels)? } else { 0 };
         let packing = if volume {
             lisp_kernel::volume_packing(&kernels)?
         } else {
@@ -2107,10 +2132,9 @@ pub mod private {
         Ok((threads, source))
     }
 
-    /// Enables the experimental path for the next settled frame.
-    pub fn enable_wavefront(t: &mut PathTracer, split_shadows: bool) {
-        t.wavefront_enabled = true;
-        t.wavefront_split_shadows = split_shadows;
+    /// Sets the same override as RAYS_PT_WAVEFRONT for the next settled frame.
+    pub fn set_wavefront_override(t: &mut PathTracer, value: Option<&str>) {
+        t.wavefront_mode = WavefrontMode::from_override(value);
     }
 
     pub fn wavefront_active(t: &PathTracer) -> bool { t.wavefront.is_some() }

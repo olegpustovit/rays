@@ -41,7 +41,7 @@ Camera paths count each pixel sample once. Round 3 counted 207.9–208.0 million
 | Accumulate camera samples | 296–298 | 445–448 | 295–296 | 448–450 |
 | Finish + resolve | 27–29 | — | 27–28 | — |
 
-The strand pass extended 165.24–165.27 million paths. The volume pass extended 132.86–132.87 million. Batches write six vec4s per path during generation and shading. State scatter and compaction together take about 1.24 s on strands and 1.10 s on volume-only, which already exceed the entire fused volume frame. Shading with visibility is the largest strand stage, at about 2.5 s. These results put the measured opt-in analytic strand frame budget at about 5.2 s, and support keeping fused volume as the default. The two warm frames on both fixtures matched the fused PNG pixels exactly before shadow separation.
+The strand pass extended 165.24–165.27 million paths. The volume pass extended 132.86–132.87 million. Batches write six vec4s per path during generation and shading. State scatter and compaction together take about 1.24 s on strands and 1.10 s on volume-only, which already exceed the entire fused volume frame. Shading with visibility is the largest strand stage, at about 2.5 s. The analytic strand frame budget is about 5.2 s. The two warm frames on both fixtures matched the fused PNG pixels exactly before shadow separation.
 
 | Separate surface visibility | Analytic strands GPU (ms) | Native triangles GPU (ms) |
 | --- | ---: | ---: |
@@ -66,6 +66,6 @@ trap 'exit 143' TERM
 RAYS_PT_ANALYTIC_STRANDS=1 RAYS_PT_WAVEFRONT=1 RAYS_RENDER_PROFILE=passes target/debug/rays render target/strand-profile/round3-instanced-only.rays --camera main --size 1920x1080 --samples 64 --frames 3 -o /tmp/wavefront.png
 ~~~
 
-Use the summary profile to time the ordinary one-submission batch. Omit RAYS_PT_WAVEFRONT for fused, or set it to split for separated surface visibility. The default accumulation and camera-moving preview use the original shader. Scenes with neither strands nor volume use the original shader even with the experiment enabled. Bench logs and instrument dumps from this run are in target/strand-profile/round4-*.log and target/strand-profile/round4-counters/.
+Use the summary profile to time the ordinary one-submission batch. Settled scenes with strand primitives select wavefront automatically, including strands inside a volume. Volume-only scenes and camera-moving previews use the fused shader by default. Set RAYS_PT_WAVEFRONT=0 (or off) to force fused accumulation, 1 to request wavefront on strands or volumes, or split to additionally separate surface visibility. Scenes with neither strands nor volume always use the fused shader.
 
 To repeat the counter capture, launch the fused render at 960×540 with 8 spp and two frames under xctrace. Record the GPU, Metal Application and Metal GPU Counters instruments. Use passes profiling to identify each trace submission and retain samples from inside those intervals. The raw Xcode data and export commands are described in the counter capture directory.

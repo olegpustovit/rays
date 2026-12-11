@@ -281,8 +281,9 @@ fn wavefront_medium_determinism() {
         for _ in 0..2 { pt::frame(tracer, &camera); }
         pt::pixels(tracer)
     };
+    p::private::set_wavefront_override(&mut tracer, Some("0"));
     let fused = capture(&mut tracer);
-    p::private::enable_wavefront(&mut tracer, false);
+    p::private::set_wavefront_override(&mut tracer, Some("1"));
     let wavefront = capture(&mut tracer);
     assert!(p::private::wavefront_active(&tracer));
     let worst = fused.iter().zip(&wavefront).map(|(&a, &b)| a.abs_diff(b)).max().unwrap();
@@ -302,6 +303,33 @@ fn strand_scene() -> (p::Scene, rays::camera::Camera) {
     }
     let light = p::rect_light(25., (1., 1.), vec3::create(0., 0.5, 0.), vec3::create(1., 3., 2.));
     (scene(vec![floor], strands, environment([0.3, 0.35, 0.45], [0.1, 0.1, 0.1]), vec![light]), looking([0., 0.7, 3.], [0., 0.6, 0.], 0.7))
+}
+
+fn wavefront_selection() {
+    if !common::gpu() { return; }
+    let (mut scene, camera) = strand_scene();
+    let strands = std::mem::take(&mut scene.strands);
+    let options = p::CreateOptions { spp: Some(1), bounces: Some(2), ..Default::default() };
+    let mut tracer = get(p::create(&options, 16, 12, &scene));
+    let volume = smoke_sphere(8, [-1., 0., -1.]);
+    get(p::set_volume(&mut tracer, Some(&volume)));
+    let mut check = |mode, expected| {
+        p::private::set_wavefront_override(&mut tracer, mode);
+        pt::frames(&mut tracer, &camera, 2);
+        assert_eq!(p::private::wavefront_active(&tracer), expected, "volume-only with {mode:?}");
+    };
+    check(None, false);
+    check(Some("1"), true);
+
+    let mesh = get(p::mesh(None, Some(&strands), &scene.objects));
+    get(p::replace_mesh(&mut tracer, &mesh));
+    p::private::set_wavefront_override(&mut tracer, None);
+    pt::frames(&mut tracer, &camera, 2);
+    assert!(p::private::wavefront_active(&tracer), "installed strands select wavefront");
+    p::private::set_wavefront_override(&mut tracer, Some("0"));
+    pt::frame(&mut tracer, &camera);
+    assert!(!p::private::wavefront_active(&tracer), "fused override wins with strands");
+    p::destroy(&mut tracer);
 }
 
 /// Strands as the device traces them (native round curves where available, else one capsule per segment)
@@ -369,6 +397,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("medium_smoke_emission", smoke_emission),
     ("medium_determinism", determinism),
     ("wavefront_medium_determinism", wavefront_medium_determinism),
+    ("wavefront_selection", wavefront_selection),
     ("strand_parity", strands),
     ("strand_parity_smoke", strands_in_smoke),
     ("strand_order", strand_order),
