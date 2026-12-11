@@ -210,16 +210,16 @@ fn authored_source(t: &T) -> Vec<S> {
 // ---- settings: (settings :name value ...), only non-default fields ----
 
 fn settings_form(st: &settings::T) -> Option<S> {
-    let fields: Vec<param::FieldView> = settings::fields(st).into_iter().filter(|f| f.current != f.default).collect();
-    if fields.is_empty() {
-        return None;
-    }
+    let schema = settings::schema_of(st);
+    let values = settings::record_of(st, schema).expect("settings matches its schema");
+    let mut fields = schema.fields().iter().zip(values).filter(|(field, value)| field.default_value() != *value).peekable();
+    fields.peek()?;
     let mut builder = SyntaxBuilder::new();
     let span = Span { start: 0, finish: 0 };
     let mut items = vec![builder.push_draft(0, Draft::Sym("settings".to_owned()), span.clone(), None)];
-    for f in &fields {
-        items.push(builder.push_draft(0, Draft::Kw(f.name.clone()), span.clone(), None));
-        let value = match &f.current {
+    for (field, value) in fields {
+        items.push(builder.push_draft(0, Draft::Kw(field.name().to_owned()), span.clone(), None));
+        let value = match value {
             PV::Bool(b) => Draft::Sym(if *b { "true" } else { "false" }.to_owned()),
             PV::Int(i) => Draft::Num(i.to_string()),
             PV::Float(x) => Draft::Num(lisp::float(*x)),
@@ -517,6 +517,11 @@ pub(crate) fn recovery_body(t: &T) -> R<String> {
 }
 
 fn print_forms(t: &T, layout_and_view: bool) -> R<(String, lisp::Spans)> {
+    let print = |forms: &[S]| if layout_and_view {
+        lisp::print(forms)
+    } else {
+        lisp::recovery_text(forms).map(|text| (text, Vec::new()))
+    };
     let source = authored_source(t);
     let source: Vec<S> = if t.fragment {
         source.iter().flat_map(|form| form.children().iter().skip(2).map(|id| form.child(*id))).collect()
@@ -524,7 +529,7 @@ fn print_forms(t: &T, layout_and_view: bool) -> R<(String, lisp::Spans)> {
         source
     };
     if t.fragment {
-        return lisp::print(&source);
+        return print(&source);
     }
     let fresh: Vec<(&str, Option<S>)> = vec![
         ("layout", (layout_and_view && !lbp::is_empty(&t.layout)).then(|| lbp::to_syntax(&t.layout))),
@@ -561,7 +566,13 @@ fn print_forms(t: &T, layout_and_view: bool) -> R<(String, lisp::Spans)> {
     }
     // Root metadata is rebuilt, or kept from an earlier parse. Give it a disjoint printed ID range
     // so text gestures cannot alias source tokens.
-    if forms.is_empty() && carried.is_empty() { return lisp::print(&source); }
+    if forms.is_empty() && carried.is_empty() { return print(&source); }
+    if !layout_and_view && carried.is_empty() {
+        let arena = builder.freeze();
+        let mut roots = source;
+        roots.extend(forms.into_iter().map(|id| arena.handle(id)));
+        return print(&roots);
+    }
     let mut next = 1 + source.iter().fold(0, |id, form| id.max(max_id(form)));
     let mut roots = source.iter().map(|form| builder.import(form)).collect::<Vec<_>>();
     for form in forms {
@@ -577,7 +588,7 @@ fn print_forms(t: &T, layout_and_view: bool) -> R<(String, lisp::Spans)> {
         }
     }
     let arena = builder.freeze();
-    lisp::print(&roots.into_iter().map(|id| arena.handle(id)).collect::<Vec<_>>())
+    print(&roots.into_iter().map(|id| arena.handle(id)).collect::<Vec<_>>())
 }
 
 pub fn to_text(t: &T) -> R<String> {

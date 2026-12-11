@@ -964,10 +964,6 @@ pub(crate) fn lower_workspace(options: &Options, factories: Option<&[Factory]>, 
             None => true,
         };
     }
-    let (compiled_ids, sites) = match previous {
-        Some(doc) => (doc.workspace.lowered.compiled_ids.clone(), doc.workspace.lowered.sites.clone()),
-        None => (Default::default(), Vec::new()),
-    };
     let old_homes = match previous {
         Some(doc) => doc.homes.clone(),
         None => document::no_homes(),
@@ -1009,8 +1005,8 @@ pub(crate) fn lower_workspace(options: &Options, factories: Option<&[Factory]>, 
                     record: options.record.unwrap_or(true),
                     gpu: gpu.clone(),
                     defer,
-                    compiled_ids: compiled_ids.clone(),
-                    sites: sites.clone(),
+                    compiled_ids: previous.map_or_else(Default::default, |doc| doc.workspace.lowered.compiled_ids.clone()),
+                    sites: previous.map_or_else(Vec::new, |doc| doc.workspace.lowered.sites.clone()),
                     inputs: Some((*workspace.inputs).clone()),
                     ..Default::default()
                 };
@@ -1354,11 +1350,12 @@ pub fn restore(factories: Option<&[Factory]>, current: &document::T, saved: &doc
     previous.layers = saved.saved_layers.clone();
     previous.active_camera = saved.saved_camera;
     previous.homes = saved.saved_homes.clone();
-    let lowered = Arc::make_mut(&mut previous.workspace.lowered);
-    lowered.compiled_ids = saved.saved_ids.clone();
-    lowered.sites = saved.saved_sites.clone();
-    let options = Options { factories: factories.map(|f| f.to_vec()), previous: Some(previous), ..Default::default() };
-    let mut doc = of_workspace(&options, &saved.saved_ws)?;
+    if previous.workspace.lowered.compiled_ids != saved.saved_ids || previous.workspace.lowered.sites != saved.saved_sites {
+        let lowered = Arc::make_mut(&mut previous.workspace.lowered);
+        lowered.compiled_ids = saved.saved_ids.clone();
+        lowered.sites = saved.saved_sites.clone();
+    }
+    let mut doc = lower_workspace(&Options::default(), factories, Some(&previous), &saved.saved_ws)?;
     doc.scene = saved.saved_scene.clone();
     doc.layers = saved.saved_layers.clone();
     doc.active_camera = saved.saved_camera;

@@ -401,6 +401,9 @@ fn d_typing() {
 fn e_click_toggle() {
     let started = Instant::now();
     let mut p = P::new(&sk("isogrid.rays"));
+    // Keep the native geometry and the graph controls under test, but do not cook a
+    // different animation frame during every selection or layout measurement.
+    std::rc::Rc::make_mut(&mut p.e.as_mut().unwrap().core).timeline.mode = rays_editor::timeline::Mode::Paused;
     p.idle(20, IDLE_AT);
     let (node, empty) = find_node(&mut p);
     p.idle(warm_n(), node);

@@ -616,6 +616,55 @@ pub fn text(forms: &[Syntax]) -> String {
     render(forms, None)
 }
 
+/// Serialize recovery source and its comments without allocating formatted fragments or spans.
+pub fn recovery_text(forms: &[Syntax]) -> Result<String, diagnostic::Diagnostic> {
+    fn comments(lines: &[String], out: &mut String) {
+        for line in lines {
+            out.push_str("\n; ");
+            out.push_str(line);
+        }
+        if !lines.is_empty() { out.push('\n'); }
+    }
+
+    fn emit(form: &Syntax, out: &mut String) {
+        comments(form.notes(), out);
+        push_meta(form, out);
+        let join = |open, close, out: &mut String| {
+            out.push(open);
+            for (i, child) in kids(form).iter().enumerate() {
+                if i >= 2 && open == '(' && head(form) == "workspace" {
+                    out.push_str("\n  ");
+                } else if i > 0 {
+                    out.push(' ');
+                }
+                emit(&form.child(*child), out);
+            }
+            comments(form.tail(), out);
+            out.push(close);
+        };
+        match form.node {
+            Node::Sym(raw) | Node::Num(raw) => out.push_str(form.name(raw)),
+            Node::Kw(raw) => { out.push(':'); out.push_str(form.name(raw)); }
+            Node::Str(bytes) => quote_string_into(form.bytes(bytes), out),
+            Node::List(_) => join('(', ')', out),
+            Node::Vec(_) => join('[', ']', out),
+            Node::Map(_) => join('{', '}', out),
+            Node::Quote(kind, child) => { out.push_str(prefix(kind)); emit(&form.child(child), out); }
+        }
+        if !matches!(form.node, Node::List(_) | Node::Vec(_) | Node::Map(_)) {
+            comments(form.tail(), out);
+        }
+    }
+
+    let mut out = String::new();
+    for form in forms {
+        emit(form, &mut out);
+        out.push('\n');
+    }
+    diagnostic::check_source_len(out.len())?;
+    Ok(out)
+}
+
 pub fn flat(form: &Syntax) -> String {
     finish(&flat_(form), None)
 }
@@ -725,6 +774,27 @@ pub fn patch_atoms(current: &(String, Spans), values: &[Syntax]) -> Option<(Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recovery_text_preserves_source_and_comments() {
+        let source = r#"; opening
+(workspace demo
+  (graph g :context value
+    ^:example (list ["escaped\" value" -0.5]
+      ; keep this note
+      {:name 'x}
+      ; keep this tail
+    )))
+; between
+(settings :fps 60)
+; end
+"#;
+        let original = crate::syntax::parse(source).unwrap();
+        let recovered = super::recovery_text(&original).unwrap();
+        let parsed = crate::syntax::parse(&recovered).unwrap();
+        assert_eq!(parsed.len(), original.len());
+        assert!(original.iter().zip(&parsed).all(|(a, b)| crate::syntax::equal(a, b)), "{recovered}");
+    }
+
     use super::{flat, float, patch_atoms, print};
     use crate::syntax::{self, parse, Node, Syntax};
     use crate::arena::{SyntaxBuilder, SyntaxId};

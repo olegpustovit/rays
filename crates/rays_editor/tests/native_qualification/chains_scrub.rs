@@ -2,17 +2,36 @@
 use super::*;
 use editor_document::{document,lowering,workspace_doc as wd};
 use flow_graph::flow_edit::{self as edit,Op,ArgKey};
-fn bytes(geo:&g::T)->Vec<u8> {
-    let mut out=Vec::new();let mut number=|v:f64|out.extend_from_slice(&v.to_bits().to_le_bytes());
-    for i in 0..g::point_count(geo) {let (x,y,z)=p::get(g::positions(geo),i).unwrap();for v in [x,y,z]{number(v);}}
-    let t=rdk_core::topology::view::view(g::topology(geo)).unwrap();
-    for v in t.vertex_points.iter().chain(t.primitive_offsets.iter()) {out.extend_from_slice(&v.to_le_bytes());}out.extend_from_slice(&t.primitive_kinds);
-    for at in g::view::attributes(geo) {
-        out.extend_from_slice(format!("{:?}:{}:{};",a::owner(at),a::name(at),a::kind_name(at)).as_bytes());
-        match a::storage(at).unwrap() {
-            a::Storage::Float(v)=>for x in v.iter() {out.extend_from_slice(&x.to_bits().to_le_bytes());},
-            a::Storage::Float3(v)=>for i in 0..p::length(&v) {let (x,y,z)=p::get(&v,i).unwrap();for x in [x,y,z] {out.extend_from_slice(&x.to_bits().to_le_bytes());}},
-            _=>panic!("unexpected sea attribute {}",a::name(at)),
+fn append_planes(out: &mut Vec<u8>, value: &p::T) {
+    let v = p::view::view(value).unwrap();
+    out.reserve(v.x.len() * 3 * size_of::<f64>());
+    for ((x, y), z) in v.x.iter().zip(v.y.iter()).zip(v.z.iter()) {
+        for component in [x, y, z] {
+            out.extend_from_slice(&component.to_bits().to_le_bytes());
+        }
+    }
+}
+
+fn bytes(geo: &g::T) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_planes(&mut out, g::positions(geo));
+    let topology = rdk_core::topology::view::view(g::topology(geo)).unwrap();
+    for index in topology.vertex_points.iter().chain(topology.primitive_offsets.iter()) {
+        out.extend_from_slice(&index.to_le_bytes());
+    }
+    out.extend_from_slice(&topology.primitive_kinds);
+    for attribute in g::view::attributes(geo) {
+        use std::io::Write;
+        write!(out, "{:?}:{}:{};", a::owner(attribute), a::name(attribute), a::kind_name(attribute)).unwrap();
+        match a::storage(attribute).unwrap() {
+            a::Storage::Float(values) => {
+                out.reserve(values.len() * size_of::<f64>());
+                for value in values.iter() {
+                    out.extend_from_slice(&value.to_bits().to_le_bytes());
+                }
+            }
+            a::Storage::Float3(value) => append_planes(&mut out, &value),
+            _ => panic!("unexpected sea attribute {}", a::name(attribute)),
         }
     }
     out
@@ -44,10 +63,7 @@ pub(super) fn run() {
         let mut fresh:Vec<(String,std::path::PathBuf,std::process::Child)>=Vec::new();let mut checks=Vec::new();
         for (i,(node,key,sub,value)) in steps.into_iter().enumerate() {
             let op=Op::SetArg {node:vec!["sea".into(),node.into()],key:ArgKey::Kw(key.into()),sub,value:ok(flow_syntax::syntax::parse(value)).remove(0)};
-            let ws=ok(wd::edit(&catalog,&doc.workspace.ws,&op));let before=wg::image_stats(&gpu).0;
-            doc=ok(lowering::of_workspace(&lowering::Options {previous:Some(doc.clone()),..Default::default()},&ws));let scrubbed=cook_doc(&doc);let after=wg::image_stats(&gpu).0;
-            let compiled=after.pipeline_compilations-before.pipeline_compilations;println!("scrub {key} {value}: {compiled} pipelines, {} runners",after.runners_created-before.runners_created);
-            if i==7 {assert_eq!(compiled,0,"scrub back compiled pipeline");}
+            let ws=ok(wd::edit(&catalog,&doc.workspace.ws,&op));
             let text=wd::to_text(&ws).unwrap();
             let index=fresh.iter().position(|(t,_,_)|*t==text).unwrap_or_else(|| {
                 let (input,output)=(dir.join(format!("source{i}.rays")),dir.join(format!("geometry{i}.bin")));std::fs::write(&input,&text).unwrap();
@@ -55,6 +71,10 @@ pub(super) fn run() {
                     .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap();
                 fresh.push((text,output,child));fresh.len()-1
             });
+            let before=wg::image_stats(&gpu).0;
+            doc=ok(lowering::of_workspace(&lowering::Options {previous:Some(doc.clone()),..Default::default()},&ws));let scrubbed=cook_doc(&doc);let after=wg::image_stats(&gpu).0;
+            let compiled=after.pipeline_compilations-before.pipeline_compilations;println!("scrub {key} {value}: {compiled} pipelines, {} runners",after.runners_created-before.runners_created);
+            if i==7 {assert_eq!(compiled,0,"scrub back compiled pipeline");}
             checks.push((key,value,scrubbed,index));
         }
         let fresh:Vec<Vec<u8>>=fresh.into_iter().map(|(_,output,child)| {
