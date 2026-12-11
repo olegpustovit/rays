@@ -19,7 +19,12 @@ fn click_at(r: &mut Run, p: (f64, f64)) {
     r.step(p, vec![Event::PointerPressed(L, p), Event::PointerReleased(L, p)]);
 }
 
-pub fn run_values() {
+enum ValueMenu { Bindings, Arrays, Drawing }
+pub fn run_values_bindings() { run_values(ValueMenu::Bindings); }
+pub fn run_values_arrays() { run_values(ValueMenu::Arrays); }
+pub fn run_values_drawing() { run_values(ValueMenu::Drawing); }
+
+fn run_values(group: ValueMenu) {
     if !gpu() {
         return;
     }
@@ -59,125 +64,133 @@ pub fn run_values() {
         r.e
     };
     let add0 = |text: &str| add(None, &|_| 0, text);
-    let e = add0("number");
-    check(editor::undo_label(&e) == Some("Add node".into()) && has(&source(&e), "value 1.0"), &format!("a number binding: {}", source(&e)));
-    editor::close(&e);
-    let e = add0("time");
-    check(has(&source(&e), "time t"), &format!("a time binding: {}", source(&e)));
-    editor::close(&e);
-    let e = add0("sin");
-    check(has(&source(&e), "(sin 0.5)"), &format!("an operator binding with typed defaults: {}", source(&e)));
-    editor::close(&e);
-    let e = add0("str");
-    check(has(&source(&e), "(str \"text\")"), &format!("a str binding: {}", source(&e)));
-    editor::close(&e);
-    let facs = factories();
-    check(!facs.iter().any(|f| sop::edit_graph::factory_key(f) == "line"), "Line production menu still uses a native registration");
-    let e = add0("line");
-    check(editor::undo_label(&e) == Some("Add node".into()) && has(&source(&e), "(sop/line)"), &format!("Line actual zero-input menu insertion: {}", source(&e)));
-    let ws = editor::workspace(&e);
-    let _ = build_ok(&ws);
-    let pane = flow_graph::projection::of_graph(&catalog(), &ws.checked, "g").expect("scope");
-    check(pane.nodes.iter().any(|c| c.head == "sop/line"), "Line menu insertion has no geometry card");
-    editor::close(&e);
-    check(!facs.iter().any(|f| sop::edit_graph::factory_key(f) == "points"), "Points production menu still uses a native registration");
-    let pick_points = |editor: &editor::Editor| -> usize {
-        let doc = build_ok(&editor::workspace(editor));
-        let lowered = &doc.workspace.lowered;
-        let mut all = factories();
-        all.extend(lowered.factories.iter().cloned());
-        let entries: Vec<rays_graph::node_menu::Entry> = flow_sop::catalog::with_library(all.iter().map(flow_sop::catalog::descriptor).collect())
-            .into_iter()
-            .map(|d| rays_graph::node_menu::Entry {
-                key: d.key.clone(),
-                label: d.label.clone(),
-                category: d.category.clone(),
-                arity: d.slots.len() as i64 - d.keyword_inputs.len() as i64,
-                context: "sop".into(),
-                output: flow_syntax::ty::geometry(),
-                off: None,
-            })
-            .collect();
-        let menu = rays_graph::node_menu::create(None, 0, 0, entries);
-        rays_graph::node_menu::keys(&menu, "points").iter().position(|k| k == "points").expect("points in the menu")
-    };
-    let e = add(None, &pick_points, "points");
-    check(editor::undo_label(&e) == Some("Add node".into()) && has(&source(&e), "(sop/points)"), &format!("Points actual zero-input menu insertion: {}", source(&e)));
-    let ws = editor::workspace(&e);
-    let _ = build_ok(&ws);
-    let pane = flow_graph::projection::of_graph(&catalog(), &ws.checked, "g").expect("scope");
-    check(pane.nodes.iter().any(|c| c.head == "sop/points"), "Points menu insertion has no geometry card");
-    editor::close(&e);
-    for (name, expression) in [("array/compact", "(array/compact (array/int 0))"), ("array/scan_sum", "(array/scan_sum (array/int 0))")] {
-        let e = add0(name);
-        check(editor::undo_label(&e) == Some("Add node".into()) && has(&source(&e), expression), &format!("ordered integer array menu insertion: {}", source(&e)));
-        editor::close(&e);
-    }
-    for (name, expression) in [("array/grade", "(array/grade (array/float 4))"), ("array/index_of", "(array/index_of (array/int 0) (array/int 0))")] {
-        let e = add0(name);
-        check(editor::undo_label(&e) == Some("Add node".into()) && has(&source(&e), expression), &format!("grade/index menu insertion: {}", source(&e)));
-        editor::close(&e);
-    }
-    let e = add0("array/scatter_add");
-    check(editor::undo_label(&e) == Some("Add node".into()) && has(&source(&e), "(array/scatter_add (array/int 0) (array/float 0) 0)"), &format!("empty ordered scatter menu insertion: {}", source(&e)));
-    editor::close(&e);
-    let e = add0("sop/mesh");
-    let s = source(&e);
-    check(
-        editor::undo_label(&e) == Some("Add node".into()) && has(&s, "(sop/mesh") && has(&s, ":points (array/vec3 0)") && has(&s, ":vertex_points (array/int 0)") && has(&s, ":primitive_offsets (array/int 1)") && has(&s, ":kinds (array/int 0)"),
-        &format!("required mesh keyword arrays were absent from production menu insertion: {s}"),
-    );
-    editor::close(&e);
-    let e = add0("sop/mesh_planes");
-    let s = source(&e);
-    check(
-        editor::undo_label(&e) == Some("Add node".into()) && has(&s, "(sop/mesh_planes") && has(&s, ":points {:x (array/float 0)") && has(&s, ":y (array/float 0)") && has(&s, ":z (array/float 0)}") && has(&s, ":primitive_offsets (array/int 1)"),
-        &format!("required typed mesh planes were absent from production menu insertion: {s}"),
-    );
-    editor::close(&e);
-    let e = add0("sop/with_attr");
-    let s = source(&e);
-    check(
-        editor::undo_label(&e) == Some("Add node".into()) && has(&s, "(sop/with_attr (sop/mesh") && has(&s, "\"attribute\"") && has(&s, "(array/vec3 0)"),
-        &format!("ordinary full attribute menu starter lost typed legacy array/geometry defaults: {s}"),
-    );
-    {
-        let saved = of_text(&s);
-        let doc = build_ok(&saved);
-        let graph = doc.workspace.lowered.graphs.iter().find(|g| g.name == "g").expect("graph g").clone();
-        let info = sop::edit_graph::inspect(&graph.network.geometry).into_iter().find(|i| i.operation == "flow.with_attr").expect("with_attr node");
-        let node = sop::edit_graph::compile_node(&graph.network.geometry, info.id).expect("compile");
-        let mut session = sop::session::create(32, 1_000_000).expect("session");
-        let output = sop::session::cook(&mut session, None, &sop::context::create(Default::default()).expect("context"), &node).expect("cook");
-        let geo = sop::payload::geometry(&output.payload).expect("geometry");
-        check(rdk_core::geometry::point_count(&geo) == 0, "ordinary attribute menu starter did not cook actual empty geometry");
-        let attr = rdk_core::geometry::find_attribute(rdk_core::attribute::Owner::Point, "attribute", &geo).expect("attribute");
-        check(matches!(rdk_core::attribute::view::storage(&attr), Ok(rdk_core::attribute::Storage::Float3(data)) if rdk_core::packed::float3::length(data) == 0), "ordinary attribute menu starter lost vec3 storage");
-        sop::session::close(&mut session);
-    }
-    editor::close(&e);
-    let e = add0("sop/remap");
-    let s = source(&e);
-    check(
-        editor::undo_label(&e) == Some("Add node".into()) && has(&s, "(sop/remap (sop/mesh") && has(&s, ":points (array/int 0)") && has(&s, ":vertices (array/int 0)") && has(&s, ":primitives (array/int 0)"),
-        &format!("required remap maps and cooked empty geometry defaults were absent from production menu insertion: {s}"),
-    );
-    editor::close(&e);
-    let e = add0("attr_from_image");
-    let s = source(&e);
-    check(editor::undo_label(&e) == Some("Add node".into()) && has(&s, "sop/attr_from_image") && has(&s, ":image (image/noise :width 1 :height 1)"), &format!("a mixed SOP has a real image default through the add menu: {s}"));
-    editor::close(&e);
-    for op in ["frame/dt", "array/count", "array/nth", "array/sum"] {
-        let e = add0(op);
-        check(editor::undo_label(&e) == Some("Add node".into()) && has(&source(&e), &format!("({op}")), &format!("a frame/array operator has checked menu defaults: {}", source(&e)));
-        editor::close(&e);
-    }
-    let workspace = "(workspace w (graph g :context draw (draw/merge)) (graph editor :context editor (ui/workspace (ui/graph \"g\" :focus true))))";
-    for op in flow_check::op::all() {
-        if op.ctx == flow_syntax::context::draw() {
-            let e = add(Some(workspace), &|_| 0, &op.name);
-            check(editor::undo_label(&e) == Some("Add node".into()) && has(&source(&e), &format!("({}", op.name)), &format!("a drawing operator is added through the menu: {}", source(&e)));
+    match group {
+        ValueMenu::Bindings => {
+            let e = add0("number");
+            check(editor::undo_label(&e) == Some("Add node".into()) && has(&source(&e), "value 1.0"), &format!("a number binding: {}", source(&e)));
             editor::close(&e);
+            let e = add0("time");
+            check(has(&source(&e), "time t"), &format!("a time binding: {}", source(&e)));
+            editor::close(&e);
+            let e = add0("sin");
+            check(has(&source(&e), "(sin 0.5)"), &format!("an operator binding with typed defaults: {}", source(&e)));
+            editor::close(&e);
+            let e = add0("str");
+            check(has(&source(&e), "(str \"text\")"), &format!("a str binding: {}", source(&e)));
+            editor::close(&e);
+            let facs = factories();
+            check(!facs.iter().any(|f| sop::edit_graph::factory_key(f) == "line"), "Line production menu still uses a native registration");
+            let e = add0("line");
+            check(editor::undo_label(&e) == Some("Add node".into()) && has(&source(&e), "(sop/line)"), &format!("Line actual zero-input menu insertion: {}", source(&e)));
+            let ws = editor::workspace(&e);
+            let _ = build_ok(&ws);
+            let pane = flow_graph::projection::of_graph(&catalog(), &ws.checked, "g").expect("scope");
+            check(pane.nodes.iter().any(|c| c.head == "sop/line"), "Line menu insertion has no geometry card");
+            editor::close(&e);
+            check(!facs.iter().any(|f| sop::edit_graph::factory_key(f) == "points"), "Points production menu still uses a native registration");
+            let pick_points = |editor: &editor::Editor| -> usize {
+                let doc = build_ok(&editor::workspace(editor));
+                let lowered = &doc.workspace.lowered;
+                let mut all = factories();
+                all.extend(lowered.factories.iter().cloned());
+                let entries: Vec<rays_graph::node_menu::Entry> = flow_sop::catalog::with_library(all.iter().map(flow_sop::catalog::descriptor).collect())
+                    .into_iter()
+                    .map(|d| rays_graph::node_menu::Entry {
+                        key: d.key.clone(),
+                        label: d.label.clone(),
+                        category: d.category.clone(),
+                        arity: d.slots.len() as i64 - d.keyword_inputs.len() as i64,
+                        context: "sop".into(),
+                        output: flow_syntax::ty::geometry(),
+                        off: None,
+                    })
+                    .collect();
+                let menu = rays_graph::node_menu::create(None, 0, 0, entries);
+                rays_graph::node_menu::keys(&menu, "points").iter().position(|k| k == "points").expect("points in the menu")
+            };
+            let e = add(None, &pick_points, "points");
+            check(editor::undo_label(&e) == Some("Add node".into()) && has(&source(&e), "(sop/points)"), &format!("Points actual zero-input menu insertion: {}", source(&e)));
+            let ws = editor::workspace(&e);
+            let _ = build_ok(&ws);
+            let pane = flow_graph::projection::of_graph(&catalog(), &ws.checked, "g").expect("scope");
+            check(pane.nodes.iter().any(|c| c.head == "sop/points"), "Points menu insertion has no geometry card");
+            editor::close(&e);
+        }
+        ValueMenu::Arrays => {
+            for (name, expression) in [("array/compact", "(array/compact (array/int 0))"), ("array/scan_sum", "(array/scan_sum (array/int 0))")] {
+                let e = add0(name);
+                check(editor::undo_label(&e) == Some("Add node".into()) && has(&source(&e), expression), &format!("ordered integer array menu insertion: {}", source(&e)));
+                editor::close(&e);
+            }
+            for (name, expression) in [("array/grade", "(array/grade (array/float 4))"), ("array/index_of", "(array/index_of (array/int 0) (array/int 0))")] {
+                let e = add0(name);
+                check(editor::undo_label(&e) == Some("Add node".into()) && has(&source(&e), expression), &format!("grade/index menu insertion: {}", source(&e)));
+                editor::close(&e);
+            }
+            let e = add0("array/scatter_add");
+            check(editor::undo_label(&e) == Some("Add node".into()) && has(&source(&e), "(array/scatter_add (array/int 0) (array/float 0) 0)"), &format!("empty ordered scatter menu insertion: {}", source(&e)));
+            editor::close(&e);
+            let e = add0("sop/mesh");
+            let s = source(&e);
+            check(
+                editor::undo_label(&e) == Some("Add node".into()) && has(&s, "(sop/mesh") && has(&s, ":points (array/vec3 0)") && has(&s, ":vertex_points (array/int 0)") && has(&s, ":primitive_offsets (array/int 1)") && has(&s, ":kinds (array/int 0)"),
+                &format!("required mesh keyword arrays were absent from production menu insertion: {s}"),
+            );
+            editor::close(&e);
+            let e = add0("sop/mesh_planes");
+            let s = source(&e);
+            check(
+                editor::undo_label(&e) == Some("Add node".into()) && has(&s, "(sop/mesh_planes") && has(&s, ":points {:x (array/float 0)") && has(&s, ":y (array/float 0)") && has(&s, ":z (array/float 0)}") && has(&s, ":primitive_offsets (array/int 1)"),
+                &format!("required typed mesh planes were absent from production menu insertion: {s}"),
+            );
+            editor::close(&e);
+            let e = add0("sop/with_attr");
+            let s = source(&e);
+            check(
+                editor::undo_label(&e) == Some("Add node".into()) && has(&s, "(sop/with_attr (sop/mesh") && has(&s, "\"attribute\"") && has(&s, "(array/vec3 0)"),
+                &format!("ordinary full attribute menu starter lost typed legacy array/geometry defaults: {s}"),
+            );
+            {
+                let saved = of_text(&s);
+                let doc = build_ok(&saved);
+                let graph = doc.workspace.lowered.graphs.iter().find(|g| g.name == "g").expect("graph g").clone();
+                let info = sop::edit_graph::inspect(&graph.network.geometry).into_iter().find(|i| i.operation == "flow.with_attr").expect("with_attr node");
+                let node = sop::edit_graph::compile_node(&graph.network.geometry, info.id).expect("compile");
+                let mut session = sop::session::create(32, 1_000_000).expect("session");
+                let output = sop::session::cook(&mut session, None, &sop::context::create(Default::default()).expect("context"), &node).expect("cook");
+                let geo = sop::payload::geometry(&output.payload).expect("geometry");
+                check(rdk_core::geometry::point_count(&geo) == 0, "ordinary attribute menu starter did not cook actual empty geometry");
+                let attr = rdk_core::geometry::find_attribute(rdk_core::attribute::Owner::Point, "attribute", &geo).expect("attribute");
+                check(matches!(rdk_core::attribute::view::storage(&attr), Ok(rdk_core::attribute::Storage::Float3(data)) if rdk_core::packed::float3::length(data) == 0), "ordinary attribute menu starter lost vec3 storage");
+                sop::session::close(&mut session);
+            }
+            editor::close(&e);
+            let e = add0("sop/remap");
+            let s = source(&e);
+            check(
+                editor::undo_label(&e) == Some("Add node".into()) && has(&s, "(sop/remap (sop/mesh") && has(&s, ":points (array/int 0)") && has(&s, ":vertices (array/int 0)") && has(&s, ":primitives (array/int 0)"),
+                &format!("required remap maps and cooked empty geometry defaults were absent from production menu insertion: {s}"),
+            );
+            editor::close(&e);
+            let e = add0("attr_from_image");
+            let s = source(&e);
+            check(editor::undo_label(&e) == Some("Add node".into()) && has(&s, "sop/attr_from_image") && has(&s, ":image (image/noise :width 1 :height 1)"), &format!("a mixed SOP has a real image default through the add menu: {s}"));
+            editor::close(&e);
+            for op in ["frame/dt", "array/count", "array/nth", "array/sum"] {
+                let e = add0(op);
+                check(editor::undo_label(&e) == Some("Add node".into()) && has(&source(&e), &format!("({op}")), &format!("a frame/array operator has checked menu defaults: {}", source(&e)));
+                editor::close(&e);
+            }
+        }
+        ValueMenu::Drawing => {
+            let workspace = "(workspace w (graph g :context draw (draw/merge)) (graph editor :context editor (ui/workspace (ui/graph \"g\" :focus true))))";
+            for op in flow_check::op::all() {
+                if op.ctx == flow_syntax::context::draw() {
+                    let e = add(Some(workspace), &|_| 0, &op.name);
+                    check(editor::undo_label(&e) == Some("Add node".into()) && has(&source(&e), &format!("({}", op.name)), &format!("a drawing operator is added through the menu: {}", source(&e)));
+                    editor::close(&e);
+                }
+            }
         }
     }
 }
