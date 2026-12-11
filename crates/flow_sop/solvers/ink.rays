@@ -96,30 +96,49 @@
       (let* [predicted (ink_limited_euler s g flux ratio rates step g false)]
         (ink_limited_euler s predicted flux ratio rates step g true))))))
 
+; Backward Euler diffusion on the closed cell-centred grid, relaxed by Jacobi.
+; Clamping the neighbours makes the diffusive flux zero across the tank walls.
+(defn ink_diffuse_velocity :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (velocity : (array vec3)) (diffusion : float)]
+  (let* [h (fluid_spacing s)
+         a (/ diffusion (* h h))
+         inverse (/ 1.0 (+ 1.0 (* 2.0 (dot a [1.0 1.0 1.0]))))
+         coefficient (* inverse a)]
+    (iterate 8 velocity (fn [(g : (array vec3))]
+      (fluid_map_cells s (fn [(c : int)]
+        (let* [at (fn [(i : int) (j : int) (k : int)] (array/nth g (fluid_neighbour s c i j k)))
+               x (* coefficient.x (+ (at -1 0 0) (at 1 0 0)))
+               y (* coefficient.y (+ (at 0 -1 0) (at 0 1 0)))
+               z (* coefficient.z (+ (at 0 0 -1) (at 0 0 1)))]
+          (+ (* inverse (array/nth velocity c)) (+ x (+ y z))))))))))
+
 (defn ink_project_flux_step :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
    (force : (array vec3)) (dye : (array vec3))
-   (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (cubic : bool) (confinement : float)]
+   (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (cubic : bool) (confinement : float)
+   (viscosity : float)]
   (let* [faces (fluid_faces v solid) masked (fluid_has_solids solid)
          forced (fluid_transport_finish vec3 fluid_sample_vec3 [0.0 0.0 0.0]
                   v v.velocity v.velocity solid masked dt tier_b cubic
                   (fn [(c : int) (adv : vec3)]
                     (+ adv (* dt (+ (array/nth force c)
                       [0.0 (* (- 0.0 weight) (dot (array/nth dye c) [1.0 1.0 1.0])) 0.0])))))
-         confined (if (= confinement 0.0) forced (fluid_confine v forced (* dt confinement)))]
+         diffused (if (= viscosity 0.0) forced (ink_diffuse_velocity v forced (* dt viscosity)))
+         confined (if (= confinement 0.0) diffused (fluid_confine v diffused (* dt confinement)))]
     (fluid_project_step v masked faces (fluid_at_faces v confined faces) sweeps tier_b)))
 
 (defn ink_project_flux_with_advection :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
    (force : (array vec3)) (dye : (array vec3))
    (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (cubic : bool)]
-  (ink_project_flux_step v force dye solid dt weight sweeps tier_b cubic 0.0))
+  (ink_project_flux_step v force dye solid dt weight sweeps tier_b cubic 0.0 0.0))
 
 (defn ink_project_flux :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
    (force : (array vec3)) (dye : (array vec3))
    (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
-  (ink_project_flux_step v force dye solid dt weight sweeps tier_b tier_b 0.0))
+  (ink_project_flux_step v force dye solid dt weight sweeps tier_b tier_b 0.0 0.0))
 
 ; One step on a shared velocity/dye shape. Three independently transported concentrations are
 ; packed in :dye. :density is their sum, for consumers of a scalar extinction field.
@@ -128,7 +147,7 @@
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3) :dye (array vec3)})
    (source : {:velocity (array vec3) :dye (array vec3)})
    (solid : (array float)) (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (cubic : bool) (confinement : float) (limited : bool)]
-  (let* [flux (ink_project_flux_step v source.velocity v.dye solid dt weight sweeps tier_b cubic confinement)
+  (let* [flux (ink_project_flux_step v source.velocity v.dye solid dt weight sweeps tier_b cubic confinement 0.0)
          transported (if limited (ink_transport_limited v v.dye flux dt) (ink_transport v v.dye flux dt))
          dye (fluid_map_cells v (fn [(c : int)]
                (if (< (array/nth solid c) 0.5)
@@ -229,7 +248,8 @@
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
    (d : {:nx int :ny int :nz int :origin vec3 :size vec3 :dye (array vec3)})
    (source : {:velocity (array vec3) :dye (array vec3)})
-   (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (confinement : float) (limited : bool)]
+   (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (confinement : float) (limited : bool)
+   (viscosity : float)]
   (let* [nv (ink_index_grid v) nd (ink_index_grid d)
          aligned (fn [(coarse : int) (fine : int)]
                    (let* [ratio (int/div fine coarse)]
@@ -240,7 +260,7 @@
                (and (aligned v.nx d.nx) (and (aligned v.ny d.ny) (aligned v.nz d.nz))))
       (let* [coarse_solid (array/float nv 0.0)
              coarse_dye (ink_restrict_dye v d)
-             flux (ink_project_flux_step v source.velocity coarse_dye coarse_solid dt weight sweeps tier_b tier_b confinement)
+             flux (ink_project_flux_step v source.velocity coarse_dye coarse_solid dt weight sweeps tier_b tier_b confinement viscosity)
              velocity (fluid_at_centres v flux)
              conserved (if limited
                          (ink_transport_limited d d.dye (ink_refine_flux v d flux) dt)
@@ -260,7 +280,7 @@
    (d : {:nx int :ny int :nz int :origin vec3 :size vec3 :dye (array vec3)})
    (source : {:velocity (array vec3) :dye (array vec3)})
    (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
-  (ink_refined_step v d source dt weight sweeps tier_b 0.0 false))
+  (ink_refined_step v d source dt weight sweeps tier_b 0.0 false 0.0))
 
 ; A closed-box particle step, with cubic velocity samples at the start and RK2 midpoint.
 (defn ink_advect_particles :context value

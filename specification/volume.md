@@ -169,6 +169,10 @@ conservative face-flux scheme on the fine grid. Each fine face interpolates betw
 two coarse faces along its normal, with constant values across the transverse directions
 inside each coarse face. This preserves the coarse divergence in every child cell and keeps
 the closed walls impermeable. `:confinement` acts on the coarse velocity grid.
+The optional `:viscosity` is kinematic viscosity in squared world units per second.
+It diffuses the forced coarse velocity before confinement and pressure projection using
+eight Jacobi iterations of a backward Euler step with zero diffusive flux at the walls.
+Its default of zero skips diffusion, leaving the dye transport unchanged.
 The default `:dye_advection "linear"` retains the semi-Lagrangian transport and mass correction.
 
 Graph projection of these nodes (the volume port type and colour, the slice preview, function zones with a typed

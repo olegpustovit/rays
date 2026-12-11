@@ -557,7 +557,7 @@ fn refined_ink_node_projects_and_cooks_both_output_grids() {
       (graph dye :context sop
         (sop/ink_solve_refined (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 2.0))
           (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 4.0))
-          :dt 0.25 :sweeps 2 :dye_advection "limited" :confinement 1.0))
+          :dt 0.25 :sweeps 2 :dye_advection "limited" :confinement 1.0 :viscosity 0.005))
       (graph flow :context sop
         (sop/ink_solve_refined (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 2.0))
           (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 4.0))

@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "2a0fd90fadb304cc307b2319a7404d38")
+  (digest "a99bb9f9f49fee878cc48bdf0b5164b8")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -3915,6 +3915,7 @@
         (field "sweeps" "Pressure sweeps" (folder) (int (soft 1 400) (hard 1 nil)) (int 40) (primary false) (vec3))
         (field "tier_b" "Multigrid" (folder) (bool) (bool false) (primary false) (vec3))
         (field "confinement" "Confinement" (folder) (float (soft 0 100) (hard 0 nil)) (float 0) (primary false) (vec3))
+        (field "viscosity" "Kinematic viscosity" (folder) (float (soft 0 0.05) (hard 0 nil)) (float 0) (primary false) (vec3))
         (field "dye_advection" "Dye advection" (folder) (choice "linear" "limited") (choice "linear") (primary false) (vec3))
         (field "show_velocity" "Output velocity" (folder) (bool) (bool false) (primary false) (vec3)))
       (outputs (output "vol" volume))
