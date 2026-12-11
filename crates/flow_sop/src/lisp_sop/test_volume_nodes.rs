@@ -24,6 +24,27 @@ fn cook_image(domains: i64, n: &sop::node::T) -> sop::image::T {
         .unwrap_or_else(|d| panic!("{}", rays_diagnostic::error_to_string(&d)))
 }
 
+#[test]
+fn analytic_box_residual_matches_explicit_face_grid() {
+    let node = lisp_sop::workspace_node(&[], r#"(workspace box_residual
+      (graph g :context sop
+        (let* [s (volume_shape [3 5 2] [0 0 0] [1 2 3])
+               coarse (fluid_coarsen s)
+               solid (array/float (grid_count s) 0.0)
+               rhs (grid_map s (fn [(p : vec3)] (- p.y p.z)))
+               pressure (grid_map s (fn [(p : vec3)] (* p.x p.y)))
+               delta (fn [(outlet : bool)]
+                 (let* [faces (fluid_faces_boundary s solid outlet)]
+                   (map (fn [(a : float) (b : float)] (- a b))
+                     (fluid_restrict_residual_boundary s coarse faces rhs pressure outlet)
+                     (fluid_restrict_residual_boundary s coarse (array/vec3 0) rhs pressure outlet))))]
+          (sop/volume_pack (assoc (assoc coarse :closed (exact (delta false))) :open (exact (delta true)))))))"#);
+    let output = cook_volume(1, &node);
+    for boundary in ["closed", "open"] {
+        assert_eq!(volume::find(&output, boundary).unwrap().values.as_slice(), &[0.0; 15]);
+    }
+}
+
 fn assert_dense_solver_rejects_oversized_index_grid(solver: &str) {
     let source = format!(
         "(workspace index_limit

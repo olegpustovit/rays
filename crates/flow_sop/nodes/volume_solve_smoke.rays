@@ -27,7 +27,7 @@
              (error "E_GPU_INDEX_RANGE" "sop/smoke_solve requires at most 1431655765 cells for 32-bit packed vec3 addressing."))
          solid (if (sop/volume_has_grid volume "solid")
                  (sop/volume_grid volume "solid" :type "float")
-                 (exact (map (fn [(i : int)] 0.0) (array/range (grid_count s) :type int))))
+                 (array/float 0))
          src {:velocity (sop/volume_grid source "velocity" :type "vec3")
               :density (sop/volume_grid source "density" :type "float")
               :temperature (sop/volume_grid source "temperature" :type "float")}

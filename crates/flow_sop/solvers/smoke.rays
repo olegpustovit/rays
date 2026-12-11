@@ -23,7 +23,8 @@
    (solid : (array float)) (dt : float) (buoyancy : float) (confinement : float) (sweeps : int) (tier_b : bool) (cubic : bool)
    (open_top : bool) (cooling : float) (dissipation : float)
    (turbulence : float) (turbulence_scale : float) (time : float)]
-  (let* [masked (fluid_has_solids solid) faces (fluid_faces_boundary v solid open_top)
+  (let* [masked (fluid_has_solids solid)
+         has_solid_grid (int/gt (array/count solid) 0)
          forced (fluid_transport_finish vec3 fluid_sample_vec3 [0.0 0.0 0.0]
                   v v.velocity v.velocity solid masked dt tier_b cubic
                   (fn [(c : int) (adv : vec3)]
@@ -35,13 +36,14 @@
                                      turbulence_scale time (array/nth v.density c)))))]
                       (fluid_finite3 (+ adv (* dt total))))))
          confined (if (= confinement 0.0) forced (fluid_confine v forced (* dt confinement)))
+         faces (if has_solid_grid (fluid_faces_boundary v solid open_top) (array/vec3 0))
          pressure (fluid_step_pressure_boundary v masked faces
                     (fluid_velocity_divergence_with_mask_boundary v confined faces masked open_top) sweeps tier_b open_top)
          velocity (fluid_project_centres_with_mask_boundary v faces confined pressure masked open_top)
          scalars (map (fn [(d : float) (temp : float)] [d temp]) v.density v.temperature)
          decay [(exp (* (- 0.0 dissipation) dt)) (exp (* (- 0.0 cooling) dt))]
          emit (fn [(c : int) (q : vec2)]
-                (if (< (array/nth solid c) 0.5)
+                (if (if has_solid_grid (< (array/nth solid c) 0.5) true)
                   (let* [damped (if (and (= cooling 0.0) (= dissipation 0.0)) q (* q decay))
                          r (+ damped (* dt [(array/nth source.density c) (array/nth source.temperature c)]))]
                     [(fluid_finite r.x) (fluid_finite r.y)])
