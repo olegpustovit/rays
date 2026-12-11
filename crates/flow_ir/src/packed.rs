@@ -3265,6 +3265,9 @@ fn run_all(run: &Run, dispatch: Option<Dispatch>, plane_outputs: PlaneOutputs) -
         };
         let _ = E::transaction(&run.state, &mut || {
             let _ = E::residual::handle(handlers.clone(), &mut handled);
+            if let Some(d) = take_pending() {
+                *result.borrow_mut() = Some(Err(d));
+            }
             match &*result.borrow() {
                 Some(Err(d)) => Err(d.clone()),
                 _ => Ok(()),
@@ -3272,10 +3275,6 @@ fn run_all(run: &Run, dispatch: Option<Dispatch>, plane_outputs: PlaneOutputs) -
         });
     }
     let result = result.into_inner().unwrap_or_else(|| Err(value::fail("E_KERNEL", "Kernel needs reference evaluation.")));
-    let result = match (take_pending(), result) {
-        (Some(d), _) => Err(d),
-        (None, r) => r,
-    };
     match &result {
         Ok(_) => result,
         Err(d) if d.code == "cancelled" || d.code == "E_CANCELLED" => result,
@@ -3300,7 +3299,7 @@ fn reference_observed(run: &Run, on_walk: Option<&Arc<dyn Fn() + Send + Sync>>) 
     if let Some(f) = on_walk.or(run.on_walk.as_ref()) {
         f();
     }
-    E::residual::eval_term(run.t.residual, &run.t.term, &run.live, run_state(run), run.elems.as_deref(), run.resolve.clone())
+    reference(&run.t, &run.live, run_state(run), run.elems.as_deref(), run.resolve.clone())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3372,7 +3371,11 @@ pub fn force_into(
 
 /// The reference interpreter over the region's own term.
 pub fn reference(t: &T, live: &Live, state: Option<&State>, elems: Option<&[(Symbol, Value)]>, resolve: Option<Resolve>) -> Result<Value, Diagnostic> {
-    E::residual::eval_term(t.residual, &t.term, live, state, elems, resolve)
+    if let Some(state) = state {
+        E::transaction(state, &mut || E::residual::eval_term(t.residual, &t.term, live, Some(state), elems, resolve.clone()))
+    } else {
+        E::residual::eval_term(t.residual, &t.term, live, None, elems, resolve)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

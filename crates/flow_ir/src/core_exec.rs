@@ -2894,10 +2894,8 @@ fn general_values(prepared: &Prepared, live: &Frame, o: &Options) -> Result<Valu
 /// State needs its residual even in strict mode; strict failures restore it without entering the
 /// tree walker. Ordinary failures retain the evaluator's fallback.
 pub fn execute(prepared: &Prepared, live: &Frame, o: &Options) -> Result<Value, Diagnostic> {
-    // Eager checkpoint Arc-shares state maps for the whole execute; warm begin_frame merges then
-    // clone every frame. Strict/probe paths that need rollback still checkpoint below on error.
     let checkpoint = match o.root {
-        Some(r) if !prepared.stateless && o.strict => Some(e::residual::checkpoint(r)?),
+        Some(r) if !prepared.stateless => Some(e::residual::checkpoint(r)?),
         _ => None,
     };
     let restore = || {

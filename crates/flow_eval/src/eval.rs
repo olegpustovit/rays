@@ -3185,7 +3185,12 @@ pub fn state_stamp(state:&State)->StateStamp{let s=state.inner.lock().unwrap();S
 pub fn state_epoch(state: &State) -> i64 { state.inner.lock().unwrap().epoch }
 fn restore_state(state:&State,saved:StateData){let replaced=std::mem::replace(&mut *state.inner.lock().unwrap(),saved);drop(replaced)}
 pub fn state_values(state:&State)->Vec<Value>{let state=state.inner.lock().unwrap();let mut values=state.before.values().cloned().chain(state.next.iter().map(|(_,v)| v.clone())).collect::<Vec<_>>();if let Some(host)=&state.host{values.extend(host.before.values().cloned().chain(host.next.iter().map(|(_,v)| v.clone())));}values}
-pub fn transaction(state:&State,f:&mut dyn FnMut()->Result<(),Diagnostic>)->Result<(),Diagnostic>{let saved=save_state(state);let result=f();if result.is_err(){restore_state(state,saved)}result}
+pub fn transaction<T>(state: &State, f: &mut dyn FnMut() -> Result<T, Diagnostic>) -> Result<T, Diagnostic> {
+    let saved = save_state(state);
+    let result = f();
+    if result.is_err() { restore_state(state, saved); }
+    result
+}
 
 /// Prebuilt state-site key for the compiled residual path: clone is Arc refcounts only.
 #[derive(Clone, Debug)]
@@ -3233,10 +3238,12 @@ pub fn force_with(value: &Value, live: &Frame, state: Option<&State>, elems: Opt
             }
         }
     }
-    let owned = state.cloned().unwrap_or_default();
     fail_frame(live)?;
-    // No COW snapshot: save_state Arc-shares maps and warm begin_frame merges clone every frame.
-    force_general(value, live, Some(&owned), elems, resolve)
+    if let Some(state) = state {
+        transaction(state, &mut || force_general(value, live, Some(state), elems, resolve.clone()))
+    } else {
+        force_general(value, live, Some(&State::default()), elems, resolve)
+    }
 }
 fn force_general(value: &Value, live: &Frame, state: Option<&State>, elems: Option<&[(Symbol, Value)]>, resolve: Option<ResolveFn>) -> Result<Value, Diagnostic> {
     let _nesting = EvalNesting::enter()?;
@@ -4290,7 +4297,7 @@ fn text_clones_and_parameter_reads_share_binary_payloads() {
         assert_eq!(Arc::strong_count(&state.inner.lock().unwrap().before.0), 1, "fork must not alias live before");
         let key = StateKey { instance: 0, path: empty_path_arc(), iter: empty_iter() };
         let before = state_stamp(&state);
-        let failed = transaction(&state, &mut || {
+        let failed = transaction::<()>(&state, &mut || {
             let mut data = state.inner.lock().unwrap();
             data.before.clear();
             next_insert(&mut data.next, key.clone(), Value::Int(99));
@@ -4314,7 +4321,7 @@ fn text_clones_and_parameter_reads_share_binary_payloads() {
         }
         transaction(&state, &mut || {
             next_insert(&mut state.inner.lock().unwrap().next, key.clone(), Value::Int(9));
-            let inner = transaction(&state, &mut || {
+            let inner = transaction::<()>(&state, &mut || {
                 next_insert(&mut state.inner.lock().unwrap().next, key.clone(), Value::Int(10));
                 Err(error("E_TEST_STATE", "inner rollback"))
             });
