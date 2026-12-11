@@ -112,6 +112,60 @@ fn ratio_matches_beer_lambert() {
     }
 }
 
+fn spectral_slab() {
+    let n = 16384;
+    let program = template(r#"
+        (let* [hero (medium-hero true rng)
+               absorption (medium-packet [0.25 0.6 1.2] hero.w)
+               scattering (medium-packet [0.7 0.25 0.05] hero.w)
+               tr (medium-track-packet s density majorants absorption scattering true false density [0. 0. 0.] 0. false
+                       (medium-plain-look) (medium-plain-flow density) [-1. 0.5 0.5] [1. 0. 0.] 3. hero.next)]
+          (if tr.hit [0. 0. 0. tr.tr.z] [tr.tr.x tr.tr.y tr.tr.z 0.]))"#,
+        [17, 1, 1], vec![1.; 17], n);
+    let samples = cpu(&program);
+    let extinction = [1.25, 0.85, 0.95]; // Linear blue, green and red coefficient sums.
+    let sigma = |w: f64| {
+        let mix = |l: f64, r: f64, edge: f64| {
+            let t = (0.5 + (w - edge) * 2.).clamp(0., 1.);
+            l + (r - l) * t.powi(2) * (3. - 2. * t)
+        };
+        if w < 1.5 { mix(extinction[0], extinction[1], 1.) } else { mix(extinction[1], extinction[2], 2.) }
+    };
+    for (channel, band) in [2., 1., 0.].into_iter().enumerate() {
+        let expected = (0..4096).map(|i| (-2. * sigma(band + (f64::from(i) + 0.5) / 4096.)).exp()).sum::<f64>() / 4096.;
+        let actual = samples.chunks_exact(4).map(|p| p[channel]).sum::<f64>() / n as f64;
+        println!("spectral slab band {channel}: {actual:.6} vs {expected:.6}");
+        assert!((actual - expected).abs() < 0.01, "band {channel}: {actual} vs {expected}");
+    }
+    let expected = (0..4096).map(|i| {
+        let w = (f64::from(i) + 0.5) / 4096.;
+        let total = sigma(w);
+        let t = (0.5 + (w - 1.) * 2.).clamp(0., 1.);
+        let scatter = 0.05 + 0.2 * t.powi(2) * (3. - 2. * t);
+        scatter / total * (1. - (-2. * total).exp())
+    }).sum::<f64>() / 4096.;
+    let actual = samples.chunks_exact(4).map(|p| p[3]).sum::<f64>() / n as f64;
+    println!("spectral slab blue first scattering: {actual:.6} vs {expected:.6}");
+    assert!((actual - expected).abs() < 0.01);
+}
+
+fn flow_detail_resets() {
+    let body = r#"(let* [p [4.1 2.7 1.4] displacement [2.4 -1.5 3.1]
+                         reset (if (int/eq pixel 0) 0. 0.5)
+                         before (medium-flow-detail p displacement (- reset 0.000001) 1.)
+                         at (medium-flow-detail p displacement reset 1.)
+                         after (medium-flow-detail p displacement (+ reset 0.000001) 1.)
+                         still (medium-flow-detail p [0. 0. 0.] 0.37 1.)]
+                    [before at after still])"#;
+    let program = template(body, [1; 3], vec![1.], 2);
+    for values in cpu(&program).chunks_exact(4) {
+        assert!((values[0] - values[1]).abs() < 0.00001);
+        assert!((values[2] - values[1]).abs() < 0.00001);
+        assert!((values[1] - 1.).abs() > 0.001);
+        assert_eq!(values[3], 1.);
+    }
+}
+
 fn sparse_brick_crossing() {
     let n = 8192;
     let mut density = vec![0.; 17];
@@ -180,7 +234,9 @@ fn look_transport() {
         size: [2., 1., 1.],
         density: Arc::new((0..17).map(|i| i as f64 * 0.25).collect()),
         absorption: [0.2; 3],
-        scattering: 0.1,
+        scattering: [0.1; 3],
+        spectral: false,
+        flow: None,
         anisotropy: 0.,
         temperature: None,
     };
@@ -289,6 +345,8 @@ fn facts() -> lisp_kernel::Facts {
         spheres: false,
         skip_triangles: false,
         volume: false,
+        volume_spectral: false,
+        volume_flow: false,
         volume_emission: false,
         volume_remap: false,
         volume_blackbody: false,
@@ -339,7 +397,9 @@ fn volume_binding_inputs() {
         size: [1.; 3],
         density: Arc::new(vec![1.; 9]),
         absorption: [0.2; 3],
-        scattering: 0.1,
+        scattering: [0.1; 3],
+        spectral: false,
+        flow: None,
         anisotropy: 0.5,
         temperature: None,
     };
@@ -400,7 +460,7 @@ fn trace_box_frames(
         ("volorigin".into(), v.origin.to_vec()),
         ("volsize".into(), v.size.to_vec()),
         ("volabsorption".into(), v.absorption.to_vec()),
-        ("volscattering".into(), vec![v.scattering]),
+        ("volscattering".into(), v.scattering.to_vec()),
         ("volg".into(), vec![v.anisotropy]),
     ]);
     if let Some(t) = &v.temperature {
@@ -473,7 +533,9 @@ fn traced_medium() {
         size: [2., 1., 1.],
         density: Arc::new(vec![1.; 17]),
         absorption: [0.25, 0.6, 1.2],
-        scattering: 0.,
+        scattering: [0.; 3],
+        spectral: false,
+        flow: None,
         anisotropy: 0.35,
         temperature: None,
     };
@@ -500,7 +562,7 @@ fn traced_medium() {
         );
     }
     volume.absorption = [0.; 3];
-    volume.scattering = 0.8;
+    volume.scattering = [0.8; 3];
     calls.store(0, Ordering::Relaxed);
     let film = trace_box(&scene, &volume, [1., 0.5, 0.5], 512, [0.25, 0.5, 1.]);
     assert!(film.chunks_exact(4).all(|p| p == [0.25, 0.5, 1., 1.]));
@@ -527,7 +589,9 @@ fn traced_absorbing_scatter() {
         size: [2., 1., 1.],
         density: Arc::new(vec![1.; 17]),
         absorption: [0.25, 0.6, 1.2],
-        scattering: 1.5,
+        scattering: [1.5; 3],
+        spectral: false,
+        flow: None,
         anisotropy: 0.999,
         temperature: None,
     };
@@ -575,7 +639,9 @@ fn traced_medium_shadow() {
         size: [1., 1., 1.],
         density: Arc::new(vec![1.; 9]),
         absorption: [0.; 3],
-        scattering: 0.,
+        scattering: [0.; 3],
+        spectral: false,
+        flow: None,
         anisotropy: 0.,
         temperature: None,
     };
@@ -623,7 +689,9 @@ fn traced_crossing_matches_nee() {
         size: [1., 100., 100.],
         density: Arc::new(vec![1.; 9]),
         absorption: [0.25, 0.6, 1.2],
-        scattering: 0.,
+        scattering: [0.; 3],
+        spectral: false,
+        flow: None,
         anisotropy: 0.,
         temperature: None,
     };
@@ -658,7 +726,9 @@ fn traced_temperature_emission() {
         size: [2., 1., 1.],
         density: Arc::new(vec![1.; 9]),
         absorption: [0.; 3],
-        scattering: 0.,
+        scattering: [0.; 3],
+        spectral: false,
+        flow: None,
         anisotropy: 0.,
         temperature: Some(rays_pathtracer::volume::Temperature {
             grid: Arc::new(vec![2.; 9]),
@@ -736,9 +806,11 @@ fn triangle_strand_shaders() {
     validate_spirv(&kernel, "triangle_strand_instances", "vulkan1.1spv1.4");
 }
 
-fn wavefront_shaders(volume: bool) {
+fn wavefront_shaders(volume: bool, spectral_flow: bool) {
     let mut scene = facts();
     scene.volume = volume;
+    scene.volume_spectral = spectral_flow;
+    scene.volume_flow = spectral_flow;
     if !volume {
         scene.curves = Some(emit::Curves::Ribbon);
         scene.skip_triangles = true;
@@ -753,6 +825,9 @@ fn wavefront_shaders(volume: bool) {
                           ("wf-accumulate-pass", 1), ("wf-finish-pass", 1)];
     if volume {
         stages.extend([("wf-volume-pass", 5), ("wf-shade-packed-flight-pass", 6)]);
+        if spectral_flow {
+            stages.push(("trace", 1));
+        }
     } else {
         stages.extend([("wf-propose-pass", 14), ("wf-connect-pass", 2),
             ("wf-shade-simple-pass", 6), ("wf-shade-special-pass", 6),
@@ -872,7 +947,7 @@ fn scene_volume_adapter() {
     assert_eq!(actual.size, [8., 15., 24.]);
     assert_eq!(*actual.density, [0.5, 1.5]);
     assert_eq!(actual.absorption, [0.1, 0.2, 0.3]);
-    assert_eq!(actual.scattering, 0.4);
+    assert_eq!(actual.scattering, [0.4; 3]);
     assert_eq!(actual.anisotropy, 0.25);
     actual.majorants().unwrap();
     let t = actual.temperature.unwrap();
@@ -904,6 +979,8 @@ fn main() {
         &[
             ("majorant_includes_halo", majorant_includes_halo),
             ("ratio_matches_beer_lambert", ratio_matches_beer_lambert),
+            ("spectral_slab", spectral_slab),
+            ("flow_detail_resets", flow_detail_resets),
             ("sparse_brick_crossing", sparse_brick_crossing),
             ("white_furnace", white_furnace),
             ("device_kernels", device_kernels),
@@ -920,8 +997,9 @@ fn main() {
             ("look_transport", look_transport),
             ("mixed_scene_strand_shaders", mixed_scene_strand_shaders),
             ("triangle_strand_shaders", triangle_strand_shaders),
-            ("wavefront_surface_shaders", || wavefront_shaders(false)),
-            ("wavefront_volume_shaders", || wavefront_shaders(true)),
+            ("wavefront_surface_shaders", || wavefront_shaders(false, false)),
+            ("wavefront_volume_shaders", || wavefront_shaders(true, false)),
+            ("spectral_flow_shaders", || wavefront_shaders(true, true)),
             ("ribbon_aabb_volume", ribbon_aabb_volume),
             ("strand_instance_frame", strand_instance_frame),
         ],

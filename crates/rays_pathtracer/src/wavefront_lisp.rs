@@ -53,14 +53,17 @@ pub fn stage_source(base: &str, with_volume: bool) -> Result<String, String> {
     };
     writeln!(source, "(defn wf-bounce :context value [{signature} (hit : {HIT}){extra_params}]\n  (let* [{preamble}{shade}").unwrap();
 
-    let (phase_pack, phase_read, phase_init) = if with_volume {
+    let (phase_pack, phase_read, phase_init, hero_pack, hero_draw, hero_rng) = if with_volume {
         (
             "(if st.phase 1. 0.)",
-            " :phase (> p.p4.w 0.)",
-            " :phase false",
+            " :phase (> p.p4.w 0.) :hero p.p5.w",
+            " :phase false :hero hero.w",
+            "st.hero",
+            " hero (medium-hero u.medium.spectral cam.rng)",
+            "hero.next",
         )
     } else {
-        ("0.", "", "")
+        ("0.", "", "", "0.", "", "cam.rng")
     };
     source.push_str(
         &common
@@ -68,7 +71,10 @@ pub fn stage_source(base: &str, with_volume: bool) -> Result<String, String> {
             .replace("$uniform", uniform)
             .replace("$phase-pack", phase_pack)
             .replace("$phase-read", phase_read)
-            .replace("$phase-init", phase_init),
+            .replace("$phase-init", phase_init)
+            .replace("$hero-pack", hero_pack)
+            .replace("$hero-draw", hero_draw)
+            .replace("$hero-rng", hero_rng),
     );
     source.push('\n');
     if with_volume {

@@ -161,9 +161,12 @@
 (defn bounce-step :context value [(st : {:rng int :o vec3 :d vec3 :thr vec3 :rad vec3 :ind vec3 :cov float :last-pdf float :b int :alive bool}) (time : float) (u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int}) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float))]
   (let* [o st.o d st.d use-map (> u.world 0) at-eye (int/eq st.b 0) zero [0. 0. 0.]
 ;@volume
-(defn bounce-step :context value [(prev : {:rng int :o vec3 :d vec3 :thr vec3 :rad vec3 :ind vec3 :cov float :last-pdf float :b int :alive bool :phase bool}) (time : float) (u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering float :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :look {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float))]
+(defn bounce-step :context value [(prev : {:rng int :o vec3 :d vec3 :thr vec3 :rad vec3 :ind vec3 :cov float :last-pdf float :b int :alive bool :phase bool :hero float}) (time : float) (u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering vec3 :spectral bool :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :flow {:active bool :offsets (array float) :size vec3 :frequency float :phase float :strength float} :look {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float))]
   (let* [o prev.o d prev.d use-map (> u.world 0) at-eye (int/eq prev.b 0) zero [0. 0. 0.]
          m u.medium
+         absorption (if m.spectral (medium-packet m.absorption prev.hero) m.absorption)
+         scattering (if m.spectral (medium-packet m.scattering prev.hero) m.scattering)
+         extinction (+ absorption scattering)
 ;@both
          hit (scene/trace 1 o d 0.0001 1000000000000. time)
 ;@base
@@ -181,8 +184,8 @@
                   (let* [next (fold [n surface] [k (range u.lights)]
                                 (let* [l (light-at lights k) rh (rect-hit l.lo l.lu l.lv l.one-sided o d surface)]
                                   (if (and (> rh.t a.t0) (< rh.t n)) rh.t n)))
-                         w (medium-track-look m.shape m.density m.majorants m.absorption m.scattering m.emits m.temperature
-                             m.emission m.threshold m.emit-direct m.look (+ o (* d a.t0)) d (- next a.t0) a.rng)
+                         w (medium-track-packet m.shape m.density m.majorants absorption scattering m.spectral m.emits m.temperature
+                             m.emission m.threshold m.emit-direct m.look m.flow (+ o (* d a.t0)) d (- next a.t0) a.rng)
                          tr (* a.tr w.tr)
                          light (+ a.light (* a.tr w.light))
                          lit (and (not w.hit) (< next surface))
@@ -222,7 +225,7 @@
          st {:o o :d d :rng trans.rng :thr (* prev.thr trans.tr)
              :rad (if early-emission (+ prev.rad medium-glow) prev.rad)
              :ind (if early-emission prev.ind (+ prev.ind medium-glow))
-             :cov prev.cov :last-pdf prev.last-pdf :b prev.b :alive prev.alive :phase prev.phase}
+             :cov prev.cov :last-pdf prev.last-pdf :b prev.b :alive prev.alive :phase prev.phase :hero prev.hero}
          ; One rect-light sample, visibility ray and shadow walk serve whichever event this bounce takes, the
          ; medium collision or the surface hit: the kernel keeps one copy of each. The surface's shading-normal
          ; test applies below; its geometric side test applies here.
@@ -237,7 +240,7 @@
          lfar (- lsm.dist 0.002)
          lready (and want (and (and (> lsm.cosl 0.0001) (> lfar 0.)) (or flight.hit (> (dot gn lsm.wi) 0.))))
          lray (if lready (scene/trace 1 from lsm.wi (if surf 0. 0.0001) lfar time) (no-hit))
-         lmt (medium-shadow m (and lready (not lray.hit)) from lsm.wi lfar l3.next)
+         lmt (medium-shadow m extinction (and lready (not lray.hit)) from lsm.wi lfar l3.next)
          shade {:rng (if want lmt.rng st.rng) :seen (and lready (not lray.hit)) :tr lmt.tr}
 ;@both
          direct (or (not use-map) (int/eq st.b 1))
@@ -247,7 +250,7 @@
 ;@base
       {:rng st.rng :o o :d d :thr st.thr :rad (+ rad0 crossed.seen) :ind ind0 :cov (+ st.cov 1.) :last-pdf st.last-pdf :b next-b :alive false}
 ;@volume
-      {:rng st.rng :o o :d d :thr st.thr :rad (+ rad0 (* st.thr crossed.seen)) :ind ind0 :cov (+ st.cov 1.) :last-pdf st.last-pdf :b next-b :alive false :phase false}
+      {:rng st.rng :o o :d d :thr st.thr :rad (+ rad0 (* st.thr crossed.seen)) :ind ind0 :cov (+ st.cov 1.) :last-pdf st.last-pdf :b next-b :alive false :phase false :hero st.hero}
     (if flight.hit
       (let* [p (+ o (* d flight.t))
              ; Sample rect lights. Environment and sun radiance are sampled by the phase continuation.
@@ -263,7 +266,7 @@
              early (or (not use-map) at-eye)]
         {:o p :d wi :rng r2.next :thr st.thr :rad (if early (+ rad0 nee.e) rad0)
          :ind (if early ind0 (+ ind0 nee.e)) :cov (if (and use-map at-eye) (+ st.cov 1.) st.cov)
-         :last-pdf (medium-look-pdf m.g m.look (dot d wi)) :b next-b :alive true :phase true})
+         :last-pdf (medium-look-pdf m.g m.look (dot d wi)) :b next-b :alive true :phase true :hero st.hero})
 ;@both
     (if (not hit.hit)
       (if use-map
@@ -273,7 +276,7 @@
            :rad (if (int/eq u.background 0) (+ rad0 (world-lookup wmap 0 u.map-w u.map-h d))
                   (if (int/eq u.background 1) (+ rad0 u.bg) rad0))}
 ;@volume
-          {:rng st.rng :o o :d d :thr st.thr :ind ind0 :cov st.cov :last-pdf st.last-pdf :b next-b :alive false :phase false
+          {:rng st.rng :o o :d d :thr st.thr :ind ind0 :cov st.cov :last-pdf st.last-pdf :b next-b :alive false :phase false :hero st.hero
            :rad (if (int/eq u.background 0) (+ rad0 (* st.thr (world-lookup wmap 0 u.map-w u.map-h d)))
                   (if (int/eq u.background 1) (+ rad0 (* st.thr u.bg)) rad0))}
 ;@both
@@ -290,14 +293,14 @@
             {:rng st.rng :o o :d d :thr st.thr :cov st.cov :last-pdf st.last-pdf :b next-b :alive false
 ;@volume
                      (+ e0 (* u.sun-rad (if (or u.bsdf-only st.phase) 1. (power-weight st.last-pdf u.sun-pdf)))) e0)]
-            {:rng st.rng :o o :d d :thr st.thr :cov st.cov :last-pdf st.last-pdf :b next-b :alive false :phase false
+            {:rng st.rng :o o :d d :thr st.thr :cov st.cov :last-pdf st.last-pdf :b next-b :alive false :phase false :hero st.hero
 ;@both
              :rad (if (int/eq st.b 1) (+ rad0 (* st.thr e)) rad0) :ind (if (int/eq st.b 1) ind0 (+ ind0 (* st.thr e)))}))
 ;@base
         {:rng st.rng :o o :d d :thr st.thr :ind ind0 :cov st.cov :last-pdf st.last-pdf :b next-b :alive false
          :rad (+ rad0 (* (* st.thr (environment u.sky u.ground pan u.panels d)) (if (> st.b 0) (/ st.last-pdf (+ st.last-pdf (panel-pdf pan u.panels d))) 1.)))})
 ;@volume
-        {:rng st.rng :o o :d d :thr st.thr :ind ind0 :cov st.cov :last-pdf st.last-pdf :b next-b :alive false :phase false
+        {:rng st.rng :o o :d d :thr st.thr :ind ind0 :cov st.cov :last-pdf st.last-pdf :b next-b :alive false :phase false :hero st.hero
          :rad (+ rad0 (* (* st.thr (environment u.sky u.ground pan u.panels d)) (if (and (> st.b 0) (not st.phase)) (/ st.last-pdf (+ st.last-pdf (panel-pdf pan u.panels d))) 1.)))})
 ;@both
       (let* [hitp (+ o (* d hit.t)) v (- zero d)
@@ -395,7 +398,7 @@
                       {:rng x2.next
 ;@volume
                            sr (if ready (scene/trace 1 lift sw.d 0. 1000000000000. time) (no-hit))
-                           mt (medium-shadow m (and ready (not sr.hit)) lift sw.d 1000000000000. x2.next)]
+                           mt (medium-shadow m extinction (and ready (not sr.hit)) lift sw.d 1000000000000. x2.next)]
                       {:rng mt.rng
 ;@both
                        :e (if (and ready (not sr.hit))
@@ -420,7 +423,7 @@
                       {:rng k2.next
 ;@volume
                            sr (if ready (scene/trace 1 lift swi 0. 1000000000000. time) (no-hit))
-                           mt (medium-shadow m (and ready (not sr.hit)) lift swi 1000000000000. k2.next)]
+                           mt (medium-shadow m extinction (and ready (not sr.hit)) lift swi 1000000000000. k2.next)]
                       {:rng mt.rng
 ;@both
                        :e (if (and ready (not sr.hit))
@@ -445,7 +448,7 @@
                       {:rng q2.next
 ;@volume
                            sp (if ready (scene/trace 1 lift wp 0. 1000000000000. time) (no-hit))
-                           mt (medium-shadow m (and ready (not sp.hit)) lift wp 1000000000000. q2.next)]
+                           mt (medium-shadow m extinction (and ready (not sp.hit)) lift wp 1000000000000. q2.next)]
                       {:rng mt.rng
 ;@both
                        :e (if (and ready (not sp.hit))
@@ -479,7 +482,7 @@
 ;@base
          :b next-b :alive (and ok survive) :rad rad3 :ind ind2 :cov cov})))))
 ;@volume
-         :b next-b :alive (and ok survive) :phase false :rad rad3 :ind ind2 :cov cov}))))))
+         :b next-b :alive (and ok survive) :phase false :hero st.hero :rad rad3 :ind ind2 :cov cov}))))))
 ;@both
 (defn firefly :context value [(c : vec3)]
   (let* [lum (dot c [0.2126 0.7152 0.0722])] (if (> lum 8.) (* c (/ 8. lum)) c)))
@@ -487,7 +490,7 @@
 ;@base
 (defn sample-ray :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int}) (rng : int) (gx : int) (gy : int)]
 ;@volume
-(defn sample-ray :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering float :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :look {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (rng : int) (gx : int) (gy : int)]
+(defn sample-ray :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering vec3 :spectral bool :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :flow {:active bool :offsets (array float) :size vec3 :frequency float :phase float :strength float} :look {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (rng : int) (gx : int) (gy : int)]
 ;@both
   (let* [jx (if u.preview {:v 0.5 :next rng} (draw rng)) jy (if u.preview {:v 0.5 :next jx.next} (draw jx.next))
          px (- (* (/ (+ (float gx) jx.v) (float u.width)) 2.) 1.)
@@ -500,15 +503,22 @@
 ;@base
 (defn sample-step :context value [(acc : {:rng int :sum vec3 :cov float}) (u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int}) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float)) (gx : int) (gy : int)]
 ;@volume
-(defn sample-step :context value [(acc : {:rng int :sum vec3 :cov float}) (u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering float :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :look {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float)) (gx : int) (gy : int)]
+(defn sample-step :context value [(acc : {:rng int :sum vec3 :cov float}) (u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering vec3 :spectral bool :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :flow {:active bool :offsets (array float) :size vec3 :frequency float :phase float :strength float} :look {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float)) (gx : int) (gy : int)]
 ;@both
   (let* [cam (sample-ray u acc.rng gx gy)
+;@volume
+         hero (medium-hero u.medium.spectral cam.rng)
          start (iterate u.bounces
-                 {:rng cam.rng :o cam.o :d cam.d :thr [1. 1. 1.] :rad [0. 0. 0.] :ind [0. 0. 0.]
+                 {:rng hero.next
+;@base
+         start (iterate u.bounces
+                 {:rng cam.rng
+;@both
+                  :o cam.o :d cam.d :thr [1. 1. 1.] :rad [0. 0. 0.] :ind [0. 0. 0.]
 ;@base
                   :cov 0. :last-pdf 0. :b 0 :alive true}
 ;@volume
-                  :cov 0. :last-pdf 0. :b 0 :alive true :phase false}
+                  :cov 0. :last-pdf 0. :b 0 :alive true :phase false :hero hero.w}
 ;@both
                  (fn [st] (if st.alive (bounce-step st cam.time u lights mats ids inst nrm cols uvs texels pan wmap cdf) st))
                  :until (fn [prev next] (not next.alive)))
@@ -519,7 +529,7 @@
 ;@base
 (defn trace-pixel :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int}) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float)) (pixel : int)]
 ;@volume
-(defn trace-pixel :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering float :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :look {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float)) (pixel : int)]
+(defn trace-pixel :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering vec3 :spectral bool :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :flow {:active bool :offsets (array float) :size vec3 :frequency float :phase float :strength float} :look {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float)) (pixel : int)]
 ;@both
   (let* [gx (int/mod pixel u.width) gy (int/div pixel u.width)]
     (fold [acc {:rng (pixel-seed pixel u.frame) :sum [0. 0. 0.] :cov 0.}] [s (range u.spp)]
@@ -529,7 +539,7 @@
 ;@base
 (defn primary-geo :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int}) (pixel : int)]
 ;@volume
-(defn primary-geo :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering float :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :look {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (pixel : int)]
+(defn primary-geo :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering vec3 :spectral bool :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :flow {:active bool :offsets (array float) :size vec3 :frequency float :phase float :strength float} :look {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (pixel : int)]
 ;@both
   (let* [r (sample-ray u (pixel-seed pixel u.frame) (int/mod pixel u.width) (int/div pixel u.width))
          hit (scene/trace 1 r.o r.d 0.0001 1000000000000. r.time)
@@ -543,7 +553,7 @@
 ;@base
 (defn accumulate-pixel :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int}) (lo : int) (hi : int) (transparent : bool) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float)) (accum : (array vec4)) (slot : int) (pixel : int)]
 ;@volume
-(defn accumulate-pixel :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering float :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :look {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (lo : int) (hi : int) (transparent : bool) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float)) (accum : (array vec4)) (slot : int) (pixel : int)]
+(defn accumulate-pixel :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering vec3 :spectral bool :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :flow {:active bool :offsets (array float) :size vec3 :frequency float :phase float :strength float} :look {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (lo : int) (hi : int) (transparent : bool) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float)) (accum : (array vec4)) (slot : int) (pixel : int)]
 ;@both
   (let* [a (array/nth accum slot)]
     (if (and (int/ge pixel lo) (int/lt pixel hi))
@@ -568,7 +578,7 @@
 ;@base
 (defn preview-pixel :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int}) (pc : {:eye vec3 :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :valid int :from-accum int}) (transparent : bool) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float)) (geo : (array vec4)) (pgeo : (array vec4)) (pcol : (array vec4)) (order : (array int)) (pixel : int)]
 ;@volume
-(defn preview-pixel :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering float :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :look {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (pc : {:eye vec3 :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :valid int :from-accum int}) (transparent : bool) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float)) (geo : (array vec4)) (pgeo : (array vec4)) (pcol : (array vec4)) (order : (array int)) (pixel : int)]
+(defn preview-pixel :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering vec3 :spectral bool :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :flow {:active bool :offsets (array float) :size vec3 :frequency float :phase float :strength float} :look {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (pc : {:eye vec3 :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :valid int :from-accum int}) (transparent : bool) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float)) (geo : (array vec4)) (pgeo : (array vec4)) (pcol : (array vec4)) (order : (array int)) (pixel : int)]
 ;@both
   (let* [s (trace-pixel u lights mats ids inst nrm cols uvs texels pan wmap cdf pixel)
          lin (/ s.sum (max (if transparent s.cov 1.) 1.))

@@ -1,0 +1,44 @@
+; A resident packed float array's extent (Flow_gpu host reductions), grid-wide. Each lane takes the min and
+; max of the elements lane, lane + lanes, lane + 2 lanes, ... below the count (bound[0]), lanes being the
+; grid's width (bound[1]), and stores min, max and a non-finite flag at lane x 3. With bound[2] set the
+; input is an earlier pass's triples, so later passes reduce them down to one. A lane outside the count or
+; lane limit stores nothing. Float32 min/max are exact; signed zeros and non-finite values are the host's.
+(defn finite-flag :context value [(x : float)]
+  (if (<= (abs x) 3.4028234663852886e38) 0.0 1.0))
+
+(defn chunk-extent :context value [(id : int) (p : (array float)) (out : (array float)) (bound : (array int)) (size : int)]
+  (let* [lane id
+         lanes (array/nth bound 1)
+         n (int/and (array/nth bound 0) 1073741823)
+         wide (int/eq (array/nth bound 2) 1)
+         chunk (int/div (int/add n (int/sub lanes 1)) lanes)]
+    (if (and (int/lt lane n) (int/lt lane lanes))
+        (let* [x (if wide (array/nth p (int/mul lane 3)) (array/nth p lane))
+               y (if wide (array/nth p (int/add (int/mul lane 3) 1)) x)
+               f (if wide
+                     (array/nth p (int/add (int/mul lane 3) 2))
+                     (finite-flag x))
+               walk (iterate chunk
+                             {:i lane :lo x :hi y :bad f}
+                             (fn [w]
+                               (let* [k w.i
+                                      a (if wide
+                                            (array/nth p (int/mul k 3))
+                                            (array/nth p k))
+                                      b (if wide
+                                            (array/nth p (int/add (int/mul k 3) 1))
+                                            a)
+                                      c (if wide
+                                            (array/nth p (int/add (int/mul k 3) 2))
+                                            (finite-flag a))]
+                                 {:i (int/add w.i lanes)
+                                  :lo (min w.lo a)
+                                  :hi (max w.hi b)
+                                  :bad (max w.bad c)}))
+                             :until (fn [prev next] (int/ge next.i n)))
+               at (int/mul lane 3)]
+          (-> out
+              (gpu/store at walk.lo)
+              (int/add (gpu/store out (int/add at 1) walk.hi))
+              (int/add (gpu/store out (int/add at 2) walk.bad))))
+        0)))

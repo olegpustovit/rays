@@ -46,7 +46,8 @@
    (tier_b : bool false :label "Multigrid")
    (confinement : float 0.0 :label "Confinement" :min 0 :max 100 :hard_min 0)
    (dye_advection : text "linear" :label "Dye advection" :choices ["linear" "limited"])
-   (show_velocity : bool false :label "Output velocity")]
+   (show_velocity : bool false :label "Output velocity")
+   (flow_cycle : float 0.0 :label "Flow-map advection per cycle" :unit "s" :min 0.0 :max 1.0 :hard_min 0.0)]
   (let* [v (sop/volume_shape flow) d (sop/volume_shape dye)
          velocity (sop/volume_grid flow "velocity" :type "vec3")
          color (sop/volume_grid dye "dye" :type "vec3")
@@ -62,4 +63,7 @@
                    (ink_refined_step previous.flow previous.volume source dt weight sweeps tier_b confinement limited))]
     (if show_velocity
       (sop/volume_pack (exact stepped.flow))
-      (if limited (sop/volume_pack stepped.volume) (sop/volume_pack (exact stepped.volume))))))
+      (if (> flow_cycle 0.0)
+        (let* [mapped (assoc stepped.volume :flow_map (volume_flow_offsets d v stepped.flow.velocity flow_cycle))]
+          (if limited (sop/volume_pack mapped) (sop/volume_pack (exact mapped))))
+        (if limited (sop/volume_pack stepped.volume) (sop/volume_pack (exact stepped.volume)))))))

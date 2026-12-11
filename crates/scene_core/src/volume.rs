@@ -142,6 +142,10 @@ pub fn blackbody(kelvin: f64) -> vec3::T {
 pub struct Medium {
     pub absorption: vec3::T,
     pub scattering: vec3::T,
+    pub spectral: bool,
+    pub flow_strength: f64,
+    pub flow_frequency: f64,
+    pub flow_phase: f64,
     pub phase_g: f64,
     pub emission: Emission,
     pub density_scale: f64,
@@ -174,6 +178,7 @@ struct VolumeData {
     /// given at creation, or read once from `device` on first CPU use (empty if that read failed)
     host: OnceLock<(Arc<Vec<f64>>, Option<Arc<Vec<f64>>>)>,
     device: Option<Arc<dyn DeviceVolume>>,
+    flow_map: Option<Arc<Vec<f64>>>,
 }
 
 impl VolumeData {
@@ -229,6 +234,10 @@ pub fn default_medium() -> Medium {
     Medium {
         absorption: vec3::zero(),
         scattering: vec3::create(1.0, 1.0, 1.0),
+        spectral: false,
+        flow_strength: 0.,
+        flow_frequency: 100.,
+        flow_phase: 0.,
         phase_g: 0.0,
         emission: no_emission(),
         density_scale: 1.0,
@@ -275,7 +284,7 @@ pub fn medium(
     if !(1..=MAX_LIGHT_STEPS).contains(&light_steps) {
         return Err(format!("Volume.medium: light_steps must be in 1..={MAX_LIGHT_STEPS}"));
     }
-    Ok(Medium { absorption, scattering, phase_g, emission: emission_, density_scale, steps, light_steps, look: Look::default() })
+    Ok(Medium { absorption, scattering, spectral: false, flow_strength: 0., flow_frequency: 100., flow_phase: 0., phase_g, emission: emission_, density_scale, steps, light_steps, look: Look::default() })
 }
 
 pub fn smoke(scattering: f64, absorption: f64, phase_g: f64) -> Result<Medium, String> {
@@ -309,6 +318,17 @@ pub fn create(
     density: Arc<Vec<f64>>,
     temperature: Option<Arc<Vec<f64>>>,
 ) -> Result<Volume, String> {
+    create_with_flow_map(resolution, origin, size, density, temperature, None)
+}
+
+pub fn create_with_flow_map(
+    resolution: [i64; 3],
+    origin: vec3::T,
+    size: vec3::T,
+    density: Arc<Vec<f64>>,
+    temperature: Option<Arc<Vec<f64>>>,
+    flow_map: Option<Arc<Vec<f64>>>,
+) -> Result<Volume, String> {
     if resolution.iter().any(|&n| n <= 0) {
         return Err("Volume.create: resolution must be positive on every axis".to_owned());
     }
@@ -333,7 +353,12 @@ pub fn create(
             return Err("Volume.create: temperature values must be finite".to_owned());
         }
     }
-    Ok(Volume(Arc::new(VolumeData { resolution, origin, size, host: OnceLock::from((density, temperature)), device: None })))
+    if let Some(flow) = &flow_map
+        && (cells.checked_mul(3) != Some(flow.len()) || flow.iter().any(|&v| !(v as f32).is_finite()))
+    {
+        return Err("Volume.create: flow_map must have three finite float32 values per cell".to_owned());
+    }
+    Ok(Volume(Arc::new(VolumeData { resolution, origin, size, host: OnceLock::from((density, temperature)), device: None, flow_map })))
 }
 
 /// A volume whose grids a device holds: shape and identity need no read; `density` and
@@ -345,7 +370,7 @@ pub fn create_device(resolution: [i64; 3], origin: vec3::T, size: vec3::T, devic
     if !finite_vec3(origin) || !finite_vec3(size) || size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0 {
         return Err("Volume.create: origin must be finite and size finite and positive".to_owned());
     }
-    Ok(Volume(Arc::new(VolumeData { resolution, origin, size, host: OnceLock::new(), device: Some(device) })))
+    Ok(Volume(Arc::new(VolumeData { resolution, origin, size, host: OnceLock::new(), device: Some(device), flow_map: None })))
 }
 
 /// The device storage of a volume not yet read to the host.
@@ -384,6 +409,10 @@ pub fn density(v: &Volume) -> &Arc<Vec<f64>> {
 
 pub fn temperature(v: &Volume) -> Option<&Arc<Vec<f64>>> {
     v.0.host().1.as_ref()
+}
+
+pub fn flow_map(v: &Volume) -> Option<&Arc<Vec<f64>>> {
+    v.0.flow_map.as_ref()
 }
 
 pub fn same(a: &Volume, b: &Volume) -> bool {

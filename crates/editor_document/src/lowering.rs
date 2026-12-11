@@ -71,8 +71,8 @@ fn label_arg(args: &Record) -> Option<String> {
     }
 }
 
-fn live_light_field(kind: &str, key: &str) -> bool {
-    kind == "scene/light" && (key == "intensity" || key == "color")
+fn live_scene_field(kind: &str, key: &str) -> bool {
+    matches!((kind, key), ("scene/light", "intensity" | "color") | ("scene/volume", "flow_phase"))
 }
 
 fn force0(value: &E) -> R<E> {
@@ -86,7 +86,7 @@ fn check_context_time(workspace: &workspace_doc::T, plan: &Plan) -> R<()> {
     fn live_field(path: &str, v: &E) -> Option<String> {
         match v {
             E::Residual(_) => Some(path.to_owned()),
-            E::Struct(g) => g.fields.iter().find_map(|(key, value)| if live_light_field(&g.name, key) { None } else { live_field(&format!("{}.{key}", g.name), value) }),
+            E::Struct(g) => g.fields.iter().find_map(|(key, value)| if live_scene_field(&g.name, key) { None } else { live_field(&format!("{}.{key}", g.name), value) }),
             E::Record(args) => args.iter().find_map(|(key, value)| live_field(&format!("{path}.{key}"), value)),
             E::List(values) => values.iter().find_map(|v| live_field(path, v)),
             _ => None,
@@ -463,7 +463,7 @@ fn forced_args(forced: E) -> Record {
 
 fn item_of(lowered: &lower_mod::T, call: &Call) -> R<Item> {
     let Call { kind, args, home, via } = call;
-    let dynamic: Vec<&(Symbol, E)> = args.iter().filter(|(key, value)| live_light_field(kind, key) && flow_eval::is_live(value)).collect();
+    let dynamic: Vec<&(Symbol, E)> = args.iter().filter(|(key, value)| live_scene_field(kind, key) && flow_eval::is_live(value)).collect();
     // The first failing input from the right wins.
     let mut dyn_params: Vec<(port::Parameter, E)> = Vec::new();
     let kind_ports = ports(kind);
@@ -1409,7 +1409,7 @@ pub fn resolve_scene(previous: Option<&kg::T>, state: Option<&flow_eval::State>,
                 errors.push(diag(
                     "E_CONTEXT_LIVE",
                     &format!(
-                        "{} #{} [{}] ({}): {} (last successful light retained)",
+                        "{} #{} [{}] ({}): {} (last successful object retained)",
                         kind,
                         id,
                         view,

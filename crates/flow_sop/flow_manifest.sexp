@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "fd5c00bc551e865326f5bac346fdb527")
+  (digest "bbf5fd964f895f3bba981b9ab6d10bcb")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -3815,6 +3815,18 @@
       (keyword-inputs "field")
       (body lisp)
       (calls))
+    (kind "sop/volume_flow_map"
+      (key "volume_flow_map")
+      (operation "volume_flow_map")
+      (label "Volume Flow Map")
+      (description "Attach a flow map from a solver's velocity grid for sub-voxel density detail in scene/volume. The volume's existing grids are preserved.")
+      (category "Volume")
+      (slots (slot "volume" required volume) (slot "flow" required volume))
+      (fields
+        (field "cycle" "Advection per cycle" (folder) (float (soft 0 1) (hard 0 nil)) (float 0.25) (primary true) (vec3) (unit "s")))
+      (outputs (output "vol" volume))
+      (body lisp)
+      (calls))
     (kind "sop/volume_map"
       (key "volume_map")
       (operation "volume_map")
@@ -3917,7 +3929,8 @@
         (field "tier_b" "Multigrid" (folder) (bool) (bool false) (primary false) (vec3))
         (field "confinement" "Confinement" (folder) (float (soft 0 100) (hard 0 nil)) (float 0) (primary false) (vec3))
         (field "dye_advection" "Dye advection" (folder) (choice "linear" "limited") (choice "linear") (primary false) (vec3))
-        (field "show_velocity" "Output velocity" (folder) (bool) (bool false) (primary false) (vec3)))
+        (field "show_velocity" "Output velocity" (folder) (bool) (bool false) (primary false) (vec3))
+        (field "flow_cycle" "Flow-map advection per cycle" (folder) (float (soft 0 1) (hard 0 nil)) (float 0) (primary false) (vec3) (unit "s")))
       (outputs (output "vol" volume))
       (body lisp)
       (calls))
@@ -3993,6 +4006,7 @@
         (field "scattering_r" "Scattering R" (folder "Medium") (float (soft 0 10) (hard 0 nil)) (float 1) (primary false) (vec3 "scattering" 0))
         (field "scattering_g" "Scattering G" (folder "Medium") (float (soft 0 10) (hard 0 nil)) (float 1) (primary false) (vec3 "scattering" 1))
         (field "scattering_b" "Scattering B" (folder "Medium") (float (soft 0 10) (hard 0 nil)) (float 1) (primary false) (vec3 "scattering" 2))
+        (field "spectral" "Spectral tracking" (folder "Medium") (bool) (bool false) (primary false) (vec3))
         (field "phase" "Phase anisotropy g" (folder "Medium") (float (soft -0.95 0.95) (hard -0.999 0.999)) (float 0) (primary false) (vec3))
         (field "emission_r" "Emission R" (folder "Emission") (float (soft 0 10) (hard 0 nil)) (float 0) (primary false) (vec3 "emission" 0))
         (field "emission_g" "Emission G" (folder "Emission") (float (soft 0 10) (hard 0 nil)) (float 0) (primary false) (vec3 "emission" 1))
@@ -4002,6 +4016,9 @@
         (field "density_scale" "Density scale" (folder "Medium") (float (soft 0 20) (hard 0 nil)) (float 1) (primary false) (vec3))
         (field "steps" "Ray march steps" (folder "Quality") (int (soft 16 256) (hard 1 512)) (int 64) (primary false) (vec3))
         (field "light_steps" "Light march steps" (folder "Quality") (int (soft 8 128) (hard 1 256)) (int 32) (primary false) (vec3))
+        (field "flow_strength" "Flow detail strength" (folder "Look") (float (soft 0 1) (hard 0 1)) (float 0) (primary false) (vec3))
+        (field "flow_frequency" "Flow detail frequency" (folder "Look") (float (soft 1 2000) (hard 0 nil)) (float 100) (primary false) (vec3))
+        (field "flow_phase" "Flow detail phase" (folder "Look") (float (soft 0 1) (hard nil nil)) (float 0) (primary false) (vec3))
         (field "density_floor" "Density floor" (folder "Look") (float (soft 0 2) (hard 0 nil)) (float 0) (primary false) (vec3))
         (field "density_gamma" "Density gamma" (folder "Look") (float (soft 0.25 4) (hard 0.01 16)) (float 1) (primary false) (vec3))
         (field "emission_ramp" "Emission ramp" (folder) (choice "Constant" "Blackbody") (choice "Constant") (primary false) (vec3))

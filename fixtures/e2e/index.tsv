@@ -3,6 +3,7 @@ crates/flow_gpu/shaders/bounds.rays	0	0
 crates/flow_gpu/shaders/compact.rays	0	0
 crates/flow_gpu/shaders/copy.rays	0	0
 crates/flow_gpu/shaders/dispatch.rays	0	0
+crates/flow_gpu/shaders/extent.rays	0	0
 crates/flow_gpu/shaders/incidence.rays	0	0
 crates/flow_gpu/shaders/indices.rays	0	0
 crates/flow_gpu/shaders/normals.rays	0	0
@@ -146,6 +147,7 @@ crates/flow_sop/nodes/volume.rays	1	0
 crates/flow_sop/nodes/volume_advect_points.rays	1	0
 crates/flow_sop/nodes/volume_attribute_from_volume.rays	1	0
 crates/flow_sop/nodes/volume_create.rays	1	0
+crates/flow_sop/nodes/volume_flow_map.rays	1	0
 crates/flow_sop/nodes/volume_map.rays	1	0
 crates/flow_sop/nodes/volume_mix.rays	1	0
 crates/flow_sop/nodes/volume_resample.rays	1	0
@@ -161,6 +163,7 @@ crates/rays_pathtracer/pathtrace.rays	1	0
 crates/rays_pathtracer/pathtrace_helpers.rays	0	0
 crates/rays_pathtracer/resolve_preview.rays	0	0
 crates/rays_pathtracer/volume_transport.rays	1	0
+crates/rays_pathtracer/wavefront.rays	1	0
 crates/renderer/shaders/image.rays	0	0
 crates/renderer/shaders/marks.rays	0	0
 crates/renderer/shaders/scene.rays	0	0
@@ -185,7 +188,9 @@ sketches/flow_vectors.rays	0	0
 sketches/generative.rays	0	0
 sketches/gpu_sea.rays	0	0
 sketches/hero_ui.rays	0	0
+sketches/ink_dark.rays	0	0
 sketches/ink_drop.rays	0	0
+sketches/ink_plume.rays	0	0
 sketches/isogrid.rays	0	0
 sketches/isogrid_city.rays	0	0
 sketches/isogrid_drift.rays	0	0

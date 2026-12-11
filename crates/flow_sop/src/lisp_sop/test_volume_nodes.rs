@@ -86,6 +86,34 @@ fn volume_bridge_round_trips_fixture_and_shares_unchanged_grids() {
 }
 
 #[test]
+fn volume_flow_map_keeps_density_and_resamples_displacements_exactly() {
+    let source = r#"(workspace flow_map
+      (graph g :context sop
+        (let* [shape (volume_shape [23 21 19] [0 0 0] [1 1 1])
+               density (sop/volume_pack (assoc shape :density (exact (grid_map shape (fn [(p : vec3)] p.x)))))
+               coarse (volume_shape [2 3 4] [0 0 0] [1 1 1])
+               flow (sop/volume_pack (assoc coarse :velocity (array/vec3 (grid_count coarse) [2.0 -1.0 0.0])))]
+          (sop/volume_flow_map density flow :cycle 0.5))))"#;
+    let node = lisp_sop::workspace_node(&[], source);
+    let seq = cook_volume(1, &node);
+    let par = cook_volume(8, &node);
+    assert_eq!(volume::resolution(&seq), [23, 21, 19]);
+    for name in ["density", "flow_map"] {
+        let a = &volume::find(&seq, name).unwrap().values;
+        let b = &volume::find(&par, name).unwrap().values;
+        assert!(a.iter().zip(b.iter()).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+    for (i, &density) in volume::find(&seq, "density").unwrap().values.iter().enumerate() {
+        assert_eq!(density, volume::position(&seq, i as i64)[0]);
+    }
+    assert!(volume::find(&seq, "flow_map").unwrap().values.chunks_exact(3).all(|offset| offset == [1., -0.5, 0.]));
+    let static_source = source.replace("[2.0 -1.0 0.0]", "[0.0 0.0 0.0]");
+    let still = cook_volume(1, &lisp_sop::workspace_node(&[], &static_source));
+    assert!(volume::find(&still, "flow_map").unwrap().values.iter().all(|&component| component == 0.));
+    assert_eq!(volume::find(&still, "density").unwrap().values, volume::find(&seq, "density").unwrap().values);
+}
+
+#[test]
 fn volume_with_grid_shares_unchanged_grid_data_ids() {
     let source = format!(
         r#"(workspace shared_ids {FIXTURES}
@@ -462,7 +490,8 @@ fn volume_pack_steps_the_full_state_when_publishing_a_field() {
                          {:volume (assoc previous.volume :density
                                     (map (fn [(x : float)] (+ x previous.rate)) previous.volume.density))
                           :rate (+ previous.rate 1.0)})]
-          (sop/volume_pack (exact current.volume))))
+          (sop/volume_pack (exact (assoc current.volume :temperature
+                                   (map (fn [(x : float)] (+ x current.rate)) current.volume.density))))))
       (graph simulation :context sop
         (sop/project_state (sop/volume_pack
             (assoc (volume_shape [2 2 2] [0 0 0] [1 1 1]) :density (array/float 8 0.0))))))"#;
@@ -474,7 +503,10 @@ fn volume_pack_steps_the_full_state_when_publishing_a_field() {
                 frame: Some(frame), state_epoch: Some(epoch), ..Default::default() }).unwrap();
             let result = sop::session::cook(&mut session, None, &context, &node)
                 .unwrap_or_else(|d| panic!("{}", rays_diagnostic::error_to_string(&d)));
-            assert_eq!(grid_bits(&payload::volume(&result.payload).unwrap(), &["density"]), vec![expected.to_bits(); 8]);
+            let volume = payload::volume(&result.payload).unwrap();
+            assert_eq!(grid_bits(&volume, &["density"]), vec![expected.to_bits(); 8]);
+            let rate = if frame == 1 { 3. } else { 2. };
+            assert_eq!(grid_bits(&volume, &["temperature"]), vec![(expected + rate).to_bits(); 8]);
         }
         sop::session::close(&mut session);
     }
@@ -632,7 +664,7 @@ fn refined_ink_node_projects_and_cooks_both_output_grids() {
       (graph dye :context sop
         (sop/ink_solve_refined (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 2.0))
           (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 4.0))
-          :dt 0.25 :sweeps 2 :dye_advection "limited" :confinement 1.0))
+          :dt 0.25 :sweeps 2 :dye_advection "limited" :confinement 1.0 :flow_cycle 0.25))
       (graph flow :context sop
         (sop/ink_solve_refined (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 2.0))
           (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 4.0))
@@ -655,6 +687,7 @@ fn refined_ink_node_projects_and_cooks_both_output_grids() {
                     assert_eq!(volume::find(&output, "velocity").unwrap().values.as_slice(), &[0.0; 3]);
                 } else {
                     assert_eq!(volume::find(&output, "density").unwrap().values.as_slice(), &[density; 8]);
+                    assert_eq!(volume::find(&output, "flow_map").unwrap().values.as_slice(), &[0.0; 24]);
                 }
             }
             sop::session::close(&mut session);

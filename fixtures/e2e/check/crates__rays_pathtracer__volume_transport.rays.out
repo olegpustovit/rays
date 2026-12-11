@@ -1,7 +1,9 @@
 exit 1
-File "crates/rays_pathtracer/volume_transport.rays", line 68, characters 26-38:
+File "crates/rays_pathtracer/volume_transport.rays", line 175, characters 26-38:
 Error [E_UNKNOWN_KIND]: Unknown operator “draw”. Did you mean drop?
-File "crates/rays_pathtracer/volume_transport.rays", line 74, characters 67-80:
+File "crates/rays_pathtracer/volume_transport.rays", line 187, characters 67-80:
 Error [E_UNKNOWN_KIND]: Unknown operator “draw”. Did you mean drop?
-File "crates/rays_pathtracer/volume_transport.rays", line 113, characters 38-47:
+File "crates/rays_pathtracer/volume_transport.rays", line 67, characters 13-23:
+Error [E_UNKNOWN_KIND]: Unknown operator “draw”. Did you mean drop?
+File "crates/rays_pathtracer/volume_transport.rays", line 233, characters 38-47:
 Error [E_UNKNOWN_KIND]: Unknown operator “basis”. Did you mean asin?

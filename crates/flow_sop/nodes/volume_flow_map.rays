@@ -1,0 +1,16 @@
+(defn volume_flow_offsets :context value
+  [(shape : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (flow_shape : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (velocity : (array vec3)) (cycle : float)]
+  (grid_map shape (fn [(p : vec3)] (* cycle (volume_sample_vec3 flow_shape velocity p)))))
+
+(defnode sop/volume_flow_map :label "Volume Flow Map" :category ["Volume"] :output volume
+  :description "Attach a flow map from a solver's velocity grid for sub-voxel density detail in scene/volume. The volume's existing grids are preserved."
+  [(volume : volume)
+   (flow : volume)
+   (cycle : float 0.25 :label "Advection per cycle" :primary true :unit "s" :min 0.0 :max 1.0 :hard_min 0.0)]
+  (let* [shape (sop/volume_shape volume)
+         flow_shape (sop/volume_shape flow)
+         velocity (sop/volume_grid flow "velocity" :type "vec3")
+         offsets (exact (volume_flow_offsets shape flow_shape velocity cycle))]
+    (sop/volume_with_grid volume "flow_map" offsets)))

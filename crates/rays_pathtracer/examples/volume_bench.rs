@@ -99,7 +99,7 @@ fn volume(scene: &str) -> Option<p::Volume> {
         emission: [0.05; 3],
         threshold: Some(0.3),
     });
-    Some(p::Volume { look, resolution: [n; 3], origin: [-1., 0.05, -1.], size: [2.; 3], density: Arc::new(density), absorption, scattering, anisotropy: g, temperature })
+    Some(p::Volume { look, resolution: [n; 3], origin: [-1., 0.05, -1.], size: [2.; 3], density: Arc::new(density), absorption, scattering: [scattering; 3], spectral: false, flow: None, anisotropy: g, temperature })
 }
 
 fn box_mesh(center: vec3::T, size: vec3::T) -> rays::mesh::Mesh {

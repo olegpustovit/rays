@@ -19,13 +19,13 @@
 (defn wf-pack :context value [(st : $state) (time : float)]
   {:p0 [st.o.x st.o.y st.o.z time] :p1 [st.d.x st.d.y st.d.z (float st.b)]
    :p2 [st.thr.x st.thr.y st.thr.z st.last-pdf] :p3 [st.rad.x st.rad.y st.rad.z st.cov]
-   :p4 [st.ind.x st.ind.y st.ind.z $phase-pack] :p5 (wf-rng-row st.rng (if st.alive 1. 0.))})
+   :p4 [st.ind.x st.ind.y st.ind.z $phase-pack] :p5 (let* [r (wf-rng-row st.rng (if st.alive 1. 0.))] [r.x r.y r.z $hero-pack])})
 
 ; First sample starts at the original pixel seed. Later samples continue the prior path's PCG stream.
 (defn wf-generate :context value [(path : (array vec4)) (u : $uniform) (sample : int) (slot : int) (pixel : int)]
   (let* [rng (if (int/eq sample 0) (pixel-seed pixel u.frame) (wf-read-rng path slot))
-         cam (sample-ray u rng (int/mod pixel u.width) (int/div pixel u.width))]
-    (wf-pack {:rng cam.rng :o cam.o :d cam.d :thr [1. 1. 1.] :rad [0. 0. 0.] :ind [0. 0. 0.]
+         cam (sample-ray u rng (int/mod pixel u.width) (int/div pixel u.width))$hero-draw]
+    (wf-pack {:rng $hero-rng :o cam.o :d cam.d :thr [1. 1. 1.] :rad [0. 0. 0.] :ind [0. 0. 0.]
               :cov 0. :last-pdf 0. :b 0 :alive true$phase-init} cam.time)))
 
 ; The primary query's tmin is strictly positive and trace.rays returns t=0 for misses.

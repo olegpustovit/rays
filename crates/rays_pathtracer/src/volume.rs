@@ -61,6 +61,16 @@ pub struct Temperature {
     pub threshold: Option<f64>,
 }
 
+/// Cycle displacements in the volume's local space, with sample-time detail settings.
+#[derive(Clone, Debug)]
+pub struct FlowMap {
+    pub offsets: std::sync::Arc<Vec<f64>>,
+    pub size: [f64; 3],
+    pub frequency: f64,
+    pub phase: f64,
+    pub strength: f64,
+}
+
 /// One V0-shaped density grid. Coefficients multiply density to give extinction per world unit.
 #[derive(Clone, Debug)]
 pub struct Volume {
@@ -69,7 +79,9 @@ pub struct Volume {
     pub size: [f64; 3],
     pub density: std::sync::Arc<Vec<f64>>,
     pub absorption: [f64; 3],
-    pub scattering: f64,
+    pub scattering: [f64; 3],
+    pub spectral: bool,
+    pub flow: Option<FlowMap>,
     pub anisotropy: f64,
     pub temperature: Option<Temperature>,
     /// The scene's look (`rays::volume::Look`): density remap, blackbody ramp and dual-lobe phase.
@@ -78,6 +90,15 @@ pub struct Volume {
 }
 
 impl Volume {
+    pub fn tracks_spectrally(&self) -> bool {
+        self.spectral && [self.absorption, self.scattering].iter().any(|c| c[0] != c[1] || c[0] != c[2])
+    }
+
+    fn max_extinction(&self) -> f64 {
+        let max = |c: [f64; 3]| c.into_iter().fold(0., f64::max);
+        max(self.absorption) + max(self.scattering)
+    }
+
     pub(crate) fn validate_medium(&self) -> Result<(), String> {
         let usable_box = (0..3).all(|axis| {
             let o = self.origin[axis] as f32;
@@ -93,12 +114,11 @@ impl Volume {
         if !usable_box {
             return Err("path tracer volume bounds and resolution must fit in float32".into());
         }
-        if !(self.scattering >= 0.
-            && (self.scattering as f32).is_finite()
-            && self
-                .absorption
-                .iter()
-                .all(|&a| a >= 0. && ((a + self.scattering) as f32).is_finite())
+        if !self.spectral && self.scattering != [self.scattering[0]; 3] {
+            return Err(SceneVolumeError::SpectralScattering.to_string());
+        }
+        if !((self.max_extinction() as f32).is_finite()
+            && self.absorption.iter().chain(&self.scattering).all(|&c| c >= 0. && c.is_finite())
             && (self.anisotropy as f32).abs() < 1.)
         {
             return Err(
@@ -120,8 +140,24 @@ impl Volume {
                 *b = if r > 0. { f64::from((r * (1. + 64. * f32::EPSILON as f64)).max(f32::MIN_POSITIVE as f64) as f32) } else { 0. };
             }
         }
-        let sigma = self.absorption.iter().copied().fold(0., f64::max) + self.scattering;
-        if bounds.iter().any(|b| !((*b * sigma) as f32).is_finite()) {
+        let mut detail_bound = 1.;
+        if let Some(flow) = &self.flow {
+            if self.density.len().checked_mul(3) != Some(flow.offsets.len())
+                || self.density.len() > i32::MAX as usize / 3
+                || !(0. ..=1.).contains(&flow.strength)
+                || !(flow.frequency >= 0. && (flow.frequency as f32).is_finite())
+                || !flow.phase.is_finite()
+                || flow.size.iter().any(|&v| !(v > 0. && (v as f32).is_finite()))
+                || flow.offsets.iter().chain(&flow.size).any(|&v| {
+                    !((v as f32).is_finite() && ((v * flow.frequency) as f32).abs() <= f32::MAX / 16.)
+                })
+            {
+                return Err("path tracer flow map needs three finite displacements per density cell and valid detail settings".into());
+            }
+            detail_bound += flow.strength;
+        }
+        let proposal = self.max_extinction().max(1.);
+        if bounds.iter().any(|b| !((*b * detail_bound * proposal) as f32).is_finite()) {
             return Err("path tracer volume extinction exceeds float32".into());
         }
         if let Some(t) = &self.temperature {
@@ -199,8 +235,7 @@ pub fn scene_volume(scene: &rays::scene3::Scene3) -> Result<Option<SceneVolume>,
     let m = node.medium;
     let rgb = |v: rays_math::vec3::T| [v.x, v.y, v.z];
     let [sx, sy, sz] = rgb(m.scattering);
-    // ponytail: defer spectral collision sampling until colored scattering is supported.
-    if sx != sy || sx != sz {
+    if !m.spectral && (sx != sy || sx != sz) {
         return Err(SceneVolumeError::SpectralScattering);
     }
     // ponytail: the packed tracker clips a world-space AABB. Walk in local coordinates when
@@ -233,7 +268,15 @@ pub fn scene_volume(scene: &rays::scene3::Scene3) -> Result<Option<SceneVolume>,
         size: rgb(mat4::transform_direction(&node.transform, source::size(v))),
         density: Default::default(),
         absorption: rgb(m.absorption),
-        scattering: sx,
+        scattering: [sx, sy, sz],
+        spectral: m.spectral,
+        flow: source::flow_map(v).filter(|_| m.flow_strength != 0.).map(|offsets| FlowMap {
+            offsets: offsets.clone(),
+            size: rgb(source::size(v)),
+            frequency: m.flow_frequency,
+            phase: m.flow_phase,
+            strength: m.flow_strength,
+        }),
         anisotropy: m.phase_g,
         temperature,
         look: m.look,

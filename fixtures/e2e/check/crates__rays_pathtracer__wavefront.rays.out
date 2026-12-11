@@ -1,0 +1,95 @@
+exit 1
+File "crates/rays_pathtracer/wavefront.rays", line 19, characters 30-43:
+Error [E_PARAM]: Invalid parameter in wf-pack. Each is (name : type default?).
+File "crates/rays_pathtracer/wavefront.rays", line 25, characters 56-70:
+Error [E_PARAM]: Invalid parameter in wf-generate. Each is (name : type default?).
+File "crates/rays_pathtracer/wavefront.rays", line 41, characters 80-94:
+Error [E_PARAM]: Invalid parameter in wf-accumulate. Each is (name : type default?).
+File "crates/rays_pathtracer/wavefront.rays", line 46, characters 77-91:
+Error [E_PARAM]: Invalid parameter in wf-finish. Each is (name : type default?).
+File "crates/rays_pathtracer/wavefront.rays", line 58, characters 31-45:
+Error [E_PARAM]: Invalid parameter in wf-volume. Each is (name : type default?).
+File "crates/rays_pathtracer/wavefront.rays", line 17, characters 2-78:
+Error [E_RECORD]: A record is :key value pairs; a key has no value.
+File "crates/rays_pathtracer/wavefront.rays", line 20, characters 8-14:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 20, characters 15-21:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 20, characters 22-28:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 20, characters 40-46:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 20, characters 47-53:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 20, characters 54-60:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 20, characters 68-72:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 21, characters 8-16:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 21, characters 17-25:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 21, characters 26-34:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 21, characters 35-46:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 21, characters 53-61:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 21, characters 62-70:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 21, characters 71-79:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 21, characters 80-86:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 22, characters 8-16:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 22, characters 17-25:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 22, characters 26-34:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 22, characters 35-46:
+Error [E_UNBOUND]: $phase-pack is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 22, characters 73-79:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 22, characters 84-92:
+Error [E_UNBOUND]: st is not bound in ƒ wf-pack. Bound here: time.
+File "crates/rays_pathtracer/wavefront.rays", line 22, characters 115-125:
+Error [E_UNBOUND]: $hero-pack is not bound in ƒ wf-pack. Bound here: r, time.
+File "crates/rays_pathtracer/wavefront.rays", line 26, characters 2-86:
+Error [E_LET]: let* needs [name expression …] and one result.
+File "crates/rays_pathtracer/wavefront.rays", line 34, characters 46-56:
+Error [E_UNKNOWN_KIND]: Unknown operator “xyz”. Did you mean int/xor?
+File "crates/rays_pathtracer/wavefront.rays", line 34, characters 57-67:
+Error [E_UNKNOWN_KIND]: Unknown operator “xyz”. Did you mean int/xor?
+File "crates/rays_pathtracer/wavefront.rays", line 34, characters 98-106:
+Error [E_UNKNOWN_KIND]: Unknown operator “no-hit”.
+File "crates/rays_pathtracer/wavefront.rays", line 38, characters 50-57:
+Error [E_UNKNOWN_KIND]: Unknown operator “xyz”. Did you mean int/xor?
+File "crates/rays_pathtracer/wavefront.rays", line 43, characters 20-27:
+Error [E_UNBOUND]: u is not bound in ƒ wf-accumulate. Bound here: film, p, path, sample, slot.
+File "crates/rays_pathtracer/wavefront.rays", line 43, characters 34-44:
+Error [E_UNKNOWN_KIND]: Unknown operator “xyz”. Did you mean int/xor?
+File "crates/rays_pathtracer/wavefront.rays", line 43, characters 45-65:
+Error [E_UNKNOWN_KIND]: Unknown operator “firefly”.
+File "crates/rays_pathtracer/wavefront.rays", line 43, characters 67-87:
+Error [E_UNKNOWN_KIND]: Unknown operator “firefly”.
+File "crates/rays_pathtracer/wavefront.rays", line 45, characters 14-19:
+Error [E_FIELD]: rad has no output x. A vec3 has .x .y .z; a record has its fields.
+File "crates/rays_pathtracer/wavefront.rays", line 45, characters 20-25:
+Error [E_FIELD]: rad has no output y. A vec3 has .x .y .z; a record has its fields.
+File "crates/rays_pathtracer/wavefront.rays", line 45, characters 26-31:
+Error [E_FIELD]: rad has no output z. A vec3 has .x .y .z; a record has its fields.
+File "crates/rays_pathtracer/wavefront.rays", line 51, characters 59-64:
+Error [E_UNBOUND]: u is not bound in ƒ wf-finish. Bound here: a, accum, film, hi, lo, pixel, s, slot, transparent.
+File "crates/rays_pathtracer/wavefront.rays", line 52, characters 20-27:
+Error [E_UNBOUND]: u is not bound in ƒ wf-finish. Bound here: a, accum, film, fresh, hi, lo, pixel, s, slot, transparent.
+File "crates/rays_pathtracer/wavefront.rays", line 61, characters 15-74:
+Error [E_UNKNOWN_KIND]: Unknown operator “wf-flight”.
+File "crates/rays_pathtracer/wavefront.rays", line 69, characters 16-23:
+Error [E_UNKNOWN_KIND]: Unknown operator “xyz”. Did you mean int/xor?
+File "crates/rays_pathtracer/wavefront.rays", line 69, characters 38-45:
+Error [E_UNKNOWN_KIND]: Unknown operator “xyz”. Did you mean int/xor?
+File "crates/rays_pathtracer/wavefront.rays", line 70, characters 19-26:
+Error [E_UNKNOWN_KIND]: Unknown operator “xyz”. Did you mean int/xor?
+File "crates/rays_pathtracer/wavefront.rays", line 70, characters 40-47:
+Error [E_UNKNOWN_KIND]: Unknown operator “xyz”. Did you mean int/xor?

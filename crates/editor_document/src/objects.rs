@@ -107,6 +107,7 @@ pub mod volume {
                 ch("scattering_r", "Scattering R", "Medium", 1.),
                 ch("scattering_g", "Scattering G", "Medium", 1.),
                 ch("scattering_b", "Scattering B", "Medium", 1.),
+                tog("spectral", "Spectral tracking", "Medium", false),
                 fl("phase", "Phase anisotropy g", "Medium", 0., -0.95, 0.95, Some(-0.999), Some(0.999)),
                 ch("emission_r", "Emission R", "Emission", 0.),
                 ch("emission_g", "Emission G", "Emission", 0.),
@@ -116,6 +117,9 @@ pub mod volume {
                 fl("density_scale", "Density scale", "Medium", 1., 0., 20., Some(0.), None),
                 int("steps", "Ray march steps", "Quality", rvolume::DEFAULT_STEPS, 16, 256, Some(1), Some(rvolume::MAX_STEPS)),
                 int("light_steps", "Light march steps", "Quality", rvolume::DEFAULT_LIGHT_STEPS, 8, 128, Some(1), Some(rvolume::MAX_LIGHT_STEPS)),
+                fl("flow_strength", "Flow detail strength", "Look", 0., 0., 1., Some(0.), Some(1.)),
+                fl("flow_frequency", "Flow detail frequency", "Look", 100., 1., 2000., Some(0.), None),
+                fl("flow_phase", "Flow detail phase", "Look", 0., 0., 1., None, None),
                 fl("density_floor", "Density floor", "Look", 0., 0., 2., Some(0.), None),
                 fl("density_gamma", "Density gamma", "Look", 1., 0.25, 4., Some(0.01), Some(16.)),
                 chc("emission_ramp", "Emission ramp", &RAMP_LABELS, "Constant"),
@@ -168,7 +172,14 @@ pub mod volume {
             octave_falloff: r.f("octave_falloff"),
             light_resolution: r.i("light_resolution"),
         })?;
-        Ok(rvolume::Medium { look, ..medium })
+        Ok(rvolume::Medium {
+            look,
+            spectral: r.b("spectral"),
+            flow_strength: r.f("flow_strength"),
+            flow_frequency: r.f("flow_frequency"),
+            flow_phase: r.f("flow_phase"),
+            ..medium
+        })
     }
 }
 

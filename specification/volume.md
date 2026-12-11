@@ -128,6 +128,7 @@ The regression is `crates/flow_sop/src/lisp_sop/test_volume.rs` (`cargo t -p flo
 | `sop/volume_resample` | volume, resolution; also crops and pads | volume | V1 |
 | `sop/volume_slice` | volume, axis, index | image | V1 |
 | `sop/attribute_from_volume` | geometry, volume | geometry | V1 |
+| `sop/volume_flow_map` | density volume, solver volume, `:cycle` (seconds) | volume with a vec3 flow map at the density grid resolution | Wave 2 |
 | `sop/volume_advect_points` | geometry, volume; RK2 through `velocity` | geometry | V1 |
 | `sop/iso_surface` volume input | a grid wrapped as `:field` | mesh | V1 |
 | `sop/volume_from_geometry` | closed mesh; ray parity (density) or jump flooding (sdf) | volume | V7 |
@@ -170,6 +171,7 @@ two coarse faces along its normal, with constant values across the transverse di
 inside each coarse face. This preserves the coarse divergence in every child cell and keeps
 the closed walls impermeable. `:confinement` acts on the coarse velocity grid.
 The default `:dye_advection "linear"` retains the semi-Lagrangian transport and mass correction.
+A positive `:flow_cycle` attaches displacements from the same coarse velocity step to the fine density output.
 
 Graph projection of these nodes (the volume port type and colour, the slice preview, function zones with a typed
 `p` rail, inspector rows listing grids, resolution, bounds, value range and memory) is V2's.
@@ -187,6 +189,22 @@ maps densities below 0.1 to zero and those above 0.3 to one, with a cubic transi
 
 For appearance alone, `scene/volume` applies `density_scale`, then `density_floor` and
 `density_gamma` at sample time. This keeps the solver's carried dye and density intact.
+
+The path tracer's optional `:spectral true` treats absorption and scattering as smooth,
+nonnegative spectra across three 80 nm bands from 420 to 660 nm. One uniformly drawn
+hero wavelength sets the sample locations in all three bands for the whole path.
+Spectral MIS balances the bands' scattering proposals at each candidate event, and
+box-filter band averages resolve to linear RGB. Lights, surfaces and emission supply
+band-constant RGB. Neutral coefficients use the RGB tracker. Spectral tracking supports
+chromatic scattering. RGB remains the default.
+
+`sop/volume_flow_map` samples the second volume's velocity at density-grid centres and stores
+cycle displacements in `flow_map`. In the path tracer, `:flow_strength` enables a bounded
+sample-time density modulation at `:flow_frequency` radians per local unit. The fractional
+part of `:flow_phase` advances two backtraced coordinates whose resets are half a cycle apart.
+The phase can be driven by the timeline.
+Each coordinate has zero blend weight when it resets. With stationary velocity the modulation
+is exactly one. Neither the solver grid nor its materialized density is changed.
 
 ## 7. Not built yet
 

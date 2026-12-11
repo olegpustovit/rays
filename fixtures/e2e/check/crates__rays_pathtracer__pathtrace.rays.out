@@ -1,3 +1,3 @@
 exit 1
-File "crates/rays_pathtracer/pathtrace.rays", line 190, characters 148-149:
-Error [E_UNEXPECTED]: Expected ']' to close the '[' on line 165, found '}'
+File "crates/rays_pathtracer/pathtrace.rays", line 287, characters 117-118:
+Error [E_UNEXPECTED]: Expected ']' to close the '[' on line 283, found ')'
