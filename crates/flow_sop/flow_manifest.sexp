@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "2d47a8d722cc3a07524311b51109430d")
+  (digest "ac0394104056a5d7a9984777ad87ca7f")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -2457,7 +2457,8 @@
         (field "round" "Round corners" (folder) (float (soft 0 0.5) (hard 0 nil)) (float 0) (primary false) (vec3))
         (field "emission_r" "Emission red" (folder) (float (soft 0 1) (hard 0 1)) (float 0) (primary false) (vec3 "emission" 0))
         (field "emission_g" "Emission green" (folder) (float (soft 0 1) (hard 0 1)) (float 0) (primary false) (vec3 "emission" 1))
-        (field "emission_b" "Emission blue" (folder) (float (soft 0 1) (hard 0 1)) (float 0) (primary false) (vec3 "emission" 2)))
+        (field "emission_b" "Emission blue" (folder) (float (soft 0 1) (hard 0 1)) (float 0) (primary false) (vec3 "emission" 2))
+        (field "strand_reference" "Strand material reference" (folder) (text) (text "") (primary false) (vec3)))
       (outputs (output "geo" geometry))
       (body lisp)
       (calls))
