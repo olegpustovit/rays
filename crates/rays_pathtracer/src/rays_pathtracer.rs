@@ -1108,7 +1108,7 @@ fn build_async(t: &mut PathTracer, m: &Mesh) -> Result<Option<MeshBuild>, String
             if t.strand_pack.is_none() {
                 t.strand_pack = Some(crate::mesh_build::strand_pack_pipeline(&t.device)?);
             }
-            let packed = (&positions, &t.strand_pack.as_ref().unwrap().1);
+            let packed = (&positions, &t.strand_pack.as_ref().unwrap().1, t.profile);
             crate::mesh_build::upload_mesh_async(None, &material_bytes(&m.materials), &t.device, &t.queue, m, Some(packed)).map(Some)
         }
         None => upload_mesh_async(Some(&t.gpu), &t.device, &t.queue, m).map(Some),
@@ -1541,6 +1541,26 @@ fn encode_rgba(t: &PathTracer, commands: &Commands, slot: usize) -> Result<(), S
     flow_gpu::image_sink::encode(&t.convert, commands, &f.resolved, t.width, t.height, &f.outputs[slot]).map_err(|d| rays_diagnostic::to_string(&d))
 }
 
+fn encode_profiled(t: &PathTracer, commands: &Commands, name: &str, encode: impl FnOnce(&Commands) -> Result<(), String>) -> Result<(), String> {
+    if !t.profile {
+        return encode(commands);
+    }
+    // Metal reports submission timestamps. Put each diagnostic pass in its own submission.
+    let pass = b::begin_commands(&t.queue).map_err(gpu_err)?;
+    let receipt = match encode(&pass).and_then(|()| b::commit(&pass).map_err(gpu_err)) {
+        Ok(receipt) => receipt,
+        Err(e) => {
+            let _ = b::abandon(&pass);
+            return Err(e);
+        }
+    };
+    wait(&t.queue, receipt)?;
+    if let Some(seconds) = b::gpu_duration(&t.queue, receipt) {
+        eprintln!("pathtracer pass={name} gpu_ms={:.4}", seconds * 1000.);
+    }
+    Ok(())
+}
+
 /// The Lisp kernels' frame (pathtrace.rays): a preview traces its primary hits, then one centre sample
 /// reprojected onto the history, then the 3x3 resolve; an accumulation band adds its pixels' samples to the
 /// film (the first band of frame zero also records the primary hits), and the last band resolves it.
@@ -1571,7 +1591,7 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
         let table = |name: &str| lisp_table(t, tables, &geo, &pgeo, pcol, name);
         let mut resident: Vec<Accel> = t.gpu.primitive.iter().cloned().collect();
         resident.extend(t.gpu.scene_blas.iter().cloned());
-        lisp_kernel::dispatch(
+        encode_profiled(t, commands, name, |commands| lisp_kernel::dispatch(
             kernels,
             &t.lease,
             &t.flow_pipelines,
@@ -1587,7 +1607,7 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
             &words,
             &table,
             name,
-        )
+        ))
     };
     if t.moving {
         run(true, &history, "preview-geometry", &geo)?;
@@ -1643,7 +1663,7 @@ pub fn render(t: &mut PathTracer, camera: &Camera) -> Result<(), String> {
         _ => 0,
     };
     let free_slots = 3 - if t.building.is_none() { 0 } else { 1 } - refitting;
-    let bands = if t.moving { 1 } else { 1.max(t.bands.min(t.height.min(free_slots))) };
+    let bands = if t.moving || t.profile { 1 } else { 1.max(t.bands.min(t.height.min(free_slots))) };
     let rows_per_band = (t.height + bands - 1) / bands;
     let slot = t.next_output_slot;
     let previous = t.history_slot;
@@ -1687,10 +1707,17 @@ pub fn replace_mesh(t: &mut PathTracer, m: &Mesh) -> Result<(), String> {
         p.stale = true;
     }
     flush(t)?;
+    let before = b::gpu_timing(&t.queue).gpu_seconds;
+    let started = std::time::Instant::now();
     let build = build_async(t, m)?;
     if let Some(build) = build {
         let gpu = finish_build(&t.device, &t.queue, build)?;
         install_gpu(t, gpu);
+    }
+    if t.profile {
+        let strand_bvh_bytes = t.gpu.curves.as_ref().map_or(0, |(accel, _)| b::accel_sizes(accel).structure_size);
+        eprintln!("pathtracer pass=mesh strand_segments={} strand_bvh_bytes={strand_bvh_bytes} gpu_ms={:.4} wall_ms={:.4}",
+            t.gpu.tables.strand_count, (b::gpu_timing(&t.queue).gpu_seconds - before) * 1000., started.elapsed().as_secs_f64() * 1000.);
     }
     t.latest = m.clone();
     Ok(())

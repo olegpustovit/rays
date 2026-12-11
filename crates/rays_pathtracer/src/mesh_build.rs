@@ -543,13 +543,14 @@ pub fn strand_pack_pipeline(device: &Device) -> Result<(b::Library, b::Pipeline)
     }
 }
 
-fn pack_device_strands(device: &Device, queue: &Queue, o: &mut OwnedResources, extras: &mesh_data::Extras, source: &Buffer, pipeline: &b::Pipeline, native: bool) -> Result<(Accel, Vec<Buffer>), String> {
+fn pack_device_strands(device: &Device, queue: &Queue, o: &mut OwnedResources, extras: &mesh_data::Extras, source: &Buffer, pipeline: &b::Pipeline, native: bool, profile: bool) -> Result<(Accel, Vec<Buffer>), String> {
     let count = extras.segments;
     let strands = extras.device_strands.as_ref().expect("device strands");
     let local = |label, bytes| buffer(Memory::DeviceLocal, vec![BufferUsage::Storage], device, label, bytes);
     let table = local("pathtracer-lisp-strands", count * 32)?;
     o.strand_table = Some(table.clone());
-    let input = local("pathtracer-strand-input", count * if native { 32 } else { 24 })?;
+    let input_size = count * if native { 32 } else { 24 };
+    let input = buffer(if profile && !native { Memory::Shared } else { Memory::DeviceLocal }, vec![BufferUsage::Storage], device, "pathtracer-strand-input", input_size)?;
     o.buffers.push(input.clone());
     let edges = shared(device, "pathtracer-strand-edges", &strands.edges)?;
     let encoded = (|| -> Result<(), String> {
@@ -569,7 +570,13 @@ fn pack_device_strands(device: &Device, queue: &Queue, o: &mut OwnedResources, e
             b::commit(&cmd)
         })();
         match dispatch {
-            Ok(receipt) => wait(queue, receipt),
+            Ok(receipt) => {
+                wait(queue, receipt)?;
+                if profile && let Some(seconds) = b::gpu_duration(queue, receipt) {
+                    eprintln!("pathtracer pass=pack_strands gpu_ms={:.4}", seconds * 1000.);
+                }
+                Ok(())
+            }
             Err(e) => {
                 let _ = b::abandon(&cmd);
                 Err(gpu_err(e))
@@ -578,6 +585,27 @@ fn pack_device_strands(device: &Device, queue: &Queue, o: &mut OwnedResources, e
     })();
     let _ = b::destroy_buffer(&edges);
     encoded?;
+    if profile && !native {
+        let boxes = b::read_buffer(&input, 0, input_size).map_err(gpu_err)?;
+        let mut volume = 0.;
+        let mut overlap = 0.;
+        let mut neighbors = 0;
+        let mut previous: Option<([f64; 3], [f64; 3], f64, &[u8])> = None;
+        for (bounds, edge) in boxes.chunks_exact(24).zip(strands.edges.chunks_exact(12)) {
+            let get = |i: usize| f32::from_le_bytes(bounds[4 * i..4 * i + 4].try_into().unwrap()) as f64;
+            let lo = [get(0), get(1), get(2)];
+            let hi = [get(3), get(4), get(5)];
+            let size: f64 = (0..3).map(|i| hi[i] - lo[i]).product();
+            volume += size;
+            if let Some((plo, phi, psize, end)) = previous && end == &edge[..4] {
+                let shared: f64 = (0..3).map(|i| (hi[i].min(phi[i]) - lo[i].max(plo[i])).max(0.)).product();
+                overlap += shared / (size + psize - shared);
+                neighbors += 1;
+            }
+            previous = Some((lo, hi, size, &edge[4..8]));
+        }
+        eprintln!("pathtracer segment_mean_aabb_volume={:.8e} segment_neighbor_mean_iou={:.6} segment_neighbor_pairs={neighbors}", volume / count as f64, overlap / f64::from(neighbors.max(1)));
+    }
     let mut inputs = vec![input.clone()];
     let keyframe = |offset| b::Keyframe { buffer: input.clone(), offset };
     let geometry = if native {
@@ -605,7 +633,7 @@ fn pack_device_strands(device: &Device, queue: &Queue, o: &mut OwnedResources, e
 
 /// Stage one of a replacement build: upload the geometry, build the primitive structure, and write its
 /// compacted size, all without waiting. A reused prototype skips straight to the instance build.
-pub fn upload_mesh_async(reuse: Option<&GpuMesh>, material_data: &[u8], device: &Device, queue: &Queue, mesh: &mesh_data::MeshData, device_strands: Option<(&Buffer, &b::Pipeline)>) -> Result<MeshBuild, String> {
+pub fn upload_mesh_async(reuse: Option<&GpuMesh>, material_data: &[u8], device: &Device, queue: &Queue, mesh: &mesh_data::MeshData, device_strands: Option<(&Buffer, &b::Pipeline, bool)>) -> Result<MeshBuild, String> {
     let mut o = OwnedResources { buffers: vec![], structures: vec![], scratch: None, commands: None, strand_table: None };
     let result = upload_inner(&mut o, reuse, material_data, device, queue, mesh, device_strands);
     match result {
@@ -628,7 +656,7 @@ pub fn upload_mesh_async(reuse: Option<&GpuMesh>, material_data: &[u8], device: 
     }
 }
 
-fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: &[u8], device: &Device, queue: &Queue, mesh: &mesh_data::MeshData, device_strands: Option<(&Buffer, &b::Pipeline)>) -> Result<MeshBuild, String> {
+fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: &[u8], device: &Device, queue: &Queue, mesh: &mesh_data::MeshData, device_strands: Option<(&Buffer, &b::Pipeline, bool)>) -> Result<MeshBuild, String> {
     let midpoint;
     let mesh = if mesh_shape(mesh).motion && !b::capabilities(device).ray_tracing_motion {
         midpoint = mesh_data::shutter_midpoint(mesh)?;
@@ -662,8 +690,8 @@ fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: 
             let materials = owned(device, o, material_data, "pathtracer-materials")?;
             let curves = if !shape.curves {
                 None
-            } else if let Some((source, pipeline)) = device_strands {
-                Some(pack_device_strands(device, queue, o, extras, source, pipeline, native_curves)?)
+            } else if let Some((source, pipeline, profile)) = device_strands {
+                Some(pack_device_strands(device, queue, o, extras, source, pipeline, native_curves, profile)?)
             } else if !native_curves {
                 // capsule candidates: one box per segment, the kernel resolves each against the strand records
                 let value = |bytes: &[u8], at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as f64;

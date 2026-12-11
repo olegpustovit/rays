@@ -745,16 +745,25 @@ pub mod workspace {
                 let film = core.doc.root.film;
                 let scene = if film.tonemap != 0 || film.exposure != 0. { rays::scene3::with_film(film.tonemap, film.exposure, scene) } else { scene.clone() };
                 let view = rays::scene::view3d(Some((0, 0, width, height)), &camera, scene);
+                let profiling = std::env::var_os("RAYS_RENDER_PROFILE").is_some();
+                let gpu_ms = || rays::canvas::private::native_stats(&canvas).map(|s| s.gpu_duration_seconds * 1000.);
+                let before = if profiling { gpu_ms().map_err(fail)? } else { 0. };
+                let started = std::time::Instant::now();
                 rays::canvas::render(Some(1), &canvas, &[view]).and_then(|()| rays::canvas::save_png(&canvas, path)).map_err(fail)?;
+                if profiling {
+                    eprintln!("render frame={frame} raster_and_png_ms={:.3} raster_gpu_ms={:.3}", started.elapsed().as_secs_f64() * 1000., gpu_ms().map_err(fail)? - before);
+                }
                 continue;
             }
             let (_, mesh, first, volume) = crate::editor_renderer::traced_scene(&crate::editor_renderer::empty_meshes(), scene).map_err(fail)?;
             let batch = (1..=8).rev().find(|n| samples % n == 0);
+            let profiling = std::env::var_os("RAYS_RENDER_PROFILE");
             let options = trace::CreateOptions {
                 spp: batch, bounces: Some(core.doc.root.bounces),
                 exposure: Some(2f64.powf(core.doc.root.film.exposure)),
                 grade: crate::film_grade::tracer_grade(core.doc.root.film),
-                round_samples: Some(core.doc.root.round_samples), ..Default::default()
+                round_samples: Some(core.doc.root.round_samples),
+                profile: Some(profiling.as_deref() == Some(std::ffi::OsStr::new("passes"))), ..Default::default()
             };
             let scene_input = trace::Scene {
                 objects: vec![first], spheres: vec![], strands: vec![],
@@ -774,6 +783,7 @@ pub mod workspace {
                 trace::set_lights(tracer, &scene_input.lights)?;
                 trace::set_world(tracer, walk::world(scene).as_ref())?;
                 trace::reset(tracer);
+                let started = std::time::Instant::now();
                 let report = std::env::var_os("RAYS_RENDER_PROGRESS").is_some();
                 let mut progress = -1;
                 while trace::samples(tracer) < samples {
@@ -786,6 +796,9 @@ pub mod workspace {
                             eprintln!("RAYS_PROGRESS {percent}");
                         }
                     }
+                }
+                if profiling.is_some() {
+                    eprintln!("render frame={frame} samples={samples} trace_wall_ms={:.3}", started.elapsed().as_secs_f64() * 1000.);
                 }
                 let canvas = match &raster_canvas {
                     Some(canvas) => canvas.clone(),
