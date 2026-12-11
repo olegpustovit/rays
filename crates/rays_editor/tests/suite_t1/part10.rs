@@ -292,6 +292,8 @@ fn document_scrub() {
     report("document scrub inspector value", &scrub, n);
     check(r.dump("cook").contains("Adjusting inspector value"), "status should identify the held inspector edit");
     let scrubbed = width(&r);
+    let has_tip = |r: &Run| r.e.core.ui.borrow().box_of_key(pxui::hash_of("echo-tip-0")).is_some();
+    check(!has_tip(&r), "the edit confirmation covered the graph during the scrub");
     let end = (at.0 + 3.0 + 2.0 * n as f64, at.1);
     r.step(end, vec![Event::PointerMoved(end), Event::PointerReleased(MouseButton::LeftButton, end)]);
     for _ in 0..4 {
@@ -299,6 +301,7 @@ fn document_scrub() {
     }
     let released = width(&r);
     check(r.dump("cook").contains("Wrote :width"), "status should report the written value on release");
+    check(has_tip(&r), "the completed scrub showed no edit confirmation");
     eprintln!("ui_frames document scrub: width {start} -> {scrubbed} (released {released})");
     check(scrubbed.parse::<f64>().is_ok_and(|v| v > 3.0), &format!("the scrub did not write the document live: width {scrubbed}"));
     // the release, 2 points on from the last of 41, moves it as far as 2 points do: the drag keeps

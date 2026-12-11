@@ -466,6 +466,15 @@ pub fn draw_notice<'a>(value: &ModelView<'a>, frame_: &frame::Frame, roots: &[(L
     // press; the last one fades after 3 seconds.  It stands at the bottom-left of the focused pane,
     // above the strip.
     if let Some((kind_, text)) = &value.notice {
+        // The inspector shows the live value. Keep the floating confirmation off the graph
+        // until the scrub ends.
+        if *kind_ == NoticeKind::Info
+            && (text.starts_with("Wrote ") || text.as_str() == crate::editor_reduce::INSPECTOR_DRAG_NOTE)
+            && crate::editor_history::scrubbing_value(&value.history)
+            && frame::mouse_down(MouseButton::LeftButton, frame_)
+        {
+            return;
+        }
         if frame_.input.t - value.notice_at < 3.0 {
             let bounds = match roots.iter().find(|(l, _)| Some(&l.path) == header_focus) {
                 Some((l, _)) => l.body,

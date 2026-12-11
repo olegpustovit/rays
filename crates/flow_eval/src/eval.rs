@@ -359,10 +359,84 @@ impl Default for StatePlane {
 }
 #[derive(Clone, Debug, Default)]
 pub struct State { inner: Arc<Mutex<StateData>> }
-#[derive(Clone, Debug)]
-struct StateData { source: Arc<str>, frame: Option<i64>, before: Shared<BTreeMap<StateKey, Value>>, next: Vec<(StateKey, Value)>, host: Option<StatePlane>, epoch: i64 }
+#[derive(Debug)]
+struct StateData {
+    source: Arc<str>,
+    frame: Option<i64>,
+    before: Shared<BTreeMap<StateKey, Value>>,
+    next: Vec<(StateKey, Value)>,
+    host: Option<StatePlane>,
+    epoch: i64,
+    savepoints: Vec<StateSavepoint>,
+    transaction_depth: usize,
+    transaction_owner: Option<std::thread::ThreadId>,
+}
 impl Default for StateData {
-    fn default() -> Self { Self { source: Arc::from(""), frame: None, before: empty_state_map(), next: Vec::new(), host: None, epoch: 0 } }
+    fn default() -> Self {
+        Self { source: Arc::from(""), frame: None, before: empty_state_map(), next: Vec::new(), host: None, epoch: 0,
+            savepoints: Vec::new(), transaction_depth: 0, transaction_owner: None }
+    }
+}
+
+/// A savepoint copies entries only at the first mutation of each plane. Keep
+/// the buffers after success, and keep the live BTreeMap uniquely owned.
+#[derive(Debug, Default)]
+struct PlaneSavepoint {
+    metadata: Option<(Arc<str>, Option<i64>, i64)>,
+    before: Vec<(StateKey, Value)>,
+    next: Vec<(StateKey, Value)>,
+}
+
+impl PlaneSavepoint {
+    fn record(&mut self, source: &Arc<str>, frame: Option<i64>, epoch: i64, before: &BTreeMap<StateKey, Value>, next: &[(StateKey, Value)]) {
+        if self.metadata.is_some() {
+            return;
+        }
+        self.metadata = Some((source.clone(), frame, epoch));
+        self.before.extend(before.iter().map(|(key, value)| (key.clone(), value.clone())));
+        self.next.extend_from_slice(next);
+    }
+
+    fn restore(&mut self, source: &mut Arc<str>, frame: &mut Option<i64>, epoch: &mut i64, before: &mut Shared<BTreeMap<StateKey, Value>>, next: &mut Vec<(StateKey, Value)>) {
+        if let Some((saved_source, saved_frame, saved_epoch)) = self.metadata.take() {
+            (*source, *frame, *epoch) = (saved_source, saved_frame, saved_epoch);
+            *before = Shared::new(self.before.drain(..).collect());
+            next.clear();
+            next.append(&mut self.next);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.metadata = None;
+        self.before.clear();
+        self.next.clear();
+    }
+}
+
+#[derive(Debug, Default)]
+struct StateSavepoint {
+    primary: PlaneSavepoint,
+    host: PlaneSavepoint,
+    host_created: bool,
+}
+
+impl StateData {
+    fn record_change(&mut self, host: bool) {
+        if self.savepoints.len() < self.transaction_depth {
+            self.savepoints.resize_with(self.transaction_depth, StateSavepoint::default);
+        }
+        for saved in &mut self.savepoints[..self.transaction_depth] {
+            if !host {
+                saved.primary.record(&self.source, self.frame, self.epoch, &self.before, &self.next);
+            } else if !saved.host_created {
+                if let Some(plane) = &self.host {
+                    saved.host.record(&plane.source, plane.frame, plane.epoch, &plane.before, &plane.next);
+                } else if saved.host.metadata.is_none() {
+                    saved.host_created = true;
+                }
+            }
+        }
+    }
 }
 fn next_get<'a>(next: &'a [(StateKey, Value)], key: &StateKey) -> Option<&'a Value> {
     next.iter().find(|(k, _)| k == key).map(|(_, v)| v)
@@ -2445,7 +2519,6 @@ fn eval_graph_body(a:&mut Arena,c:&ExecCtx,g:&Graph,over:&[(Symbol,Value)],recor
 fn state_plane(a: &Arena, c: &ExecCtx) -> Result<(State, i64), Diagnostic> {
     let state = a.state.clone().ok_or_else(|| error("E_STATE", "State is not available."))?;
     let frame = a.time.as_ref().map_or(0, |frame| if c.host { frame.tick } else { frame.frame });
-    if c.host { state.inner.lock().unwrap().host.get_or_insert_with(StatePlane::default); }
     Ok((state, frame))
 }
 fn state_key(c: &ExecCtx, zone: &[Symbol]) -> StateKey {
@@ -2477,24 +2550,29 @@ fn state_key(c: &ExecCtx, zone: &[Symbol]) -> StateKey {
 /// or when `next` can become `before` wholesale. Source identity is an `Arc<str>` so a matching
 /// warm frame never rebuilds the string.
 fn begin_frame(state: &mut StateData, source: &str, frame: i64) {
-    if state.source.as_ref() != source || state.frame.is_some_and(|old| frame < old) {
-        state.source = Arc::from(source);
-        state.frame = None;
-        state.before = empty_state_map();
-        state.next.clear();
-        state.epoch = STATE_EPOCH.fetch_add(1, Ordering::Relaxed);
-    }
-    if state.frame != Some(frame) {
-        merge_next_into_before(&mut state.before, &mut state.next);
-        state.frame = Some(frame);
-        crate::frame_arena::reset();
-        crate::frame_arena::begin();
-    } else {
+    let reset = state.source.as_ref() != source || state.frame.is_some_and(|old| frame < old);
+    if !reset && state.frame == Some(frame) {
         // Same frame re-entry: keep sticky text; ensure the arena is live.
         crate::frame_arena::begin();
+        return;
     }
+    state.record_change(false);
+    if reset {
+        state.source = Arc::from(source);
+        state.before = empty_state_map();
+        state.next.clear();
+        state.epoch = STATE_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
+    merge_next_into_before(&mut state.before, &mut state.next);
+    state.frame = Some(frame);
+    crate::frame_arena::reset();
+    crate::frame_arena::begin();
 }
-fn begin_host_frame(state: &mut StatePlane, source: &str, frame: i64) {
+fn begin_host_frame<'a>(data: &'a mut StateData, source: &str, frame: i64) -> &'a mut StatePlane {
+    if data.host.as_ref().is_none_or(|plane| plane.source.as_ref() != source || plane.frame != Some(frame)) {
+        data.record_change(true);
+    }
+    let state = data.host.get_or_insert_with(StatePlane::default);
     if state.source.as_ref() != source || state.frame.is_some_and(|old| frame < old) {
         state.source = Arc::from(source);
         state.frame = None;
@@ -2506,6 +2584,7 @@ fn begin_host_frame(state: &mut StatePlane, source: &str, frame: i64) {
         merge_next_into_before(&mut state.before, &mut state.next);
         state.frame = Some(frame);
     }
+    state
 }
 /// Fold `next` into `before`, leaving `next` empty (Vec capacity kept for the next warm write).
 fn merge_next_into_before(before: &mut Shared<BTreeMap<StateKey, Value>>, next: &mut Vec<(StateKey, Value)>) {
@@ -2562,9 +2641,7 @@ fn state_previous(a: &mut Arena, c: &ExecCtx, env: &Env, zone: &Path, init: &Ter
     let previous = {
         let mut state_data = state.inner.lock().unwrap();
         if c.host {
-            let plane = state_data.host.get_or_insert_with(StatePlane::default);
-            begin_host_frame(plane, &source, frame);
-            plane.before.get(&key).cloned()
+            begin_host_frame(&mut state_data, &source, frame).before.get(&key).cloned()
         } else {
             begin_frame(&mut state_data, &source, frame);
             state_data.before.get(&key).cloned()
@@ -2580,9 +2657,9 @@ fn state_write(a: &mut Arena, c: &ExecCtx, zone: &Path, value: Value) -> Result<
     let source = workspace_source_key(a);
     let key = state_key(c, zone);
     let mut data = state.inner.lock().unwrap();
+    data.record_change(c.host);
     if c.host {
-        let plane = data.host.get_or_insert_with(StatePlane::default);
-        begin_host_frame(plane, &source, frame);
+        let plane = begin_host_frame(&mut data, &source, frame);
         next_insert(&mut plane.next, key, value.clone());
         plane.epoch = STATE_EPOCH.fetch_add(1, Ordering::Relaxed);
     } else {
@@ -3155,9 +3232,18 @@ pub fn static_with_requests(budget: Option<usize>, record: bool, inputs: Option<
 }
 
 pub fn create_state()->State{State::default()}
-pub fn reset_state(state:&State,host_state:bool){let mut s=state.inner.lock().unwrap();s.source=Arc::from("");s.frame=None;s.before=empty_state_map();s.next.clear();s.epoch=STATE_EPOCH.fetch_add(1,Ordering::Relaxed);if host_state{s.host=None}}
-fn save_state(state: &State) -> StateData {
-    state.inner.lock().unwrap().clone()
+pub fn reset_state(state: &State, host_state: bool) {
+    let mut s = state.inner.lock().unwrap();
+    s.record_change(false);
+    s.source = Arc::from("");
+    s.frame = None;
+    s.before = empty_state_map();
+    s.next.clear();
+    s.epoch = STATE_EPOCH.fetch_add(1, Ordering::Relaxed);
+    if host_state {
+        s.record_change(true);
+        s.host = None;
+    }
 }
 /// Deep-copy maps into the fork so the caller's plane stays `strong_count == 1` for warm merges.
 pub fn fork_state(state: &State) -> State {
@@ -3178,14 +3264,59 @@ fn snapshot_state_data(state: &State) -> StateData {
             epoch: h.epoch,
         }),
         epoch: s.epoch,
+        savepoints: Vec::new(),
+        transaction_depth: 0,
+        transaction_owner: None,
     }
 }
 pub fn state_stamp(state:&State)->StateStamp{let s=state.inner.lock().unwrap();StateStamp(s.epoch,s.host.as_ref().map(|x|x.epoch))}
 /// Process-local epoch of the state's plane (bumps on source reset); for warm canvas stamps.
 pub fn state_epoch(state: &State) -> i64 { state.inner.lock().unwrap().epoch }
-fn restore_state(state:&State,saved:StateData){let replaced=std::mem::replace(&mut *state.inner.lock().unwrap(),saved);drop(replaced)}
 pub fn state_values(state:&State)->Vec<Value>{let state=state.inner.lock().unwrap();let mut values=state.before.values().cloned().chain(state.next.iter().map(|(_,v)| v.clone())).collect::<Vec<_>>();if let Some(host)=&state.host{values.extend(host.before.values().cloned().chain(host.next.iter().map(|(_,v)| v.clone())));}values}
-pub fn transaction(state:&State,f:&mut dyn FnMut()->Result<(),Diagnostic>)->Result<(),Diagnostic>{let saved=save_state(state);let result=f();if result.is_err(){restore_state(state,saved)}result}
+pub fn transaction<T>(state: &State, f: &mut dyn FnMut() -> Result<T, Diagnostic>) -> Result<T, Diagnostic> {
+    {
+        let mut data = state.inner.lock().unwrap();
+        let owner = std::thread::current().id();
+        if data.transaction_owner.is_some_and(|active| active != owner) {
+            return Err(error("E_STATE", "This state is already being evaluated on another thread."));
+        }
+        data.transaction_depth += 1;
+        data.transaction_owner = Some(owner);
+    }
+    let mut transaction = StateTransaction { state, committed: false };
+    let result = f();
+    transaction.committed = result.is_ok();
+    result
+}
+
+struct StateTransaction<'a> {
+    state: &'a State,
+    committed: bool,
+}
+
+impl Drop for StateTransaction<'_> {
+    fn drop(&mut self) {
+        let mut data = self.state.inner.lock().unwrap_or_else(|error| error.into_inner());
+        data.transaction_depth -= 1;
+        let StateData { source, frame, epoch, before, next, host, savepoints, transaction_depth, transaction_owner } = &mut *data;
+        if *transaction_depth == 0 {
+            *transaction_owner = None;
+        }
+        let Some(saved) = savepoints.get_mut(*transaction_depth) else { return };
+        if !self.committed {
+            saved.primary.restore(source, frame, epoch, before, next);
+            if saved.host_created {
+                *host = None;
+            } else if saved.host.metadata.is_some() {
+                let plane = host.get_or_insert_with(StatePlane::default);
+                saved.host.restore(&mut plane.source, &mut plane.frame, &mut plane.epoch, &mut plane.before, &mut plane.next);
+            }
+        }
+        saved.primary.clear();
+        saved.host.clear();
+        saved.host_created = false;
+    }
+}
 
 /// Prebuilt state-site key for the compiled residual path: clone is Arc refcounts only.
 #[derive(Clone, Debug)]
@@ -3233,10 +3364,12 @@ pub fn force_with(value: &Value, live: &Frame, state: Option<&State>, elems: Opt
             }
         }
     }
-    let owned = state.cloned().unwrap_or_default();
     fail_frame(live)?;
-    // No COW snapshot: save_state Arc-shares maps and warm begin_frame merges clone every frame.
-    force_general(value, live, Some(&owned), elems, resolve)
+    if let Some(state) = state {
+        transaction(state, &mut || force_general(value, live, Some(state), elems, resolve.clone()))
+    } else {
+        force_general(value, live, Some(&State::default()), elems, resolve)
+    }
 }
 fn force_general(value: &Value, live: &Frame, state: Option<&State>, elems: Option<&[(Symbol, Value)]>, resolve: Option<ResolveFn>) -> Result<Value, Diagnostic> {
     let _nesting = EvalNesting::enter()?;
@@ -3862,9 +3995,26 @@ pub mod residual {
     pub fn checkpoint(id: ResidualId) -> Result<Box<dyn Fn()>, Diagnostic> {
         let arena = arena_for_residual(&id).ok_or_else(|| error("E_RESIDUAL_ID", "Residual belongs to an expired evaluation."))?;
         let state = peek(&arena, |arena| arena.state.clone()).ok_or_else(|| error("E_STATE", "State is not available."))?;
-        // Deep snapshot so the live plane is not Arc-aliased for the checkpoint's lifetime.
         let saved = snapshot_state_data(&state);
-        Ok(Box::new(move || { restore_state(&state, saved.clone()); }))
+        Ok(Box::new(move || {
+            let mut data = state.inner.lock().unwrap();
+            data.record_change(false);
+            data.record_change(true);
+            data.source = saved.source.clone();
+            data.frame = saved.frame;
+            data.epoch = saved.epoch;
+            data.before.clone_from(&saved.before);
+            data.next.clone_from(&saved.next);
+            data.host.clone_from(&saved.host);
+        }))
+    }
+
+    pub fn transaction<T>(id: ResidualId, f: &mut dyn FnMut() -> Result<T, Diagnostic>) -> Result<T, Diagnostic> {
+        let arena = arena_for_residual(&id).ok_or_else(|| error("E_RESIDUAL_ID", "Residual belongs to an expired evaluation."))?;
+        match peek(&arena, |arena| arena.state.clone()) {
+            Some(state) => super::transaction(&state, f),
+            None => f(),
+        }
     }
     pub fn rerun(id: ResidualId, on_walk: Option<&dyn Fn()>) -> Result<Value, Diagnostic> {
         if let Some(on_walk) = on_walk { on_walk(); }
@@ -3883,7 +4033,6 @@ pub mod residual {
     fn state_plane_at(a: &Arena, host: bool) -> Result<(State, i64), Diagnostic> {
         let state = a.state.clone().ok_or_else(|| error("E_STATE", "State is not available."))?;
         let frame = a.time.as_ref().map_or(0, |frame| if host { frame.tick } else { frame.frame });
-        if host { state.inner.lock().unwrap().host.get_or_insert_with(StatePlane::default); }
         Ok((state, frame))
     }
     fn site_key(site: &StateSite) -> StateKey {
@@ -3899,9 +4048,7 @@ pub mod residual {
         let previous = {
             let mut state = state.inner.lock().unwrap();
             if site.host {
-                let plane = state.host.get_or_insert_with(StatePlane::default);
-                begin_host_frame(plane, source, frame);
-                plane.before.get(&key).cloned()
+                begin_host_frame(&mut state, source, frame).before.get(&key).cloned()
             } else {
                 begin_frame(&mut state, source, frame);
                 state.before.get(&key).cloned()
@@ -4290,8 +4437,10 @@ fn text_clones_and_parameter_reads_share_binary_payloads() {
         assert_eq!(Arc::strong_count(&state.inner.lock().unwrap().before.0), 1, "fork must not alias live before");
         let key = StateKey { instance: 0, path: empty_path_arc(), iter: empty_iter() };
         let before = state_stamp(&state);
-        let failed = transaction(&state, &mut || {
+        let failed = transaction::<()>(&state, &mut || {
             let mut data = state.inner.lock().unwrap();
+            data.record_change(false);
+            data.record_change(true);
             data.before.clear();
             next_insert(&mut data.next, key.clone(), Value::Int(99));
             data.source = "changed".into(); data.frame = Some(4); data.epoch = 100;
@@ -4312,14 +4461,22 @@ fn text_clones_and_parameter_reads_share_binary_payloads() {
             assert_eq!(host.before.len(), 128);
             assert_eq!(next_get(&host.next, &key), Some(&Value::Int(3)));
         }
+        let write = |n| {
+            let mut data = state.inner.lock().unwrap();
+            data.record_change(false);
+            next_insert(&mut data.next, key.clone(), Value::Int(n));
+        };
         transaction(&state, &mut || {
-            next_insert(&mut state.inner.lock().unwrap().next, key.clone(), Value::Int(9));
-            let inner = transaction(&state, &mut || {
-                next_insert(&mut state.inner.lock().unwrap().next, key.clone(), Value::Int(10));
+            write(9);
+            let inner = transaction::<()>(&state, &mut || {
+                write(10);
                 Err(error("E_TEST_STATE", "inner rollback"))
             });
             assert!(inner.is_err());
             assert_eq!(next_get(&state.inner.lock().unwrap().next, &key), Some(&Value::Int(9)));
+            let other = state.clone();
+            let concurrent = std::thread::spawn(move || transaction(&other, &mut || Ok(()))).join().unwrap();
+            assert_eq!(concurrent.unwrap_err().code, "E_STATE");
             Ok(())
         }).unwrap();
         assert_eq!(next_get(&state.inner.lock().unwrap().next, &key), Some(&Value::Int(9)));
@@ -4331,12 +4488,28 @@ fn text_clones_and_parameter_reads_share_binary_payloads() {
             let mut data = readonly.inner.lock().unwrap();
             data.next.clear(); data.frame = Some(0);
         }
-        let retained = save_state(&readonly);
+        let retained = readonly.inner.lock().unwrap().before.clone();
         mem_sys::local_reset();
         begin_frame(&mut readonly.inner.lock().unwrap(), "", 1);
         let advance_allocations = mem_sys::local_alloc_count();
         assert_eq!(advance_allocations, 0, "an empty update must not copy the shared previous map");
-        assert_eq!(retained.before.len(), 128);
+        assert_eq!(retained.len(), 128);
+
+        let untouched = create_state();
+        mem_sys::local_reset();
+        transaction(&untouched, &mut || Ok(())).unwrap();
+        assert_eq!(mem_sys::local_alloc_count(), 0, "a read-only transaction allocated a savepoint");
+
+        // A successful warm transaction does not share or copy the map tree.
+        let advance = |frame| transaction(&state, &mut || {
+            begin_frame(&mut state.inner.lock().unwrap(), "", frame);
+            write(frame);
+            Ok(())
+        }).unwrap();
+        advance(1);
+        mem_sys::local_reset();
+        for frame in 2..32 { advance(frame); }
+        assert_eq!(mem_sys::local_alloc_count(), 0, "warm rollback bookkeeping allocated");
 
         let checked = crate::test_workspace_eval::check("(workspace checkpoint (graph g :context value (state [s 0.0] (+ s 1.0))))");
         let evaluated = static_eval(&checked).unwrap();

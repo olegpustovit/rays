@@ -35,6 +35,8 @@ pub fn cases() -> Vec<(&'static str, fn())> {
         ("source_embedded_nodes", test_source::embedded_nodes),
         ("source_library_navigation", test_source::library_navigation),
         ("source_vocabulary_refresh", test_source::vocabulary_refresh),
+        ("source_vocabulary_schema_refresh", test_source::vocabulary_schema_refresh),
+        ("source_vocabulary_removal", test_source::vocabulary_removal),
         ("history_undo_relower", test_history::history),
         ("history_budget", test_history::budget),
         ("ports_basic_save", test_ports::basic::save),

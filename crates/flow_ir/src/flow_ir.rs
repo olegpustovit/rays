@@ -1086,23 +1086,26 @@ pub fn qualify_workspace(options: &QualifyOptions, workspace: &w::Workspace) -> 
         called: HashMap::new(),
         called_seen: HashMap::new(),
     };
-    for graph in workspace.defs.iter() { walker.callable(&vec![format!("def:{}", graph.name).into()], graph.body.arena(), graph.body.row_id()); }
-    {
-        // Callable ownership depends on the function's authored zone, not its caller.
-        let mut visited = HashMap::new();
-        for graph in workspace.graphs.iter().chain(workspace.defs.iter()) {
-            for (_, _, input) in &graph.inputs {
-                if let Some(term) = input { walker.collect_callables(term, &mut visited); }
+    // A library-only workspace evaluates no graph, so no producers can be observed.
+    if !workspace.graphs.is_empty() {
+        for graph in workspace.defs.iter() { walker.callable(&vec![format!("def:{}", graph.name).into()], graph.body.arena(), graph.body.row_id()); }
+        {
+            // Callable ownership depends on the function's authored zone, not its caller.
+            let mut visited = HashMap::new();
+            for graph in workspace.graphs.iter().chain(workspace.defs.iter()) {
+                for (_, _, input) in &graph.inputs {
+                    if let Some(term) = input { walker.collect_callables(term, &mut visited); }
+                }
+                walker.collect_callables(&graph.body, &mut visited);
             }
-            walker.collect_callables(&graph.body, &mut visited);
         }
-    }
-    for (i, graph) in workspace.graphs.iter().chain(workspace.defs.iter()).enumerate() {
-        let owner: Path = if i >= workspace.graphs.len() { vec![format!("def:{}", graph.name).into()] } else { vec![graph.name.clone().into()] };
-        for (_, _, term) in &graph.inputs {
-            if let Some(term) = term { walker.walk(&owner, term.arena(), term.row_id()); }
+        for (i, graph) in workspace.graphs.iter().chain(workspace.defs.iter()).enumerate() {
+            let owner: Path = if i >= workspace.graphs.len() { vec![format!("def:{}", graph.name).into()] } else { vec![graph.name.clone().into()] };
+            for (_, _, term) in &graph.inputs {
+                if let Some(term) = term { walker.walk(&owner, term.arena(), term.row_id()); }
+            }
+            walker.walk(&owner, graph.body.arena(), graph.body.row_id());
         }
-        walker.walk(&owner, graph.body.arena(), graph.body.row_id());
     }
     drop(index_phase);
     let q = Arc::new(Qualifier {
@@ -1739,7 +1742,6 @@ pub mod executor {
                     let key = (r.1, r.0);
                     if let Some(found) = self.forced.lock().unwrap().get(&key) { return Ok(found.clone()); }
                     e::residual::bind_live(*r, &self.live, Some(&state))?;
-                    // No eager checkpoint: it Arc-shares before/next for the walk and warm merges clone.
                     let result = match self.execute(*r, &self.live) {
                         Some(Ok(value)) => Ok(value),
                         Some(Err(d)) => {
@@ -1941,11 +1943,13 @@ pub mod executor {
                     }
                 }
             };
-            // No COW `transaction` around force: save_state Arc-shares before/next maps and every
-            // begin_frame merge then clone_subtrees (~2/frame on animated basic). Warm canvas
-            // advances state intentionally; edit/probe paths that need rollback call transaction.
             let go = |run: &Arc<Run>| -> Result<Value, Diagnostic> { if o.reference { fallback(run) } else { body(run) } };
-            result = go(&run);
+            // A composite can write state in an early field and fail in a later one.
+            result = if o.state.is_some() {
+                e::transaction(&state, &mut || go(&run))
+            } else {
+                go(&run)
+            };
             fell_back = fell_back || run.fell_back.load(Ordering::Relaxed);
             ran_packed = run.packed_ran.as_ref().is_some_and(|ran| ran.load(Ordering::Relaxed));
             if let Some(data) = Arc::get_mut(&mut run) {

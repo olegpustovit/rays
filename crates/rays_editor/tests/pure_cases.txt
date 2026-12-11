@@ -227,6 +227,8 @@ source_library
 source_library_navigation
 source_start_keywords
 source_vocabulary_refresh
+source_vocabulary_schema_refresh
+source_vocabulary_removal
 terminal_boolean_normals
 text_active_scrub
 text_command_click

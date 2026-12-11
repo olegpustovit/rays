@@ -2894,24 +2894,16 @@ fn general_values(prepared: &Prepared, live: &Frame, o: &Options) -> Result<Valu
 /// State needs its residual even in strict mode; strict failures restore it without entering the
 /// tree walker. Ordinary failures retain the evaluator's fallback.
 pub fn execute(prepared: &Prepared, live: &Frame, o: &Options) -> Result<Value, Diagnostic> {
-    // Eager checkpoint Arc-shares state maps for the whole execute; warm begin_frame merges then
-    // clone every frame. Strict/probe paths that need rollback still checkpoint below on error.
-    let checkpoint = match o.root {
-        Some(r) if !prepared.stateless && o.strict => Some(e::residual::checkpoint(r)?),
-        _ => None,
-    };
-    let restore = || {
-        if let Some(restore) = &checkpoint { restore(); }
-    };
     let close = || {
         if let Some(r) = &o.resident { r.close(); }
     };
     let result = loop {
-        match general(prepared, live, o) {
-            Err(d) if is_resident_overflow(&d) && o.resident.is_some() => {
-                close();
-                restore();
-            }
+        let attempted = match o.root {
+            Some(r) if !prepared.stateless => e::residual::transaction(r, &mut || general(prepared, live, o)),
+            _ => general(prepared, live, o),
+        };
+        match attempted {
+            Err(d) if is_resident_overflow(&d) && o.resident.is_some() => close(),
             other => break other,
         }
     };
@@ -2923,13 +2915,9 @@ pub fn execute(prepared: &Prepared, live: &Frame, o: &Options) -> Result<Value, 
             Ok(_) => result,
             Err(d) if d.code == "E_CORE_RESIDENT" => Err(d),
             Err(d) if d.code == "cancelled" || d.code == "E_CANCELLED" || o.strict || o.resolve.is_some() || !o.rerun_on_error => {
-                restore();
                 Err(d)
             }
-            Err(_) => {
-                restore();
-                e::residual::rerun(r, o.on_walk.as_deref())
-            }
+            Err(_) => e::residual::transaction(r, &mut || e::residual::rerun(r, o.on_walk.as_deref())),
         },
     }
 }

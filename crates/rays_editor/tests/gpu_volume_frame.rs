@@ -136,7 +136,7 @@ fn gpu_volume_frame_stays_resident() {
     if !common::gpu() {
         return;
     }
-    let mut rig = rig(32, 8);
+    let mut rig = rig(16, 8);
     let c = canvas::create(160, 120).expect("canvas");
     let mut failures = Vec::new();
     let mut compared = None;
@@ -411,8 +411,19 @@ fn gpu_strand_cook_stays_resident() {
                             :density (exact density) :temperature (array/float (grid_count s) 0.0)
                             :velocity (array/vec3 (grid_count s) [0.0 0.0 0.0])})))
     "#;
-    // Zero dt and velocity leave the analytic seed intact while exercising the resident solver.
-    let device_volume = "(graph smoke :context sop (sop/smoke_solve (ref seed) (ref seed) :dt 0.0 :sweeps 1))";
+    // Publish the analytic density from a resident state step. Its samples are
+    // dyadic, so doubling and subtracting preserves every value exactly.
+    let device_volume = r#"
+      (defnode sop/resident_strand_seed :output volume [(source : volume)]
+        (let* [s (sop/volume_shape source)
+               density (sop/volume_grid source "density" :type "float")
+               velocity (sop/volume_grid source "velocity" :type "vec3")
+               initial (assoc (assoc s :density density) :velocity velocity)]
+          (sop/volume_pack (state [previous initial]
+            (let* [next_density (exact (map (fn [(d : float)] (- (* 2.0 d) d)) previous.density))
+                   next_velocity (exact (map (fn [(v : vec3)] (- (* 2.0 v) v)) previous.velocity))]
+              (assoc (assoc s :density next_density) :velocity next_velocity))))))
+      (graph smoke :context sop (sop/resident_strand_seed (ref seed)))"#;
     let host_volume = "(graph smoke :context sop (ref seed))";
     let reference = strands.split_once("           ; The second map gathers").unwrap().0;
     let reference = reference.replace("strand_guide_step", "reference_guide_step");
@@ -426,7 +437,7 @@ fn gpu_strand_cook_stays_resident() {
                             :segments segments :method_ "Catmull-Rom")))"#);
     let lower = |source: &str, gpu| {
         let forms = syntax::parse(source).unwrap();
-        ok(lower::workspace(None, vec![], lower::Options { gpu, ..Default::default() }, &forms))
+        ok(lower::workspace(None, vec![], lower::Options { gpu, record: false, defer: true, ..Default::default() }, &forms))
     };
     let device = lower(&format!("{helpers}{seed}{device_volume} (graph strands :context sop{strands})"), gpu);
     let cpu = lower(&format!("{helpers}{reference_guide}{seed}{host_volume} (graph strands :context sop{strands}{reference})"), gpu::default());
@@ -456,8 +467,15 @@ fn gpu_strand_cook_stays_resident() {
     assert_eq!(exact.len(), reference.len());
     assert!(exact.iter().zip(&reference).all(|(a, b)| (a - b).abs() <= 1e-12));
     let mut error = 0.0_f64;
-    // Build the static curtain topology before measuring animated cooks.
-    ok(session::cook(&mut device_cook, Some(0), &context(8, 0), &strands));
+    // Cook the resident source first, as in the measured frames, then build
+    // the static curtain topology before counting animated readbacks.
+    let first = context(8, 0);
+    ok(session::cook(&mut device_cook, None, &first, &vol));
+    if let Err(error) = session::cook(&mut device_cook, Some(0), &first, &strands) {
+        session::close(&mut device_cook);
+        host::close(&host);
+        panic!("{}", rays_diagnostic::to_string(&error));
+    }
     for frame in 1..3 {
         let cx = context(8, frame);
         let cooked = ok(session::cook(&mut device_cook, None, &cx, &vol));

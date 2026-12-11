@@ -266,6 +266,8 @@ fn inline_gesture(value: &EditorModel, next: &Document, home: &Home, key: &ArgKe
     }
 }
 
+pub(crate) const INSPECTOR_DRAG_NOTE: &str = "Adjusting inspector value";
+
 type Written = (Arc<Document>, FrameResult, Vec<Path>, Option<String>, Option<(String, String)>, Option<String>);
 
 /// The frame's changes and gestures written to the document, text first: the first refusal leaves
@@ -397,7 +399,7 @@ pub fn write_gestures<'a>(value: &ModelView<'a>, loaded: bool, inspector_drag: b
                         if inspector_drag && matches!(op, Op::SetArg { .. }) {
                             // The held field already displays the live value. Leave that value
                             // out of the status text until release so the label can stay shaped.
-                            first_note(&mut g, Some("Adjusting inspector value".to_owned()));
+                            first_note(&mut g, Some(INSPECTOR_DRAG_NOTE.to_owned()));
                         } else {
                             first_note(&mut g, echo::words(op).map(|w| format!("Wrote {w}")));
                         }

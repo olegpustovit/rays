@@ -364,6 +364,8 @@ fn live_mesh() {
     assert!(crate::common::gpu(),"native GPU required");
     // Keep repeated resident frames and the large-display threshold; slow mode extends the runs.
     let slow = std::env::var("RAYS_SLOW").as_deref() == Ok("1");
+    // Grouped cases share the process-wide fallback log.
+    flow_ir::fallback::reset();
     let gpu=wg::create(None); wg::qualification(&gpu);
     wg::with_backend(&gpu,true,&mut |config|{
         resident(&gpu,config,8,&[0.,1./6.],true,false);

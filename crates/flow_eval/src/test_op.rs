@@ -30,6 +30,7 @@ fn nominal(ty: &Ty) -> Option<Value> {
 }
 fn sample(name: &str, ty: &Ty) -> Value {
     match ty {
+        Ty::Int if name == "sides" => Value::Int(i64::from(op::STRAND_SIDES_DEFAULT)),
         Ty::Int => Value::Int(if name == "index" || name == "active" || name == "first" { 0 } else { 2 }),
         Ty::Float => Value::Float(if name == "ratio" || name == "gain" { 0.5 } else { 1.5 }),
         Ty::Bool => Value::Bool(true),
@@ -100,7 +101,7 @@ fn result_of(e: &Eval, g: &str) -> Value { e.results.iter().find(|(n, _)| n == g
 
 #[test]
 fn every_operator_shape_and_arithmetic() {
-    assert_eq!(op::all().len(), 202);
+    assert_eq!(op::all().len(), 203);
     for id in 0..10 { ray_host::register(id, Arc::new(|_| ray_host::MISS)); }
     let repr = find("text/repr", context::value());
     let mut every = Vec::new(); for c in 0..=255u8 { every.push(c); }
