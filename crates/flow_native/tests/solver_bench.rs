@@ -553,6 +553,8 @@ fn main() {
         ("gpu_open_pressure_64_divergence", || open_pressure_projection_native([64, 64, 64], [1.0, 1.0, 1.0])),
         ("gpu_open_pressure_128_divergence", || open_pressure_projection_native([128, 128, 128], [1.0, 1.0, 1.0])),
         ("gpu_open_pressure_192x448x192_divergence", || open_pressure_projection_native([192, 448, 192], [2.6, 6.0667, 2.6])),
+        ("gpu_open_pressure_48x116x48_divergence", || open_pressure_projection_native([48, 116, 48], [2.6, 6.2833, 2.6])),
+        ("gpu_open_pressure_192x464x192_divergence", || open_pressure_projection_native([192, 464, 192], [2.6, 6.2833, 2.6])),
         ("gpu_open_pressure_192x512x192_divergence", || open_pressure_projection_native([192, 512, 192], [2.6, 6.9333, 2.6])),
         ("gpu_smoke_strands_native", smoke_strands_native),
         ("gpu_scene_workload", scene_workload),

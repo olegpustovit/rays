@@ -579,7 +579,7 @@
                 :until (fn [prev next] (= prev.depth next.depth)))
          coarsest down.level
          ; The pure-Y open-top mode has a much longer wavelength than closed-box modes; optimal
-         ; red-black SOR solves the coarsest grid cleanly in the same 16 sweeps.
+         ; red-black SOR needs more sweeps when an odd Y dimension stops coarsening.
          ch (fluid_spacing coarsest.shape)
          cinv (/ [1.0 1.0 1.0] (* ch ch))
          cwx (if (int/gt coarsest.shape.nx 1) (* 2.0 cinv.x) 0.0)
@@ -588,7 +588,7 @@
          cmu (/ (+ (+ cwx cwz) (* cwy (cos (/ 1.5707963267948966 (float coarsest.shape.ny))))) (+ (+ cwx cwz) cwy))
          coarsest_omega (if open_top (min 1.9 (/ 2.0 (+ 1.0 (sqrt (max 1e-6 (- 1.0 (* cmu cmu))))))) 1.0)
          p (fluid_relax_sor coarsest.shape coarsest.faces coarsest.rhs coarsest.pressure
-             (if open_top 16 6) 0 true open_top coarsest_omega)
+             (if open_top (max 16 (int/add coarsest.shape.ny 4)) 6) 0 true open_top coarsest_omega)
          level_scale (if open_top
                        (* correction_scale (if (int/ge down.depth 6) 1.02 (if (int/ge down.depth 5) 1.024 1.03)))
                        correction_scale)
