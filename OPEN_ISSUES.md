@@ -151,16 +151,18 @@ it reruns every frame.
 All lanes (V0-V9, SV) are merged into `dev`; `docs/fleet-volume.md` has each lane's record. The
 integration box was WSL2 without a GPU. Open or unverified:
 
-- **Windows/Vulkan qualified on an RTX 2080 Ti (vol-rtx, see "RTX qualification" below); Mac/Metal not run.**
-  Still unrun anywhere: native editor gesture and zero-allocation gates for volume cards, viewport paint.
-- **`smoke_strands` does not cook without a device.** `sop/smoke_solve` steps through
-  `volume_kernel`'s cooked state. `flow_ir` `force_mode` lowers a state-dependent record only
-  with a resident executor. On the CPU the step is walked by the interpreter under the 600,000-step
-  budget, which a 12x16x12 plume exceeds (8^3 already fails, and 4^3 takes about 3 s per frame). Fails:
-  `flow_sop` `smoke_strands_bend_through_the_plume` (E_EVAL_BUDGET at frame 0). SV's own tests use
-  a 2^3 box. Fix: a CPU core_exec path for state-writing records, or seed the walk from compiled
-  regions. Integration fixed the other cause (bare `+`/`-` passed as functions had no packed helper;
-  regression `tier_b_solver_steps_lower_to_kernels`).
+- **Windows/Vulkan qualified on an RTX 2080 Ti (vol-rtx, see "RTX qualification" below).** Mac/Metal
+  vol-cpu (2026-12-11): ran volume-related native gates — `gpu_volume_frame_stays_resident` 3.61 s,
+  `scope_gestures_*` 0.23 s, `graph_budget_*` 2.08 s, `zero_alloc_a_isogrid` 1.38 s,
+  `alloc_budget_paint_storage` 0.01 s, `cooked_volume_state_resets` 2.28 s.
+  `native_isogrid_viewport_render_modes` PASS on Metal at c45426725 (2.608 s case / 6.59 s wall): render-mode
+  tabs now stay when look/frame do not fit. `sopcat_manifest` default path is native-only (~1.1 s); full
+  library inventory stays on `RAYS_SLOW` exhaustive. `source_vocabulary_refresh` asserts `lisp_vocab`
+  table presence (not repeated `lisp_completions`, which blew the 5 s cap after reload); one completions
+  probe remains under `RAYS_SLOW=1`.
+- **`smoke_strands` CPU cook (vol-cpu):** `smoke_strands_bend_through_the_plume` passes without a
+  device (3.67 s). Strand guide is density/velocity based (no raw 1/dx gradient);
+  `smoke_strands_bend_is_resolution_consistent` compares two guide resolutions (4.38 s).
 - **Explicit one-slice Texture3d creation is missing in OGPU**; a one-slice volume is duplicated. (R16Float /
   Rg16Float landed on vol-rtx, pxui 060eae80; Metal mapping not exercised.)
 - **512^3 solver qualification is open.** Dense and refined solver shape checks now allow up to
@@ -172,10 +174,11 @@ integration box was WSL2 without a GPU. Open or unverified:
   preview (accumulation resets), flow maps, sparse stepping (needs an active-neighbour expansion),
   device particle binning, and the V8 `ink_refined_solve` node.
 - Sketches `ink_drop` and `plume` were written on vol-rtx.
-- **Cases near the 5 s cap:** `rays_editor` `sopcat_manifest` (4.0 s), `sopcat_membership` (3.7 s),
-  `flow_sop` `tier_b_solver_steps_lower_to_kernels` (3.75 s) and
-  `smoke_solve_node_matches_direct_steps` (3.2 s). `source_vocabulary_refresh` already times out
-  at 5 s, as it did before the fleet.
+- **Cases near the 5 s cap (vol-cpu remeasure):** `tier_b_smoke_linear` 2.58 s, `tier_b_ink_linear`
+  3.65 s, `smoke_solve_node_matches_direct_steps` 4.69 s, `ink_solve_node_matches_direct_steps`
+  match helpers restore sweeps 3; domains=1 fast + full domain matrix under RAYS_SLOW (showcase
+  plume/ink still assert domain equality in the edit loop). CPU smoke_solve step regressions:
+  12x16x12 ~132 ms, 32^3 ~798 ms (core_exec / RTX cpu_state; no interpreter fallback).
 - **Lane worktrees that shared `target/` left stale absolute paths** in build-script and `env!`
   outputs: the pxui link search path pointed at `rays-v4/target`, and `gate` at the `rays-v4`
   workspace. Touching `pxui/crates/public/pxui/build.rs` and `tools/gate/src/main.rs` rebuilt them.
@@ -189,9 +192,8 @@ resolution-consistent (`confinement * dx * (N x omega)`, old values convert as `
 128^3+); warm smoke/ink steps read nothing back (release 256^3 smoke A 76 ms wall / 65 ms GPU, was 955 / 71);
 `rays render` steps at bench speed (editor cook budget 4 GiB, MRU region sites, offline renders skip the viewport);
 Vulkan ICB re-encoding rebinds its slot. Open:
-- **flow_sop CPU-reference cases over the 5 s cap since solver r4/r5:** showcase `plume_rises_and_matches_across_domains`
-  (5.2 s) and `ink_drop_sinks_conserves_mass_and_matches_across_domains` (7.1 s), `smoke_solve_node_matches_direct_steps`
-  / `ink_solve_node_matches_direct_steps` (6.5 / 7.4 s); all pass with RAYS_SLOW=1. Needs cheaper fixtures.
+- **flow_sop CPU-reference cases (vol-cpu):** showcase and solve-node match fixtures cheapened; plume 3.97 s,
+  ink_drop 4.28 s (retry), smoke/ink solve-node match 4.69 / 4.15 s on M1 debug.
 - **Run caps on Windows:** `flow_sop --lib` and `rays_editor` exceed the 60 s run. `rays_editor` also fails ~20 grouped
   UI/inspector cases (run_ui_frames, run_movers, inspector/spreadsheet/text cases) at base 41e69474a on Windows.
 - **Solver host gap and two ink submissions.** `d7fb693ea` reuses fixed-size count cells and skips reading
@@ -199,7 +201,7 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   from 161.2 to 71.2 ms for limited ink on the animated 192×336×192 fixture. Warm ink still needs two
   submissions. The host chooses the transport substep count from the projected flux's maximum Courant number.
 - **The path tracer reads the device volume back per written frame** (`traced_scene`) and re-uploads it.
-- **Session accounting charges device grids as host f64**; the 4 GiB editor ceiling is a ponytail (editor_setup.rs).
+- **Session accounting (vol-cpu):** device grids charge as float32; editor cook ceiling 2 GiB (was 4 GiB ponytail).
 - **Solver lowering 3.3 s (smoke) / 4.6 s (ink)** in release; render startup ~4 s.
 - **Ink centre-line streak at 192×272×192.** `71c17ac0d` removes the red-black phase bias in the
   closed tier-B pressure solve. Isolated projection of the compact seed then had 1.07e-6 reflected speed
@@ -210,7 +212,8 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   The compact Metal render at frame 32 shows no visible wake streak at 640×360 and 96 samples.
   Peak reflected density error was 1.69e-5 after one step and 8.05e-6 after four steps. At frame 32 it
   fell from 0.04319 to 7.80e-4. The remaining long-run numerical error and Vulkan qualification are open.
-- **A failing GPU parity assert hangs to the 60 s cap; one solver .rays parse error silently drops the node library.**
+- **GPU parity fail-fast (vol-cpu):** asserts after materialise + host close; forced mismatch exits in <5 s
+  (`RAYS_TEST_FORCE_PARITY_FAIL=1`). Parse errors: typed diagnostics + regression in `84035029a`.
 - **smoke_strands' strand bend uses the density gradient (scales with 1/dx)**; at 192^3 `spread` needs x dx ratio.
 - **Warm solver device allocations** fixed on M1 by `d7fb693ea`. The animated 192×336×192 ink case
   went from 13–15 new buffers per warm frame to 0 from frame 4 onward, including as the substep count changed.

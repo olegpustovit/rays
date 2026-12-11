@@ -301,12 +301,12 @@ const NODE_FILES: [(&str, &str); 142] = [
 
 struct Library {
     entries: Vec<Entry>,
+    by_name: HashMap<String, Vec<usize>>,
     forms: OnceLock<Vec<Syntax>>,
     nodes: OnceLock<Result<Vec<Defnode>, Diagnostic>>,
 }
 
-fn parse_file(index: usize) -> Result<Vec<Syntax>, Diagnostic> {
-    let (file, text) = NODE_FILES[index];
+fn parse_source(file: &str, text: &str) -> Result<Vec<Syntax>, Diagnostic> {
     let mut forms: Vec<Syntax> = Vec::new();
     let parsed = syntax::parse(text).map_err(|mut d| {
         d.message = format!("{file}: {}", d.message);
@@ -326,20 +326,29 @@ fn parse_file(index: usize) -> Result<Vec<Syntax>, Diagnostic> {
     Ok(forms)
 }
 
-fn load_library() -> Result<Library, Diagnostic> {
+fn parse_file(index: usize) -> Result<Vec<Syntax>, Diagnostic> {
+    let (file, text) = NODE_FILES[index];
+    parse_source(file, text)
+}
+
+fn load_library_files(files: &[(&str, &str)]) -> Result<Library, Diagnostic> {
     // Validate every source and retain its header/index, not every unused implementation body.
     let empty = empty_form();
     let mut entries = Vec::new();
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     let mut next = LIBRARY_BASE;
-    for file in 0..NODE_FILES.len() {
-        for (form_index, form) in parse_file(file)?.iter().enumerate() {
+    for (file, (file_name, text)) in files.iter().enumerate() {
+        for (form_index, form) in parse_source(file_name, text)?.iter().enumerate() {
             let Some(name) = definition_name(form) else {
-                return Err(catalog_error("node sources contain only defnode, defn and defmacro forms".into()));
+                return Err(catalog_error(format!("{file_name}: node sources contain only defnode, defn and defmacro forms")));
             };
             let header = if syntax::head(form) != Some("defnode") {
                 None
             } else {
-                let mut node = defnode::parse(form)?;
+                let mut node = defnode::parse(form).map_err(|mut d| {
+                    d.message = format!("{file_name}: {}", d.message);
+                    d
+                })?;
                 node.inputs = Vec::new();
                 node.body = empty.clone();
                 node.validations = Vec::new();
@@ -353,10 +362,15 @@ fn load_library() -> Result<Library, Diagnostic> {
             references.sort();
             let base = next;
             next += size(form);
+            by_name.entry(name.clone()).or_default().push(entries.len());
             entries.push(Entry { file, form: form_index, name, base, references, header });
         }
     }
-    Ok(Library { entries, forms: OnceLock::new(), nodes: OnceLock::new() })
+    Ok(Library { entries, by_name, forms: OnceLock::new(), nodes: OnceLock::new() })
+}
+
+fn load_library() -> Result<Library, Diagnostic> {
+    load_library_files(&NODE_FILES)
 }
 
 fn library() -> Result<&'static Library, Diagnostic> {
@@ -406,16 +420,24 @@ pub fn node_definitions() -> Result<&'static [Defnode], Diagnostic> {
 }
 
 /// What a catalog needs of a defnode: its declaration, with no Lisp behind it.
-fn node_headers() -> Vec<Defnode> {
-    match library() {
-        Ok(library) => library.entries.iter().filter_map(|e| e.header.clone()).collect(),
-        Err(_) => Vec::new(),
-    }
+fn node_headers_of(lib: Result<&Library, &Diagnostic>) -> Result<Vec<Defnode>, Diagnostic> {
+    let library = lib.map_err(|d| d.clone())?;
+    Ok(library.entries.iter().filter_map(|e| e.header.clone()).collect())
+}
+
+fn node_headers() -> Result<Vec<Defnode>, Diagnostic> {
+    node_headers_of(library().as_ref().copied())
 }
 
 fn library_descriptors() -> &'static Vec<Descriptor> {
     static DESCRIPTORS: OnceLock<Vec<Descriptor>> = OnceLock::new();
-    DESCRIPTORS.get_or_init(|| node_headers().iter().map(of_defnode).collect())
+    DESCRIPTORS.get_or_init(|| {
+        node_headers()
+            .unwrap_or_else(|d| panic!("embedded node library failed to load: {}", rays_diagnostic::to_string(&d)))
+            .iter()
+            .map(of_defnode)
+            .collect()
+    })
 }
 
 /// `present` then every embedded library node it lacks, whether or not a workspace uses it: what
@@ -471,20 +493,11 @@ fn seed(forms: &[Syntax], seen: &mut HashSet<String>, queue: &mut VecDeque<Strin
 
 /// The entries a workspace reaches through the names it mentions, in library order. Runs on every
 /// check: the name index is built once and the walk allocates only for what it reaches.
-fn reachable_entries(forms: &[Syntax], allowed: &dyn Fn(&Entry) -> bool) -> Vec<usize> {
-    let Ok(library) = library() else { return Vec::new() };
-    static BY_NAME: OnceLock<HashMap<&'static str, Vec<usize>>> = OnceLock::new();
-    let by_name = BY_NAME.get_or_init(|| {
-        let mut by_name: HashMap<&'static str, Vec<usize>> = HashMap::new();
-        for (i, entry) in library.entries.iter().enumerate() {
-            by_name.entry(entry.name.as_str()).or_default().push(i);
-        }
-        by_name
-    });
+fn reachable_entries(library: &Library, forms: &[Syntax], allowed: &dyn Fn(&Entry) -> bool) -> Vec<usize> {
     let mut keep = vec![false; library.entries.len()];
     let mut queue: Vec<usize> = Vec::new();
     let reach = |name: &str, keep: &mut [bool], queue: &mut Vec<usize>| {
-        for &i in by_name.get(name).map_or(&[][..], Vec::as_slice) {
+        for &i in library.by_name.get(name).map_or(&[][..], Vec::as_slice) {
             if !keep[i] && allowed(&library.entries[i]) {
                 keep[i] = true;
                 queue.push(i);
@@ -650,14 +663,22 @@ fn without_kinds(catalog: &Catalog, drop: &dyn Fn(&Kind) -> bool) -> Catalog {
     Catalog { version: catalog.version, kinds: catalog.kinds.iter().filter(|k| !drop(k)).cloned().collect() }
 }
 
-fn check_embedded(ops: &[Op], library_flag: bool, catalog: &Catalog, forms: &[Syntax]) -> (Option<Workspace>, Vec<Diagnostic>) {
-    let Ok(library) = library() else {
-        return workspace::check(ops, library_flag, false, None, catalog, forms);
+fn check_embedded_with(
+    lib: Result<&Library, &Diagnostic>,
+    files: &[(&str, &str)],
+    ops: &[Op],
+    library_flag: bool,
+    catalog: &Catalog,
+    forms: &[Syntax],
+) -> (Option<Workspace>, Vec<Diagnostic>) {
+    let library = match lib {
+        Ok(library) => library,
+        Err(diagnostic) => return (None, vec![diagnostic.clone()]),
     };
     let in_catalog = |name: &str| catalog.kinds.iter().any(|kind| kind.qualified == name);
     let any_node = library.entries.iter().any(|e| e.header.is_some() && in_catalog(&e.name));
     let reached = if any_node {
-        reachable_entries(forms, &|e| e.header.is_none() || in_catalog(&e.name))
+        reachable_entries(library, forms, &|e| e.header.is_none() || in_catalog(&e.name))
     } else {
         Vec::new()
     };
@@ -673,18 +694,25 @@ fn check_embedded(ops: &[Op], library_flag: bool, catalog: &Catalog, forms: &[Sy
                 e.header.is_some() && e.name == kind.qualified
             })
         });
-        let mut files = HashMap::new();
+        let mut parsed_files = HashMap::new();
         let sources: Vec<Syntax> = reached.iter().map(|i| {
             let entry = &library.entries[*i];
-            let forms = files.entry(entry.file).or_insert_with(|| parse_file(entry.file)
-                .expect("embedded sources were validated when indexing the library"));
-            syntax::renumber(entry.base, &forms[entry.form]).0
+            let parsed = parsed_files.entry(entry.file).or_insert_with(|| {
+                let (file_name, text) = files[entry.file];
+                parse_source(file_name, text)
+                    .expect("embedded sources were validated when indexing the library")
+            });
+            syntax::renumber(entry.base, &parsed[entry.form]).0
         }).collect();
         let prelude = workspace::prelude(ops, library_flag, false, &catalog, &sources);
         (catalog, prelude)
     };
     let cached = prelude_cached(ops, library_flag, catalog, &positions, &make);
     workspace::check(ops, library_flag, false, Some(&cached.1), &cached.0, forms)
+}
+
+fn check_embedded(ops: &[Op], library_flag: bool, catalog: &Catalog, forms: &[Syntax]) -> (Option<Workspace>, Vec<Diagnostic>) {
+    check_embedded_with(library().as_ref().copied(), &NODE_FILES, ops, library_flag, catalog, forms)
 }
 
 fn check_workspace_raw(
@@ -934,7 +962,7 @@ pub fn of_factories(
     let catalog = Catalog { version, kinds };
     let nodes: Vec<Defnode> = match nodes {
         Some(nodes) => nodes.to_vec(),
-        None => node_headers(),
+        None => node_headers()?,
     };
     let mut checked = catalog.kinds.clone();
     for node in &nodes {
@@ -1094,6 +1122,30 @@ mod tests {
         assert_eq!(catalog.kinds[0].parameters[0].name, "field");
         let unknown = Descriptor { qualified: "nowhere/x".into(), ..ok };
         assert!(of_factories(1, &[unknown], Some(&[]), &[]).is_err());
+    }
+
+    #[test]
+    fn solver_parse_error_surfaces_as_typed_diagnostic() {
+        let broken_files = [
+            ("box.rays", "(defnode sop/test_box [(geo : geometry)] geo)"),
+            ("solvers/broken.rays", "(defn fluid_broken :context value [(x : float)] (+ x"),
+        ];
+        let loaded = load_library_files(&broken_files);
+        let err = loaded.as_ref().err().expect("broken solver file must fail library load");
+        assert!(err.code.starts_with("E_"), "expected typed diagnostic code, got {}", err.code);
+        assert!(err.message.contains("solvers/broken.rays"), "diagnostic must name broken file: {}", err.message);
+
+        let headers_err = node_headers_of(loaded.as_ref()).expect_err("node headers must surface library error");
+        assert_eq!(headers_err.code, err.code);
+        assert!(headers_err.message.contains("solvers/broken.rays"));
+
+        let empty_catalog = Catalog { version: 1, kinds: Vec::new() };
+        let forms = syntax::parse("(workspace w (graph g :context value 1))").unwrap();
+        let (checked, diagnostics) = check_embedded_with(loaded.as_ref(), &broken_files, &[], false, &empty_catalog, &forms);
+        assert!(checked.is_none(), "broken library must not silently check without nodes");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, err.code);
+        assert!(diagnostics[0].message.contains("solvers/broken.rays"));
     }
 }
 

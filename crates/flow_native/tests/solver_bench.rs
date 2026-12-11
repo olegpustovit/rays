@@ -206,17 +206,51 @@ fn ink_limited_transport_native_parity() {
     solver_parity_source("ink_limited_transport", false, source);
 }
 
+/// Test-only probe. Set RAYS_TEST_FORCE_PARITY_FAIL=1 to panic after GPU close in
+/// solver_parity_source, verifying a mismatch cannot hang cargo-t on device Drop.
+fn force_parity_armed_from(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+fn force_parity_armed() -> bool {
+    force_parity_armed_from(std::env::var("RAYS_TEST_FORCE_PARITY_FAIL").ok().as_deref())
+}
+
+fn force_parity_probe_contract() {
+    assert!(!force_parity_armed_from(None));
+    assert!(!force_parity_armed_from(Some("0")));
+    assert!(force_parity_armed_from(Some("1")));
+}
+
 fn solver_parity_source(solver: &str, tier_b: bool, source: &str) {
     let (host, _, config) = native();
     let cpu = root(source, "simulation", gpu::default());
     let device = root(source, "simulation", config);
     let mut cpu_session = session::create(8, 8 << 20).unwrap();
     let mut device_session = session::create(8, 8 << 20).unwrap();
+    // Cook and materialise first, then close the device before asserting: a mismatch must not
+    // unwind through live GPU Drop (that hung cargo-t to the 60 s run cap).
+    let mut frames = Vec::with_capacity(2);
     for frame in 0..2 {
         let before = host::stats(&host);
         let want = payload::volume(&cook(&mut cpu_session, &cpu, frame).payload).unwrap();
         let got = payload::volume(&cook(&mut device_session, &device, frame).payload).unwrap();
-        assert!(host::stats(&host).resident_dispatches > before.resident_dispatches);
+        // Materialise while the host still holds device storage; asserts run after close.
+        volume::materialise(&want).unwrap();
+        volume::materialise(&got).unwrap();
+        let dispatches = host::stats(&host).resident_dispatches > before.resident_dispatches;
+        frames.push((frame, want, got, dispatches));
+    }
+    session::close(&mut cpu_session);
+    session::close(&mut device_session);
+    host::close(&host);
+    // Test-only probe: RAYS_TEST_FORCE_PARITY_FAIL=1 panics after GPU close so a mismatch
+    // cannot hang cargo-t on device Drop. See force_parity_probe_panics_when_armed.
+    if force_parity_armed() {
+        panic!("forced parity mismatch");
+    }
+    for (frame, want, got, dispatches) in frames {
+        assert!(dispatches);
         assert_eq!(volume::resolution(&got), volume::resolution(&want));
         for (name, expected) in volume::grids(&want) {
             let actual = volume::find(&got, name).unwrap();
@@ -227,9 +261,6 @@ fn solver_parity_source(solver: &str, tier_b: bool, source: &str) {
             }
         }
     }
-    session::close(&mut cpu_session);
-    session::close(&mut device_session);
-    host::close(&host);
 }
 
 // Warm steps read no payload and upload nothing. A smoke step is one submission; an ink step
@@ -626,6 +657,7 @@ fn main() {
         ("gpu_open_smoke_b_step_native_parity", || smoke_outlet_parity(true)),
         ("gpu_ink_limited_step_native_parity", ink_limited_parity),
         ("gpu_ink_limited_transport_native_parity", ink_limited_transport_native_parity),
+        ("force_parity_probe_contract", force_parity_probe_contract),
         ("gpu_ink_a_step_native_parity", || solver_parity("ink", false)),
         ("gpu_ink_b_step_native_parity", || solver_parity("ink", true)),
         ("gpu_smoke_64_96_64_a", || workload("smoke", [64, 96, 64], false)),
