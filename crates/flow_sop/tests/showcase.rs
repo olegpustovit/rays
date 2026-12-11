@@ -32,45 +32,48 @@ fn lifted(p: &[f64]) -> f64 {
     p[p.len() / 3 * 2..].iter().copied().fold(f64::MIN, f64::max)
 }
 
-// Force a 2^3 CPU box so the device-less interpreter stays inside the 5 s budget.
-fn tiny_solver_source(sketch: &str) -> String {
+// Shrink the solver grid to the smallest odd-X/Z box whose centre cell hits the final emitter/drop,
+// so CPU regressions exercise the real sketch features inside the 5 s cap.
+fn tiny_solver_source(sketch: &str, [nx, ny, nz]: [i64; 3]) -> String {
     let path = format!("{}/../../sketches/{sketch}", env!("CARGO_MANIFEST_DIR"));
     let text = std::fs::read_to_string(path).unwrap();
     let sop_only = format!("{})", &text[..text.find("\n  (graph scene").expect("scene graph")]);
     sop_only
-        .replace("res [nx ny nz]", "res [2.0 2.0 2.0]")
+        .replace("res [nx ny nz]", &format!("res [{nx}.0 {ny}.0 {nz}.0]"))
         .replace("(sweeps : int 8)", "(sweeps : int 2)")
         .replace(":tier_b true", ":tier_b false")
-        // Keep the plume source cheap on the CPU interpreter.
-        .replace(
-            "(let* [w (jet p)
-                                         swirl (noise3 (* p 2.8) :seed 17 :octaves 2)]
-                                    [(* w (* 0.55 swirl)) (* w 2.1) (* w (* 0.35 (- 0.5 swirl)))])",
-            "[0.0 (* (jet p) 2.1) 0.0]",
-        )
 }
 
-fn cook_volume_frames(sketch: &str, graph_name: &str, domains: i64, frames: i64) -> Vec<volume::T> {
-    let forms = syntax::parse(&tiny_solver_source(sketch)).unwrap();
+// Lower and compile once, then cook both domain counts from fresh state epochs for sequential/parallel parity.
+fn cook_volume_pair(sketch: &str, graph_name: &str, res: [i64; 3], frames: i64) -> (Vec<volume::T>, Vec<volume::T>) {
+    let forms = syntax::parse(&tiny_solver_source(sketch, res)).unwrap();
     let compiled = lower::workspace(None, vec![], lower::Options::default(), &forms)
         .unwrap_or_else(|e| panic!("{}", rays_diagnostic::to_string(&e)));
     let graph = compiled.graphs.iter().find(|g| g.name == graph_name).unwrap_or_else(|| panic!("{graph_name} graph"));
     let root = lisp_sop::root(&compiled, graph).unwrap();
-    let mut s = session::create(16, 32 << 20).unwrap();
-    let mut out = Vec::with_capacity(frames as usize);
-    for frame in 0..frames {
-        let cx = context::create(context::Options { domains: Some(domains), frame: Some(frame), ..Default::default() }).unwrap();
-        let cooked = session::cook(&mut s, None, &cx, &root).unwrap_or_else(|e| panic!("{}", rays_diagnostic::to_string(&e)));
-        out.push(payload::volume(&cooked.payload).unwrap_or_else(|e| panic!("{}", rays_diagnostic::error_to_string(&e))));
-    }
-    session::close(&mut s);
-    out
+    let run = |domains, epoch| {
+        let mut s = session::create(16, 32 << 20).unwrap();
+        let mut out = Vec::with_capacity(frames as usize);
+        for frame in 0..frames {
+            let cx = context::create(context::Options {
+                domains: Some(domains),
+                frame: Some(frame),
+                state_epoch: Some(epoch),
+                ..Default::default()
+            }).unwrap();
+            let cooked = session::cook(&mut s, None, &cx, &root).unwrap_or_else(|e| panic!("{}", rays_diagnostic::to_string(&e)));
+            out.push(payload::volume(&cooked.payload).unwrap_or_else(|e| panic!("{}", rays_diagnostic::error_to_string(&e))));
+        }
+        session::close(&mut s);
+        out
+    };
+    (run(1, 0), run(8, 1))
 }
 
-fn density_mass_and_com_y(v: &volume::T) -> (f64, f64) {
+fn density_mass_and_com_y(v: &volume::T, expected_res: [i64; 3]) -> (f64, f64) {
     let d = &volume::find(v, "density").expect("density").values;
     let [nx, ny, nz] = volume::resolution(v);
-    assert_eq!([nx, ny, nz], [2, 2, 2], "CPU regression must cook the tiny grid");
+    assert_eq!([nx, ny, nz], expected_res, "CPU regression must cook the tiny grid");
     let mut mass = 0.0;
     let mut moment = 0.0;
     for k in 0..nz {
@@ -110,11 +113,11 @@ fn smoke_strands_bend_through_the_plume() {
 
 #[test]
 fn ink_drop_sinks_conserves_mass_and_matches_across_domains() {
-    let one = cook_volume_frames("ink_drop.rays", "ink", 1, 2);
-    let eight = cook_volume_frames("ink_drop.rays", "ink", 8, 2);
+    let res = [3, 5, 3];
+    let (one, eight) = cook_volume_pair("ink_drop.rays", "ink", res, 2);
     assert_eq!(volume_bits(&one[1], &["density", "dye", "velocity"]), volume_bits(&eight[1], &["density", "dye", "velocity"]));
-    let (m0, y0) = density_mass_and_com_y(&one[0]);
-    let (m1, y1) = density_mass_and_com_y(&one[1]);
+    let (m0, y0) = density_mass_and_com_y(&one[0], res);
+    let (m1, y1) = density_mass_and_com_y(&one[1], res);
     assert!(m0 > 1e-6 && (m1 - m0).abs() / m0 < 1e-5, "mass {m0} -> {m1}");
     assert!(y1 < y0 - 1e-4, "dye did not sink: y {y0} -> {y1}");
     let d0 = &volume::find(&one[0], "density").unwrap().values;
@@ -126,10 +129,11 @@ fn ink_drop_sinks_conserves_mass_and_matches_across_domains() {
 
 #[test]
 fn plume_rises_and_matches_across_domains() {
-    let one = cook_volume_frames("plume.rays", "smoke", 1, 2);
-    let eight = cook_volume_frames("plume.rays", "smoke", 8, 2);
+    let res = [3, 7, 3];
+    let (one, eight) = cook_volume_pair("plume.rays", "smoke", res, 2);
     assert_eq!(volume_bits(&one[1], &["density", "temperature", "velocity"]), volume_bits(&eight[1], &["density", "temperature", "velocity"]));
-    let (_, y0) = density_mass_and_com_y(&one[0]);
-    let (_, y1) = density_mass_and_com_y(&one[1]);
+    let (m0, y0) = density_mass_and_com_y(&one[0], res);
+    let (m1, y1) = density_mass_and_com_y(&one[1], res);
+    assert!(m0 > 1e-6 && m1 > 1e-6, "empty plume: mass {m0} -> {m1}");
     assert!(y1 > y0 + 1e-4, "plume did not rise: y {y0} -> {y1}");
 }
