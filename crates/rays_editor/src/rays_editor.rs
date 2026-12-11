@@ -714,12 +714,15 @@ pub mod workspace {
             }
             let live = input::Frame { dt: 1. / 60., frame, tick: frame, size: (width, height), ..input::at_time(frame as f64 / 60.) };
             let at = rays::frame::Frame { input: live, pixel_scale: (1., 1.), fps: 60., mouse_delta: (0., 0.) };
-            let cook_started = (raster && profile_passes).then(std::time::Instant::now);
+            let cook_started = ((!raster && profiling.is_some()) || profile_passes).then(std::time::Instant::now);
             editor_loop::update(&mut editor, &at);
             let cook_ms = cook_started.map_or(0., |start| start.elapsed().as_secs_f64() * 1000.);
             let core = &editor.core;
             if let Some(message) = core.cook.error.as_ref().or(editor.context_error.as_ref()) {
                 return Err(fail(message.clone()));
+            }
+            if !raster && profiling.is_some() {
+                eprintln!("render frame={frame} cook_wall_ms={cook_ms:.3}");
             }
             if frame < first { continue; }
             let path = &sequence_path(path, frame, frames);

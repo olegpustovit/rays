@@ -296,9 +296,19 @@ fn gpu_cli_render_scene_sequence_raster_and_traced() {
     for raster in [true, false] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rays"));
         command.current_dir(root()).arg("render").arg(&source).args(["--camera", "main", "--size", "32x24", "--frame", "3", "--frames", "2", "-o"]).arg(&png);
+        command.env("RAYS_RENDER_PROFILE", "summary");
         if raster { command.arg("--raster"); }
         let out = command.output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        if !raster {
+            let profile = String::from_utf8_lossy(&out.stderr);
+            for frame in 0..5 {
+                assert!(profile.contains(&format!("render frame={frame} cook_wall_ms=")), "{profile}");
+            }
+            for frame in 3..5 {
+                assert!(profile.contains(&format!("render frame={frame} samples=1 trace_wall_ms=")), "{profile}");
+            }
+        }
         let frames: Vec<Vec<u8>> = ["out_0003.png", "out_0004.png"].iter().map(|name| std::fs::read(dir.join(name)).unwrap()).collect();
         for png in &frames {
             let dimensions = (u32::from_be_bytes(png[16..20].try_into().unwrap()), u32::from_be_bytes(png[20..24].try_into().unwrap()));
