@@ -176,7 +176,7 @@
 
 ; Divide the budget before multiplying dimensions, so an oversized grid cannot wrap.
 (defn ink_cells_fit :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (limit : int)]
-  (<= s.nx (int/div (int/div limit s.ny) s.nz)))
+  (int/le s.nx (int/div (int/div limit s.ny) s.nz)))
 
 ; Proposal section 5.6 persistent half-float working set, in bytes. No grid is allocated.
 ; 20 bytes per coarse cell and two half-floats per fine cell per channel.
@@ -192,13 +192,12 @@
         (error "E_ARRAY_MEMORY" "Ink working set exceeds the integer byte-count range.")))
     (error "E_VOLUME" "Ink budget needs positive grid dimensions and one to three dye channels.")))
 
-; Until the packed path carries cell indices as integers between regions, refuse oversized
-; solver grids before constructing any ranges, even when the caller uses the CPU reference.
-(defn ink_float_index_grid :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})]
+; Check the packed addressing limit before constructing any ranges.
+(defn ink_index_grid :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3})]
   (if (ink_positive_grid s)
-    (if (ink_cells_fit s 16777216)
+    (if (fluid_index_grid_fits s)
       (grid_count s)
-      (error "E_GPU_FLOAT_RANGE" "Ink grids require at most 16777216 cells with float32 index transport."))
+      (error "E_GPU_INDEX_RANGE" "Ink grids require at most 1431655765 cells for 32-bit packed vec3 addressing."))
     (error "E_VOLUME" "Ink grid dimensions must be positive.")))
 
 ; Refined state is two aligned V0 records, returned as :flow and :volume for the next step.
@@ -208,12 +207,12 @@
    (d : {:nx int :ny int :nz int :origin vec3 :size vec3 :dye (array vec3)})
    (source : {:velocity (array vec3) :dye (array vec3)})
    (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
-  (let* [nv (ink_float_index_grid v) nd (ink_float_index_grid d)
+  (let* [nv (ink_index_grid v) nd (ink_index_grid d)
          aligned (fn [(coarse : int) (fine : int)]
                    (let* [ratio (int/div fine coarse)]
                      (and (and (>= ratio 2) (<= ratio 4)) (= (int/mod fine coarse) 0))))]
-    (if (and (and (= (array/count v.velocity) nv) (= (array/count source.velocity) nv))
-             (and (= (array/count d.dye) nd) (= (array/count source.dye) nd)))
+    (if (and (and (int/eq (array/count v.velocity) nv) (int/eq (array/count source.velocity) nv))
+             (and (int/eq (array/count d.dye) nd) (int/eq (array/count source.dye) nd)))
       (if (and (and (equal? v.origin d.origin) (equal? v.size d.size))
                (and (aligned v.nx d.nx) (and (aligned v.ny d.ny) (aligned v.nz d.nz))))
       (let* [coarse_solid (array/float nv 0.0)
@@ -235,8 +234,8 @@
 (defn ink_advect_particles :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
    (points : (array vec3)) (dt : float)]
-  (let* [nv (ink_float_index_grid v)]
-    (if (and (= (array/count v.velocity) nv) (and (>= dt 0.0) (< dt Infinity)))
+  (let* [nv (ink_index_grid v)]
+    (if (and (int/eq (array/count v.velocity) nv) (and (>= dt 0.0) (< dt Infinity)))
       (let* [hi (+ v.origin v.size) clamp (fn [(p : vec3)] (min hi (max v.origin p)))]
         (map (fn [(p : vec3)]
           (if (volume_finite p)
@@ -251,8 +250,8 @@
 ; Concentrations gather each sorted segment in order and divide its mass by the cell volume.
 (defn ink_bin_particles :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (points : (array vec3)) (mass : (array vec3))]
-  (let* [n (array/count points) cells (ink_float_index_grid s)]
-    (if (= n (array/count mass))
+  (let* [n (array/count points) cells (ink_index_grid s)]
+    (if (int/eq n (array/count mass))
       (let* [h (fluid_spacing s)
              cell (exact (map (fn [(p : vec3)]
                     (if (volume_finite p)
@@ -296,8 +295,8 @@
 ; ponytail: rebuild the active list from dense data for this reference. A sparse solver should
 ; grow it by candidate neighbour bricks and transport directly into the active bricks.
 (defn ink_pack_sparse_dye :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (dye : (array vec3))]
-  (let* [n (ink_float_index_grid s)]
-    (if (= (array/count dye) n)
+  (let* [n (ink_index_grid s)]
+    (if (int/eq (array/count dye) n)
       (let* [b (ink_brick_grid s)
              flags (exact (map (fn [(d : vec3)] (if (equal? d [0.0 0.0 0.0]) 0 1)) dye))
              cells (array/compact flags)
@@ -305,25 +304,25 @@
              counts (array/scatter_add keys (array/int (array/count cells) 1) (grid_count b))
              active (array/compact (exact (map (fn [(count : int)] (if (> count 0) 1 0)) counts)))
              nb (array/count active)]
-        (if (<= nb 32768)
+        (if (int/le nb (int/div 1431655765 512))
           {:active active
            :tiles (map (fn [(i : int)]
                     (let* [key (array/nth active (int/div i 512)) local (int/mod i 512)
                            x (int/add (int/mul 8 (int/mod key b.nx)) (int/mod local 8))
                            y (int/add (int/mul 8 (int/mod (int/div key b.nx) b.ny)) (int/mod (int/div local 8) 8))
                            z (int/add (int/mul 8 (int/div key (int/mul b.nx b.ny))) (int/div local 64))]
-                      (if (and (< x s.nx) (and (< y s.ny) (< z s.nz)))
+                      (if (and (int/lt x s.nx) (and (int/lt y s.ny) (int/lt z s.nz)))
                         (array/nth dye (grid_index s x y z)) [0.0 0.0 0.0])))
                    (array/range (int/mul nb 512) :type int))}
-          (error "E_GPU_FLOAT_RANGE" "Padded ink bricks exceed the float32 index range.")))
+          (error "E_GPU_INDEX_RANGE" "Padded ink bricks exceed the 32-bit index range.")))
       (error "E_VOLUME" "Sparse ink input must have one concentration per cell."))))
 
 ; Query linear cell IDs from a packed sparse dye grid without building a dense grid.
 (defn ink_sparse_dye_at :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (dye : {:active (array int) :tiles (array vec3)}) (cells : (array int))]
-  (let* [n (ink_float_index_grid s) b (ink_brick_grid s)
+  (let* [n (ink_index_grid s) b (ink_brick_grid s)
          keys (exact (map (fn [(i : int)]
-                  (if (and (>= i 0) (< i n))
+                  (if (and (int/ge i 0) (int/lt i n))
                     (get (ink_brick_address s b i) :brick)
                     (error "E_VOLUME" "Sparse ink query is outside its grid."))) cells))
          runs (array/index_of (exact dye.active) keys)]

@@ -95,10 +95,10 @@ x, then y, then z. So:
 | Approximate, f32 | Fast-precision device kernels running the same `volume.rays` gathers in float32 | `|device - cpu| <= 1e-5 * max(1, max |g|)` per sample |
 | Approximate, filtered | Half-float storage, 3D textures with hardware trilinear filtering (V5), fixed-point filter weights | `|device - cpu| <= 4e-3 * max(1, max |g|)` per sample |
 
-Kernels can compute cell indices in integer registers, but resident `array/range` sources currently
-carry indices through a float32 buffer. Above 2^24 cells, some indices in that buffer round before
-the kernel can load them. `sop/smoke_solve` and `sop/ink_solve` refuse simulation grids above
-16,777,216 cells with `E_GPU_FLOAT_RANGE`, as does the refined ink solver for either grid.
+Integer solver ranges and stencil addresses stay exact through device kernels. Large dispatches
+use two dimensions and reconstruct the linear, x-fastest lane in the shader. Dense smoke and ink,
+including refined ink, require three packed words per cell. They refuse grids greater than
+floor((2^32 - 1) / 3) cells with `E_GPU_INDEX_RANGE`. Device buffer and memory limits may be lower.
 ponytail: the f32 bound above is a target V4 must measure; tighten it to the
 measured worst case plus a margin when V4 lands.
 
