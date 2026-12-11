@@ -724,6 +724,10 @@ fn uniforms_blinn_phong(cam: &camera::Camera, viewport: ViewportT, scene: &scene
 fn uniforms(w: Option<&World>, cam: &camera::Camera, viewport: ViewportT, scene: &scene3::Scene3, d: &scene3::walk::Drawing) -> Result<Vec<u8>, Error> {
     let mut b = uniforms_blinn_phong(cam, viewport, scene, d)?;
     if let Some(w) = w {
+        // World uses word 75 for the strand fast path and its constant white base texture.
+        if mesh::view::strand_widths(&d.mesh).is_some() {
+            put32(&mut b, 75, if d.texture.is_some() { -1. } else { -2. });
+        }
         world_uniforms(&mut b, w, &d.material);
     }
     Ok(b)

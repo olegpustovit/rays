@@ -5,6 +5,7 @@ use ogpu_core::types::{BufferDescriptor, BufferUsage, Memory};
 use renderer::renderer as runtime;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 thread_local! {
     static CYLINDERS: RefCell<Vec<(usize, mesh::Mesh)>> = const { RefCell::new(Vec::new()) };
@@ -71,21 +72,27 @@ pub(super) struct Compute {
     gpu: runtime::Gpu,
     library: b::Library,
     pipeline: b::Pipeline,
+    edges: Option<Edges>,
 }
 
 impl Drop for Compute {
     fn drop(&mut self) {
+        self.edges.take();
         let _ = b::destroy_pipeline(&self.pipeline);
         let _ = b::destroy_library(&self.library);
         runtime::release_gpu(&self.gpu);
     }
 }
 
-struct Upload(b::Buffer);
+struct Edges {
+    buffer: b::Buffer,
+    indices: Arc<Vec<u32>>,
+    widths: Vec<f64>,
+}
 
-impl Drop for Upload {
+impl Drop for Edges {
     fn drop(&mut self) {
-        let _ = b::destroy_buffer(&self.0);
+        let _ = b::destroy_buffer(&self.buffer);
     }
 }
 
@@ -138,26 +145,41 @@ impl Compute {
             }
         })();
         match result {
-            Ok((library, pipeline)) => Ok(Self { gpu, library, pipeline }),
+            Ok((library, pipeline)) => Ok(Self { gpu, library, pipeline, edges: None }),
             Err(e) => { runtime::release_gpu(&gpu); Err(Error::Resource(e)) }
         }
     }
 
-    fn map(&self, source: &b::Buffer, indices: &[u32], widths: &[f64], parent: &[u8]) -> Result<se::InstanceMatrices, Error> {
+    fn map(&mut self, source: &b::Buffer, indices: &Arc<Vec<u32>>, widths: &[f64], parent: &[u8]) -> Result<se::InstanceMatrices, Error> {
+        let started = se::profile_raster_passes().then(std::time::Instant::now);
         let device = runtime::gpu_device(&self.gpu);
         let queue = runtime::gpu_queue(&self.gpu);
         let count = widths.len() as i64;
-        let mut bytes = Vec::with_capacity(widths.len() * 12);
-        for (pair, &width) in indices.chunks_exact(2).zip(widths) {
-            bytes.extend(pair[0].to_le_bytes());
-            bytes.extend(pair[1].to_le_bytes());
-            bytes.extend(((width * 0.5) as f32).to_le_bytes());
-        }
         let result = (|| {
-            let edges = Upload(b::create_buffer(&device, BufferDescriptor {
-                label: Some("Scene3 strand edges".to_owned()), size: count * 12, usage: vec![BufferUsage::Storage, BufferUsage::CopyDst],
-            }, Some(Memory::Shared))?);
-            b::write_buffer(&edges.0, 0, &bytes)?;
+            // Solver steps can replace the positions and recreate identical edge metadata.
+            let mut uploaded = 0;
+            if !self.edges.as_ref().is_some_and(|edges| {
+                (Arc::ptr_eq(&edges.indices, indices) || edges.indices == *indices) && edges.widths == widths
+            }) {
+                let mut bytes = Vec::with_capacity(widths.len() * 12);
+                for (pair, &width) in indices.chunks_exact(2).zip(widths) {
+                    bytes.extend(pair[0].to_le_bytes());
+                    bytes.extend(pair[1].to_le_bytes());
+                    bytes.extend(((width * 0.5) as f32).to_le_bytes());
+                }
+                let edges = Edges {
+                    buffer: b::create_buffer(&device, BufferDescriptor {
+                        label: Some("Scene3 strand edges".to_owned()), size: count * 12,
+                        usage: vec![BufferUsage::Storage, BufferUsage::CopyDst],
+                    }, Some(Memory::Shared))?,
+                    indices: indices.clone(),
+                    widths: widths.to_vec(),
+                };
+                b::write_buffer(&edges.buffer, 0, &bytes)?;
+                uploaded = bytes.len();
+                self.edges = Some(edges);
+            }
+            let edges = self.edges.as_ref().expect("strand edges");
             let output = b::create_buffer(&device, BufferDescriptor {
                 label: Some("Scene3 strand matrices".to_owned()), size: count * 192, usage: vec![BufferUsage::Storage, BufferUsage::Vertex],
             }, Some(Memory::DeviceLocal))?;
@@ -167,7 +189,7 @@ impl Compute {
                 let encoder = b::compute_encoder(&commands)?;
                 b::set_pipeline(&encoder, &self.pipeline)?;
                 b::set_buffer(&encoder, 0, source)?;
-                b::set_buffer(&encoder, 1, &edges.0)?;
+                b::set_buffer(&encoder, 1, &edges.buffer)?;
                 b::set_buffer(&encoder, 2, &output)?;
                 b::set_bytes(&encoder, 3, parent)?;
                 b::dispatch_threads(&encoder, (count, 1, 1), (64, 1, 1))?;
@@ -178,7 +200,11 @@ impl Compute {
                 Ok(receipt) => receipt,
                 Err(e) => { let _ = b::abandon(&commands); return Err(e); }
             };
-            b::complete_through(&queue, receipt.epoch)?;
+            se::complete_raster_pass(&queue, receipt, "strand_matrix_map")?;
+            if let Some(started) = started {
+                eprintln!("raster matrix_map_wall_ms={:.3} edge_upload_bytes={} matrix_bytes={} segments={count}",
+                    started.elapsed().as_secs_f64() * 1000., uploaded, matrices.byte_len());
+            }
             Ok(matrices)
         })();
         result.map_err(Error::Resource)
@@ -195,9 +221,13 @@ pub(super) fn device_matrices(
     let mut compute = cache.borrow_mut();
     if compute.is_none() {
         let gpu = runtime::acquire_gpu().map_err(Error::Resource)?;
+        let started = se::profile_raster_passes().then(std::time::Instant::now);
         *compute = Some(Compute::new(gpu)?);
+        if let Some(started) = started {
+            eprintln!("raster matrix_pipeline_create_ms={:.3}", started.elapsed().as_secs_f64() * 1000.);
+        }
     }
-    let compute = compute.as_ref().expect("strand compute");
+    let compute = compute.as_mut().expect("strand compute");
     let Some((positions, _, _)) = runtime::gpu_positions(&compute.gpu, &key) else { return Ok(None) };
     let indices = &mesh::view::unread(source).indices;
     compute.map(&positions, indices, widths, parent).map(|m| Some(Rc::new(m)))

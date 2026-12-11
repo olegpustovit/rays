@@ -2401,7 +2401,7 @@ fn upload_texture(
                 let _ = backend::abandon(&commands);
                 Err(e)
             }
-            Ok(receipt) => backend::complete_through(&value.queue, receipt.epoch),
+            Ok(receipt) => complete_raster_pass(&value.queue, receipt, "texture_upload"),
         }
     })();
     if let Err(e) = uploaded {
@@ -3510,9 +3510,42 @@ fn submit_frame(value: &mut SceneExecution, frame: &Acquired, commands: &backend
     }
 }
 
-/// Encodes `batches` into one command buffer and completes it.
+pub fn profile_raster_passes() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RAYS_RENDER_PROFILE").as_deref() == Some(std::ffi::OsStr::new("passes")))
+}
+
+/// Completes a submission and reports its GPU timestamp and host wait in pass profile mode.
+pub fn complete_raster_pass(queue: &Queue, receipt: backend::Receipt, pass: &str) -> Result<(), Error> {
+    let started = profile_raster_passes().then(std::time::Instant::now);
+    backend::complete_through(queue, receipt.epoch)?;
+    if let Some(started) = started {
+        let wait_ms = started.elapsed().as_secs_f64() * 1000.;
+        let gpu_ms = backend::gpu_duration(queue, receipt).map_or_else(|| "unavailable".to_owned(), |d| format!("{:.3}", d * 1000.));
+        eprintln!("raster pass={pass} gpu_ms={gpu_ms} wait_ms={wait_ms:.3}");
+    }
+    Ok(())
+}
+
+fn raster_pass_name(batch: &BatchPlan) -> &'static str {
+    match batch.family {
+        Scene3Volume => "volume_march",
+        Scene3 | Scene3Textured | Scene3World | Scene3Points => match batch.draws.as_slice() {
+            [draw] if draw.draw.primitive == Primitive::LineList => "lines_draw",
+            [draw] if draw._instance_matrices.is_some() => "device_instances_draw",
+            [draw] if draw.draw.instances > 1 => "host_instances_draw",
+            [_] if batch.family == Scene3World && batch.state.transform_uniforms.as_ref()
+                .is_some_and(|bytes| bytes.get(76 * 4..77 * 4) == Some(&2f32.to_le_bytes())) => "world_background",
+            _ => "scene3_color",
+        },
+        _ => "color",
+    }
+}
+
+/// Normally encodes a frame into one command buffer. Offscreen pass profiling submits finished
+/// render passes separately so a backend with command-buffer timestamps can measure each one.
 fn encode_frame(value: &mut SceneExecution, frame: &Acquired, clear: (f64, f64, f64, f64), batches: &[Rc<BatchPlan>]) -> Result<(), Error> {
-    let commands = match value.frame_commands.as_ref() {
+    let mut commands = match value.frame_commands.as_ref() {
         Some(commands) => match backend::rebegin_commands(commands) {
             Ok(()) => commands.clone(),
             Err(_) => match backend::begin_commands(&value.queue) {
@@ -3539,9 +3572,12 @@ fn encode_frame(value: &mut SceneExecution, frame: &Acquired, clear: (f64, f64, 
     };
     static ENCODED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     value.encoded_frame = ENCODED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let profile = matches!(frame, Acquired::Offscreen)
+        && profile_raster_passes() && batches.iter().all(|batch| batch.ui.is_none());
     let encoded = (|| -> Result<(), Error> {
         run_frame_hooks(value, &commands, batches)?;
         let mut open: Option<backend::RenderEncoder> = None;
+        let mut open_pass_start = 0;
         for (index, batch) in batches.iter().enumerate() {
             let later = &batches[index + 1..];
             let encoder = match open.take() {
@@ -3553,6 +3589,21 @@ fn encode_frame(value: &mut SceneExecution, frame: &Acquired, clear: (f64, f64, 
                 open = Some(encoder);
             } else {
                 backend::end_render(&encoder)?;
+                if profile {
+                    let receipt = backend::commit(&commands)?;
+                    let pass = if open_pass_start == index {
+                        raster_pass_name(batch)
+                    } else if batches[open_pass_start..=index].iter().all(|joined| joined.family == Scene3Volume) {
+                        "volume_march"
+                    } else {
+                        "color"
+                    };
+                    complete_raster_pass(&value.queue, receipt, pass)?;
+                    if !later.is_empty() {
+                        commands = backend::begin_commands(&value.queue)?;
+                        open_pass_start = index + 1;
+                    }
+                }
             }
         }
         Ok(())
@@ -3563,6 +3614,7 @@ fn encode_frame(value: &mut SceneExecution, frame: &Acquired, clear: (f64, f64, 
             discard(frame);
             Err(e)
         }
+        Ok(()) if profile => Ok(()),
         Ok(()) => submit_frame(value, frame, &commands),
     }
 }
@@ -3729,7 +3781,7 @@ fn render_sun(value: &mut SceneExecution) -> Result<(), Error> {
         }
         Ok(()) => {
             let receipt = backend::commit(&commands)?;
-            backend::complete_through(&value.queue, receipt.epoch)?;
+            complete_raster_pass(&value.queue, receipt, "sun_shadow")?;
             value.sun.as_mut().expect("sun map").key = key;
             value.sun_passes += 1;
             Ok(())
@@ -3917,7 +3969,7 @@ fn render_volume_depth(value: &mut SceneExecution) -> Result<(), Error> {
         }
         Ok(()) => {
             let receipt = backend::commit(&commands)?;
-            backend::complete_through(&value.queue, receipt.epoch)?;
+            complete_raster_pass(&value.queue, receipt, "volume_depth")?;
             if !value.volume_depth_valid {
                 value.volume_depth_valid = true;
                 drop_plans(value);
@@ -4072,7 +4124,7 @@ fn render_device_volumes(value: &mut SceneExecution) -> Result<(), Error> {
             Err(e)
         }
         Ok(receipt) => {
-            backend::complete_through(&value.queue, receipt.epoch)?;
+            complete_raster_pass(&value.queue, receipt, "volume_pack_and_blit")?;
             value.device_volume_fills += requests.len() as i64;
             while value.device_volumes.len() > DEVICE_VOLUME_CAPACITY {
                 let Some(at) = value.device_volumes.iter().position(|d| !live.contains(&d.key)) else { break };
@@ -4199,7 +4251,7 @@ fn render_volume_lights(value: &mut SceneExecution) -> Result<(), Error> {
             Err(e)
         }
         Ok(receipt) => {
-            let done = backend::complete_through(&value.queue, receipt.epoch);
+            let done = complete_raster_pass(&value.queue, receipt, "volume_light_bake_and_blit");
             let created: Vec<(String, Texture)> = requests.iter().zip(&staged).map(|((spec, ..), (_, texture, ..))| (spec.key.clone(), texture.clone())).collect();
             release(&mut staged, true);
             done?;

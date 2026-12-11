@@ -90,9 +90,37 @@
 ; l[k] + l[k+1] d + l[k+2] d d
 (defn attenuate :context value [(l : (array float)) (k : int) (d : float)]
   (fma (* (array/nth l (int/add k 2)) d) d (fma (array/nth l (int/add k 1)) d (array/nth l k))))
+; Strand draws reuse the reciprocal distance for both direction and attenuation. The caller
+; selects the sampling loop once per light so the inner sample loop has no material branch.
+(defn area-light :context value [(l : (array float)) (base : int) (world : vec3) (strand : bool)]
+  (let* [origin (at3 l (int/add base 1)) strength (array/nth l (int/add base 8))
+         axis (unit3 (at3 l (int/add base 9)))
+         reference (if (< (abs axis.z) 0.999) [0. 0. 1.] [0. 1. 0.])
+         u (unit3 (cross3 reference axis)) w (cross3 axis u)
+         side (let* [s (int (round (sqrt (array/nth l (int/add base 14)))))] (if (int/lt s 1) 1 s))
+         cells (float (int/mul side side))
+         ; rows outer, columns inner, the samples' sum order
+         area (fold [rows {:weighted [0. 0. 0.] :total 0.}] [row (range side)]
+               (fold [acc rows] [column (range side)]
+                 (let* [a (- (/ (+ (float column) 0.5) (float side)) 0.5)
+                        b (- (/ (+ (float row) 0.5) (float side)) 0.5)
+                        sa (* a (array/nth l (int/add base 12))) sb (* b (array/nth l (int/add base 13)))
+                        delta (- (fma3 [sb sb sb] w (fma3 [sa sa sa] u origin)) world)
+                        distance2 (dot3 delta delta)
+                        inverse (if strand (rsqrt distance2) 1.)]
+                   (if (and (> distance2 0.) (> inverse 0.))
+                     (let* [distance (if strand (* distance2 inverse) (sqrt distance2))
+                            ray (if strand (* delta inverse) (/ delta distance))
+                            facing (max (dot3 axis (neg3 ray)) 0.)
+                            attenuation (attenuate l (int/add base 15) distance)
+                            weight (if (> attenuation 0.) (/ (* strength facing) (* cells attenuation)) 0.)]
+                       {:weighted (fma3 ray [weight weight weight] acc.weighted) :total (+ acc.total weight)})
+                     acc))))]
+    {:direction (if (> (len3 area.weighted) 0.) (unit3 area.weighted) [0. 0. 0.]) :strength area.total}))
+
 ; light [base] (20 floats: kind, position 1, colour 4, strength 8, then per kind) seen from [world]:
 ; its direction and strength
-(defn scene-light :context value [(l : (array float)) (base : int) (world : vec3)]
+(defn scene-light :context value [(l : (array float)) (base : int) (world : vec3) (strand : bool)]
   (let* [kind (array/nth l base) strength (array/nth l (int/add base 8)) origin (at3 l (int/add base 1))]
     (cond
       (< kind 0.5) {:direction (unit3 (neg3 origin)) :strength strength}
@@ -107,26 +135,7 @@
                        (* falloff (if (< cosine (array/nth l (int/add base 13))) 0. (pow (max cosine 0.) (array/nth l (int/add base 14)))))
                        falloff)})
       :else
-        (let* [axis (unit3 (at3 l (int/add base 9)))
-               reference (if (< (abs axis.z) 0.999) [0. 0. 1.] [0. 1. 0.])
-               u (unit3 (cross3 reference axis)) w (cross3 axis u)
-               side (let* [s (int (round (sqrt (array/nth l (int/add base 14)))))] (if (int/lt s 1) 1 s))
-               cells (float (int/mul side side))
-               ; rows outer, columns inner, the samples' sum order
-               area (fold [rows {:weighted [0. 0. 0.] :total 0.}] [row (range side)]
-                     (fold [acc rows] [column (range side)]
-                       (let* [a (- (/ (+ (float column) 0.5) (float side)) 0.5)
-                              b (- (/ (+ (float row) 0.5) (float side)) 0.5)
-                              sa (* a (array/nth l (int/add base 12))) sb (* b (array/nth l (int/add base 13)))
-                              delta (- (fma3 [sb sb sb] w (fma3 [sa sa sa] u origin)) world)
-                              distance (len3 delta)]
-                         (if (> distance 0.)
-                           (let* [ray (/ delta distance) facing (max (dot3 axis (neg3 ray)) 0.)
-                                  attenuation (attenuate l (int/add base 15) distance)
-                                  weight (if (> attenuation 0.) (/ (* strength facing) (* cells attenuation)) 0.)]
-                             {:weighted (fma3 ray [weight weight weight] acc.weighted) :total (+ acc.total weight)})
-                           acc))))]
-          {:direction (if (> (len3 area.weighted) 0.) (unit3 area.weighted) [0. 0. 0.]) :strength area.total}))))
+        (if strand (area-light l base world true) (area-light l base world false)))))
 
 ; Blinn-Phong over the lights: p is the surface buffer, tex the sampled texel (white when untextured)
 (defn scene-surface :context value
@@ -137,7 +146,7 @@
          count (let* [c (int (array/nth p 73))] (if (int/lt c 64) c 64))
          lit (fold [acc {:primary (fma3 (at3 p 52) (at3 p 69) (at3 p 64)) :spec [0. 0. 0.]}] [i (range count)]
                (let* [base (int/add 84 (int/mul i 20))
-                      light (scene-light p base world)
+                      light (scene-light p base world false)
                       tint (at3 p (int/add base 4))
                       diffuse (* (max (dot3 n light.direction) 0.) light.strength)
                       shine (* (pow (max (dot3 n (unit3 (+ light.direction view))) 0.) (array/nth p 68)) light.strength)]
@@ -170,8 +179,8 @@
   (let* [d (int (fma (min (max (gpu/depth) 0.) 1.) 16777215. 0.5))]
     [(byte-at d 16) (byte-at d 8) (byte-at d 0) 1.]))
 
-; Scene3_world: the World pipeline's physically based fragment over the Scene3 vertex. The surface
-; buffer as Scene3's, the World block w (sun 28, sky 35, shadow 39-64, exposure 27, irradiance 0-26)
+; Scene3_world: the World pipeline's physically based fragment over the Scene3 vertex. Surface[75]
+; is -1 for a strand and -2 for a strand with no base texture. The World block w (sun 28, sky 35, shadow 39-64, exposure 27, irradiance 0-26)
 ; after the vertex buffers at 6; the base image is texture 7 (sampler 8), the prefiltered specular map
 ; 9 (10), the camera environment 11 (12) and the sun's depth map 13 (read by texel).
 (defn pow3 :context value [(v : vec3) (e : float)] [(pow v.x e) (pow v.y e) (pow v.z e)])
@@ -201,9 +210,11 @@
          e8 (fma3 (at3 w 24) (let* [b (* 0.546274 (fma x x (* -1. (* y y))))] [b b b]) e7)]
     [(max e8.x 0.) (max e8.y 0.) (max e8.z 0.)]))
 ; Karis' analytic split-sum environment BRDF (mobile approximation)
-(defn env-brdf :context value [(f0 : float) (roughness : float) (nov : float)]
+(defn env-brdf :context value [(f0 : float) (roughness : float) (nov : float) (strand : bool)]
   (let* [rx (fma roughness -1. 1.) ry (fma roughness -0.0275 0.0425) rz (fma roughness -0.572 1.04) rw (fma roughness 0.022 -0.04)
-         a004 (fma (min (* rx rx) (pow 2. (* -9.28 nov))) rx ry)
+         ; -9.28 * log(2), to express the same falloff with a natural exponent.
+         falloff (if strand (exp (* -6.432405835596293 nov)) (pow 2. (* -9.28 nov)))
+         a004 (fma (min (* rx rx) falloff) rx ry)
          abx (fma -1.04 a004 rz) aby (fma 1.04 a004 rw)
          s (fma f0 abx aby)]
     [s s s]))
@@ -213,10 +224,11 @@
   (let* [gv (* nol (sqrt (fma (* nov nov) (- 1. a2) a2))) gl (* nov (sqrt (fma (* nol nol) (- 1. a2) a2)))]
     (/ 0.5 (max (+ gv gl) 0.000001))))
 ; ks scales the specular lobe (the mirror blend in world-fragment)
-(defn eval-brdf :context value [(ns : vec3) (v : vec3) (l : vec3) (diffuse : vec3) (f0 : float) (a2 : float) (ks : float)]
+(defn eval-brdf :context value [(ns : vec3) (v : vec3) (l : vec3) (diffuse : vec3) (f0 : float) (a2 : float) (ks : float) (strand : bool)]
   (let* [h (unit3 (+ l v))
          nol (max (dot3 ns l) 0.0001) nov (max (dot3 ns v) 0.0001) noh (max (dot3 ns h) 0.) voh (max (dot3 v h) 0.0001)
-         f (pow (- 1. voh) 5.) fresnel (fma3 (- [1. 1. 1.] [f0 f0 f0]) [f f f] [f0 f0 f0])
+         x (- 1. voh) x2 (* x x)
+         f (if strand (* x (* x2 x2)) (pow x 5.)) fresnel (fma3 (- [1. 1. 1.] [f0 f0 f0]) [f f f] [f0 f0 f0])
          lobe (* (* ks (d-ggx noh a2)) (v-smith nov nol a2))]
     (fma3 [lobe lobe lobe] fresnel (/ (* diffuse (- [1. 1. 1.] fresnel)) 3.141592653589793))))
 (defn map-depth :context value [(c : vec4)]
@@ -248,7 +260,7 @@
 ; 15..17, 2x2 samples, inverse-square falloff; the other kinds are Scene3's
 (defn world-light :context value [(l : (array float)) (base : int) (world : vec3)]
   (if (< (array/nth l base) 3.5)
-    (scene-light l base world)
+    (scene-light l base world (< (array/nth l 75) -0.5))
     (let* [u (at3 l (int/add base 9)) w (at3 l (int/add base 12)) axis (at3 l (int/add base 15))
            strength (array/nth l (int/add base 8)) origin (at3 l (int/add base 1))
            area (fold [rows {:weighted [0. 0. 0.] :total 0.}] [row (range 2)]
@@ -266,7 +278,8 @@
 (defn world-fragment :context value
   [(color : vec4) (uv : vec2) (world : vec3) (normal : vec3) (surface : (array float)) (w : (array float))]
   (let* [p surface exposure (array/nth w 27)
-         tex (gpu/sample 7 uv) modulation (* (rgb color) (rgb tex)) alpha (* (* (array/nth p 59) color.w) tex.w)]
+         mode (array/nth p 75) strand (< mode -0.5)
+         tex (if (< mode -1.5) [1. 1. 1. 1.] (gpu/sample 7 uv)) modulation (* (rgb color) (rgb tex)) alpha (* (* (array/nth p 59) color.w) tex.w)]
     (cond
       (> (array/nth p 76) 1.5)
         (let* [a (transform p 84 [world.x world.y 0. 1.]) b (transform p 84 [world.x world.y 1. 1.])
@@ -279,7 +292,7 @@
                v (unit3 (- (at3 p 48) world))
                albedo (pow3 (* (at3 p 56) modulation) 2.2)
                rough (max (array/nth p 77) 0.03) a (* rough rough) a2 (* a a) f0 (array/nth p 78)
-               nov (max (dot3 n v) 0.0001) spec (env-brdf f0 rough nov)
+               nov (max (dot3 n v) 0.0001) spec (env-brdf f0 rough nov strand)
                ; below roughness 0.2 the reflection blends toward the full-resolution camera map
                ; (emitters and sun disc included), so the analytic highlights fade by the same weight
                ks (min (max (/ (array/nth p 77) 0.2) 0.) 1.)
@@ -291,13 +304,13 @@
                sun (at3 w 28) sun-nol (dot3 n sun)
                lit (if (and (> (array/nth w 31) 0.5) (> sun-nol 0.))
                      (let* [s (world-shadow w world normal)]
-                       (fma3 (* (* (eval-brdf n v sun albedo f0 a2 ks) (at3 w 32)) [sun-nol sun-nol sun-nol]) [s s s] base))
+                       (fma3 (* (* (eval-brdf n v sun albedo f0 a2 ks strand) (at3 w 32)) [sun-nol sun-nol sun-nol]) [s s s] base))
                      base)
                count (let* [c (int (array/nth p 73))] (if (int/lt c 64) c 64))
                total (fold [acc lit] [k (range count)]
                        (let* [at (int/add 84 (int/mul k 20)) light (world-light p at world) nol (dot3 n light.direction)]
                          (if (and (> nol 0.) (> light.strength 0.))
-                           (fma3 (* (* (* (eval-brdf n v light.direction albedo f0 a2 ks) (at3 p (int/add at 4)))
+                           (fma3 (* (* (* (eval-brdf n v light.direction albedo f0 a2 ks strand) (at3 p (int/add at 4)))
                                        [light.strength light.strength light.strength]) [3.141592653589793 3.141592653589793 3.141592653589793])
                                  [nol nol nol] acc)
                            acc)))]
