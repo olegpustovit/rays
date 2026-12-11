@@ -253,6 +253,15 @@ fn png_scanlines(png: &[u8]) -> Vec<u8> {
     let mut i = 8;
     while i < png.len() {
         let len = u32::from_be_bytes(png[i..i + 4].try_into().unwrap()) as usize;
+        let chunk_end = i + 8 + len;
+        let mut crc = !0u32;
+        for &byte in &png[i + 4..chunk_end] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb8_8320 } else { 0 };
+            }
+        }
+        assert_eq!(png[chunk_end..chunk_end + 4], (!crc).to_be_bytes());
         if &png[i + 4..i + 8] == b"IDAT" {
             data.extend_from_slice(&png[i + 8..i + 8 + len]);
         }
@@ -269,6 +278,12 @@ fn png_scanlines(png: &[u8]) -> Vec<u8> {
         if header & 1 == 0 {
             i += 5 + len;
         } else {
+            let (mut a, mut b) = (1u32, 0u32);
+            for &byte in &raw {
+                a = (a + u32::from(byte)) % 65521;
+                b = (b + a) % 65521;
+            }
+            assert_eq!(data[i + 5 + len..], ((b << 16) | a).to_be_bytes());
             return raw;
         }
     }

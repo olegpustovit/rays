@@ -293,6 +293,10 @@ pub struct Stats {
     pub pipeline_cache_entries: i64,
     pub uploaded_bytes: i64,
     pub gpu_duration_seconds: f64,
+    /// Latest submission on this renderer's queue.
+    pub gpu_submitted_epoch: i64,
+    /// Cumulative host waits on this renderer's queue.
+    pub gpu_host_waits: u64,
     pub retained_plan_hits: i64,
     pub retained_plan_misses: i64,
     pub sun_shadow_passes: i64,
@@ -307,6 +311,8 @@ pub const ZERO_STATS: Stats = Stats {
     pipeline_cache_entries: 0,
     uploaded_bytes: 0,
     gpu_duration_seconds: 0.0,
+    gpu_submitted_epoch: 0,
+    gpu_host_waits: 0,
     retained_plan_hits: 0,
     retained_plan_misses: 0,
     sun_shadow_passes: 0,
@@ -679,6 +685,8 @@ pub fn stats(value: &Renderer) -> Result<Stats, Error> {
         pipeline_cache_entries: scene_execution::pipeline_count(&renderer),
         uploaded_bytes: scene_execution::upload_bytes(&renderer),
         gpu_duration_seconds: timing.gpu_seconds,
+        gpu_submitted_epoch: timing.submitted_epoch,
+        gpu_host_waits: timing.host_waits,
         retained_plan_hits: retained.hits,
         retained_plan_misses: retained.misses,
         sun_shadow_passes: scene_execution::sun_shadow_passes(&renderer),

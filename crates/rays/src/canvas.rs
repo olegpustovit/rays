@@ -190,6 +190,10 @@ pub mod private {
 
     pub type NativeStats = rr::Stats;
 
+    pub fn readback(value: &Canvas) -> Result<(), String> {
+        RCanvas::readback(&value.0.resource).map_err(|e| message("Canvas.readback", &e))
+    }
+
     pub fn native_stats(value: &Canvas) -> Result<rr::Stats, String> {
         match value.0.execution.borrow().as_ref() {
             None => Ok(rr::ZERO_STATS),
