@@ -491,7 +491,7 @@ fn refined_ink_restricts_buoyancy_and_conserves_each_channel() {
 }
 
 #[test]
-fn refined_ink_budget_and_index_refusal_need_no_large_arrays() {
+fn refined_ink_budget_and_large_grid_need_no_large_arrays() {
     let rows = probe(
         "(let* [v (volume_shape [256 256 256] [0 0 0] [1 1 1])
          d (volume_shape [512 512 512] v.origin v.size)
@@ -500,16 +500,19 @@ fn refined_ink_budget_and_index_refusal_need_no_large_arrays() {
              (case i
                0 [(float one.velocity_bytes) (float one.dye_bytes) (float one.total_bytes)]
                1 [(float rgb.velocity_bytes) (float rgb.dye_bytes) (float rgb.total_bytes)]
-               :else [(float (ink_float_index_grid v)) 0.0 0.0]))
+               :else [(float (ink_index_grid d)) 0.0 0.0]))
            (array/range 3 :type int)))",
     );
     assert_eq!(rows[0], (335_544_320.0, 536_870_912.0, 872_415_232.0));
     assert_eq!(rows[1], (335_544_320.0, 1_610_612_736.0, 1_946_157_056.0));
-    assert_eq!(rows[2], (16_777_216.0, 0.0, 0.0));
+    assert_eq!(rows[2], (134_217_728.0, 0.0, 0.0));
+}
 
+#[test]
+fn refined_ink_refuses_a_grid_above_packed_vec3_addressing() {
     let root = probe_node(
-        "(let* [v (volume_shape [256 256 256] [0 0 0] [1 1 1])
-         d (volume_shape [512 512 512] v.origin v.size)
+        "(let* [v (volume_shape [1024 1024 1024] [0 0 0] [1 1 1])
+         d (volume_shape [2048 2048 2048] v.origin v.size)
          empty (array/vec3 0) source {:velocity empty :dye empty}
          step (ink_refined_solve (assoc v :velocity empty) (assoc d :dye empty)
                 source 0.1 1.0 16 false)]
@@ -518,10 +521,10 @@ fn refined_ink_budget_and_index_refusal_need_no_large_arrays() {
     let mut session = session::create(64, 64 * 1024 * 1024).unwrap();
     let context = context::create(context::Options::default()).unwrap();
     let Err(error) = session::cook(&mut session, None, &context, &root) else {
-        panic!("expected a typed float-index refusal before constructing the grids");
+        panic!("expected a typed index refusal before constructing the grids");
     };
     session::close(&mut session);
-    assert_eq!(error.code, "E_GPU_FLOAT_RANGE");
+    assert_eq!(error.code, "E_GPU_INDEX_RANGE");
 }
 
 #[test]

@@ -36,6 +36,7 @@
 // they arrive through onError on the poll after work completes, never in the dispatching frame.
 
 const WORKGROUP = 64;
+const ROW_GROUPS = 1048576 / WORKGROUP;
 const fail = message => { throw Object.assign(new Error(message), { code: 'E_KERNEL' }); };
 const kernelStatus = flags => flags & 4
   ? { code: 'E_RANGE', message: 'Integer shift count must be within [0, 63].' }
@@ -124,14 +125,14 @@ export async function createGpu(table, { onError = e => console.error(e), win = 
   // Records into `pass` the workgroup counts of a dispatch of at most `capacity` threads in groups of `group`
   // whose count is countIn.buffer[0] * mul / div (dispatch.rays, run.ml dispatch_arguments): the grid
   // is sized on the device, nothing is read. Returns the buffer for dispatchWorkgroupsIndirect.
-  const groupsOf = (pass, id, capacity, group, { buffer, mul = 1, div = 1 }) => {
+  const groupsOf = (pass, id, capacity, group, { buffer, mul = 1, div = 1 }, rowGroups = 0) => {
     groupsPipeline ??= device.createComputePipeline({ layout: 'auto',
       compute: { module: device.createShaderModule({ code: table.dispatch ?? fail('The kernel table has no dispatch arguments.'), label: 'dispatch arguments' }), entryPoint: 'dispatch_arguments' } });
-    const bound = own(`${id}:groups-bound`, 16, U.STORAGE | U.COPY_DST), groups = own(`${id}:groups`, 12, U.STORAGE | U.INDIRECT);
-    device.queue.writeBuffer(bound.buffer, 0, Uint32Array.of(capacity, mul, div, group));
+    const bound = own(`${id}:groups-bound`, 20, U.STORAGE | U.COPY_DST), groups = own(`${id}:groups`, 12, U.STORAGE | U.INDIRECT);
+    device.queue.writeBuffer(bound.buffer, 0, Uint32Array.of(capacity, mul, div, group, rowGroups));
     pass.setPipeline(groupsPipeline);
     pass.setBindGroup(0, device.createBindGroup({ layout: groupsPipeline.getBindGroupLayout(0), entries: [
-      { binding: 0, resource: { buffer } }, { binding: 1, resource: { buffer: bound.buffer, size: 16 } },
+      { binding: 0, resource: { buffer } }, { binding: 1, resource: { buffer: bound.buffer, size: 20 } },
       { binding: 2, resource: { buffer: groups.buffer, size: 12 } }] }));
     pass.dispatchWorkgroups(1);
     return groups.buffer;
@@ -160,7 +161,8 @@ export async function createGpu(table, { onError = e => console.error(e), win = 
       if (!encoder) gpu.poll();
       if (!Number.isInteger(count) || count < 0 || count >= 2 ** 32) fail('GPU count is not a 32-bit count.');
       const groups = Math.ceil(count / WORKGROUP);
-      if (groups > device.limits.maxComputeWorkgroupsPerDimension) fail('GPU count exceeds the dispatch limit.');
+      if (k.counts == null && groups > device.limits.maxComputeWorkgroupsPerDimension) fail('GPU count exceeds the dispatch limit.');
+      const rows = groups > 65535 && k.counts != null ? Math.ceil(groups / ROW_GROUPS) : 1;
       const outputs = k.output_widths.map((w, n) => ({ id: `${id}:out${n}`, width: w }));
       if (count === 0) return { count, outputs: outputs.map(o => ({ ...o, buffer: null })), cell: null };
       for (const w of [...k.output_widths, ...k.input_widths]) if (count * w * 4 > maxBinding) fail('GPU count exceeds native storage bounds.');
@@ -235,10 +237,10 @@ export async function createGpu(table, { onError = e => console.error(e), win = 
       // a device count sizes the grid on the device (groups to it, not to the capacity), as run.ml's does
       const record = encoder => {
         const pass = encoder.beginComputePass();
-        const indirect = countIn && k.counts != null ? groupsOf(pass, id, count, WORKGROUP, countIn) : null;
+        const indirect = countIn && k.counts != null ? groupsOf(pass, id, count, WORKGROUP, countIn, ROW_GROUPS) : null;
         pass.setPipeline(k.pipeline);
         pass.setBindGroup(0, device.createBindGroup({ layout: k.layout, entries }));
-        if (indirect) pass.dispatchWorkgroupsIndirect(indirect, 0); else pass.dispatchWorkgroups(groups);
+        if (indirect) pass.dispatchWorkgroupsIndirect(indirect, 0); else pass.dispatchWorkgroups(rows === 1 ? groups : ROW_GROUPS, rows);
         pass.end();
       };
       if (encoder) {

@@ -117,6 +117,15 @@ fn fast_kernels_print_for_every_fast_case() {
 }
 
 #[test]
+fn fast_integer_range_uses_invocation_id() {
+    let program = compile("(map (fn [(i : int)] (float (int/mod (int/add i (frame/index)) 4093))) (array/range 16777473 :type int))");
+    let shader = wgsl::kernel_fast(&program).unwrap_or_else(|d| die(d));
+    assert!(shader.source.contains("gid.x + gid.y * 1048576u"));
+    assert!(shader.source.contains("vec2<u32>(i, 0u)"));
+    assert!(shader.interface.iter().all(|binding| binding.binding != 0));
+}
+
+#[test]
 fn goldens_and_binding_numbering() {
     let mut programs = fixtures(1024);
     programs.push(("two_outputs", two_outputs()));
