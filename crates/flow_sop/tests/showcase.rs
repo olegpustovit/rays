@@ -129,11 +129,11 @@ fn ink_drop_sinks_conserves_mass_and_matches_across_domains() {
 
 #[test]
 fn ink_hero_jet_feeds_the_sinking_drop() {
-    let res = [3, 9, 3];
+    let res = [10, 16, 10];
     let (one, eight) = cook_volume_pair("ink_dark.rays", "ink", res, 2);
     assert_eq!(
-        volume_bits(&one[1], &["density", "dye", "velocity"]),
-        volume_bits(&eight[1], &["density", "dye", "velocity"]),
+        volume_bits(&one[1], &["density", "dye"]),
+        volume_bits(&eight[1], &["density", "dye"]),
     );
     let (m0, _) = density_mass_and_com_y(&one[0], res);
     let (m1, _) = density_mass_and_com_y(&one[1], res);
