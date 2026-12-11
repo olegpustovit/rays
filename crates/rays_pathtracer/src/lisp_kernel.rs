@@ -218,7 +218,38 @@ pub struct Facts {
 /// The kernels, in two sets checked apart: an accumulation frame's, and a preview's (when the camera moves).
 pub const PREVIEWS: [&str; 3] = ["preview", "preview-geometry", "preview-resolve"];
 
+
+const WAVE_PASSES: [&str; 14] = ["wf-gen-pass", "wf-extend-pass", "wf-volume-pass", "wf-shade-pass", "wf-accumulate-pass", "wf-finish-pass", "wf-propose-pass", "wf-connect-pass", "wf-classify-pass", "wf-shade-simple-pass", "wf-shade-special-pass", "wf-propose-simple-pass", "wf-propose-special-pass", "wf-shade-packed-flight-pass"];
+const SHADOW_PLANES: [&str; 8] = ["wfs0", "wfs1", "wfs2", "wfs3", "wfs4", "wfs5", "wfs6", "wfs7"];
+
+pub(crate) fn shadow_mask(f: &Facts) -> u8 {
+    let nee = !f.bsdf_only;
+    [nee && f.lights > 0, nee && f.world, nee && f.world && f.sun, f.panels > 0]
+        .into_iter().enumerate()
+        .fold(0, |mask, (i, active)| if active { mask | (3 << (2 * i)) } else { mask })
+}
+
+pub(crate) fn class_queues(f: &Facts) -> bool {
+    !f.volume && f.classes != (false, false, false)
+}
+
+fn shadow_plane_indices(f: &Facts) -> impl Iterator<Item = usize> {
+    let mask = shadow_mask(f);
+    (0..8).filter(move |&i| (mask & (1 << i)) != 0)
+}
+
+fn wave_inputs() -> impl Iterator<Item = (&'static str, Ty)> {
+    ["wfpath", "wfh0", "wfh1", "wfv0", "wfv1", "wfv2", "wfv3", "wfv4", "wffilm", "wfflight"]
+        .into_iter().chain(SHADOW_PLANES).chain(["wfp0", "wfp3", "wfp4", "wfp5"])
+        .map(|name| (name, array_of(Ty::Vec4)))
+        .chain([("wfpixels", array_of(Ty::Int)), ("wfslots", array_of(Ty::Int)), ("wfsample", Ty::Int)])
+}
+
 pub fn text(f: &Facts, preview_set: bool) -> String {
+    text_set(f, preview_set, false).expect("ordinary path tracer source")
+}
+
+fn text_set(f: &Facts, preview_set: bool, wave: bool) -> Result<String, String> {
     let (metallic, emissive, round) = f.classes;
     let with_volume = f.volume && !preview_set;
     let medium = if with_volume {
@@ -232,7 +263,7 @@ pub fn text(f: &Facts, preview_set: bool) -> String {
     } else {
         String::new()
     };
-    let u = |preview: bool| {
+    let uniforms = |preview: bool, (metallic, emissive, round)| {
         format!(
             "{{:eye eye :lens {} :fwd fwd :rgt rgt :up up :tan-half tanhalf :aspect aspect :focus focus :width width :height height :spp {} :bounces {} :frame frame :sky sky :ground ground :panels {} :lights {} :world {} :background {} :map-w {} :map-h {} :bg bg :sun-dir sundir :sun-cos suncos :sun-rad sunrad :sun-pdf {} :round-samples {} :preview {} :bsdf-only {} :instanced {} :colored {} :textured {} :lone {} :sphere-base spherebase :metallic {} :emissive {} :round {} :motion {} :inst-rows {} :strand-base strandbase{medium}}}",
             if preview { "0." } else { "lens" },
@@ -259,6 +290,7 @@ pub fn text(f: &Facts, preview_set: bool) -> String {
             if f.motion { 7 } else { 4 },
         )
     };
+    let u = |preview| uniforms(preview, (metallic, emissive, round));
     let args = "lights mats ids inst nrm cols uvs texels pan wmap cdf";
     let clear = f.world && f.background == 2;
     // the records are built inside each kernel, whose captures are then the placeholders themselves
@@ -276,6 +308,39 @@ pub fn text(f: &Facts, preview_set: bool) -> String {
             kernel(default, "preview-geometry", "(primary-geo v pixel)".to_string()),
             kernel(default, "preview-resolve", format!("(resolve-pixel pcol geo order pixel width height exposure {clear} grade contrast saturation vignette tint)")),
         ]
+    } else if wave {
+        let slot = "(slot : int)";
+        let indexed = "(slot : int) (lane : int)";
+        let mut passes = vec![
+            kernel(slot, WAVE_PASSES[0], "(wf-generate wfpath u wfsample slot (array/nth wfpixels slot))".to_owned()),
+            kernel(slot, WAVE_PASSES[1], "(wf-extend wfpath slot)".to_owned()),
+            kernel(indexed, WAVE_PASSES[3], format!("(wf-shade wfpath wfh0 wfh1 {}u {args} slot lane)",
+                if with_volume { "wfv0 wfv1 wfv2 wfv3 wfv4 " } else { "" })),
+            kernel(slot, WAVE_PASSES[4], "(wf-accumulate wfpath wffilm u wfsample slot)".to_owned()),
+            kernel(slot, WAVE_PASSES[5], format!("(wf-finish wffilm accum u lo hi {clear} slot (array/nth wfpixels slot))")),
+        ];
+        if with_volume {
+            passes.push(kernel(indexed, WAVE_PASSES[2], "(wf-volume wfpath wfh0 wfh1 u lights slot lane)".to_owned()));
+            passes.push(kernel(indexed, "wf-shade-packed-flight-pass", format!("(wf-shade-packed-flight wfpath wfh0 wfh1 wfflight u {args} slot lane)")));
+        } else {
+            let proposals = shadow_plane_indices(f).map(|i| format!(" :s{i} p.s{i}")).collect::<String>();
+            let shadow_inputs = SHADOW_PLANES.iter().enumerate().map(|(i, name)| {
+                if shadow_mask(f) & (1 << i) != 0 { format!("(array/nth {name} lane)") } else { "[0. 0. 0. 0.]".to_owned() }
+            }).collect::<Vec<_>>().join(" ");
+            passes.push(kernel(indexed, WAVE_PASSES[6], format!("(let* [p (wf-propose wfpath wfh0 wfh1 u {args} slot lane)] {{:p0 p.p0 :p1 p.p1 :p2 p.p2 :p3 p.p3 :p4 p.p4 :p5 p.p5{proposals}}})")));
+            passes.push(kernel("(lane : int)", WAVE_PASSES[7], format!(
+                "(wf-connect (array/nth wfp0 lane) (array/nth wfp3 lane) (array/nth wfp4 lane) (array/nth wfp5 lane) {shadow_inputs})",
+            )));
+            if class_queues(f) {
+                passes.push(kernel(indexed, "wf-classify-pass", "(let* [special (wf-special-material (wf-read-hit wfh0 wfh1 lane) u mats ids inst)] {:simple (if special 0. 1.) :special (if special 1. 0.) :slot (float slot)})".to_owned()));
+                let simple = uniforms(false, (false, false, false));
+                for (suffix, uniform) in [("simple", simple), ("special", u(false))] {
+                    passes.push(kernel("(lane : int)", &format!("wf-shade-{suffix}-pass"), format!("(wf-shade wfpath wfh0 wfh1 {uniform} {args} (array/nth wfslots lane) lane)")));
+                    passes.push(kernel("(lane : int)", &format!("wf-propose-{suffix}-pass"), format!("(let* [p (wf-propose wfpath wfh0 wfh1 {uniform} {args} (array/nth wfslots lane) lane)] {{:p0 p.p0 :p1 p.p1 :p2 p.p2 :p3 p.p3 :p4 p.p4 :p5 p.p5{proposals}}})")));
+                }
+            }
+        }
+        passes
     } else {
         vec![
             kernel("(pixel : int) (slot : int)", "trace", format!("(accumulate-pixel u lo hi {clear} {args} accum slot pixel)")),
@@ -283,9 +348,15 @@ pub fn text(f: &Facts, preview_set: bool) -> String {
             kernel(default, "resolve", format!("(resolve-accum (array/nth accum (array/nth order pixel)) exposure {clear} count grade contrast saturation vignette tint pixel width height)")),
         ]
     };
-    let declarations: Vec<String> = inputs(f).map(|(name, _)| format!("{name} (pt/{name})")).collect();
+    let declarations: Vec<String> = inputs(f).chain(wave.then(wave_inputs).into_iter().flatten())
+        .map(|(name, _)| format!("{name} (pt/{name})")).collect();
     let (source, library) = if with_volume { (VOLUME_TRACE_SOURCE, VOLUME_SOURCE) } else { (SOURCE, "") };
-    format!("(workspace pt {source}{library} (graph g :context value (let* [{} {}] 0.0)))", declarations.join(" "), kernels.join(" "))
+    let staged;
+    let source = if wave {
+        staged = crate::wavefront_lisp::stage_source(source, with_volume)?;
+        &staged
+    } else { source };
+    Ok(format!("(workspace pt {source}{library} (graph g :context value (let* [{} {}] 0.0)))", declarations.join(" "), kernels.join(" ")))
 }
 
 pub struct Kernel {
@@ -320,13 +391,15 @@ fn catalog() -> Catalog {
 /// types them only at its kernels' call sites, which is all it reaches.
 /// `checked` keeps the set's checked workspace for another evaluation of the same facts (the CPU oracle
 /// evaluates a fresh function per frame).
-fn functions(f: &Facts, preview_set: bool, checked: &mut Option<w::Workspace>) -> Result<(Vec<(String, FnId)>, e::Eval), String> {
+fn functions(f: &Facts, preview_set: bool, wave: bool, checked: &mut Option<w::Workspace>) -> Result<(Vec<(String, FnId)>, e::Eval), String> {
     let started = std::time::Instant::now();
     let workspace = match checked.clone() {
         Some(ws) => ws,
         None => {
-            let forms = syntax::parse(&text(f, preview_set)).map_err(|d| rays_diagnostic::to_string(&d))?;
-            match w::check(&scene_ops(f), false, true, None, &catalog(), &forms) {
+            let forms = syntax::parse(&text_set(f, preview_set, wave)?).map_err(|d| rays_diagnostic::to_string(&d))?;
+            let mut ops = scene_ops(f);
+            if wave { ops.extend(wave_inputs().map(|(name, ty)| placeholder_op(name, ty))); }
+            match w::check(&ops, false, true, None, &catalog(), &forms) {
                 (None, ds) => return Err(diagnostics(&ds)),
                 (Some(_), ds) if !ds.is_empty() => return Err(diagnostics(&ds)),
                 (Some(ws), _) => {
@@ -342,7 +415,14 @@ fn functions(f: &Facts, preview_set: bool, checked: &mut Option<w::Workspace>) -
     if std::env::var_os("RAYS_PT_TIME").is_some() {
         eprintln!("pt functions: parse {:.2}s check {:.2}s static {:.2}s", parsed.as_secs_f64(), (check_time - parsed).as_secs_f64(), (started.elapsed() - check_time).as_secs_f64());
     }
-    let names: &[&str] = if preview_set { &PREVIEWS } else { &["trace", "geometry", "resolve"] };
+    let names: Vec<_> = if preview_set { PREVIEWS.to_vec() } else if wave {
+        WAVE_PASSES.into_iter().filter(|name| match *name {
+            "wf-volume-pass" | "wf-shade-packed-flight-pass" => f.volume,
+            "wf-propose-pass" | "wf-connect-pass" => !f.volume,
+            "wf-classify-pass" | "wf-shade-simple-pass" | "wf-shade-special-pass" | "wf-propose-simple-pass" | "wf-propose-special-pass" => class_queues(f),
+            _ => true,
+        }).collect()
+    } else { vec!["trace", "geometry", "resolve"] };
     let mut found = Vec::new();
     for name in names {
         let path = vec!["g".to_string(), name.to_string()];
@@ -389,7 +469,7 @@ const BIG_STACK: usize = 256 << 20;
 
 fn fn_in(job: &mut FrontJob, name: &str) -> Result<FnId, String> {
     if !job.fns.iter().any(|(n, _)| n == name) {
-        let (fns, evaluated) = functions(&job.facts, PREVIEWS.contains(&name), &mut None)?;
+        let (fns, evaluated) = functions(&job.facts, PREVIEWS.contains(&name), WAVE_PASSES.contains(&name), &mut None)?;
         job.fns.extend(fns);
         job.evals.push(evaluated);
     }
@@ -479,6 +559,10 @@ fn deferred(name: &str, bound: FnId, inputs: &[Value], result: Ty) -> Result<flo
 
 pub const STRAND_STATS_KERNEL: &str = "trace-strand-stats";
 
+fn record_planes(prefix: char, count: usize) -> Ty {
+    Ty::Record((0..count).map(|index| (format!("{prefix}{index}").as_str().into(), Ty::Vec4)).collect())
+}
+
 fn front(job: &mut FrontJob, name: &str) -> Result<FrontResult, String> {
     let started = std::time::Instant::now();
     let strand_stats = name == STRAND_STATS_KERNEL;
@@ -486,8 +570,24 @@ fn front(job: &mut FrontJob, name: &str) -> Result<FrontResult, String> {
     let f = fn_in(job, name)?;
     let check_done = started.elapsed();
     let bound = e::bind_captures(f, &*replace_sources(job.values.clone()));
-    let inputs = if name == "trace" { vec![job.pixels.clone(), job.pixels.clone()] } else { vec![job.pixels.clone()] };
-    let residual = deferred(name, bound, &inputs, Ty::Vec4)?;
+    let compacted = matches!(name, "wf-extend-pass" | "wf-volume-pass" | "wf-shade-pass" | "wf-propose-pass" | "wf-classify-pass" | "wf-shade-packed-flight-pass");
+    let inputs = if matches!(name, "trace" | "wf-volume-pass" | "wf-shade-pass" | "wf-propose-pass" | "wf-classify-pass" | "wf-shade-packed-flight-pass") {
+        vec![job.pixels.clone(), job.pixels.clone()]
+    } else { vec![job.pixels.clone()] };
+    let result = match name {
+        "wf-gen-pass" | "wf-shade-pass" | "wf-shade-simple-pass" | "wf-shade-special-pass" | "wf-shade-packed-flight-pass" => record_planes('p', 6),
+        "wf-propose-pass" | "wf-propose-simple-pass" | "wf-propose-special-pass" => {
+            let Ty::Record(mut paths) = record_planes('p', 6) else { unreachable!() };
+            paths.extend(shadow_plane_indices(&job.facts).map(|i| (format!("s{i}").as_str().into(), Ty::Vec4)));
+            Ty::Record(paths)
+        }
+        "wf-connect-pass" => Ty::Record(vec![("p3".into(), Ty::Vec4), ("p4".into(), Ty::Vec4)]),
+        "wf-classify-pass" => Ty::Record(vec![("simple".into(), Ty::Float), ("special".into(), Ty::Float), ("slot".into(), Ty::Float)]),
+        "wf-extend-pass" => record_planes('h', 2),
+        "wf-volume-pass" => record_planes('v', 5),
+        _ => Ty::Vec4,
+    };
+    let residual = deferred(name, bound, &inputs, result)?;
     let term = e::residual::residual_view(residual).map_err(|d| rays_diagnostic::to_string(&d))?.term;
     let template = packed::compile_template(&packed::CompileOptions::default(), residual, &term).ok_or_else(|| format!("path tracer kernel {name} has no device template"))?;
     let options = emit::Options {
@@ -499,6 +599,7 @@ fn front(job: &mut FrontJob, name: &str) -> Result<FrontResult, String> {
         spheres: job.facts.spheres,
         skip_triangles: job.facts.skip_triangles,
         strand_stats,
+        uint32_inputs: if compacted { vec![0] } else { vec![] },
         ..Default::default()
     };
     let msl = emit::kernel(&options, &template).map_err(|d| format!("{name}: {}", rays_diagnostic::to_string(&d)))?;
@@ -529,7 +630,11 @@ pub fn print_kernel(t: &T, name: &str) -> Result<FrontResult, String> {
 }
 
 fn front_big(t: &T, name: &str, vulkan: bool) -> Result<FrontResult, String> {
-    let mut job = FrontJob { facts: t.facts.clone(), values: t.values.clone(), pixels: t.pixels.clone(), fns: t.fns.borrow().clone(), evals: std::mem::take(&mut *t.evals.borrow_mut()), vulkan };
+    let mut values = t.values.clone();
+    if WAVE_PASSES.contains(&name) {
+        values.extend(wave_inputs().map(|(name, ty)| (name.to_owned(), (ty.clone(), placeholder(&ty)))));
+    }
+    let mut job = FrontJob { facts: t.facts.clone(), values, pixels: t.pixels.clone(), fns: t.fns.borrow().clone(), evals: std::mem::take(&mut *t.evals.borrow_mut()), vulkan };
     let name = name.to_string();
     let handle = std::thread::Builder::new()
         .stack_size(BIG_STACK)
@@ -552,13 +657,44 @@ fn cached_front(t: &T, name: &str) -> Result<FrontResult, String> {
     if let Some(found) = FRONTS.with(|f| f.borrow().iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
         return Ok(found);
     }
-    let made = crate::lisp_kernel_cache::disk_cached(t, name, &|| front_big(t, name, ogpu_core::impl_::backend().as_deref() == Ok("vulkan")))?;
+    let print = || front_big(t, name, ogpu_core::impl_::backend().as_deref() == Ok("vulkan"));
+    let made = if WAVE_PASSES.contains(&name) { print()? } else { crate::lisp_kernel_cache::disk_cached(t, name, &print)? };
     FRONTS.with(|f| {
         let mut f = f.borrow_mut();
         f.insert(0, (key, made.clone()));
         f.truncate(FRONT_ENTRIES);
     });
     Ok(made)
+}
+
+pub(crate) fn surface_split_mask(t: &T) -> Result<u8, String> {
+    let mask = shadow_mask(&t.facts);
+    if mask == 0 { return Ok(0); }
+    let names = if class_queues(&t.facts) { &["wf-propose-simple-pass", "wf-propose-special-pass", "wf-connect-pass"][..] } else { &["wf-propose-pass", "wf-connect-pass"][..] };
+    for name in names {
+        if !wavefront_stage_fits(t, name)? { return Ok(0); }
+    }
+    Ok(mask)
+}
+
+fn wavefront_stage_fits(t: &T, name: &str) -> Result<bool, String> {
+    let (shader, _, _) = cached_front(t, name)?;
+    Ok(shader.interface.iter().all(|binding| binding.binding < 31))
+}
+
+pub(crate) fn surface_shade_fits(t: &T) -> Result<bool, String> {
+    if class_queues(&t.facts) {
+        Ok(wavefront_stage_fits(t, "wf-shade-simple-pass")? && wavefront_stage_fits(t, "wf-shade-special-pass")?)
+    } else {
+        wavefront_stage_fits(t, "wf-shade-pass")
+    }
+}
+
+pub(crate) fn volume_packing(t: &T) -> Result<Option<bool>, String> {
+    for (name, packed) in [("wf-shade-pass", false), ("wf-shade-packed-flight-pass", true)] {
+        if wavefront_stage_fits(t, name)? { return Ok(Some(packed)); }
+    }
+    Ok(None)
 }
 
 fn kernel_of(t: &T, lease: &renderer::renderer::Gpu, pipes: &pipelines::T, name: &str) -> Result<Rc<Kernel>, String> {
@@ -591,7 +727,33 @@ pub fn dispatch(
     table: &dyn Fn(&str) -> (Buffer, i64),
     name: &str,
 ) -> Result<(), String> {
+    dispatch_pass(t, lease, pipes, commands, count, pixels, slots, cell, std::slice::from_ref(into),
+        scene, extras, resident, status, None, words, table, name)
+}
+
+pub(crate) fn dispatch_pass(
+    t: &T,
+    lease: &renderer::renderer::Gpu,
+    pipes: &pipelines::T,
+    commands: &Commands,
+    count: i64,
+    pixels: &Buffer,
+    slots: Option<&Buffer>,
+    cell: &Buffer,
+    into: &[Buffer],
+    scene: Option<run::Scene>,
+    extras: Option<run::Extras>,
+    resident: Vec<Accel>,
+    status: Option<Buffer>,
+    active: Option<&Buffer>,
+    words: &dyn Fn(&str) -> Vec<f64>,
+    table: &dyn Fn(&str) -> (Buffer, i64),
+    name: &str,
+) -> Result<(), String> {
     let k = kernel_of(t, lease, pipes, name)?;
+    if k.msl.output_widths.len() != into.len() {
+        return Err(format!("{name}: expected {} output planes, got {}", k.msl.output_widths.len(), into.len()));
+    }
     let uniforms: Vec<Vec<f64>> = k
         .base
         .uniforms
@@ -608,8 +770,10 @@ pub fn dispatch(
         commands: Some(commands.clone()),
         reset_status: Some(false),
         status,
-        into: Some((into.clone(), cell.clone())),
-        scene,
+        into: Some((into[0].clone(), cell.clone())),
+        into_more: into[1..].to_vec(),
+        count: active.map(|active| (active.clone(), 1, 1)),
+        scene: scene.filter(|_| k.msl.scene.is_some()),
         extras,
         resident,
         ..Default::default()
@@ -784,7 +948,7 @@ fn cpu_here(facts: Facts, mut checked: Option<w::Workspace>, words: Vec<(String,
 fn cpu_run(facts: &Facts, checked: &mut Option<w::Workspace>, words: Vec<(String, Vec<f64>)>, values: Vec<(Symbol, Value)>, pixels: Value, name: &str) -> Result<Value, String> {
     let words = |n: &str| words.iter().find(|(k, _)| k == n).expect("uniform").1.clone();
     let value = |n: &str| values.iter().find(|(k, _)| k == n).expect("table").1.clone();
-    let (fns, _keep) = functions(facts, PREVIEWS.contains(&name), checked)?;
+    let (fns, _keep) = functions(facts, PREVIEWS.contains(&name), false, checked)?;
     let f = fns.iter().find(|(n, _)| n == name).map(|(_, f)| *f).ok_or_else(|| format!("no path tracer kernel {name}"))?;
     let types: Vec<(String, Ty)> = inputs(facts).map(|(n, ty)| (n.to_string(), ty)).collect();
     let bound = e::bind_captures(f, &|v| match v {

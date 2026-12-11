@@ -147,7 +147,7 @@ Tube and five-sided instances use the immediate pre-change sweep. The other base
 
 For tracing, 64 samples are eight accumulation batches of eight samples per pixel. Pass profiling uses one trace dispatch per batch. Ordinary CLI rendering uses up to three bands per batch for responsiveness. Each dispatch covers the full film and only the active band traces rays. Geometry setup runs before each output frame, then all eight batches reuse retained acceleration structures and pipelines. The fused shader runs up to four path iterations, including the primary ray. It binds the acceleration structures once per dispatch. The loop samples a new camera ray for each pixel sample.
 
-Run the strand-only scene with `RAYS_RENDER_PROFILE=passes RAYS_RENDER_PATH_STATS=1` to count Metal queries. The diagnostic replays the eight batches into scratch while the ordinary shader accumulates the image. Counts exclude the initial primary-geometry probe and Metal's opaque BVH internals. A candidate is a procedural intersection function invocation. An any-hit return is a shadow query with an occluder.
+Run the strand-only scene with `RAYS_PT_WAVEFRONT=0 RAYS_RENDER_PROFILE=passes RAYS_RENDER_PATH_STATS=1` to count Metal queries. The diagnostic replays the eight batches into scratch while the ordinary shader accumulates the image. Counts exclude the initial primary-geometry probe and Metal's opaque BVH internals. A candidate is a procedural intersection function invocation. An any-hit return is a shadow query with an occluder.
 
 | Warm frame at 1920×1080, 64 spp | Camera rays | Bounce rays | Shadow queries | Any-hit returns | Nearest / shadow candidate calls | Mean path rays |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -185,7 +185,7 @@ without a Vulkan ray-tracing GPU. Native end-to-end rendering is qualified on Me
 [Khronos acceleration structure builds and updates](https://docs.vulkan.org/spec/latest/chapters/accelstructures.html)
 
 Set `RAYS_PT_ANALYTIC_STRANDS=1` to reproduce the procedural cylinder for the
-same `"instanced"` material. Use `RAYS_RENDER_PROFILE=passes RAYS_RENDER_PATH_STATS=1`
+same `"instanced"` material. Use `RAYS_PT_WAVEFRONT=0 RAYS_RENDER_PROFILE=passes RAYS_RENDER_PATH_STATS=1`
 for the strand-only throughput comparison. Sum the ordinary `trace` GPU timings and
 divide the corresponding camera, continuation, and shadow query counts by that time.
 The replay is a separate dispatch and its timing is excluded from throughput.

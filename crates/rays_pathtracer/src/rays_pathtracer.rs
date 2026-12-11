@@ -170,6 +170,33 @@ impl VolumeTables {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WavefrontMode {
+    Auto,
+    Fused,
+    Wavefront,
+    SplitShadows,
+}
+
+impl WavefrontMode {
+    fn from_override(value: Option<&str>) -> Self {
+        match value {
+            Some("0" | "off") => Self::Fused,
+            Some("1") => Self::Wavefront,
+            Some("split") => Self::SplitShadows,
+            _ => Self::Auto,
+        }
+    }
+
+    fn selects(self, strands: bool, volume: bool) -> bool {
+        match self {
+            Self::Auto => strands,
+            Self::Fused => false,
+            Self::Wavefront | Self::SplitShadows => strands || volume,
+        }
+    }
+}
+
 pub struct PathTracer {
     pub lease: renderer::renderer::Gpu,
     pub device: Device,
@@ -184,6 +211,8 @@ pub struct PathTracer {
     /// a device mesh's corner gather, made on first use
     pub gather: Option<lisp_kernel::Gather>,
     pub strand_pack: Option<(b::Library, b::Pipeline)>,
+    wavefront: Option<crate::wavefront::Scratch>,
+    wavefront_mode: WavefrontMode,
     /// device mesh updates refit in place
     pub refits: i64,
     /// the last frame accumulated, so the film is a preview's history
@@ -663,6 +692,8 @@ fn create_tracer(o: &CreateOptions, width: i64, height: i64, scene_: &Scene) -> 
             kernels: vec![],
             gather: None,
             strand_pack: None,
+            wavefront: None,
+            wavefront_mode: WavefrontMode::from_override(std::env::var("RAYS_PT_WAVEFRONT").ok().as_deref()),
             refits: 0,
             from_accum: false,
             gpu: gpu_mesh_,
@@ -1276,6 +1307,7 @@ pub fn try_resize(t: &mut PathTracer, width: i64, height: i64) -> Result<bool, S
 /// The image keeps showing the last published picture, at its old size, until the new film publishes
 /// its first frame: an interactive resize (half size while moving) never flashes an empty viewport.
 fn resize_film(t: &mut PathTracer, width: i64, height: i64) -> Result<(), String> {
+    t.wavefront = None;
     let keep = if t.shared_film { t.published.take() } else { None };
     if let Some(f) = &t.film {
         // the published output is what the image samples (shared film); a read-back image owns its pixels
@@ -1328,6 +1360,7 @@ pub fn release_film(t: &mut PathTracer) -> Result<(), String> {
     destroy_film(keep, &film_);
     t.shown = shown;
     t.film = None;
+    t.wavefront = None;
     Ok(())
 }
 
@@ -1571,12 +1604,12 @@ fn encode_rgba(t: &PathTracer, commands: &Commands, slot: usize) -> Result<(), S
     flow_gpu::image_sink::encode(&t.convert, commands, &f.resolved, t.width, t.height, &f.outputs[slot]).map_err(|d| rays_diagnostic::to_string(&d))
 }
 
-fn encode_profiled(t: &PathTracer, commands: &Commands, name: &str, profile: bool, encode: impl FnOnce(&Commands) -> Result<(), String>) -> Result<(), String> {
+pub(crate) fn encode_profiled(queue: &Queue, commands: &Commands, name: &str, profile: bool, encode: impl FnOnce(&Commands) -> Result<(), String>) -> Result<(), String> {
     if !profile {
         return encode(commands);
     }
     // Metal reports submission timestamps. Put each diagnostic pass in its own submission.
-    let pass = b::begin_commands(&t.queue).map_err(gpu_err)?;
+    let pass = b::begin_commands(queue).map_err(gpu_err)?;
     let receipt = match encode(&pass).and_then(|()| b::commit(&pass).map_err(gpu_err)) {
         Ok(receipt) => receipt,
         Err(e) => {
@@ -1584,8 +1617,8 @@ fn encode_profiled(t: &PathTracer, commands: &Commands, name: &str, profile: boo
             return Err(e);
         }
     };
-    wait(&t.queue, receipt)?;
-    if let Some(seconds) = b::gpu_duration(&t.queue, receipt) {
+    wait(queue, receipt)?;
+    if let Some(seconds) = b::gpu_duration(queue, receipt) {
         eprintln!("pathtracer pass={name} gpu_ms={:.4}", seconds * 1000.);
     }
     Ok(())
@@ -1622,7 +1655,7 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
         let mut resident: Vec<Accel> = t.gpu.primitive.iter().cloned().collect();
         resident.extend(t.gpu.scene_blas.iter().cloned());
         let stats = (name == lisp_kernel::STRAND_STATS_KERNEL).then(|| lisp_kernel::strand_stats_buffer(&t.device, n)).transpose()?;
-        let result = encode_profiled(t, commands, name, t.profile || strand_stats, |commands| lisp_kernel::dispatch(
+        let result = encode_profiled(&t.queue, commands, name, t.profile || strand_stats, |commands| lisp_kernel::dispatch(
             kernels,
             &t.lease,
             &t.flow_pipelines,
@@ -1661,7 +1694,17 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
             // while the ordinary accumulation kernel still has the same inputs.
             run(true, &history, lisp_kernel::STRAND_STATS_KERNEL, &f.resolved)?;
         }
-        run(true, &history, "trace", &f.accum)?;
+        if let Some(scratch) = &t.wavefront {
+            let mut resident: Vec<Accel> = t.gpu.primitive.iter().cloned().collect();
+            resident.extend(t.gpu.scene_blas.iter().cloned());
+            let table = |name: &str| lisp_table(t, tables, &geo, &pgeo, &history, name);
+            crate::wavefront::encode(scratch, crate::wavefront::Frame {
+                queue: &t.queue, commands, kernels, lease: &t.lease, pipelines: &t.flow_pipelines, film: f, cell: &t.cell,
+                scene: scene_.clone(), extras: extras.clone(), resident: &resident, words: &words, tables: &table, profile: t.profile,
+            })?;
+        } else {
+            run(true, &history, "trace", &f.accum)?;
+        }
         if last {
             run(false, &history, "resolve", &f.resolved)?;
         }
@@ -1710,13 +1753,39 @@ pub fn render(t: &mut PathTracer, camera: &Camera) -> Result<(), String> {
     let strand_stats = !t.moving && t.gpu.shape.curves_only && t.gpu.curves.is_some() && t.volume.is_none()
         && t.gpu.tables.sphere_count == 0 && std::env::var_os("RAYS_RENDER_PATH_STATS").is_some()
         && ogpu_core::impl_::backend().as_deref() == Ok("metal");
-    let bands = if t.moving || t.profile || strand_stats { 1 } else { 1.max(t.bands.min(t.height.min(free_slots))) };
+    // Wavefront stage IDs use exact float integers and dispatch along one axis.
+    let size = t.width * t.height;
+    let wavefront = t.wavefront_mode.selects(t.gpu.shape.curves, t.volume.is_some())
+        && size <= 65_535 * 256
+        && t.gpu.tables.id_count <= 1 << 24
+        && t.gpu.tables.sphere_count < 1 << 24
+        && t.gpu.tables.instance_count <= 1 << 24;
+    let facts = lisp_facts(t);
+    let kernels = lisp_kernels(t, &facts)?;
+    if wavefront && !t.moving {
+        let volume = t.volume.is_some();
+        let classes = lisp_kernel::class_queues(&facts);
+        let split = if t.wavefront_mode == WavefrontMode::SplitShadows && !volume { lisp_kernel::surface_split_mask(&kernels)? } else { 0 };
+        let packing = if volume {
+            lisp_kernel::volume_packing(&kernels)?
+        } else {
+            (split != 0 || lisp_kernel::surface_shade_fits(&kernels)?).then_some(false)
+        };
+        if let Some(packing) = packing {
+            if t.wavefront.as_ref().is_none_or(|scratch| !scratch.matches(size, volume, packing, split, classes)) {
+                t.wavefront = Some(crate::wavefront::Scratch::new(&t.device, size, volume, packing, split, classes)?);
+            }
+        } else {
+            t.wavefront = None;
+        }
+    } else if !wavefront {
+        t.wavefront = None;
+    }
+    let bands = if t.moving || t.profile || strand_stats || t.wavefront.is_some() { 1 } else { 1.max(t.bands.min(t.height.min(free_slots))) };
     let rows_per_band = (t.height + bands - 1) / bands;
     let slot = t.next_output_slot;
     let previous = t.history_slot;
     let next = previous ^ 1;
-    let facts = lisp_facts(t);
-    let kernels = lisp_kernels(t, &facts)?;
     for index in 0..bands {
         let row_offset = index * rows_per_band;
         let rows = 1.max(rows_per_band.min(t.height - row_offset));
@@ -1942,6 +2011,7 @@ pub fn destroy(t: &mut PathTracer) {
         let _ = b::destroy_pipeline(&pack);
         let _ = b::destroy_library(&library);
     }
+    t.wavefront = None;
     flow_gpu::pipelines::close(&t.flow_pipelines);
     trace("pipelines");
     flow_gpu::image_sink::close(&t.convert);
@@ -2061,6 +2131,17 @@ pub mod private {
         let source = lisp_kernel::source(&kernels, &t.lease, &t.flow_pipelines, name)?;
         Ok((threads, source))
     }
+
+    /// Sets the same override as RAYS_PT_WAVEFRONT for the next settled frame.
+    pub fn set_wavefront_override(t: &mut PathTracer, value: Option<&str>) {
+        t.wavefront_mode = WavefrontMode::from_override(value);
+    }
+
+    pub fn wavefront_active(t: &PathTracer) -> bool { t.wavefront.is_some() }
+
+    pub fn wavefront_shadows_split(t: &PathTracer) -> bool { t.wavefront.as_ref().is_some_and(crate::wavefront::Scratch::splits_shadows) }
+
+    pub fn wavefront_materials_split(t: &PathTracer) -> bool { t.wavefront.as_ref().is_some_and(crate::wavefront::Scratch::splits_materials) }
 
     /// Times the film restarted: each mesh installed is one.
     pub fn edits(t: &PathTracer) -> i64 {

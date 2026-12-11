@@ -736,6 +736,45 @@ fn triangle_strand_shaders() {
     validate_spirv(&kernel, "triangle_strand_instances", "vulkan1.1spv1.4");
 }
 
+fn wavefront_shaders(volume: bool) {
+    let mut scene = facts();
+    scene.volume = volume;
+    if !volume {
+        scene.curves = Some(emit::Curves::Ribbon);
+        scene.skip_triangles = true;
+        scene.lights = 1;
+        scene.world = true;
+        scene.sun = true;
+        scene.panels = 1;
+        scene.classes = (true, true, true);
+    }
+    let t = lisp_kernel::compile(&scene).unwrap();
+    let mut stages = vec![("wf-gen-pass", 6), ("wf-extend-pass", 2), ("wf-shade-pass", 6),
+                          ("wf-accumulate-pass", 1), ("wf-finish-pass", 1)];
+    if volume {
+        stages.extend([("wf-volume-pass", 5), ("wf-shade-packed-flight-pass", 6)]);
+    } else {
+        stages.extend([("wf-propose-pass", 14), ("wf-connect-pass", 2),
+            ("wf-shade-simple-pass", 6), ("wf-shade-special-pass", 6),
+            ("wf-propose-simple-pass", 14), ("wf-propose-special-pass", 14)]);
+    }
+    for (name, planes) in stages {
+        let (kernel, _, _) = lisp_kernel::print_kernel(&t, name).unwrap();
+        assert_eq!(kernel.output_widths, vec![4; planes]);
+        if matches!(name, "wf-extend-pass" | "wf-shade-pass" | "wf-volume-pass") {
+            assert!(kernel.input_uint32[0], "{name} queue stores exact slot IDs");
+            assert!(kernel.counts.is_some(), "{name} needs GPU queue count");
+        }
+        validate_spirv(&kernel, name, "vulkan1.1spv1.4");
+    }
+    if !volume {
+        let (classifier, _, _) = lisp_kernel::print_kernel(&t, "wf-classify-pass").unwrap();
+        assert_eq!(classifier.output_widths, [1, 1, 1]);
+        assert!(classifier.input_uint32[0]);
+        validate_spirv(&classifier, "wavefront_material_classifier", "vulkan1.1spv1.4");
+    }
+}
+
 fn ribbon_aabb_volume() {
     use rays_math::vec3;
     use rays_pathtracer::mesh_build::strand_bounds;
@@ -881,6 +920,8 @@ fn main() {
             ("look_transport", look_transport),
             ("mixed_scene_strand_shaders", mixed_scene_strand_shaders),
             ("triangle_strand_shaders", triangle_strand_shaders),
+            ("wavefront_surface_shaders", || wavefront_shaders(false)),
+            ("wavefront_volume_shaders", || wavefront_shaders(true)),
             ("ribbon_aabb_volume", ribbon_aabb_volume),
             ("strand_instance_frame", strand_instance_frame),
         ],

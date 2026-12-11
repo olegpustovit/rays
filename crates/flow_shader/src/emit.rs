@@ -1591,7 +1591,6 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
         None => vec![],
         Some(b) => {
             let mut all: Vec<(bool, String, i64, &str)> = vec![
-                (true, format!("{} scene", structure_type(layout.scene_instances.is_some(), layout.scene_motion)), b, ""),
                 (false, "device const packed_float3* scene_vertices".to_owned(), b + 1, "scene_vertices["),
                 (false, "device const float4* scene_spheres".to_owned(), b + 2, "scene_spheres["),
             ];
@@ -1605,7 +1604,10 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
                 all.push((false, "device const float4* scene_strands".to_owned(), s, "scene_strands["));
                 all.push((true, format!("{} scene_curves", structure_type(triangle_strands, false)), s + 1, "scene_curves"));
             }
-            all.into_iter().filter(|(_, _, binding, name)| !(o.skip_triangles && *binding == b) && body.contains(name)).map(|(accel, declaration, binding, _)| (accel, declaration, binding)).collect()
+            // Reflection omits the triangle acceleration structure when all triangle queries are dead.
+            let triangles = body.contains(",scene)") || body.contains(",scene,");
+            let accel = (!o.skip_triangles && triangles).then(|| (true, format!("{} scene", structure_type(layout.scene_instances.is_some(), layout.scene_motion)), b));
+            accel.into_iter().chain(all.into_iter().filter(|(_, _, _, name)| body.contains(name)).map(|(accel, declaration, binding, _)| (accel, declaration, binding))).collect()
         }
     };
     let output_name = |k: usize| if outputs == 1 { "output".to_owned() } else { format!("output{k}") };
