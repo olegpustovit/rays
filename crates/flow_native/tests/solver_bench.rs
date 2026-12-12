@@ -1183,6 +1183,13 @@ fn solver_workload(solver: &str, resolution: [i64; 3], tier_b: bool, explicit_ma
         }
         if let Some((totals, sites)) = profile {
             report_cook_profile(frame, totals);
+            for site in sites {
+                let phases = flow_syntax::cook_profile::PHASES.into_iter().zip(site.phases)
+                    .filter(|(_, entry)| entry.allocations != 0)
+                    .map(|(phase, entry)| format!("{phase:?}={}", entry.allocations))
+                    .collect::<Vec<_>>().join(" ");
+                sample_line(&format!("cook site {frame} {} {phases}", site.name));
+            }
             if warm_budget {
                 use flow_syntax::cook_profile::Phase;
                 let wait = std::time::Duration::from_nanos(totals[Phase::DeviceWait as usize].nanos);
@@ -1191,13 +1198,6 @@ fn solver_workload(solver: &str, resolution: [i64; 3], tier_b: bool, explicit_ma
                     allocations == 0 && prep < std::time::Duration::from_millis(1),
                     "{solver} tier_b={tier_b} frame {frame}: {allocations} Rust allocations, {prep:?} CPU preparation"
                 );
-            }
-            for site in sites {
-                let phases = flow_syntax::cook_profile::PHASES.into_iter().zip(site.phases)
-                    .filter(|(_, entry)| entry.allocations != 0)
-                    .map(|(phase, entry)| format!("{phase:?}={}", entry.allocations))
-                    .collect::<Vec<_>>().join(" ");
-                sample_line(&format!("cook site {frame} {} {phases}", site.name));
             }
         }
         sample_line(&format!("host step {frame}: cook {cooked_ms:.3} ms; cook CPU {cpu_ms:?} ms; {allocations} thread allocations; {bytes} process bytes"));
