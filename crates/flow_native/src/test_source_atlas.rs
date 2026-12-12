@@ -7,9 +7,17 @@ fn ok<T>(r: Result<T, rays_diagnostic::Diagnostic>) -> T { r.unwrap_or_else(|d| 
 
 pub(crate) fn fixture(zoom: f64) -> (workspace_doc::T, lower::T) { fixture_of(include_str!("../../../sketches/source_atlas.rays"), zoom) }
 
+fn with_fixture_paths(sketch: &str, directory: &str) -> String {
+    let prefix = "../_out/source_atlas/";
+    let directory = directory.replace('\\', "/");
+    sketch.replace(prefix, &format!("{directory}/"))
+}
+
 /// A sketch over the atlas tables, reading the fixture's; the two camera sketches start at `zoom`.
 pub(crate) fn fixture_of(sketch: &str, zoom: f64) -> (workspace_doc::T, lower::T) {
-    let source = sketch.replace("../_out/source_atlas/", concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/source_atlas/")).replace("(initial_zoom : float 1.0)", &format!("(initial_zoom : float {zoom})")).replace("(center : vec3 [0.5 0.5 0.0])", if zoom > 1.0 { "(center : vec3 [0.625 0.625 0.0])" } else { "(center : vec3 [0.5 0.5 0.0])" });
+    let source = with_fixture_paths(sketch, concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/source_atlas"))
+        .replace("(initial_zoom : float 1.0)", &format!("(initial_zoom : float {zoom})"))
+        .replace("(center : vec3 [0.5 0.5 0.0])", if zoom > 1.0 { "(center : vec3 [0.625 0.625 0.0])" } else { "(center : vec3 [0.5 0.5 0.0])" });
     let catalog = ok(kinds::shared(None));
     let doc = workspace_doc::of_text(&workspace_doc::TextOptions::default(), &catalog, &source).unwrap_or_else(|ds| panic!("{}", ds.iter().map(rays_diagnostic::to_string).collect::<Vec<_>>().join("\n")));
     let lowered = ok(lower::of_checked(None, lower::Options { inputs: Some((*doc.inputs).clone()), ..Default::default() }, &doc.checked));
@@ -17,6 +25,15 @@ pub(crate) fn fixture_of(sketch: &str, zoom: f64) -> (workspace_doc::T, lower::T
 }
 
 pub(crate) fn result(lowered: &lower::T, name: &str) -> Value { lowered.evaluated.results.iter().find(|(n, _)| n == name).unwrap().1.clone() }
+
+#[test]
+fn source_atlas_fixture_paths_accept_windows_separators() {
+    let source = with_fixture_paths(
+        r#"(table/load "../_out/source_atlas/atlas.tsv")"#,
+        r"C:\projects\rays\fixtures\source_atlas",
+    );
+    assert_eq!(source, r#"(table/load "C:/projects/rays/fixtures/source_atlas/atlas.tsv")"#);
+}
 
 #[test]
 fn source_atlas_picking_eased_camera_and_native_only_table() {
