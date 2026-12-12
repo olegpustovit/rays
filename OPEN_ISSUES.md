@@ -243,17 +243,19 @@ Vulkan ICB re-encoding rebinds its slot. Open:
 
   | Fixture | Host prep ms before → after | Rust allocations before → after | Submissions / waits |
   |---|---:|---:|---:|
-  | Smoke A | 8.48 → 5.56 | 46,424 → 11,581 | 1 / 1 |
-  | Smoke B | 17.46 → 16.00 | 68,447 → 33,796 | 1 / 1 |
-  | Donor ink | 8.28 → 6.26 | 33,413 → 13,430 | 2 / 2 |
-  | Limited ink | 9.22 → 8.93 | 35,381 → 15,395 | 2 / 2 |
+  | Smoke A | 8.48 → 4.74 | 46,424 → 11,575 | 1 / 1 |
+  | Smoke B | 17.46 → 12.74 | 68,447 → 33,792 | 1 / 1 |
+  | Donor ink | 8.28 → 5.74 | 33,413 → 13,423 | 2 / 2 |
+  | Limited ink | 9.22 → 6.31 | 35,381 → 15,388 | 2 / 2 |
 
   Enable `RAYS_BENCH_HOST_PHASES=1` with `RAYS_BENCH=1` for exclusive per-phase samples. Remaining
-  allocations are concentrated in evaluator and binding paths, including fallback binding for
-  generated ranges. The zero-allocation and submillisecond targets are open. Asynchronous retention
-  also needs per-submission status storage and state rollback after a deferred error. Currently
-  reusing a runner can wait to preserve the preceding status before resetting its buffer. Driving
-  ink from the device count still needs indirect scheduling for the full dependent transport chain.
+  allocations are concentrated in binding. Per Smoke A step, fallback input preparation accounts
+  for 7,204, capture rewriting for 1,648, other binding for 1,790, and executor evaluation for 692. Set `RAYS_BENCH_BINDING_REJECTION=1` to see the first reason a site cannot reuse
+  its binding plan. Resident submissions now lease their own status buffers, and scratch retirement
+  is gated by queue completion. Nonblocking verdict polling and a detached lazy state journal are
+  tested together. The solver still validates before publishing its device grids. Connecting that
+  path to deferred verdicts, removing warm allocations, and bringing preparation under 1 ms remain
+  open. Ink's separate Courant submission remains until device transport scheduling merges.
 - **Resident path-tracer volumes.** `eb017fd37` prepares supported device grids and builds
   their majorants on the GPU. The CLI regression checks the resident route and zero volume readback
   for each of three written solver frames. A separate three-frame case covers host-backed scenes,

@@ -7,6 +7,7 @@ pub enum Phase {
     Planning,
     Binding,
     CachedBinding,
+    CaptureRewrite,
     FallbackBinding,
     Encoding,
     Submission,
@@ -17,8 +18,9 @@ pub enum Phase {
     Other,
 }
 
-pub const PHASES: [Phase; 12] = [
-    Phase::Evaluation, Phase::Planning, Phase::Binding, Phase::CachedBinding, Phase::FallbackBinding, Phase::Encoding,
+pub const PHASES: [Phase; 13] = [
+    Phase::Evaluation, Phase::Planning, Phase::Binding, Phase::CachedBinding, Phase::CaptureRewrite,
+    Phase::FallbackBinding, Phase::Encoding,
     Phase::Submission, Phase::DeviceWait, Phase::Extent, Phase::Publish, Phase::Retire, Phase::Other,
 ];
 

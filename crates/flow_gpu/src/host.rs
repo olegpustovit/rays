@@ -1911,9 +1911,15 @@ impl Scope {
         let plan = site.plan.borrow().clone();
         let level = match plan {
             Some(Some(plan)) if self.resolve.is_none() || !args.iter().any(Value::is_data_source) => self.planned(&site, &plan, args, live_, index_inputs),
-            _ => match phost::bind_arguments(packed, args, Some(false)) {
-                Ok(bound) => self.prepared(&bound, live_, index_inputs),
-                Err(d) => Err(d.message),
+            _ => {
+                let bound = {
+                    let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::CaptureRewrite);
+                    phost::bind_arguments(packed, args, Some(false))
+                };
+                match bound {
+                    Ok(bound) => self.prepared(&bound, live_, index_inputs),
+                    Err(d) => Err(d.message),
+                }
             },
         };
         let level = match level {
