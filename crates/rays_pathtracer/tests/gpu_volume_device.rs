@@ -87,12 +87,18 @@ fn resident_volume_matches_host() {
             Ok::<_, String>(pt::pixels(&tracer))
         };
         let mut comparisons = Vec::new();
+        let mut cubic_without_prefilter = None;
         for (scale, cubic, prefilter) in [(1., false, false), (0.5, true, false), (0.5, true, true)] {
             let device = render(medium(resident.clone(), scale, cubic, prefilter))?;
             let reference = render(medium(host.clone(), scale, cubic, prefilter))?;
             let worst = device.iter().zip(reference).map(|(a, b)| a.abs_diff(b)).max().unwrap_or(255);
             let glowing = device.chunks_exact(4).filter(|pixel| pixel[0] > 30).count();
             comparisons.push((worst, glowing));
+            if prefilter {
+                assert_ne!(Some(&device), cubic_without_prefilter.as_ref());
+            } else if cubic {
+                cubic_without_prefilter = Some(device);
+            }
         }
         Ok::<_, String>(comparisons)
     })();

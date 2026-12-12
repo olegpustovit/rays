@@ -749,7 +749,10 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   9-13 px band's peak power by at least 87% on each of three matched
   transects. Median width on five matched 10-90% fold transects at 270x480
   was 2.20 px without the prefilter and 2.25 px with it. The hero uses
-  `:prefilter 1` with cubic reconstruction.
+  `:prefilter 1` with cubic reconstruction. At 540x960, 128 spp and the
+  same frame 127, trace cost was 193.61 ms/spp for linear, 378.52 ms/spp
+  for hardware cubic, and 412.57 ms/spp for cubic with the prefilter.
+  These timings exclude the solver cook and installation.
 - On kyiv-win, one full-grid fused 1080x1920 export at eight samples per
   batch was stopped after free RAM fell from 11.72 GB to 2.85 GB in about
   one second. Renderer working set stayed near 2.15 GB. The one-sample
