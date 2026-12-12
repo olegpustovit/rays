@@ -44,6 +44,47 @@ fn cook(session: &mut session::T, root: &node::T, frame: i64) -> session::Output
     ok(session::cook(session, None, &context, root))
 }
 
+fn resident_volume_uses_device_budget() {
+    use flow_syntax::{ty::Ty, value::Value};
+
+    let (host, _, _) = native();
+    let resolution = [8; 3];
+    let count = 512;
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    let grid = solver_fixture::constant_grid(resident.as_ref(), count, Ty::Float, Value::Float(1.0));
+    resident.close();
+    drop(scope);
+    let volume = ok(volume::create_device(resolution, [0.0; 3], [1.0; 3], vec![("density".into(), grid)]));
+    let root = node::build::make(node::build::args("resident-budget"), None, Arc::new(move |_, _, _| {
+        Ok(node::Cooked { payload: payload::T::Volume(volume.clone()), instances: None })
+    }));
+    let mut session = session::create(8, 64).unwrap();
+    let cooked = cook(&mut session, &root, 0);
+    let again = cook(&mut session, &root, 0);
+    let cached = session::stats(&session);
+    let volume = payload::volume(&cooked.payload).unwrap();
+    let on_device = !volume::on_host(&volume) && volume::device(&volume).len() == 1;
+    let same = payload::ptr_eq(&cooked.payload, &again.payload);
+    session::close(&mut session);
+
+    let previous = mem::device_budget();
+    mem::set_device_budget(64);
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    let over_budget = resident.fill(&Ty::Array(Box::new(Ty::Float)), 1 << 18, &Value::Float(0.0));
+    resident.close();
+    drop(scope);
+    mem::set_device_budget(previous);
+    drop(root);
+    host::close(&host);
+
+    assert!(on_device && same);
+    assert_eq!(cached.hits, 1);
+    assert_eq!(cached.retained_payload_bytes, 0);
+    assert_eq!(over_budget.err().expect("device allocation exceeded its ceiling").code, "E_ARRAY_MEMORY");
+}
+
 fn smoke_scalar_storage_kernel_parity() {
     use flow_ir::core_ir::region::{rebuild, Rebuild};
     use flow_syntax::{ty::Ty, value::Value};
@@ -1252,6 +1293,7 @@ fn main() {
         ("gpu_smoke_strands_native", smoke_strands_native),
         ("gpu_smoke_step_consumes_resident_volumes", smoke_step_consumes_resident_volumes),
         ("gpu_scene_workload", scene_workload),
+        ("resident_volume_uses_device_budget", resident_volume_uses_device_budget),
         ("gpu_lowering_profile_smoke", || lowering_profile("smoke", [32; 3])),
         ("gpu_lowering_profile_ink", || lowering_profile("ink", [16; 3])),
         ("gpu_lowering_shader_hash_smoke", || lowering_shader_hash("smoke", [32; 3], 0xdafab733b103b4be)),

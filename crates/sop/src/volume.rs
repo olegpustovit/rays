@@ -195,12 +195,12 @@ pub fn ptr_eq(a: &T, b: &T) -> bool {
     Arc::ptr_eq(&a.0, &b.0)
 }
 
-/// One accounting component per grid, so grids shared between volumes are charged once.
+/// One host accounting component per materialised grid. The GPU allocator
+/// already charges resident grids to the device ledger.
 pub fn payload_components(v: &T) -> Vec<(i64, i64)> {
     match v.0.grids.get() {
         Some(grids) => grids.iter().map(|(_, g)| (g.data_id, g.values.len() as i64 * 8)).collect(),
-        // Device grids are float32 on the GPU; host materialisations keep f64.
-        None => v.0.device.iter().map(|(_, g)| (g.data_id, cells(v) * g.components as i64 * 4)).collect(),
+        None => Vec::new(),
     }
 }
 
@@ -342,7 +342,7 @@ mod device_tests {
         let density = device_grid(1, Arc::new(vec![0.0]), read).unwrap();
         let v = create_device([2, 2, 2], [0.0; 3], [1.0; 3], vec![("density".to_owned(), density)]).unwrap();
         let before = materialisations();
-        assert_eq!(payload_bytes(&v), 32, "device grids account as f32");
+        assert_eq!(payload_bytes(&v), 0, "resident grids do not consume host payload budget");
         assert_eq!(grid_types(&v), vec![("density".to_owned(), 1)]);
         assert!(!on_host(&v) && device(&v).len() == 1);
         assert_eq!(reads.load(Ordering::Relaxed), 0);
