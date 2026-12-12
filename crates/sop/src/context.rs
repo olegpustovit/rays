@@ -159,7 +159,7 @@ pub fn create(options: Options) -> Result<T, String> {
     input.t = time;
     input.frame = frame;
     input::validate(&input)?;
-    Ok(T {
+    let value = T {
         frame,
         state_epoch: options.state_epoch.unwrap_or(0),
         time,
@@ -171,7 +171,10 @@ pub fn create(options: Options) -> Result<T, String> {
         deferred: Arc::new(Mutex::new(Vec::new())),
         refused: Arc::new(Mutex::new(Vec::new())),
         cpu_consumers: Arc::new(BTreeMap::new()),
-    })
+    };
+    // A std mutex boxes its pthread lock on first use (macOS): take both here, so a warm cook allocates nothing.
+    drop((value.deferred.lock(), value.refused.lock()));
+    Ok(value)
 }
 
 pub fn frame(value: &T) -> i64 {

@@ -13,6 +13,18 @@ fn check(ok: bool, message: &str) {
     assert!(ok, "{message}");
 }
 
+/// Regression: a cook's settle points lock the context's mutexes; their first lock must not allocate (macOS boxes it).
+#[test]
+fn context_settle_points_do_not_allocate() {
+    let ctx = context::create(context::Options::default()).unwrap();
+    mem_sys::local_reset();
+    let before = mem_sys::local_alloc_count();
+    assert_eq!(context::refusals(&ctx), 0);
+    assert!(!context::device_refused(&ctx, 1));
+    assert!(context::settle(&ctx, true).is_empty());
+    assert_eq!(mem_sys::local_alloc_count() - before, 0);
+}
+
 #[test]
 fn dependencies() {
     let geometry_value = with_color(1.0, &fixture());

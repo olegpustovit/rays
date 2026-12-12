@@ -1766,6 +1766,8 @@ fn main() {
         ("gpu_smoke_128_explicit_mask", || workload_with_mask("smoke", [128; 3], false, true)),
         ("gpu_ink_128_b", || workload("ink", [128; 3], true)),
         ("gpu_ink_256_a", || workload("ink", [256; 3], false)),
+        // Regression: evaluated, frame 14 retries its Courant schedule on the host and frame 15 binds what it published.
+        ("gpu_ink_256_a_evaluated", || { flow_sop::volume_kernel::disable_replay(); workload("ink", [256; 3], false) }),
         ("gpu_ink_256_b", || workload("ink", [256; 3], true)),
     ];
     cases.push(("gpu_smoke_scalar_storage_kernel_parity", smoke_scalar_storage_kernel_parity));

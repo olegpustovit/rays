@@ -1218,9 +1218,7 @@ impl Scope {
                     let (first, next) = (arena.predecessor?, arena.current.destination?);
                     Some(arena.slots.recording(first, next).map(|recording| recording.commands.clone()))
                 });
-                if is_vulkan() {
-                    if let Some(expected) = pair { gpu_r(b::defer_compute(&encoder, expected))?; }
-                }
+                if let Some(expected) = pair { gpu_r(b::defer_compute(&encoder, expected))?; }
                 self.s.borrow_mut().pending = Some((c.clone(), encoder.clone()));
                 Ok((c, encoder))
             }
