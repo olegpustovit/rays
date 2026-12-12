@@ -329,9 +329,10 @@ fn baked_flow_fused_wavefront() {
     p::destroy(&mut tracer);
 }
 
-fn wavefront_medium_determinism(spectral: bool) {
+fn wavefront_medium_determinism(spectral: bool, cubic: bool) {
     if !common::gpu() { return; }
     let (scene, mut volume, camera) = smoke_scene();
+    volume.look.cubic_density = cubic;
     if spectral {
         volume.spectral = true;
         volume.scattering = [0.8, 2.5, 4.];
@@ -508,8 +509,9 @@ pub const CASES: &[(&str, fn())] = &[
     ("medium_smoke", smoke),
     ("medium_smoke_emission", smoke_emission),
     ("medium_determinism", determinism),
-    ("wavefront_medium_determinism", || wavefront_medium_determinism(false)),
-    ("wavefront_spectral_flow_determinism", || wavefront_medium_determinism(true)),
+    ("wavefront_medium_determinism", || wavefront_medium_determinism(false, false)),
+    ("wavefront_spectral_flow_determinism", || wavefront_medium_determinism(true, false)),
+    ("wavefront_cubic_spectral_flow_determinism", || wavefront_medium_determinism(true, true)),
     ("wavefront_selection_volume", || wavefront_selection(false)),
     ("wavefront_selection_strands_in_volume", || wavefront_selection(true)),
     ("strand_parity", strands),

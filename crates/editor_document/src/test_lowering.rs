@@ -396,12 +396,13 @@ fn scene_volume_lowers_with_medium_and_matches_manifest() {
     (scene/merge
       (scene/volume (ref smoke) :name "plume" :translate [1 2 3]
         :absorption [0.1 0.2 0.3] :scattering [0.8 0.7 0.6]
-        :phase 0.35 :emission [1.0 0.5 0.1] :density_scale 2.5 :steps 48)
+        :phase 0.35 :emission [1.0 0.5 0.1] :density_scale 2.5 :steps 48 :interpolation "Cubic")
       (scene/camera :name "cam"))))"#;
     let ws = ws_of_text(text);
     let scope = flow_graph::projection::of_graph(&catalog(), &ws.checked, "scene").unwrap();
     let card = scope.nodes.iter().find(|node| node.head == "scene/volume").expect("volume card");
     assert!(card.rows.iter().any(|row| row.ty == Some(flow_syntax::ty::volume())), "volume input port");
+    assert!(card.rows.iter().any(|row| row.key == flow_graph::flow_edit::ArgKey::Kw("interpolation".into())));
     let doc = lower(None, &ws);
     assert!(document::validate(&doc).is_ok(), "lowered volume workspace must validate");
     let scene = document::scene_graph(&doc);
@@ -412,6 +413,7 @@ fn scene_volume_lowers_with_medium_and_matches_manifest() {
     assert!(document::object_network(&doc, vols[0]).is_some(), "volume owns its sop network");
     assert_eq!(document::object_graph(&doc, vols[0]).as_deref(), Some("smoke"));
     let m = crate::objects::volume::to_medium(node).expect("medium");
+    assert!(m.look.cubic_density);
     assert_eq!(m.absorption, rays_math::vec3::create(0.1, 0.2, 0.3));
     assert_eq!(m.scattering, rays_math::vec3::create(0.8, 0.7, 0.6));
     assert!((m.phase_g - 0.35).abs() < 1e-12);
@@ -420,6 +422,11 @@ fn scene_volume_lowers_with_medium_and_matches_manifest() {
     assert!((m.density_scale - 2.5).abs() < 1e-12);
     assert_eq!(m.steps, 48);
     assert_eq!(m.light_steps, scene_core::volume::DEFAULT_LIGHT_STEPS);
+    let (edited, _, _) = crate::scene_sync::set_fields(None, &doc, document::Level::Scene, vols[0],
+        &[("interpolation".into(), param::Value::Choice("Linear".into()))]).unwrap().unwrap();
+    let edited_scene = document::scene_graph(&edited);
+    let edited_id = crate::objects::ids("volume", &edited_scene).next().unwrap();
+    assert!(!crate::objects::volume::to_medium(kg::find(&edited_scene, edited_id).unwrap()).unwrap().look.cubic_density);
     let world = crate::objects::world(&scene, vols[0]);
     let moved = rays_math::mat4::transform_point(&world, rays_math::vec3::zero());
     assert_eq!(moved, rays_math::vec3::create(1., 2., 3.));

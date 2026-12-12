@@ -215,6 +215,7 @@ pub struct Facts {
     pub volume_emission: bool,
     /// the medium's look (`rays::volume::Look`): density remap, blackbody emission, dual-lobe phase
     pub volume_remap: bool,
+    pub volume_cubic: bool,
     pub volume_blackbody: bool,
     pub volume_dual: bool,
 }
@@ -262,7 +263,7 @@ fn text_set(f: &Facts, preview_set: bool, wave: bool) -> Result<String, String> 
         let blackbody = f.volume_emission && f.volume_blackbody;
         let kelvin = if blackbody { "volkelvin" } else { "0." };
         let (gback, mix) = if f.volume_dual { ("volgback", "volmix") } else { ("0.", "0.") };
-        let look = format!("{{:remap {} :floor {floor} :gamma {gamma} :blackbody {blackbody} :kelvin {kelvin} :dual {} :g2 {gback} :mix {mix}}}", f.volume_remap, f.volume_dual);
+        let look = format!("{{:cubic {} :remap {} :floor {floor} :gamma {gamma} :blackbody {blackbody} :kelvin {kelvin} :dual {} :g2 {gback} :mix {mix}}}", f.volume_cubic, f.volume_remap, f.volume_dual);
         let flow = if f.volume_flow { "{:active true :offsets volflow :size volflowsize :frequency volflowfreq :phase volflowphase :strength volflowstrength}" } else { "(medium-plain-flow voldensity)" };
         format!(" :medium {{:shape (volume_shape volres volorigin volsize) :density voldensity :majorants volmajorants :absorption volabsorption :scattering volscattering :spectral {} :g volg :emits {} :temperature {temperature} :emission {emission} :threshold {threshold} :emit-direct {direct} :flow {flow} :look {look}}}", f.volume_spectral, f.volume_emission)
     } else {
@@ -537,6 +538,7 @@ fn check_sketch_here() -> Result<(), String> {
         volume_flow: false,
         volume_emission: false,
         volume_remap: false,
+        volume_cubic: false,
         volume_blackbody: false,
         volume_dual: false,
     };

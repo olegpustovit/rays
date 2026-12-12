@@ -1,6 +1,6 @@
 #version 450
 
-// One lane computes the maximum of one 8^3 brick and its one-cell interpolation halo.
+// One lane computes the maximum of one 8^3 brick and its interpolation halo.
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer Density { float density[]; };
 layout(std430, binding = 1) writeonly buffer ScaledDensity { float scaled[]; };
@@ -19,8 +19,9 @@ void main() {
     uvec3 brick = uvec3(index % bricks.x, index / bricks.x % bricks.y, index / (bricks.x * bricks.y));
     ivec3 first = ivec3(brick * 8u);
     ivec3 core_end = min(ivec3(shape.xyz), first + 8);
-    ivec3 begin = max(first - 1, ivec3(0));
-    ivec3 end = min(ivec3(shape.xyz), core_end + 1);
+    int halo = int(look.w);
+    ivec3 begin = max(first - halo, ivec3(0));
+    ivec3 end = min(ivec3(shape.xyz), core_end + halo);
     float bound = 0.0;
     for (int z = begin.z; z < end.z; ++z) {
         for (int y = begin.y; y < end.y; ++y) {
@@ -36,7 +37,7 @@ void main() {
         }
     }
     if (bound > 0.0) {
-        bound = max(bound * 1.0000009536743164, 1.17549435e-38);
+        bound = max(bound * (halo == 2 ? 1.0000076293945312 : 1.0000009536743164), 1.17549435e-38);
     }
     if (look.y != 0.0 || look.z != 1.0) {
         bound = pow(max(bound - look.y, 0.0), look.z);

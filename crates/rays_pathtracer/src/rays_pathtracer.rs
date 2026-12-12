@@ -1462,6 +1462,7 @@ fn lisp_facts(t: &PathTracer) -> lisp_kernel::Facts {
         volume_flow: t.volume.as_ref().is_some_and(|v| v.flow.is_some()),
         volume_spectral: t.volume.as_ref().is_some_and(|v| v.description.tracks_spectrally()),
         volume_emission: t.volume.as_ref().is_some_and(|v| v.temperature.is_some()),
+        volume_cubic: t.volume.as_ref().is_some_and(|v| v.description.look.cubic_density),
         volume_remap: t.volume.as_ref().is_some_and(|v| v.description.look.remaps()),
         volume_blackbody: t.volume.as_ref().is_some_and(|v| v.description.look.ramp == rays::volume::Ramp::Blackbody),
         volume_dual: t.volume.as_ref().is_some_and(|v| v.description.look.phase_mix > 0.),
@@ -1982,12 +1983,7 @@ pub fn set_world(t: &mut PathTracer, baked: Option<&rays::world::Baked>) -> Resu
 pub fn set_volume(t: &mut PathTracer, volume: Option<&Volume>) -> Result<(), String> {
     let next = if let Some(v) = volume {
         let bounds = v.majorants()?;
-        let upload = |name, values: &[f64]| {
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(values.len() * 4).map_err(|_| "path tracer volume upload allocation failed")?;
-            for &value in values { add_f32(&mut bytes, value); }
-            shared(&t.device, name, &bytes)
-        };
+        let upload = |name, values: &[f64]| upload_volume_values(&t.device, name, values);
         let density = upload("pathtracer-density", &v.density)?;
         let majorants = match upload("pathtracer-majorants", &bounds) {
             Ok(buffer) => buffer,
@@ -2004,10 +2000,7 @@ pub fn set_volume(t: &mut PathTracer, volume: Option<&Volume>) -> Result<(), Str
                 return Err(error);
             }
         };
-        let flow = v.flow.as_ref().filter(|flow| {
-            flow.strength > 0. && flow.frequency > 0. && flow.offsets.iter().any(|&v| v != 0.)
-        });
-        let flow = match flow.map(|flow| upload("pathtracer-flow-map", &flow.offsets)).transpose() {
+        let flow = match upload_volume_flow(&t.device, v) {
             Ok(buffer) => buffer,
             Err(error) => {
                 VolumeTables { description: v.clone(), density, majorants, temperature, flow: None, source: None }.destroy();
@@ -2022,6 +2015,18 @@ pub fn set_volume(t: &mut PathTracer, volume: Option<&Volume>) -> Result<(), Str
     };
     install_volume(t, next);
     Ok(())
+}
+
+fn upload_volume_values(device: &b::Device, label: &str, values: &[f64]) -> Result<Buffer, String> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(values.len() * 4).map_err(|_| "path tracer volume upload allocation failed")?;
+    for &value in values { add_f32(&mut bytes, value); }
+    shared(device, label, &bytes)
+}
+
+fn upload_volume_flow(device: &b::Device, volume: &Volume) -> Result<Option<Buffer>, String> {
+    volume.flow.as_ref().filter(|flow| flow.strength > 0. && flow.frequency > 0. && flow.offsets.iter().any(|&v| v != 0.))
+        .map(|flow| upload_volume_values(device, "pathtracer-flow-map", &flow.offsets)).transpose()
 }
 
 fn install_volume(t: &mut PathTracer, next: Option<VolumeTables>) {
@@ -2068,14 +2073,19 @@ pub fn set_scene_volume(t: &mut PathTracer, volume: Option<&SceneVolume>) -> Res
     prepare_scene_volume(t)?;
     let (density, majorants) = t.volume_prepare.as_ref().unwrap().prepare(&t.device, &t.queue, volume, &source_density)?;
     let temperature = volume.description.temperature.as_ref().map(|_| source_temperature.unwrap_or_else(|| density.clone()));
-    install_volume(t, Some(VolumeTables {
+    let mut tables = VolumeTables {
         description: volume.description.clone(),
         density,
         majorants,
         temperature,
         flow: None,
         source: Some(volume.source.clone()),
-    }));
+    };
+    tables.flow = match upload_volume_flow(&t.device, &tables.description) {
+        Ok(flow) => flow,
+        Err(error) => { tables.destroy(); return Err(error); }
+    };
+    install_volume(t, Some(tables));
     Ok(())
 }
 

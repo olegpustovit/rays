@@ -94,6 +94,7 @@ impl Prepare {
                     put_f32(&mut params, 16, volume.density_scale);
                     put_f32(&mut params, 20, medium.look.density_floor);
                     put_f32(&mut params, 24, medium.look.density_gamma);
+                    put_f32(&mut params, 28, if medium.look.cubic_density { 2. } else { 1. });
                     b::set_bytes(&encoder, 3, &params)?;
                     b::dispatch_threads(&encoder, (width, height, 1), (GROUP, 1, 1))
                 })();

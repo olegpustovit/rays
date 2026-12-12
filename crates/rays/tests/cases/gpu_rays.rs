@@ -758,6 +758,7 @@ fn gpu_rays_volume_look_matches_cpu() {
     let baseline = live_handles();
     let (sphere, smoke, key, cam) = sphere_frame();
     let look = volume::look(volume::Look {
+        cubic_density: false,
         density_floor: 0.2,
         density_gamma: 1.5,
         ramp: volume::Ramp::Blackbody,

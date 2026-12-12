@@ -4028,6 +4028,7 @@
         (field "flow_per_sample" "Trace flow detail per sample" (folder "Look") (bool) (bool false) (primary false) (vec3))
         (field "density_floor" "Density floor" (folder "Look") (float (soft 0 2) (hard 0 nil)) (float 0) (primary false) (vec3))
         (field "density_gamma" "Density gamma" (folder "Look") (float (soft 0.25 4) (hard 0.01 16)) (float 1) (primary false) (vec3))
+        (field "interpolation" "Density interpolation" (folder) (choice "Linear" "Cubic") (choice "Linear") (primary false) (vec3))
         (field "emission_ramp" "Emission ramp" (folder) (choice "Constant" "Blackbody") (choice "Constant") (primary false) (vec3))
         (field "emission_kelvin" "Kelvin per unit heat" (folder "Emission") (float (soft 100 4000) (hard 0 100000)) (float 1000) (primary false) (vec3))
         (field "phase_back" "Back lobe g" (folder "Look") (float (soft -0.95 0.95) (hard -0.999 0.999)) (float 0) (primary false) (vec3))

@@ -4,6 +4,10 @@
 /// Each bound includes a one-cell halo because trilinear gathers can read across the brick wall.
 /// The result covers the f32 gather as well as the CPU's f64 gather.
 pub fn majorant_grid(resolution: [usize; 3], density: &[f64]) -> Result<Vec<f64>, String> {
+    majorant_grid_with_halo(resolution, density, 1)
+}
+
+fn majorant_grid_with_halo(resolution: [usize; 3], density: &[f64], halo_cells: usize) -> Result<Vec<f64>, String> {
     let [nx, ny, nz] = resolution;
     if resolution.contains(&0)
         || nx.checked_mul(ny).and_then(|n| n.checked_mul(nz)) != Some(density.len())
@@ -25,7 +29,7 @@ pub fn majorant_grid(resolution: [usize; 3], density: &[f64]) -> Result<Vec<f64>
     bounds
         .try_reserve_exact(bx * by * bz)
         .map_err(|_| "path tracer majorant allocation failed")?;
-    let halo = |brick: usize, n: usize| (brick * 8).saturating_sub(1)..((brick + 1) * 8 + 1).min(n);
+    let halo = |brick: usize, n: usize| (brick * 8).saturating_sub(halo_cells)..((brick + 1) * 8 + halo_cells).min(n);
     for k in 0..bz {
         for j in 0..by {
             for i in 0..bx {
@@ -38,11 +42,12 @@ pub fn majorant_grid(resolution: [usize; 3], density: &[f64]) -> Result<Vec<f64>
                         }
                     }
                 }
-                // Leave room for float conversion and round-off in the three lerps.
+                // Allow for float conversion and round-off in the separable reconstruction.
                 let bound = if max == 0. {
                     0.
                 } else {
-                    (max * (1. + 8. * f32::EPSILON as f64)).max(f32::MIN_POSITIVE as f64) as f32
+                    let margin = if halo_cells == 2 { 64. } else { 8. };
+                    (max * (1. + margin * f32::EPSILON as f64)).max(f32::MIN_POSITIVE as f64) as f32
                 };
                 bounds.push(f64::from(bound));
             }
@@ -131,7 +136,8 @@ impl Volume {
 
     pub fn majorants(&self) -> Result<Vec<f64>, String> {
         self.validate_medium()?;
-        let mut bounds = majorant_grid(self.resolution, &self.density)?;
+        let halo = if self.look.cubic_density { 2 } else { 1 };
+        let mut bounds = majorant_grid_with_halo(self.resolution, &self.density, halo)?;
         if self.look.remaps() {
             // the remap is monotone, so the remapped bound bounds every remapped trilinear sample;
             // the margin covers the device's float pow
@@ -283,7 +289,7 @@ pub fn scene_volume(scene: &rays::scene3::Scene3) -> Result<Option<SceneVolume>,
         temperature,
         look: m.look,
     };
-    let flow_bake = if m.flow_per_sample { None } else { renderer::volume_flow_bake::Input::new(v, m) };
+    let flow_bake = if m.flow_per_sample || m.look.cubic_density { None } else { renderer::volume_flow_bake::Input::new(v, m) };
     Ok(Some(SceneVolume { description, source: v.clone(), density_scale: m.density_scale, flow_bake }))
 }
 

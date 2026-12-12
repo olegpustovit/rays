@@ -198,6 +198,14 @@ maps densities below 0.1 to zero and those above 0.3 to one, with a cubic transi
 For appearance alone, `scene/volume` applies `density_scale`, then `density_floor` and
 `density_gamma` at sample time. This keeps the solver's carried dye and density intact.
 
+`scene/volume :interpolation "Cubic"` reconstructs path-traced density with a
+positive cubic B-spline before the density floor and gamma. It smooths cell-scale
+edges and can soften features narrower than two cells. The default `"Linear"`
+retains trilinear density sampling. Cubic uses a two-cell halo on the brick
+majorants to cover every spline tap. Flow detail still applies after density
+reconstruction and uses the per-sample flow path with cubic. The raster preview
+and temperature samples retain linear reconstruction.
+
 The path tracer's optional `:spectral true` treats absorption and scattering as smooth,
 nonnegative spectra across three 80 nm bands from 420 to 660 nm. One uniformly drawn
 hero wavelength sets the sample locations in all three bands for the whole path.
