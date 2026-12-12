@@ -1,4 +1,4 @@
-use crate::core_exec::arena_buffers;
+use crate::core_exec::{arena_buffer_layout, arena_buffers};
 use crate::core_ir as c;
 use crate::core_lower;
 use crate::packed;
@@ -18,6 +18,19 @@ fn arena_buffer_plan() {
     // no two overlapping locals share; unplanned locals take nothing
     assert_eq!(plan(&first, &last, &[8, -1, 8, 4]), vec![0, -1, 0, -1]);
     assert_eq!(plan(&[0, 0], &[5, 5], &[8, 8]), vec![-1, -1]);
+}
+
+#[test]
+fn arena_buffer_layout_shares_only_disjoint_lifetimes() {
+    let first = [0, 1, 2, 3, 0, 0];
+    let last = [1, 2, 3, 4, 4, 4];
+    let size = [32, 32, 32, 32, 17, -1];
+    let layout = arena_buffer_layout(&first, &last, &size, 64).unwrap();
+    assert_eq!(layout.offsets, [Some(0), Some(64), Some(0), Some(64), Some(128), None]);
+    assert_eq!(layout.bytes, 145);
+    assert!(arena_buffer_layout(&[0, 0], &[1, 1], &[i64::MAX, 1], 64).is_none());
+    assert!(arena_buffer_layout(&[1], &[0], &[4], 64).is_none());
+    assert!(arena_buffer_layout(&[0], &[0], &[4], 0).is_none());
 }
 
 /// 20 regions over each other: an array/nth keeps them from fusing into one.

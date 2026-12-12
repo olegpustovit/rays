@@ -210,6 +210,14 @@ fn kept_value(resident: &dyn Resident, value: &Value) -> Result<Value, Diagnosti
 /// buffer each takes, -1 for a local alone in its buffer. Largest first; an array's first fitting
 /// buffer.
 pub fn arena_buffers(first: &[i64], last: &[i64], size: &[i64]) -> Vec<i64> {
+    let (mut assignment, buffers) = colour_intervals(first, last, size);
+    for (_, members) in &buffers {
+        if let [alone] = members.as_slice() { assignment[*alone] = -1; }
+    }
+    assignment
+}
+
+fn colour_intervals(first: &[i64], last: &[i64], size: &[i64]) -> (Vec<i64>, Vec<(i64, Vec<usize>)>) {
     let mut order: Vec<usize> = (0..size.len()).filter(|n| size[*n] >= 0).collect();
     order.sort_by(|a, b| size[*b].cmp(&size[*a]));
     // (class, members), in creation order
@@ -231,10 +239,38 @@ pub fn arena_buffers(first: &[i64], last: &[i64], size: &[i64]) -> Vec<i64> {
             }
         }
     }
-    for (_, members) in &buffers {
-        if let [alone] = members.as_slice() { assignment[*alone] = -1; }
+    (assignment, buffers)
+}
+
+/// Byte ranges for an allocation shared by queue-ordered scratch lifetimes.
+/// A negative size denotes a value that lives outside this arena. Scratch with
+/// no compatible colour still gets an offset in the same allocation.
+pub struct ArenaBufferLayout {
+    pub offsets: Vec<Option<i64>>,
+    pub bytes: i64,
+}
+
+pub fn arena_buffer_layout(first: &[i64], last: &[i64], size: &[i64], alignment: i64) -> Option<ArenaBufferLayout> {
+    if alignment <= 0 || first.len() != size.len() || last.len() != size.len() {
+        return None;
     }
-    assignment
+    for (index, &bytes) in size.iter().enumerate() {
+        if bytes >= 0 && (bytes == 0 || first[index] < 0 || last[index] < first[index]) {
+            return None;
+        }
+    }
+    let (_, colours) = colour_intervals(first, last, size);
+    let mut offsets = vec![None; size.len()];
+    let mut bytes = 0i64;
+    for (length, members) in colours {
+        let padding = (alignment - bytes % alignment) % alignment;
+        let offset = bytes.checked_add(padding)?;
+        bytes = offset.checked_add(length)?;
+        for member in members {
+            offsets[member] = Some(offset);
+        }
+    }
+    Some(ArenaBufferLayout { offsets, bytes })
 }
 
 #[derive(Clone, Debug)]
