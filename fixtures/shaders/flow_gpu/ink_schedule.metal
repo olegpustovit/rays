@@ -1,7 +1,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// The previous frame's count, kept on the device: the substep bound is min(last + 3, 32), 32 before any count.
+// Word 0: the previous frame's count (the substep bound is min(last + 3, 32), 32 before any count).
+// Word 1: the number of steps that needed more substeps than the bound (their own count is 0 then).
 kernel void ink_schedule(device const float* extent [[buffer(0)]],
     constant uint* config [[buffer(1)]], device float* predict [[buffer(2)]],
     device float* correct [[buffer(3)]], device uint* groups [[buffer(4)]],
@@ -13,6 +14,7 @@ kernel void ink_schedule(device const float* extent [[buffer(0)]],
     for (uint i = 0; i < cap; ++i) {
         if (rate <= as_type<float>(config[8 + i * 5])) { count = i + 1; break; }
     }
+    last[1] += (extent[2] == 0.0f && count == 0u) ? 1u : 0u;
     if (extent[2] != 0.0f) count = 0;
     last[0] = count;
     // Keep every later solver read defined even when this transaction will retry.

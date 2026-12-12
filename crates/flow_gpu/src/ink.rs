@@ -147,6 +147,7 @@ impl Transport {
         }
         gpu_r(b::dispatch_threads(encoder, (1, 1, 1), (1, 1, 1)))?;
         scope.s.borrow_mut().ink_schedule_result = Some((self.arguments.clone(), self.history.clone()));
+        scope.s.borrow_mut().ink_last = Some(self.last.clone());
         if opts.sparse_tiles.is_some() {
             for buffer in [&self.scratch, output].into_iter().chain(self.predicted.iter()) {
                 run::encode_float_fill(encoder, &scope.t.0.pipelines, buffer, n, &[0.0; 3])?;

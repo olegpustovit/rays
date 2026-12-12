@@ -824,6 +824,62 @@ fn ink_replay_courant_ramp() {
     assert_ne!(evaluated.first().map(|frame| &frame.1), evaluated.last().map(|frame| &frame.1), "the flow must move dye over the run");
 }
 
+/// A replayed ink step whose speed exceeds the substep cap: the device counts the overflow, the host reads the counter
+/// through the frame-delayed channel, invalidates the replays it covers (the next frame evaluates). Detection, not
+/// parity: the overflowed replayed frame is only flagged once its counter is read, so its output is not compared here.
+fn ink_replay_overflow_detected() {
+    const FRAMES: i64 = 16;
+    let (host, _, config) = native();
+    use context::dependencies::{self as deps, Fact};
+    let mut factories = lisp_sop::factories();
+    let size = [8, 8, 4];
+    use flow_syntax::{ty::Ty, value::Value};
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    let grid = |value| solver_fixture::constant_grid(resident.as_ref(), 256, Ty::Vec3, value);
+    let dye = grid(Value::Vec3(1.0, 0.5, 0.25));
+    factories.push(solver_fixture::volume_factory("overflow_seed", size, [1.0; 3], vec![("dye".into(), dye)]));
+    let flux = grid(Value::Vec3(4000.0, 0.0, 0.0));
+    let sources = vec![ok(volume::create_device(size, [0.0; 3], [1.0; 3], vec![("velocity".into(), flux)]))];
+    resident.close();
+    drop(scope);
+    let name = "overflow_source";
+    let args = node::build::Args { dependencies: deps::one(Fact::Frame), ..node::build::args(name) };
+    let source_node = node::build::make(args, None, Arc::new(move |_, _, _| {
+        let volume = sources[0].clone();
+        Ok(node::Cooked { payload: payload::T::Volume(volume), instances: None })
+    }));
+    let factory = sop::edit_graph::factory(sop::edit_graph::factory_args(name, name, &["Benchmark"]), 0,
+        Arc::new(move |_| Ok(source_node.clone())));
+    factories.push(sop::edit_graph::with_output(factory, "volume"));
+    let source = r#"(workspace overflow_transport
+      (defnode sop/overflow_probe :output volume [(seed : volume) (flow : volume)]
+        (let* [s (volume_shape [8 8 4] [0 0 0] [1 1 1])
+               dye (sop/volume_grid seed "dye" :type "vec3")
+               velocity (sop/volume_grid flow "velocity" :type "vec3")
+               faces (fluid_faces s (array/float 256 0.0))
+               flux (exact (fluid_at_faces s velocity faces))]
+          (sop/volume_pack (state [previous (assoc s :dye dye)]
+            (assoc s :dye (ink_transport s previous.dye flux 0.05))))))
+      (graph simulation :context sop (sop/overflow_probe (sop/overflow_seed) (sop/overflow_source))))"#;
+    let checked = check_solver(source, &factories);
+    let root = lower_solver(&checked, factories, config);
+    flow_sop::volume_kernel::enable_replay();
+    let mut session = session::create(8, 24 << 20).unwrap();
+    for frame in 0..FRAMES {
+        let ctx = context::create(context::Options { frame: Some(frame), state_epoch: Some(1), ..Default::default() }).unwrap();
+        let output = ok(session::cook(&mut session, None, &ctx, &root));
+        let volume = payload::volume(&output.payload).unwrap();
+        ok(volume::materialise(&volume));
+    }
+    session::close(&mut session);
+    let (_, replays) = host::solver_recording_counts(&host);
+    let overflows = host::ink_overflow_count(&host);
+    host::close(&host);
+    assert!(replays > 0, "the constant source must replay ink steps");
+    assert!(overflows > 0, "a replayed step past the substep cap must report its overflow through the counter");
+}
+
 fn ink_transport_schedule_parity(limited: bool) {
     let (host, queue, config) = native();
     use context::dependencies::{self as deps, Fact};
@@ -1836,6 +1892,7 @@ fn main() {
         // Regression: evaluated, frame 14 retries its Courant schedule on the host and frame 15 binds what it published.
         ("gpu_ink_256_a_evaluated", || { flow_sop::volume_kernel::disable_replay(); workload("ink", [256; 3], false) }),
         ("ink_replay_courant_ramp", ink_replay_courant_ramp),
+        ("ink_replay_overflow_detected", ink_replay_overflow_detected),
         ("gpu_ink_256_b", || workload("ink", [256; 3], true)),
     ];
     cases.push(("gpu_smoke_scalar_storage_kernel_parity", smoke_scalar_storage_kernel_parity));
