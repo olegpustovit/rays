@@ -18,6 +18,8 @@ cargo t --all                          # optional 240-second sequential check, s
 separate 900-second safety cutoff. It serializes GPU/window cases, prints slowest cases and
 appends `target/t-times.tsv`. Use `RAYS_SLOW=1 cargo t -p <crate> <filter>` for explicit qualification.
 
+Benchmarks and the solver gate need `RAYS_BENCH_NO_VALIDATION=1`, or msys64 at the end of PATH. The msys64 `ucrt64\bin` on PATH brings its own Vulkan loader and the validation layer first: device creation then fails with `VK_ERROR_LAYER_NOT_PRESENT` (VkResult -6) or runs several seconds slower, which trips the 5-second case cap.
+
 Stage tests: focused cases after edits, touched crates and consumers at stable checkpoints,
 affected native checks before commit. Save broad qualification for the final boundary.
 Keep focused warm checks under 30 seconds. Complete qualification uses the existing
