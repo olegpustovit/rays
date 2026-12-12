@@ -2,7 +2,7 @@
 
   (defn still_water :context sop [(res : vec3) (origin : vec3) (size : vec3) (flow : bool)]
     (let* [s (volume_shape res origin size)
-           zero (array/vec3 (grid_count s) [0.0 0.0 0.0])]
+           zero (exact (grid_map s (fn [(p : vec3)] (* p 0.0))))]
       (if flow (sop/volume_pack (assoc s :velocity zero))
         (sop/volume_pack (assoc s :dye zero)))))
 

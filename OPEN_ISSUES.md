@@ -725,6 +725,23 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   cubic-upsampled density into a filterable texture, with a majorant
   that bounds the baked samples.
 
+- At 336?588?336 dye cells, the constant zero seed allocated 1,593,188,352
+  Rust heap bytes on each cook through the reference evaluator. Opening a
+  residency scope for stateless volume packs also lets procedural seeds and
+  sources stay on the device. Changing the hero zero seed to a procedural grid
+  removed those recurring allocations. At frame 3, Rust live bytes fell from
+  6,926,603,094 to 202,738,261 and private commit after tracer installation
+  fell from 15,621,906,432 to 9,137,545,216 bytes. Private commit includes
+  driver allocations. The resident buffer ledger reached 7.90 GB at frame 3.
+  Tracer creation added 44 MB of private commit. Volume installation added
+  534 MB, consistent with the scaled f32 density grid and its R32Float
+  texture at about 266 MB each plus the brick tables. The seeded full-grid
+  preview stayed above the 5 GiB free-memory floor on kyiv-win.
+- The GPU regression checks that a deferred procedural source and both
+  refined dye grids stay resident through a cubic path-traced frame, with no
+  payload readbacks or materializations. The fixture also bounds private
+  footprint growth and Rust heap growth.
+
 ## Windows/Vulkan atlas fixtures
 
 These five failures reproduce on pre-volume `afe0b4b8c` with the atlas cases run separately.

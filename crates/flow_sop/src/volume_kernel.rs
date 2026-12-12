@@ -385,7 +385,8 @@ pub fn node(
     inputs: &[node::T],
     state: Option<&E::State>,
     elems: Option<&[(Symbol, Value)]>,
-    cooked_state_gpu: Option<&gpu::Config>,
+    gpu: &gpu::Config,
+    cooked_state: bool,
     reference: bool,
     strict: bool,
     approx: &flow_check::workspace::Paths,
@@ -411,9 +412,8 @@ pub fn node(
     let args_owned = args.to_vec();
     let sources_owned = sources.to_vec();
     let state_owned = state.cloned();
-    let cooked = cooked_state_gpu.cloned().map(|gpu| (
-        Mutex::new(CookState { state: E::create_state(), epoch: 0, last: None }), gpu,
-    ));
+    let cooked = cooked_state.then(|| Mutex::new(CookState { state: E::create_state(), epoch: 0, last: None }));
+    let gpu = gpu.clone();
     let elems_owned = elems.map(|e| e.to_vec());
     let mut deps = ak::dependencies(&data_val);
     if cooked.is_some() {
@@ -470,19 +470,8 @@ pub fn node(
                     _ => err("E_VOLUME", "Volume kernel data must be a record."),
                 }
             };
-            let Some((cooked, gpu)) = &cooked else { return force(&options); };
-            let mut cooked = cooked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let epoch = context::state_epoch(ctx);
-            let frame = context::frame(ctx);
-            if epoch != cooked.epoch || cooked.last.as_ref().is_some_and(|(previous, _)| frame < *previous) {
-                E::reset_state(&cooked.state, true);
-                cooked.epoch = epoch;
-                cooked.last = None;
-            }
-            if let Some((_, payload)) = cooked.last.as_ref().filter(|(previous, _)| frame == *previous) {
-                return Ok(Cooked { payload: payload.clone(), instances: None });
-            }
-            let scope = if gpu.fast && !reference {
+            let open_scope = |options: &mut executor::ForceOptions| {
+                if !gpu.fast || reference || op_owned != "sop/volume_pack" { return None; }
                 let fallback = options.resolve.clone().expect("volume resolver");
                 let vols = vols.clone();
                 let resolve: flow_ir::core_exec::ResolveFn = Arc::new(move |value| {
@@ -496,9 +485,26 @@ pub fn node(
                     options.resolve = Some(resolve);
                 }
                 scope
-            } else {
-                None
             };
+            let Some(cooked) = &cooked else {
+                let scope = open_scope(&mut options);
+                options.resident = scope.as_ref().map(|s| s.executor().clone());
+                let result = force(&options);
+                if let Some(scope) = scope { scope.executor().close(); }
+                return result;
+            };
+            let mut cooked = cooked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let epoch = context::state_epoch(ctx);
+            let frame = context::frame(ctx);
+            if epoch != cooked.epoch || cooked.last.as_ref().is_some_and(|(previous, _)| frame < *previous) {
+                E::reset_state(&cooked.state, true);
+                cooked.epoch = epoch;
+                cooked.last = None;
+            }
+            if let Some((_, payload)) = cooked.last.as_ref().filter(|(previous, _)| frame == *previous) {
+                return Ok(Cooked { payload: payload.clone(), instances: None });
+            }
+            let scope = open_scope(&mut options);
             // Classify the previous post-step grids before releasing the cached payload.
             if let (Some(scope), Some((_, payload::T::Volume(previous)))) = (&scope, &cooked.last) {
                 let evaluated = match &threshold_program {

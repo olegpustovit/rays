@@ -46,14 +46,87 @@ struct Rig {
 }
 
 fn rig(n: i64, sweeps: i64) -> Rig {
+    rig_for_source(&source(n, sweeps), "simulation", false)
+}
+
+fn rig_for_source(source: &str, name: &str, defer: bool) -> Rig {
     let lease = common::lease();
     let host = host::create(&|| 0.0, &lease);
     let config = gpu::Config { backend: Some(Arc::from(host::backend(&host))), fast: true, policy: gpu::Policy::Qualification, ..gpu::default() };
-    let forms = syntax::parse(&source(n, sweeps)).unwrap();
-    let workspace = ok(lower::workspace(None, vec![], lower::Options { gpu: config, ..Default::default() }, &forms));
-    let graph = workspace.graphs.iter().find(|g| g.name == "simulation").unwrap();
+    let forms = syntax::parse(source).unwrap();
+    let workspace = ok(lower::workspace(None, vec![], lower::Options { gpu: config, defer, ..Default::default() }, &forms));
+    let graph = workspace.graphs.iter().find(|g| g.name == name).unwrap();
     let root = lisp_sop::root(&workspace, graph).unwrap();
     Rig { host, queue: renderer::renderer::gpu_queue(&lease), root, session: session::create(8, 2 << 30).unwrap() }
+}
+
+/// A procedural source must reach both the refined solver and the tracer without a payload readback.
+fn gpu_refined_ink_trace_host_footprint() {
+    if !common::gpu() { return; }
+    use rays_editor::editor_renderer;
+    use rays_pathtracer::rays_pathtracer as trace;
+
+    let source = r#"(workspace refined_ink_host
+      (defn seed :context value [(n : float) (v : vec3)]
+        (let* [s (volume_shape [n n n] [-1 -1 -1] [2 2 2])
+               field (exact (grid_map s (fn [(p : vec3)] (* (max 0.0 (- 1.0 (length p))) v))))]
+          (assoc s :dye field)))
+      (graph dye :context sop (sop/volume_pack (seed 48.0 [0.8 0.2 0.1])))
+      (graph velocity :context sop
+        (let* [s (volume_shape [24 24 24] [-1 -1 -1] [2 2 2])]
+          (sop/volume_pack (assoc s :velocity (exact (grid_map s (fn [(p : vec3)] (* -0.1 p))))))))
+      (graph simulation :context sop
+        (sop/ink_solve_refined (ref velocity) (ref dye) (ref velocity) (ref dye)
+          :dt 0.04 :sweeps 2 :dye_advection "donor")))"#;
+
+    let mut seeds = rig_for_source(source, "dye", true);
+    let seed = cook(&mut seeds, 0);
+    let source_is_resident = !volume::device(&seed).is_empty() && !volume::on_host(&seed);
+    let source_reads = host::stats(&seeds.host).payload_readback_bytes;
+    drop(seed);
+    close(seeds);
+    assert!(source_is_resident, "the computed dye source must be born on the device");
+    assert_eq!(source_reads, 0);
+
+    let mut rig = rig_for_source(source, "simulation", true);
+    let baseline = mem_sys::phys_footprint();
+    let rust_baseline = mem_sys::peak_allocated_bytes();
+    let materialised = volume::materialisations();
+    let readback = host::stats(&rig.host).payload_readback_bytes;
+    let cooked = cook(&mut rig, 0);
+    let output_is_resident = !volume::device(&cooked).is_empty() && !volume::on_host(&cooked);
+    let vol = rays_editor::cook::volume_of_sop(&cooked).unwrap();
+    let medium = rays::volume::Medium {
+        look: rays::volume::Look { cubic_density: true, ..Default::default() },
+        ..rays::volume::smoke(3.0, 0.5, 0.3).unwrap()
+    };
+    let scene = d3::create(None, None, None, None, vec![d3::volume(Some(medium), vol)]).unwrap();
+    let (_, mesh, first, volume) = editor_renderer::traced_scene(&editor_renderer::empty_meshes(), &scene).unwrap();
+    let input = trace::Scene {
+        objects: vec![first], spheres: vec![], strands: vec![], lights: vec![],
+        environment: trace::Environment { sky: trace::Linear_color::rgb(0.65, 0.65, 0.65),
+            ground: trace::Linear_color::rgb(0.65, 0.65, 0.65), panels: vec![] },
+    };
+    let mut tracer = trace::create(&trace::CreateOptions { spp: Some(1), bounces: Some(1), ..Default::default() }, 16, 16, &input).unwrap();
+    trace::replace_mesh(&mut tracer, &mesh).unwrap();
+    trace::set_scene_volume(&mut tracer, volume.as_ref()).unwrap();
+    let camera = camera::perspective(None, None, None, vec3::create(0., 0., 4.), vec3::zero()).unwrap();
+    trace::render(&mut tracer, &camera).unwrap();
+    trace::flush(&mut tracer).unwrap();
+    let footprint = baseline.zip(mem_sys::phys_footprint()).map(|(before, after)| after - before);
+    let rust_peak = mem_sys::peak_allocated_bytes() - rust_baseline;
+    let reads = host::stats(&rig.host).payload_readback_bytes - readback;
+    let materialisations = volume::materialisations() - materialised;
+    trace::destroy(&mut tracer);
+    drop((cooked, scene, volume));
+    close(rig);
+
+    assert!(output_is_resident);
+    assert_eq!(materialisations, 0);
+    assert_eq!(reads, 0);
+    println!("refined ink cook plus trace: private footprint delta {footprint:?}, Rust peak increase {rust_peak}");
+    assert!(footprint.is_none_or(|bytes| bytes < 256 * 1024 * 1024));
+    assert!(rust_peak < 64 * 1024 * 1024);
 }
 
 fn cook(rig: &mut Rig, frame: i64) -> volume::T {
@@ -617,6 +690,7 @@ fn main() {
         ("gpu_strand_display_stays_resident", || gpu_strand_display_stays_resident(false)),
         ("gpu_strand_trace_stays_resident", || gpu_strand_display_stays_resident(true)),
         ("gpu_render_seek_steps_solver", gpu_render_seek_steps_solver),
+        ("gpu_refined_ink_trace_host_footprint", gpu_refined_ink_trace_host_footprint),
         ("gpu_volume_frame_stays_resident", gpu_volume_frame_stays_resident),
         ("gpu_one_slice_volume_frame_stays_resident", gpu_one_slice_volume_frame_stays_resident),
         ("gpu_volume_frame_bench_128_device", || bench(128, false)),
