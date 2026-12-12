@@ -217,9 +217,29 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   counts already known to the host. On M1 the median host gap fell from 67.7 to 48.8 ms for donor and
   from 161.2 to 71.2 ms for limited ink on the animated 192×336×192 fixture. Warm ink still needs two
   submissions. The host chooses the transport substep count from the projected flux's maximum Courant number.
+  Windows RTX 2080 Ti measurements, debug-optimized, from frame 4 onward. CPU is mean active cook-thread
+  time from the coarse Windows thread clock. Allocation counts and process allocation bytes are medians.
+
+  | Fixture | Cook CPU ms before → after | Thread allocations before → after | Process MiB before → after | Submissions / waits |
+  |---|---:|---:|---:|---:|
+  | Smoke A 128³ | 9.9 → 9.0 | 47,013 → 46,702 | 5.27 → 5.25 | 2 / 2 |
+  | Smoke B 128³ | 21.4 → 16.4 | 69,614 → 68,695 | 10.36 → 10.31 | 2 / 2 |
+  | Donor ink 128³ | 8.2 → 10.7 | 33,600 → 33,243 | 4.52 → 4.50 | 3 / 3 |
+  | Limited ink 128³ | 14.0 → 9.0 | 35,600 → 35,213 | 5.64 → 5.62 | 3 / 3 |
+  | Animated donor ink 192×336×192 | 23.4 → 27.3 | 62,018 → 60,912 | 11.15 → 11.09 | 2 / 2 |
+  | Animated limited ink 192×336×192 | 23.4 → 27.3 | 65,228 → 64,071 | 12.87 → 12.81 | 2 / 2 |
+
+  Borrowing uniform bytes and using stack storage for dispatch type checks and fill arguments
+  cuts some allocations. The zero-allocation and submillisecond targets are open. Driving ink
+  from the device count still needs indirect scheduling for the full dependent transport chain.
 - **Resident path-tracer volumes.** `eb017fd37` prepares supported device grids and builds
-  their majorants on the GPU. Host-backed scenes use the CPU preparation path.
-- **Session accounting (vol-cpu):** device grids charge as float32; editor cook ceiling 2 GiB (was 4 GiB ponytail).
+  their majorants on the GPU. The CLI regression checks the resident route and zero volume readback
+  for each of three written solver frames. A separate three-frame case covers host-backed scenes,
+  which use CPU preparation.
+- **Session accounting:** resident volume grids are charged by the device allocator. Host cook
+  accounting includes their float64 planes when materialised. The editor cook ceiling is 2 GiB.
+  The Vulkan solver budget regression retains a resident grid above the host ceiling and checks
+  `E_ARRAY_MEMORY` when a device allocation exceeds its ceiling.
 - **Solver lowering is 2.73 s for smoke and 3.36 s for ink**, above the 1.5 s target.
   Measured on Windows with `cargo t -p flow_native --test solver_bench gpu_lowering_profile`
   at `b7607c841` (debug-optimized test profile, 32^3 smoke and 16^3 ink).
