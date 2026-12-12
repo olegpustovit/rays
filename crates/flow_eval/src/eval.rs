@@ -3342,6 +3342,11 @@ pub fn replay_writes(state: &State, writes: &StepWrites, frame: i64) {
     }
     data.epoch = STATE_EPOCH.fetch_add(1, Ordering::Relaxed);
 }
+/// Whether a replay may install writes now: no host plane and no open or pending transaction.
+pub fn replay_clean(state: &State) -> bool {
+    let data = state.inner.lock().unwrap();
+    data.host.is_none() && data.transaction_depth == 0 && data.pending == 0
+}
 pub fn state_values(state:&State)->Vec<Value>{let state=state.inner.lock().unwrap();let mut values=state.before.values().cloned().chain(state.next.iter().map(|(_,v)| v.clone())).collect::<Vec<_>>();if let Some(host)=&state.host{values.extend(host.before.values().cloned().chain(host.next.iter().map(|(_,v)| v.clone())));}values}
 pub fn transaction<T>(state: &State, f: &mut dyn FnMut() -> Result<T, Diagnostic>) -> Result<T, Diagnostic> {
     let mut transaction = begin_transaction(state, false)?;
