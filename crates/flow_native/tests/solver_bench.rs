@@ -1039,26 +1039,9 @@ fn step_keeps_state_resident_extra(solver: &str, n: i64, tier_b: bool, submissio
     for frame in 0..6 {
         let before = host::stats(&host);
         let timing = ogpu::gpu_timing(&queue);
-        let ctx = context::create(context::Options { frame: Some(frame), ..Default::default() }).unwrap();
-        let measure = n == 128 && frame >= 4;
-        if measure { mem_sys::local_reset(); }
-        let capture = measure.then(|| flow_syntax::cook_profile::Capture::start(mem_sys::local_alloc_count));
-        let before_alloc = mem_sys::local_alloc_count();
         let started = Instant::now();
-        let cooked = ok(session::cook(&mut session, None, &ctx, &root));
-        let elapsed = started.elapsed();
-        let allocations = mem_sys::local_alloc_count() - before_alloc;
-        if let Some(capture) = capture {
-            use flow_syntax::cook_profile::Phase;
-            let totals = capture.finish();
-            let wait = std::time::Duration::from_nanos(totals[Phase::DeviceWait as usize].nanos);
-            let prep = elapsed.saturating_sub(wait);
-            assert!(
-                allocations == 0 && prep < std::time::Duration::from_millis(1),
-                "{solver} tier_b={tier_b} frame {frame}: {allocations} Rust allocations, {prep:?} CPU preparation"
-            );
-        }
-        sample_line(&format!("{solver} frame {frame} cooked in {elapsed:?}"));
+        let cooked = cook(&mut session, &root, frame);
+        sample_line(&format!("{solver} frame {frame} cooked in {:?}", started.elapsed()));
         let volume = payload::volume(&cooked.payload).unwrap();
         let after = host::stats(&host);
         let done = ogpu::gpu_timing(&queue);
@@ -1096,7 +1079,11 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
 }
 
 fn workload_with_mask(solver: &str, resolution: [i64; 3], tier_b: bool, explicit_mask: bool) {
-    if !enabled() { return; }
+    solver_workload(solver, resolution, tier_b, explicit_mask, false);
+}
+
+fn solver_workload(solver: &str, resolution: [i64; 3], tier_b: bool, explicit_mask: bool, warm_budget: bool) {
+    if !warm_budget && !enabled() { return; }
     let [nx, ny, nz] = resolution;
     let (host, queue, config) = native();
     sample_line(&format!("{solver} {nx}x{ny}x{nz} tier {}, building workload", if tier_b { "B" } else { "A" }));
@@ -1151,7 +1138,7 @@ fn workload_with_mask(solver: &str, resolution: [i64; 3], tier_b: bool, explicit
     let mut sampler = None;
     let capture_sites = std::env::var_os("RAYS_BENCH_HOST_SITES").is_some();
     let capture_phases = capture_sites || std::env::var_os("RAYS_BENCH_HOST_PHASES").is_some();
-    for frame in 0..if probe { 1 } else if profile { 4 } else { 23 } {
+    for frame in 0..if warm_budget { 6 } else if probe { 1 } else if profile { 4 } else { 23 } {
         if frame == 3 {
             sampler = sample_path.clone().map(sampler::start);
         }
@@ -1166,13 +1153,15 @@ fn workload_with_mask(solver: &str, resolution: [i64; 3], tier_b: bool, explicit
         }
         let cache_before = session::stats(&session);
         let cpu_start = thread_cpu_ns();
+        let ctx = context::create(context::Options { frame: Some(frame), ..Default::default() }).unwrap();
         mem_sys::local_reset();
-        let capture = (capture_phases && frame >= 4).then(|| flow_syntax::cook_profile::Capture::start_with_sites(mem_sys::local_alloc_count, capture_sites && frame == 4));
+        let capture = ((capture_phases || warm_budget) && frame >= 4).then(|| flow_syntax::cook_profile::Capture::start_with_sites(mem_sys::local_alloc_count, capture_sites && frame == 4));
         let alloc_count = mem_sys::local_alloc_count();
         let alloc_bytes = mem_sys::alloc_bytes_total();
         let started = Instant::now();
-        let cooked = cook(&mut session, &root, frame);
-        let cooked_ms = started.elapsed().as_secs_f64() * 1e3;
+        let cooked = ok(session::cook(&mut session, None, &ctx, &root));
+        let cook_elapsed = started.elapsed();
+        let cooked_ms = cook_elapsed.as_secs_f64() * 1e3;
         let allocations = mem_sys::local_alloc_count() - alloc_count;
         let bytes = mem_sys::alloc_bytes_total() - alloc_bytes;
         let cpu_ms = cpu_elapsed_ms(cpu_start);
@@ -1194,6 +1183,15 @@ fn workload_with_mask(solver: &str, resolution: [i64; 3], tier_b: bool, explicit
         }
         if let Some((totals, sites)) = profile {
             report_cook_profile(frame, totals);
+            if warm_budget {
+                use flow_syntax::cook_profile::Phase;
+                let wait = std::time::Duration::from_nanos(totals[Phase::DeviceWait as usize].nanos);
+                let prep = cook_elapsed.saturating_sub(wait);
+                assert!(
+                    allocations == 0 && prep < std::time::Duration::from_millis(1),
+                    "{solver} tier_b={tier_b} frame {frame}: {allocations} Rust allocations, {prep:?} CPU preparation"
+                );
+            }
             for site in sites {
                 let phases = flow_syntax::cook_profile::PHASES.into_iter().zip(site.phases)
                     .filter(|(_, entry)| entry.allocations != 0)
@@ -1589,7 +1587,7 @@ fn main() {
         ("gpu_lowering_shader_hash_smoke", || lowering_shader_hash("smoke", [32; 3], 0xdafab733b103b4be)),
         ("gpu_lowering_shader_hash_ink", || lowering_shader_hash("ink", [16; 3], 0x23e241c3ff159e79)),
         ("gpu_smoke_step_keeps_state_resident", || step_keeps_state_resident("smoke", 32, false, 1)),
-        ("gpu_smoke_128_step_keeps_state_resident", || step_keeps_state_resident("smoke", 128, false, 1)),
+        ("gpu_smoke_128_step_keeps_state_resident", || solver_workload("smoke", [128; 3], false, false, true)),
         ("gpu_smoke_b_step_keeps_state_resident", || step_keeps_state_resident("smoke", 64, true, 1)),
         ("gpu_open_smoke_b_step_keeps_state_resident", || step_keeps_state_resident_extra("smoke", 64, true, 1, " :open_top true")),
         ("gpu_ink_step_keeps_state_resident", || step_keeps_state_resident("ink", 32, true, 1)),
