@@ -258,7 +258,10 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   local to each site cut the number of Smoke A dispatches changing output bindings between frames
   from 33 to 3. Those remaining outputs feed the next step. Growing a publication ring when a reader
   pins an output changes which prior buffer feeds the next slot, so a replay needs stable solver
-  state separate from publication or bindings that account for the actual predecessor.
+  state separate from publication or recordings keyed by both predecessor and destination.
+  Disabling cross-site scratch reuse also raises the 32³ tier-B residency fixture's scratch peak
+  from 2,264,920 to 3,575,640 bytes, exceeding its 3,145,728-byte ceiling. A fixed layout must
+  assign nonoverlapping scratch lifetimes to shared buffers to preserve that ceiling.
 
   Resident submissions now lease their own status buffers, and scratch retirement
   is gated by queue completion. Nonblocking verdict polling and a detached lazy state journal are
