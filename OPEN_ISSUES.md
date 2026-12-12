@@ -216,8 +216,8 @@ Vulkan ICB re-encoding rebinds its slot. Open:
 - **Warm ink submissions fixed on Metal (`f3dea2a9d`).** The GPU selects the dye substep count from the
   projected-flux extent and enables the passes with indirect arguments. Shared-grid ink went from two
   warm submissions to one, with zero new device buffers from frame 4. Output retention still waits once
-  and reads a four-byte schedule verdict. Hostpath owns the retention wait. The refined hero path
-  still uses two submissions per warm step. Vulkan qualification is assigned to the RTX lane.
+  and reads a four-byte schedule verdict. Hostpath owns the retention wait. Vulkan qualification is
+  assigned to the RTX lane.
 
   M1 Metal debug, animated 192×336×192, two runs per mode with frames 3–22 of `solver_grid scene FILE ink 23`.
   Before and after use the same build with and without `RAYS_INK_HOST_TRANSPORT=1`. Times are milliseconds.
@@ -239,6 +239,25 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   The standalone compact sketch verified one submission, one wait, and zero allocations on frames 4–7.
   The capped residency case stalls during Metal device creation in Foundation bundle-directory enumeration
   on the shared M1 build tree. Its assertions were not reached in the capped run.
+- **Refined warm ink submissions fixed on Metal (`a0ceceaf8`).** The refined tank has no internal
+  solids. Its empty mask keeps the closed-face stencil and removes the host extent reduction over a
+  zero-filled mask. The existing device Courant schedule now runs with projection and fine dye
+  transport in one warm submission. Both hero scenes allocate zero new device buffers from frame 4.
+  The refined residency case compares every dye and density word over seven frames against the GPU
+  host-counted loop. It passed with a 2-to-3 substep change and a forced overflow replay, which also
+  allocated zero buffers. Case time was 1.07 s on Metal. The capped runner staged the test binary in
+  a small directory to avoid Foundation enumeration of the shared build directory.
+
+  M1 Metal debug, frames 4–9 of two 10-frame runs per variant using `solver_grid scene FILE ink 10`.
+  Both builds used the adaptive device schedule. Times are milliseconds.
+
+  | Refined scene, fine dye grid | GPU median/p90 before | GPU median/p90 after | Wall median/p90 before | Wall median/p90 after |
+  |---|---:|---:|---:|---:|
+  | Dark hero, 160×280×160 | 51.88 / 55.53 | 50.28 / 55.07 | 81.27 / 85.72 | 77.96 / 83.27 |
+  | White plume, 256×448×256 | 842.16 / 873.70 | 825.04 / 861.78 | 994.02 / 1097.87 | 965.85 / 983.31 |
+
+  The dark hero timing used half the authored dimensions on each axis. Full-grid dark and refined
+  Vulkan timings remain open.
 - **Resident path-tracer volumes.** `eb017fd37` prepares supported device grids and builds
   their majorants on the GPU. Host-backed scenes use the CPU preparation path.
 - **Session accounting (vol-cpu):** device grids charge as float32; editor cook ceiling 2 GiB (was 4 GiB ponytail).
