@@ -367,6 +367,7 @@ fn resident_record(resident: &dyn flow_ir::core_exec::Resident, value: &Value) -
 struct CookState {
     state: E::State,
     epoch: i64,
+    ink_substeps: flow_ir::core_exec::InkSubsteps,
     last: Option<(i64, payload::T)>,
 }
 
@@ -412,7 +413,7 @@ pub fn node(
     let sources_owned = sources.to_vec();
     let state_owned = state.cloned();
     let cooked = cooked_state_gpu.cloned().map(|gpu| (
-        Mutex::new(CookState { state: E::create_state(), epoch: 0, last: None }), gpu,
+        Mutex::new(CookState { state: E::create_state(), epoch: 0, ink_substeps: Default::default(), last: None }), gpu,
     ));
     let elems_owned = elems.map(|e| e.to_vec());
     let mut deps = ak::dependencies(&data_val);
@@ -479,13 +480,18 @@ pub fn node(
             if epoch != cooked.epoch || cooked.last.as_ref().is_some_and(|(previous, _)| frame < *previous) {
                 E::reset_state(&cooked.state, true);
                 cooked.epoch = epoch;
+                cooked.ink_substeps = Default::default();
                 cooked.last = None;
             }
             if let Some((_, payload)) = cooked.last.as_ref().filter(|(previous, _)| frame == *previous) {
                 return Ok(Cooked { payload: payload.clone(), instances: None });
             }
-            let scope = if gpu.fast && !reference {
-                let fallback = options.resolve.clone().expect("volume resolver");
+            let base_resolve = options.resolve.clone().expect("volume resolver");
+            let new_scope = |options: &mut executor::ForceOptions| {
+                options.resolve = Some(base_resolve.clone());
+                options.resident = None;
+                if !gpu.fast || reference { return None; }
+                let fallback = base_resolve.clone();
                 let vols = vols.clone();
                 let resolve: flow_ir::core_exec::ResolveFn = Arc::new(move |value| {
                     match resident_grid(&vols, value) {
@@ -493,15 +499,13 @@ pub fn node(
                         None => fallback(value),
                     }
                 });
-                let scope = gpu.backend.as_ref().and_then(|b| b.residency_with_resolver(true, Some(resolve.clone())));
-                if scope.is_some() {
-                    options.resolve = Some(resolve);
-                }
-                scope
-            } else {
-                None
+                let scope = gpu.backend.as_ref()?.residency_with_resolver(true, Some(resolve.clone()))?;
+                options.resolve = Some(resolve);
+                Some(scope)
             };
-            // Classify the previous post-step grids before releasing the cached payload.
+            let mut scope = new_scope(&mut options);
+            // Keep the previous post-step grids available to classify again on a retry.
+            let mut sparse_tiles = None;
             if let (Some(scope), Some((_, payload::T::Volume(previous)))) = (&scope, &cooked.last) {
                 let evaluated = match &threshold_program {
                     Some(program) => match executor::force(program, &options, context::input(ctx)) {
@@ -520,26 +524,49 @@ pub fn node(
                     let device_grid = |name| volume::device(previous).iter().find(|(key, _)| key == name)
                         .map(|(_, grid)| Value::Floats(grid.components, grid.handle.clone()));
                     if let (Some(density), Some(velocity)) = (device_grid("dye").or_else(|| device_grid("density")), device_grid("velocity")) {
-                        if let Err(error) = scope.volume_tiles(volume::resolution(previous).map(|n| n as u32), &density, &velocity, threshold) {
-                            scope.executor().close();
-                            return Err(error);
-                        }
+                        sparse_tiles = Some((volume::resolution(previous).map(|n| n as u32), density, velocity, threshold));
                     }
                 }
             }
-            cooked.last = None;
-            options.resident = scope.as_ref().map(|s| s.executor().clone());
-            options.state = Some(cooked.state.clone());
-            let mut result = None;
-            let transaction = E::transaction(&cooked.state, &mut || {
-                #[cfg(test)]
-                STATE_STEPS.set(STATE_STEPS.get() + 1);
-                result = Some(force(&options)?);
+            let attach_tiles = |scope: &Option<Box<dyn gpu::Residency>>| -> Result<(), Diagnostic> {
+                if let (Some(scope), Some((resolution, density, velocity, threshold))) = (scope, &sparse_tiles) {
+                    if let Err(error) = scope.volume_tiles(*resolution, density, velocity, *threshold) {
+                        scope.executor().close();
+                        return Err(error);
+                    }
+                }
                 Ok(())
-            });
+            };
+            attach_tiles(&scope)?;
+            cooked.last = None;
+            options.state = Some(cooked.state.clone());
+            let step = |options: &executor::ForceOptions, history: Option<flow_ir::core_exec::InkSubsteps>| {
+                flow_ir::core_exec::with_ink_transport(history.clone(), || E::transaction(&cooked.state, &mut || {
+                    #[cfg(test)]
+                    STATE_STEPS.set(STATE_STEPS.get() + 1);
+                    let result = force(options);
+                    if let Some(history) = &history {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        if history.load(Relaxed) == flow_ir::core_exec::INK_SUBSTEPS_OVERFLOW {
+                            history.store(0, Relaxed);
+                            return Err(V::fail(flow_ir::core_exec::INK_TRANSPORT_RETRY, "Retry ink transport with its host-counted Courant schedule."));
+                        }
+                    }
+                    result
+                }))
+            };
+            options.resident = scope.as_ref().map(|s| s.executor().clone());
+            let mut result = step(&options, Some(cooked.ink_substeps.clone()));
+            if result.as_ref().is_err_and(|d| d.code == flow_ir::core_exec::INK_TRANSPORT_RETRY) {
+                // ponytail: replay out-of-range Courant steps with the host count in a fresh scope.
+                if let Some(first) = scope.take() { first.executor().close(); }
+                scope = new_scope(&mut options);
+                attach_tiles(&scope)?;
+                options.resident = scope.as_ref().map(|s| s.executor().clone());
+                result = step(&options, None);
+            }
             if let Some(scope) = scope { scope.executor().close(); }
-            transaction?;
-            let result = result.expect("the committed volume cook made a payload");
+            let result = result?;
             cooked.last = Some((frame, result.payload.clone()));
             Ok(result)
         }),

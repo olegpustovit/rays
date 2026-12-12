@@ -643,6 +643,11 @@ fn array_ops()->Vec<Op>{
     }
     let argmax_out:Out=Arc::new(|ts|match ts.first(){Some(Ty::Array(t)) if matches!(t.as_ref(),Ty::Int|Ty::Float|Ty::Any)=>Ok(arr(Ty::Int)),_=>Err(fail("E_ARRAY_TYPE","array/segment_argmax needs an int or float array."))});
     ops.push(with_defaults(mk("array/segment_argmax",context::value(),signature(vec![("values",arr(Ty::Any)),("offsets",arr(Ty::Int))],vec![],None,vec![]),argmax_out,Arc::new(|_,_,a|segment_argmax(None,a.get_arg("offsets")?,a.get_arg("values")?))),"Array"));
+    ops.push(value_op("ink/transport_plan", vec![("rates", arr(Ty::Float)), ("dye", arr(Ty::Vec3)),
+        ("spacing", Ty::Vec3), ("dt", Ty::Float), ("limited", Ty::Bool)], vec![], None, vec![],
+        rec(vec![("params", arr(Ty::Vec4)), ("original", arr(Ty::Vec3))]), "Array",
+        Arc::new(|_, _, _| Ok(Value::Record(vec![("params".into(), Value::Floats(4, Arc::new(vec![]))),
+            ("original".into(), Value::Floats(3, Arc::new(vec![])))].into())))));
     let scatter_out:Out=Arc::new(|ts|scatter_type(ts));
     ops.push(with_defaults(mk("array/scatter_add",context::value(),signature(vec![("indices",arr(Ty::Int)),("values",arr(Ty::Any)),("size",Ty::Int)],vec![],None,vec![]),scatter_out,Arc::new(|_,_,a|scatter_add(a.get_arg("indices")?,a.get_arg("values")?,a.get_arg("size")?))),"Array"));
     ops.push(value_op("array/half", vec![("array", arr(Ty::Float))], vec![], None, vec![],

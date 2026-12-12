@@ -213,10 +213,9 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   ink_drop 4.28 s (retry), smoke/ink solve-node match 4.69 / 4.15 s on M1 debug.
 - **Run caps on Windows:** `flow_sop --lib` and `rays_editor` exceed the 60 s run. `rays_editor` also fails ~20 grouped
   UI/inspector cases (run_ui_frames, run_movers, inspector/spreadsheet/text cases) at base 41e69474a on Windows.
-- **Solver host gap and two ink submissions.** `d7fb693ea` reuses fixed-size count cells and skips reading
+- **Solver host preparation.** `d7fb693ea` reuses fixed-size count cells and skips reading
   counts already known to the host. On M1 the median host gap fell from 67.7 to 48.8 ms for donor and
-  from 161.2 to 71.2 ms for limited ink on the animated 192×336×192 fixture. Warm ink still needs two
-  submissions. The host chooses the transport substep count from the projected flux's maximum Courant number.
+  from 161.2 to 71.2 ms for limited ink on the animated 192×336×192 fixture. The Windows table below predates device-selected ink transport.
   Windows RTX 2080 Ti measurements, debug-optimized, from frame 4 onward. CPU is mean active cook-thread
   time from the coarse Windows thread clock. Allocation counts and process allocation bytes are medians.
 
@@ -243,19 +242,68 @@ Vulkan ICB re-encoding rebinds its slot. Open:
 
   | Fixture | Host prep ms before → after | Rust allocations before → after | Submissions / waits |
   |---|---:|---:|---:|
-  | Smoke A | 8.48 → 4.74 | 46,424 → 11,575 | 1 / 1 |
+  | Smoke A | 8.48 → 2.76 | 46,424 → 3,382 | 1 / 1 |
   | Smoke B | 17.46 → 12.74 | 68,447 → 33,792 | 1 / 1 |
   | Donor ink | 8.28 → 5.74 | 33,413 → 13,423 | 2 / 2 |
   | Limited ink | 9.22 → 6.31 | 35,381 → 15,388 | 2 / 2 |
 
   Enable `RAYS_BENCH_HOST_PHASES=1` with `RAYS_BENCH=1` for exclusive per-phase samples. Remaining
-  allocations are concentrated in binding. Per Smoke A step, fallback input preparation accounts
-  for 7,204, capture rewriting for 1,648, other binding for 1,790, and executor evaluation for 692. Set `RAYS_BENCH_BINDING_REJECTION=1` to see the first reason a site cannot reuse
+  allocations are concentrated in binding. The generated range plan uses zero allocations for 45 of
+  47 Smoke A dispatches. Fallback input preparation uses 413 allocations, capture rewriting 262,
+  other binding 1,787, and executor evaluation 692. Set `RAYS_BENCH_BINDING_REJECTION=1` to see why a site cannot reuse
   its binding plan. Resident submissions now lease their own status buffers, and scratch retirement
   is gated by queue completion. Nonblocking verdict polling and a detached lazy state journal are
   tested together. The solver still validates before publishing its device grids. Connecting that
   path to deferred verdicts, removing warm allocations, and bringing preparation under 1 ms remain
-  open. Ink's separate Courant submission remains until device transport scheduling merges.
+  open.
+- **Warm ink submissions fixed on Metal (`f3dea2a9d`).** The GPU selects the dye substep count from the
+  projected-flux extent and enables the passes with indirect arguments. Shared-grid ink went from two
+  warm submissions to one, with zero new device buffers from frame 4. Output retention still waits once
+  and reads a four-byte schedule verdict. The RTX 2080 Ti Vulkan donor and limited schedule cases
+  also pass bit-for-bit parity through forced overflow replay. The standard residency case recorded
+  one submission, one wait, and zero new buffers on frames 4–5.
+
+  M1 Metal debug, animated 192×336×192, two runs per mode with frames 3–22 of `solver_grid scene FILE ink 23`.
+  Before and after use the same build with and without `RAYS_INK_HOST_TRANSPORT=1`. Times are milliseconds.
+
+  | Transport | GPU median/p90 before | GPU median/p90 after | Wall median/p90 before | Wall median/p90 after |
+  |---|---:|---:|---:|---:|
+  | Donor | 280.0 / 317.0 | 265.6 / 296.0 | 337.9 / 386.7 | 314.0 / 364.4 |
+  | Limited | 377.1 / 427.1 | 354.0 / 403.0 | 440.2 / 552.2 | 416.0 / 503.0 |
+
+  With the original pass layout, comparing caps of 16 and 32 at the same live counts added about 0.26 ms
+  GPU per disabled donor substep and 0.31 ms per disabled limited substep, estimated from the median
+  differences. Warm encoding now uses the last count plus three, up to 32. The ping-pong schedule copies
+  the final buffer once on even counts and publishes it directly on odd counts.
+
+  The animated scene needed 8–14 donor and 11–15 limited substeps. The compact `sketches/ink_drop.rays`
+  stayed at 2 for 120 frames. The 256×448×256 refined hero plume reached 28 over 120 frames. The device
+  schedule allows 32 substeps. A step that exceeds its adaptive bound rolls back and retries with the host count.
+  The donor and limited Metal regressions compare all dye bits for three changing counts and one forced replay.
+  The standalone compact sketch verified one submission, one wait, and zero allocations on frames 4–7.
+  The capped residency case stalls during Metal device creation in Foundation bundle-directory enumeration
+  on the shared M1 build tree. Its assertions were not reached in the capped run.
+- **Refined warm ink submissions fixed on Metal (`a0ceceaf8`).** The refined tank has no internal
+  solids. Its empty mask keeps the closed-face stencil and removes the host extent reduction over a
+  zero-filled mask. The existing device Courant schedule now runs with projection and fine dye
+  transport in one warm submission. Both hero scenes allocate zero new device buffers from frame 4.
+  The refined residency case compares every dye and density word over seven frames against the GPU
+  host-counted loop. It passed with a 2-to-3 substep change and a forced overflow replay, which also
+  allocated zero buffers. Case time was 1.07 s on Metal. The capped runner staged the test binary in
+  a small directory to avoid Foundation enumeration of the shared build directory.
+
+  M1 Metal debug, frames 4–9 of two 10-frame runs per variant using `solver_grid scene FILE ink 10`.
+  Both builds used the adaptive device schedule. Times are milliseconds.
+
+  | Refined scene, fine dye grid | GPU median/p90 before | GPU median/p90 after | Wall median/p90 before | Wall median/p90 after |
+  |---|---:|---:|---:|---:|
+  | Dark hero, 160×280×160 | 51.88 / 55.53 | 50.28 / 55.07 | 81.27 / 85.72 | 77.96 / 83.27 |
+  | White plume, 256×448×256 | 842.16 / 873.70 | 825.04 / 861.78 | 994.02 / 1097.87 | 965.85 / 983.31 |
+
+  The dark hero timing used half the authored dimensions on each axis. The refined parity case also
+  passes on RTX 2080 Ti Vulkan. Frames 4 and 5 record one submission and one wait. The forced overflow
+  frame records three submissions and three waits with no new buffers. All seven frames match the
+  host-counted GPU loop bit for bit. Full-grid Vulkan timings remain open.
 - **Resident path-tracer volumes.** `eb017fd37` prepares supported device grids and builds
   their majorants on the GPU. The CLI regression checks the resident route and zero volume readback
   for each of three written solver frames. A separate three-frame case covers host-backed scenes,

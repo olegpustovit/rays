@@ -559,6 +559,10 @@ impl c::Resident for ProxyResident {
         let (region, args, source, locals, live) = (region.clone(), args.to_vec(), source.clone(), locals.to_vec(), live.clone());
         in_scope(&self.shared, &self.guard, move |r| r.executor().unfold(&region, &args, steps, &source, &locals, &live))
     }
+    fn ink_transport_plan(&self, rates: &Value, dye: &Value, spacing: [f64; 3], dt: f64, limited: bool, history: c::InkSubsteps) -> Result<Option<Value>, Diagnostic> {
+        let (rates, dye) = (rates.clone(), dye.clone());
+        in_scope(&self.shared, &self.guard, move |r| r.executor().ink_transport_plan(&rates, &dye, spacing, dt, limited, history))
+    }
     fn compact(&self, value: &Value) -> Result<Option<Value>, Diagnostic> {
         let value = value.clone();
         in_scope(&self.shared, &self.guard, move |r| r.executor().compact(&value))

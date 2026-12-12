@@ -292,6 +292,18 @@ pub fn extent() -> &'static Kernel {
     })
 }
 
+pub fn ink_schedule() -> &'static Kernel {
+    static KERNEL: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
+    KERNEL.get_or_init(|| {
+        let (source, bytes) = shader!("ink_schedule");
+        Kernel {
+            source: source.to_owned(), spirv: spirv(bytes, &range(6)),
+            entry: "ink_schedule".to_owned(), interface: interface(6, 1),
+            ..compaction().clone()
+        }
+    })
+}
+
 /// A triangle mesh's display normals from its resident P, one thread a point over groups of 256.
 /// Buffers: P, the corners, the CSR offsets and corners of each point, the normals, the count.
 pub fn normals() -> &'static Kernel {

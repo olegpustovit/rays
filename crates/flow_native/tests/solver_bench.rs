@@ -716,6 +716,183 @@ fn ink_limited_parity() {
     solver_parity_source("ink_limited", true, &source);
 }
 
+fn ink_transport_schedule_parity(limited: bool) {
+    let (host, queue, config) = native();
+    use context::dependencies::{self as deps, Fact};
+    let mut factories = lisp_sop::factories();
+    let size = [8, 8, 4];
+    use flow_syntax::{ty::Ty, value::Value};
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    let grid = |value| solver_fixture::constant_grid(resident.as_ref(), 256, Ty::Vec3, value);
+    let dye = grid(Value::Vec3(1.0, 0.5, 0.25));
+    factories.push(solver_fixture::volume_factory("schedule_seed", size, [1.0; 3], vec![("dye".into(), dye)]));
+    // Both paths start with counts 1, 3, 6. Exceed the adaptive bound in both modes
+    // and the absolute device bound in donor mode.
+    let overflow_speed = if limited { 26.0 } else { 100.0 };
+    let sources = [0.3, 6.0, 14.0, overflow_speed].map(|speed| {
+        let flux = grid(Value::Vec3(speed, 0.0, 0.0));
+        ok(volume::create_device(size, [0.0; 3], [1.0; 3], vec![("velocity".into(), flux)]))
+    });
+    resident.close();
+    drop(scope);
+    let name = "schedule_source";
+    let args = node::build::Args { dependencies: deps::one(Fact::Frame), ..node::build::args(name) };
+    let source_node = node::build::make(args, None, Arc::new(move |_, ctx, _| {
+        let volume = sources[context::frame(ctx).clamp(0, 3) as usize].clone();
+        Ok(node::Cooked { payload: payload::T::Volume(volume), instances: None })
+    }));
+    let factory = sop::edit_graph::factory(sop::edit_graph::factory_args(name, name, &["Benchmark"]), 0,
+        Arc::new(move |_| Ok(source_node.clone())));
+    factories.push(sop::edit_graph::with_output(factory, "volume"));
+    let transport = if limited { "ink_transport_limited" } else { "ink_transport" };
+    let source = format!(r#"(workspace scheduled_transport
+      (defnode sop/transport_probe :output volume [(seed : volume) (flow : volume)]
+        (let* [s (volume_shape [8 8 4] [0 0 0] [1 1 1])
+               dye (sop/volume_grid seed "dye" :type "vec3")
+               velocity (sop/volume_grid flow "velocity" :type "vec3")
+               faces (fluid_faces s (array/float 256 0.0))
+               flux (exact (fluid_at_faces s velocity faces))]
+          (sop/volume_pack (state [previous (assoc s :dye dye)]
+            (assoc s :dye ({transport} s previous.dye flux 0.05))))))
+      (graph simulation :context sop (sop/transport_probe (sop/schedule_seed) (sop/schedule_source))))"#);
+    let started = Instant::now();
+    let checked = check_solver(&source, &factories);
+    sample_line(&format!("ink schedule checked in {:?}", started.elapsed()));
+    let root = lower_solver(&checked, factories, config);
+    sample_line(&format!("ink schedule lowered in {:?}", started.elapsed()));
+    let run = |epoch, reference| {
+        let mut session = session::create(8, 24 << 20).unwrap();
+        let mut frames = Vec::new();
+        for frame in 0..4 {
+            let ctx = context::create(context::Options { frame: Some(frame), state_epoch: Some(epoch), ..Default::default() }).unwrap();
+            let before = ogpu::gpu_timing(&queue).submitted_epoch;
+            let mut step = || session::cook(&mut session, None, &ctx, &root).unwrap_or_else(|d| {
+                panic!("ink schedule frame {frame}, reference={reference}: {}", rays_diagnostic::to_string(&d));
+            });
+            let output = if reference { flow_ir::core_exec::with_ink_transport(None, step) } else { step() };
+            let submissions = ogpu::gpu_timing(&queue).submitted_epoch - before;
+            sample_line(&format!("ink schedule frame {frame}: {submissions} submissions, reference={reference}"));
+            let volume = payload::volume(&output.payload).unwrap();
+            ok(volume::materialise(&volume));
+            let bits = volume::find(&volume, "dye").unwrap().values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+            frames.push((submissions, bits));
+        }
+        session::close(&mut session);
+        frames
+    };
+    let reference = run(1, true);
+    let actual = run(2, false);
+    host::close(&host);
+    let mut previous = Vec::new();
+    for (frame, ((submissions, actual), (host_submissions, expected))) in actual.into_iter().zip(reference).enumerate() {
+        assert_eq!(actual.len(), expected.len());
+        let mismatch = actual.iter().zip(&expected).position(|(a, b)| a != b);
+        assert_eq!(mismatch.map(|i| (i, f64::from_bits(actual[i]), f64::from_bits(expected[i]))), None,
+            "limited={limited}, frame={frame}");
+        assert!(expected.iter().any(|&value| value != 0), "the reference must transport dye");
+        assert_ne!(expected, previous, "dye must change on frame {frame}");
+        if frame == 3 {
+            assert!(submissions > host_submissions, "the large Courant number should replay on the host");
+        } else if frame > 0 {
+            assert_eq!((submissions, host_submissions), (1, 2), "limited={limited}, frame={frame}");
+        }
+        previous = expected;
+    }
+}
+
+fn ink_refined_keeps_state_resident() {
+    use context::dependencies::{self as deps, Fact};
+    use flow_syntax::{ty::Ty, value::Value};
+
+    let (host, queue, config) = native();
+    let mut factories = lisp_sop::factories();
+    let coarse = [8, 8, 4];
+    let fine = [16, 16, 8];
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    let vector_grid = |size, value| solver_fixture::constant_grid(
+        resident.as_ref(), ok(volume::cell_count(size)) as i64, Ty::Vec3, value,
+    );
+    for (name, size, field, value) in [
+        ("refined_flow", coarse, "velocity", Value::Vec3(1.0, -0.5, 0.25)),
+        ("refined_dye", fine, "dye", Value::Vec3(1.0, 0.5, 0.25)),
+        ("refined_emission", fine, "dye", Value::Vec3(0.1, 0.2, 0.3)),
+    ] {
+        let grid = vector_grid(size, value);
+        factories.push(solver_fixture::volume_factory(name, size, [1.0; 3], vec![(field.into(), grid)]));
+    }
+    let sources = [0.0, 22.0, 220.0].map(|speed| {
+        let velocity = vector_grid(coarse, Value::Vec3(speed, -0.4 * speed, 0.2 * speed));
+        ok(volume::create_device(coarse, [0.0; 3], [1.0; 3], vec![("velocity".into(), velocity)]))
+    });
+    resident.close();
+    drop(scope);
+    let name = "refined_force";
+    let args = node::build::Args { dependencies: deps::one(Fact::Frame), ..node::build::args(name) };
+    let source_node = node::build::make(args, None, Arc::new(move |_, ctx, _| {
+        let index = match context::frame(ctx) { 0..=4 => 0, 5 => 1, _ => 2 };
+        let volume = sources[index].clone();
+        Ok(node::Cooked { payload: payload::T::Volume(volume), instances: None })
+    }));
+    let factory = sop::edit_graph::factory(sop::edit_graph::factory_args(name, name, &["Benchmark"]), 0,
+        Arc::new(move |_| Ok(source_node.clone())));
+    factories.push(sop::edit_graph::with_output(factory, "volume"));
+    let source = r#"(workspace refined_ink_residency
+      (graph simulation :context sop
+        (sop/ink_solve_refined (sop/refined_flow) (sop/refined_dye) (sop/refined_force) (sop/refined_emission)
+          :dt 0.05 :weight 0.0 :sweeps 2 :dye_advection "limited" :density_threshold 0.1 :density_transition 2.0)))"#;
+    let checked = check_solver(source, &factories);
+    let root = lower_solver(&checked, factories, config);
+    let run = |epoch, reference| {
+        let mut session = session::create(8, 24 << 20).unwrap();
+        let frames: Vec<_> = (0..7).map(|frame| {
+            let ctx = context::create(context::Options { frame: Some(frame), state_epoch: Some(epoch), ..Default::default() }).unwrap();
+            let stats = host::stats(&host);
+            let timing = ogpu::gpu_timing(&queue);
+            let mut step = || ok(session::cook(&mut session, None, &ctx, &root));
+            let output = if reference { flow_ir::core_exec::with_ink_transport(None, step) } else { step() };
+            let done = ogpu::gpu_timing(&queue);
+            let submissions = done.submitted_epoch - timing.submitted_epoch;
+            let waits = done.host_waits - timing.host_waits;
+            let after = host::stats(&host);
+            let allocations = after.buffer_creations - stats.buffer_creations;
+            let dispatches = after.resident_dispatches - stats.resident_dispatches;
+            assert_eq!(after.payload_readback_bytes, stats.payload_readback_bytes, "frame {frame}");
+            sample_line(&format!("refined ink frame {frame}: {submissions} submissions, {waits} waits, {allocations} allocations, {dispatches} dispatches, reference={reference}"));
+            let volume = payload::volume(&output.payload).unwrap();
+            assert_eq!(volume::resolution(&volume), fine);
+            assert_eq!(volume::device(&volume).len(), 2);
+            let grids = ok(volume::materialise(&volume));
+            let bits = ["dye", "density"].map(|field| {
+                grids.iter().find(|(name, _)| name == field).unwrap().1.values.iter()
+                    .map(|&v| { assert!(v.is_finite(), "{field}, frame {frame}"); v.to_bits() }).collect::<Vec<_>>()
+            });
+            (submissions, allocations, dispatches, bits)
+        }).collect();
+        session::close(&mut session);
+        frames
+    };
+    let reference = run(1, true);
+    let device = run(2, false);
+    host::close(&host);
+    for (frame, ((submissions, allocations, _, actual), (_, _, _, expected))) in device.iter().zip(&reference).enumerate() {
+        for (field, (actual, expected)) in ["dye", "density"].into_iter().zip(actual.iter().zip(expected)) {
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!(actual.iter().zip(expected).position(|(a, b)| a != b), None, "{field}, frame {frame}");
+        }
+        if frame >= 4 {
+            assert_eq!(*allocations, 0, "warm frame {frame}");
+        }
+        if (1..6).contains(&frame) {
+            assert_eq!(*submissions, 1, "warm frame {frame}");
+        }
+    }
+    assert_ne!(reference[4].3[0], reference[5].3[0], "the changing source must affect dye");
+    assert_ne!(reference[4].2, reference[5].2, "the host loop must take a different number of transport passes");
+    assert!(device[6].0 > reference[6].0, "the Courant spike must replay on the host");
+}
+
 fn ink_limited_transport_native_parity() {
     let source = r#"(workspace limited_transport_probe
       (defn seed :context value []
@@ -838,7 +1015,13 @@ fn step_keeps_state_resident_extra(solver: &str, n: i64, tier_b: bool, submissio
         .replace(" :solid (array/float n 0.0)", "")
         .replacen(&format!(":tier_b {tier_b})"), &format!(":tier_b {tier_b}{confined}{extra})"), 1);
     let started = Instant::now();
-    let root = root(&source, "simulation", config);
+    let root = if solver == "ink" {
+        let sketch = include_str!("../../../sketches/ink_drop.rays");
+        let (solver_graph, _) = sketch.split_once("\n  (graph scene").expect("ink sketch solver graph");
+        root(&format!("{solver_graph})"), "ink", config)
+    } else {
+        root(&source, "simulation", config)
+    };
     sample_line(&format!("{solver} lowered in {:?}", started.elapsed()));
     let mut session = session::create(8, 64 << 20).unwrap();
     let mut frames = Vec::new();
@@ -872,6 +1055,7 @@ fn step_keeps_state_resident_extra(solver: &str, n: i64, tier_b: bool, submissio
         assert!(dispatches > 0, "frame {frame}");
         if frame > 0 {
             assert_eq!((readback, uploaded, submissions), (0, 0, expected), "{solver} frame {frame}");
+            // Output validation still settles the submitted step on the host.
             assert!(waits as i64 <= expected, "{solver} frame {frame}");
             if frame > 1 { assert_eq!(sites, 0, "{solver} tier_b={tier_b} warm frame {frame} makes no region site"); }
             if frame >= 4 { assert_eq!(buffers, 0, "{solver} tier_b={tier_b} warm frame {frame} allocates device buffers"); }
@@ -974,7 +1158,8 @@ fn workload_with_mask(solver: &str, resolution: [i64; 3], tier_b: bool, explicit
         let time = (timing_after.gpu_seconds - timing_before.gpu_seconds) * 1_000.0;
         let after = host::stats(&host);
         if frame >= 4 && resolution == [128; 3] {
-            let expected = if solver == "ink" { 2 } else { 1 };
+            let host_transport = std::env::var_os("RAYS_INK_HOST_TRANSPORT").is_some();
+            let expected = if solver == "ink" && host_transport { 2 } else { 1 };
             assert_eq!(timing_after.submitted_epoch - timing_before.submitted_epoch, expected,
                 "{solver} benchmark frame {frame}, explicit mask {explicit_mask}");
         }
@@ -1364,11 +1549,14 @@ fn main() {
         ("gpu_lowering_profile_smoke", || lowering_profile("smoke", [32; 3])),
         ("gpu_lowering_profile_ink", || lowering_profile("ink", [16; 3])),
         ("gpu_lowering_shader_hash_smoke", || lowering_shader_hash("smoke", [32; 3], 0xdafab733b103b4be)),
-        ("gpu_lowering_shader_hash_ink", || lowering_shader_hash("ink", [16; 3], 0xeb9d70069065ae26)),
+        ("gpu_lowering_shader_hash_ink", || lowering_shader_hash("ink", [16; 3], 0x23e241c3ff159e79)),
         ("gpu_smoke_step_keeps_state_resident", || step_keeps_state_resident("smoke", 32, false, 1)),
         ("gpu_smoke_b_step_keeps_state_resident", || step_keeps_state_resident("smoke", 64, true, 1)),
         ("gpu_open_smoke_b_step_keeps_state_resident", || step_keeps_state_resident_extra("smoke", 64, true, 1, " :open_top true")),
-        ("gpu_ink_step_keeps_state_resident", || step_keeps_state_resident("ink", 16, false, 2)),
+        ("gpu_ink_step_keeps_state_resident", || step_keeps_state_resident("ink", 32, true, 1)),
+        ("gpu_ink_donor_schedule_parity", || ink_transport_schedule_parity(false)),
+        ("gpu_ink_limited_schedule_parity", || ink_transport_schedule_parity(true)),
+        ("gpu_ink_refined_keeps_state_resident", ink_refined_keeps_state_resident),
         ("gpu_smoke_a_step_native_parity", || solver_parity("smoke", false)),
         ("gpu_smoke_b_step_native_parity", || solver_parity("smoke", true)),
         ("gpu_confined_smoke_a_step_native_parity", || solver_parity("confined", false)),

@@ -817,11 +817,11 @@ pub fn dispatch_arguments(encoder: &ComputeEncoder, pipelines: &pipelines::T, ce
     gpu(b::dispatch_threads(encoder, (1, 1, 1), (1, 1, 1)))
 }
 
-const GROUP: i64 = 256;
+pub(crate) const GROUP: i64 = 256;
 pub(crate) const METAL_SPARSE_THREADS: i64 = GROUP;
 const ROW_GROUPS: i64 = flow_shader::emit::NATIVE_ROW_THREADS / GROUP;
 
-fn dispatch_grid(count: i64) -> (i64, i64, i64) {
+pub(crate) fn dispatch_grid(count: i64) -> (i64, i64, i64) {
     let row = flow_shader::emit::NATIVE_ROW_THREADS;
     if count <= 65535 * GROUP { (count, 1, 1) } else { (row, (count + row - 1) / row, 1) }
 }
@@ -862,6 +862,8 @@ pub struct Options {
     pub into_more: Vec<Buffer>,
     /// An 8³ tile list and its indirect dispatch arguments for a sparse shader.
     pub sparse_tiles: Option<(Buffer, Buffer)>,
+    /// A scheduled transport pass. Its scratch outputs are cleared once before the schedule.
+    pub indirect: Option<(Buffer, i64)>,
     pub scene: Option<Scene>,
     pub extras: Option<Extras>,
     /// the bottom-level structures an instanced scene references, declared read so they stay resident
@@ -1164,7 +1166,7 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
             None => gpu(b::compute_encoder(commands))?,
         };
         let result = (|| -> Result<(), Diagnostic> {
-            if o.sparse_tiles.is_some() {
+            if o.sparse_tiles.is_some() && o.indirect.is_none() {
                 for (output, &width) in outputs.iter().zip(&kernel.output_widths) {
                     if buffers.iter().any(|(_, input)| b::buffer_id(input) == b::buffer_id(output))
                         || gathers.iter().any(|input| b::buffer_id(input) == b::buffer_id(output))
@@ -1229,7 +1231,11 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
                 gpu(b::set_buffer(&encoder, flow_shader::emit::SPARSE_TILE_BINDING, tiles))?;
                 gpu(b::set_buffer(&encoder, flow_shader::emit::SPARSE_ARGUMENTS_BINDING, args))?;
                 let threads = if pipelines::is_vulkan() { 512 } else { METAL_SPARSE_THREADS };
-                return gpu(b::dispatch_threadgroups_indirect(&encoder, args, 0, (threads, 1, 1)));
+                let (args, offset) = o.indirect.as_ref().map_or((args, 0), |(args, offset)| (args, *offset));
+                return gpu(b::dispatch_threadgroups_indirect(&encoder, args, offset, (threads, 1, 1)));
+            }
+            if let Some((args, offset)) = &o.indirect {
+                return gpu(b::dispatch_threadgroups_indirect(&encoder, args, *offset, (GROUP, 1, 1)));
             }
             match groups {
                 Some(groups) => gpu(b::dispatch_threadgroups_indirect(&encoder, &groups, 0, (256, 1, 1))),
