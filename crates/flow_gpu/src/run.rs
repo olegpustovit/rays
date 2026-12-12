@@ -478,6 +478,7 @@ struct State {
     table: Slot,
     gathers: Vec<Slot>,
     status: Slot,
+    resident_status: Vec<Rc<ResidentStatus>>,
     counted: Slot,
     /// a counted dispatch's threadgroup counts, written on the device
     groups: Slot,
@@ -692,6 +693,7 @@ pub fn create_owned(pool_: Option<&Pool>, device: &Device, queue: &Queue, pipeli
             table: slot(),
             gathers: kernel.gathers.iter().map(|_| slot()).collect(),
             status: slot(),
+            resident_status: Vec::new(),
             counted: slot(),
             groups: slot(),
             uniforms: vec![0; kernel.uniform_bytes as usize],
@@ -1287,6 +1289,57 @@ pub fn select_output(index: i64, output: &Output) -> Option<Output> {
     } else {
         Some(Output { index, width: output.owner.0.kernel.output_widths[index as usize], ..output.clone() })
     }
+}
+
+pub(crate) struct ResidentStatus {
+    pub(crate) buffer: Buffer,
+    pub(crate) epoch: Cell<i64>,
+    capacity: i64,
+}
+
+impl Drop for ResidentStatus {
+    fn drop(&mut self) {
+        let _ = b::destroy_buffer(&self.buffer);
+        mem::release(&SLOT_OWNER, self.capacity);
+    }
+}
+
+/// A caller-owned submission leases its own status until the verdict is consumed.
+/// A fourth concurrent submission may use an overflow slot instead of blocking.
+pub(crate) fn reserve_resident_status(t: &T) -> Result<Rc<ResidentStatus>, Diagnostic> {
+    let d = &*t.0;
+    let mut st = d.state.borrow_mut();
+    let State { resident_status, creations, .. } = &mut *st;
+    let mut allocate = || -> Result<Rc<ResidentStatus>, Diagnostic> {
+        let mut slot = slot();
+        let buffer = ensure(d, &mut slot, creations, false, 4)?;
+        Ok(Rc::new(ResidentStatus { buffer, epoch: Cell::new(0), capacity: slot.capacity }))
+    };
+    while resident_status.len() < 3 {
+        resident_status.push(allocate()?);
+    }
+    let done = b::completed_epoch(&d.queue);
+    let status = match resident_status.iter().find(|status| Rc::strong_count(status) == 1 && status.epoch.get() <= done) {
+        Some(status) => status.clone(),
+        None => {
+            let status = allocate()?;
+            resident_status.push(status.clone());
+            status
+        }
+    };
+    gpu(b::write_buffer(&status.buffer, 0, &[0; 4]))?;
+    Ok(status)
+}
+
+pub(crate) fn read_resident_status(t: &T, status: &ResidentStatus, epoch: i64) -> Result<(), Diagnostic> {
+    let d = &*t.0;
+    if epoch > b::completed_epoch(&d.queue) {
+        gpu(b::complete_through(&d.queue, epoch))?;
+    }
+    let bytes = gpu(b::read_buffer(&status.buffer, 0, 4))?;
+    d.state.borrow_mut().status_reads += 1;
+    let flags = get_i32(&bytes, 0);
+    if flags == 0 { Ok(()) } else { Err(kernel_status(flags)) }
 }
 
 pub(crate) fn check_status(t: &T, epoch: i64) -> Result<(), Diagnostic> {
@@ -2242,6 +2295,7 @@ pub fn close(t: &T, discard: bool) {
     }
     let mut st = d.state.borrow_mut();
     let st = &mut *st;
+    st.resident_status.clear();
     let tail = [&mut st.table, &mut st.status, &mut st.counted, &mut st.groups];
     for slot in st.inputs.iter_mut().chain(st.outputs.iter_mut()).chain(st.gathers.iter_mut()).chain(tail.into_iter()) {
         if let Some(buffer) = &slot.buffer {

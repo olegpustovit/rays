@@ -104,6 +104,34 @@ fn fold_case(gpu: &renderer::renderer::Gpu, n: i64, levels: i64, keep: &str, slo
     println!("resident fold over {range}: {} device regions draw the CPU's {} points", ran.load(Ordering::Relaxed), expected.0);
     host::close(&h);
 }
+fn resident_submissions_keep_independent_verdicts() {
+    let Some(lease) = start() else { return };
+    let host = host::create(&|| 0.0, &lease);
+    let code = tp::compile("(map (fn [(x : int)] (if (> t 0.) (float (int/div x (int/sub (frame/index) (frame/index)))) (float x))) (array/range 1024 :type int))");
+    let backend = host::backend(&host);
+    let scope = || backend.residency_with_resolver(true, Some(Arc::new(|v| Ok(v.clone())))).unwrap();
+    let first = scope();
+    let bad = first.executor();
+    let grid = tp::ok(bad.invoke(&code, &[], &[], &input::at_time(1.0))).expect("first device dispatch");
+    // A scalar extent submits the first commands without consuming their kernel verdict.
+    let _ = tp::ok(bad.extent(&grid));
+
+    let second = scope();
+    let good = second.executor();
+    tp::ok(good.invoke(&code, &[], &[], &input::at_time(0.0))).expect("second device dispatch");
+    let good_verdict = good.settle();
+    let bad_verdict = bad.settle();
+    good.close();
+    bad.close();
+    let runner_count = host::stats(&host).site_creations;
+    host::close(&host);
+
+    assert_eq!(runner_count, 1, "both scopes must use the same runner");
+    assert!(good_verdict.is_ok());
+    let error = bad_verdict.expect_err("the second submission overwrote the first verdict");
+    assert_eq!((error.code.as_str(), error.message.as_str()), ("E_RANGE", "Integer division by zero."));
+}
+
 fn resident_fold() {
     let Some(gpu) = start() else { return };
     let keep = "(>= (int/mod (int i) 3) 1)";
@@ -593,4 +621,4 @@ fn resident_scenarios() {
     common::release_keepalive();
     assert_eq!(ogpu_core::impl_::live_handles().expect("native handles"), baseline);
 }
-pub const CASES: &[(&str, fn())] = &[("resident_state", resident_state), ("resident_state_stencil", resident_state_stencil), ("resident_range_past_float32_limit", resident_range_past_float32_limit), ("volume_state_snapshot_keeps_its_gpu_buffer", volume_state_snapshot_keeps_its_gpu_buffer), ("warm_volume_state_reuses_device_buffers", warm_volume_state_reuses_device_buffers), ("resident_unfold", resident_unfold), ("resident_scenarios", resident_scenarios)];
+pub const CASES: &[(&str, fn())] = &[("resident_submissions_keep_independent_verdicts", resident_submissions_keep_independent_verdicts), ("resident_state", resident_state), ("resident_state_stencil", resident_state_stencil), ("resident_range_past_float32_limit", resident_range_past_float32_limit), ("volume_state_snapshot_keeps_its_gpu_buffer", volume_state_snapshot_keeps_its_gpu_buffer), ("warm_volume_state_reuses_device_buffers", warm_volume_state_reuses_device_buffers), ("resident_unfold", resident_unfold), ("resident_scenarios", resident_scenarios)];

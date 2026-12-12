@@ -710,7 +710,7 @@ struct SState {
     ledger: bool,
     reuse_scratch: bool,
     epoch: i64,
-    status_runs: Vec<run::T>,
+    status_runs: Vec<(run::T, Rc<run::ResidentStatus>, i64)>,
     integers: Vec<(usize, Uint32Holder)>,
     floats: Vec<(usize, Arc<SharedPlanes>)>,
     on_close: Vec<Box<dyn FnOnce()>>,
@@ -926,9 +926,16 @@ impl Scope {
             // an index buffer filled in these commands was never written
             *self.t.0.iota_uint32.borrow_mut() = None;
             let _ = b::abandon(&c);
+            self.s.borrow_mut().status_runs.retain(|(_, _, epoch)| *epoch != 0);
             return Err(d);
         }
-        let r = gpu_r(b::commit(&c))?;
+        let r = match gpu_r(b::commit(&c)) {
+            Ok(receipt) => receipt,
+            Err(problem) => {
+                self.s.borrow_mut().status_runs.retain(|(_, _, epoch)| *epoch != 0);
+                return Err(problem);
+            }
+        };
         // A generated grid becomes reusable only after its fill is submitted.
         // Later scopes use the same queue, so no additional wait is needed.
         let mut cache = self.t.0.adopted_cache.borrow_mut();
@@ -939,7 +946,12 @@ impl Scope {
             p.slot.held.borrow_mut().retain(|held| !Rc::ptr_eq(held, &p));
         }
         record(&self.t, r.epoch);
-        self.s.borrow_mut().epoch = r.epoch;
+        let mut state = self.s.borrow_mut();
+        state.epoch = r.epoch;
+        for (_, status, epoch) in state.status_runs.iter_mut().rev().take_while(|(_, _, epoch)| *epoch == 0) {
+            *epoch = r.epoch;
+            status.epoch.set(r.epoch);
+        }
         Ok(())
     }
 
@@ -1981,7 +1993,18 @@ impl Scope {
         }
         let (output, cell) = made[0].clone();
         let more: Vec<Buffer> = made[1..].iter().map(|(o, _)| o.0.clone()).collect();
-        let reset_status = !self.s.borrow().status_runs.iter().any(|r| run_same(r, &run_));
+        let pending_status = self.s.borrow().status_runs.iter().rev()
+            .take_while(|(_, _, epoch)| *epoch == 0)
+            .find(|(runner, _, _)| run_same(runner, &run_))
+            .map(|(_, status, _)| status.clone());
+        let status = match pending_status {
+            Some(status) => status,
+            None => {
+                let status = run::reserve_resident_status(&run_)?;
+                self.s.borrow_mut().status_runs.push((run_.clone(), status.clone(), 0));
+                status
+            }
+        };
         let mut inputs = inputs;
         inputs.count = n;
         let bound = |i: i64| bound_arrays.get(i as usize).cloned().flatten();
@@ -1991,7 +2014,7 @@ impl Scope {
             names.push((flow_syntax::symbol::join_path(&path, "/"), run::spirv(&run_)));
             names.len() as u64
         });
-        let opts = Options { profile_tag, uint32_cpu: self.uint32, commands: Some(commands), encoder: Some(encoder.clone()), reset_status: Some(reset_status), count: count.clone(), into: Some((output.0.clone(), cell.0.clone())), into_more: more, sparse_tiles, ..Options::default() };
+        let opts = Options { profile_tag, uint32_cpu: self.uint32, commands: Some(commands), encoder: Some(encoder.clone()), reset_status: Some(false), status: Some(status.buffer.clone()), count: count.clone(), into: Some((output.0.clone(), cell.0.clone())), into_more: more, sparse_tiles, ..Options::default() };
         let r = run::dispatch(&run_, &opts, Some(&bound), Some(&bound_table), &inputs);
         if r.is_ok() {
             self.t.0.dispatches.set(self.t.0.dispatches.get() + 1);
@@ -2018,9 +2041,6 @@ impl Scope {
                 {
                     let mut s = self.s.borrow_mut();
                     s.settled = false;
-                    if reset_status {
-                        s.status_runs.push(run_);
-                    }
                 }
                 slot.spent.borrow_mut().push(cell);
                 Ok(Some(vec![self.placeholder(false, true, i64::MAX, None, &slot, &tys[0], output, None, length * steps)]))
@@ -2029,9 +2049,6 @@ impl Scope {
                 {
                     let mut s = self.s.borrow_mut();
                     s.settled = false;
-                    if reset_status {
-                        s.status_runs.push(run_);
-                    }
                 }
                 let known = length == n
                     && match &count {
@@ -2350,12 +2367,9 @@ impl Scope {
             s.status_runs.clear();
             return Err(core_exec::resident_overflow());
         }
-        let (runners, epoch) = {
-            let mut s = self.s.borrow_mut();
-            (std::mem::take(&mut s.status_runs), s.epoch)
-        };
-        for r in runners.into_iter().rev() {
-            run::private::check_status(&r, epoch)?;
+        let runners = std::mem::take(&mut self.s.borrow_mut().status_runs);
+        for (runner, status, epoch) in runners.iter().rev() {
+            run::read_resident_status(runner, status, *epoch)?;
         }
         self.s.borrow_mut().settled = true;
         Ok(())
@@ -2449,6 +2463,7 @@ impl Scope {
             let mut s = self.s.borrow_mut();
             s.post = false;
             s.settled = false;
+            s.status_runs.clear();
             let mut slots: Vec<Rc<HSlot>> = s.touched.iter().rev().flat_map(|site| site.slots.borrow().clone()).collect();
             slots.extend(std::mem::take(&mut s.extra_slots));
             s.touched.clear();
