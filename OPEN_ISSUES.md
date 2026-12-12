@@ -699,8 +699,8 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   latest completed chunk with the next random stream. The new CLI regression
   compares resumed and uninterrupted output byte for byte.
 - Fine voxel checker texture remains on thin edges, particularly at the upper
-  right of the approved landscape. Replace trilinear density reconstruction
-  with tricubic or B-spline sampling and retain the sample-time remap.
+  right of the approved round 4 landscape. Round 5 uses cubic reconstruction
+  with the sample-time remap, as measured below.
 - The reference has more and smaller folds at the same framing. A larger dye
   grid or flow-map detail using the new bake are candidates for the next pass.
 - At frame 270, the final 1920×1080 landscape and 1080×1920 portrait used
@@ -718,14 +718,14 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   two-cell diagonal slab the cell-frequency edge energy falls from
   0.00257062 to 0.00000975. The analytic transmission check passed at
   extinction 1, 2 and 4.
-- The 270?480 portrait preview at frame 270, 96 spp, on the RTX 2080 Ti took
+- The 270x480 portrait preview at frame 270, 96 spp, on the RTX 2080 Ti took
   29.81 ms/spp with linear reconstruction and 83.08 ms/spp with Vulkan
-  hardware cubic (2.79?). Software cubic took 96.51 ms/spp on the same
+  hardware cubic (2.79x). Software cubic took 96.51 ms/spp on the same
   shot. If cost becomes a priority, consider a per-frame GPU bake of
   cubic-upsampled density into a filterable texture, with a majorant
   that bounds the baked samples.
 
-- At 336?588?336 dye cells, the constant zero seed allocated 1,593,188,352
+- At 336x588x336 dye cells, the constant zero seed allocated 1,593,188,352
   Rust heap bytes on each cook through the reference evaluator. Opening a
   residency scope for stateless volume packs also lets procedural seeds and
   sources stay on the device. Changing the hero zero seed to a procedural grid
