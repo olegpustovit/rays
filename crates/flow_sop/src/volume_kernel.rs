@@ -420,12 +420,6 @@ fn replay_step(cooked: &mut CookState, gpu: &gpu::Config, frame: i64) -> Result<
     if cooked.last.as_ref().map(|(previous, _)| previous + 1) != Some(frame) || !E::replay_clean(&cooked.state) {
         return Ok(None);
     }
-    // An adaptive ink step measures its substep count on the device every frame, and the evaluated frame reads it
-    // back (`check_ink_transport`) before it returns. A replayed frame would run the count of the frame it recorded
-    // and never read its own, so a rising count would go unseen. Such steps always evaluate.
-    if cooked.ink_substeps.load(std::sync::atomic::Ordering::Relaxed) != 0 {
-        return Ok(None);
-    }
     let Some(backend) = gpu.backend.as_ref() else { return Ok(None) };
     let (owner, revision) = (cooked.owner, cooked.revision);
     let accept = |found: &dyn flow_ir::flow_ir::gpu::Replay| {

@@ -411,6 +411,8 @@ pub(crate) struct Data {
     retired_buffers: RefCell<Vec<(Buffer, Option<i64>)>>,
     retired_scopes: RefCell<Vec<ScopeRetirement>>,
     solver_scratch: RefCell<Option<SolverScratch>>,
+    /// the device's last substep count, one per solver (keyed by its count cell): the schedule kernel bounds each step by it
+    ink_last: RefCell<Vec<(std::sync::Weak<std::sync::atomic::AtomicU32>, Buffer)>>,
     /// pending while the session that cooks the solver scratch is open: its close releases the scratch
     scratch_hook: Arc<std::sync::atomic::AtomicBool>,
     resident_outputs: RefCell<Vec<((Buffer, i64), (Buffer, i64))>>,
@@ -586,6 +588,7 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
         retired_buffers: RefCell::new(vec![]),
         retired_scopes: RefCell::new(Vec::new()),
         solver_scratch: RefCell::new(None),
+        ink_last: RefCell::new(Vec::new()),
         scratch_hook: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         resident_outputs: RefCell::new(Vec::new()),
         resident_values: RefCell::new(Vec::new()),
@@ -4170,6 +4173,29 @@ pub fn trim_resident_scratch(t: &T) -> i64 {
     released + run::trim_free(&t.0.shared, i64::MAX)
 }
 
+impl T {
+    /// The device's last substep count for the solver that holds `history`: created once, zero before its first count.
+    pub(crate) fn ink_last(&self, history: &flow_ir::core_exec::InkSubsteps) -> Result<Buffer, Diagnostic> {
+        let d = &*self.0;
+        let mut kept = d.ink_last.borrow_mut();
+        if let Some((_, buffer)) = kept.iter().find(|(weak, _)| weak.upgrade().is_some_and(|live| Arc::ptr_eq(&live, history))) {
+            return Ok(buffer.clone());
+        }
+        let buffer = gpu_r(b::create_mapped_buffer(&device_of(self), BufferDescriptor {
+            label: Some("Flow ink substep count".to_owned()), size: 4, usage: vec![BufferUsage::Storage, BufferUsage::CopyDst],
+        }))?;
+        // zero before the first count: the schedule kernel reads the cap from it
+        if let Some(view) = b::mapped_view(&buffer) {
+            view.borrow_mut().iter_mut().take(1).for_each(|word| *word = 0.0);
+        }
+        gpu_r(b::flush_mapped(&buffer, 4))?;
+        d.resident_buffers.set(d.resident_buffers.get() + 1);
+        mem::charge(&RESIDENT_OWNER, resident_bytes(&buffer));
+        kept.push((Arc::downgrade(history), buffer.clone()));
+        Ok(buffer)
+    }
+}
+
 /// The solver's scratch: its storage, rings and spares, all charged to the device budget. Freed by the
 /// host's close, and by `release_scratch` at a solver's teardown; a later cook starts it cold.
 pub fn release_scratch(t: &T) {
@@ -4223,6 +4249,9 @@ pub fn close(t: &T) {
     }
     run::close_pool(&d.shared);
     release_scratch(t);
+    for (_, buffer) in d.ink_last.borrow_mut().drain(..) {
+        destroy_resident(&buffer);
+    }
     let mut doomed: Vec<Buffer> = vec![];
     doomed.extend(d.iota.borrow_mut().take().map(|x| x.0));
     doomed.extend(d.iota_uint32.borrow_mut().take().map(|x| x.0));

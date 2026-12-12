@@ -1,17 +1,20 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// The previous frame's count, kept on the device: the substep bound is min(last + 3, 32), 32 before any count.
 kernel void ink_schedule(device const float* extent [[buffer(0)]],
     constant uint* config [[buffer(1)]], device float* predict [[buffer(2)]],
     device float* correct [[buffer(3)]], device uint* groups [[buffer(4)]],
-    device const uint* tiles [[buffer(5)]]) {
+    device const uint* tiles [[buffer(5)]], device uint* last [[buffer(6)]]) {
     uint count = 0;
-    const uint cap = config[0];
+    const uint slots = config[0];
+    const uint cap = last[0] == 0u ? slots : min(last[0] + 3u, slots);
     const float rate = max(0.0f, extent[1]);
     for (uint i = 0; i < cap; ++i) {
         if (rate <= as_type<float>(config[8 + i * 5])) { count = i + 1; break; }
     }
     if (extent[2] != 0.0f) count = 0;
+    last[0] = count;
     // Keep every later solver read defined even when this transaction will retry.
     const uint scheduled = max(1u, count);
     for (uint j = 0; j < 4; ++j) {
@@ -29,7 +32,7 @@ kernel void ink_schedule(device const float* extent [[buffer(0)]],
     groups[3] = (scheduled & 1u) == 0 ? config[5] : 0;
     groups[4] = config[6];
     groups[5] = config[7];
-    for (uint i = 0; i < cap; ++i) {
+    for (uint i = 0; i < slots; ++i) {
         uint at = 6 + i * 6;
         for (uint stage = 0; stage < 2; ++stage) {
             groups[at + stage * 3] = i < scheduled ? x : 0;

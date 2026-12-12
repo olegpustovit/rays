@@ -297,8 +297,8 @@ pub fn ink_schedule() -> &'static Kernel {
     KERNEL.get_or_init(|| {
         let (source, bytes) = shader!("ink_schedule");
         Kernel {
-            source: source.to_owned(), spirv: spirv(bytes, &range(6)),
-            entry: "ink_schedule".to_owned(), interface: interface(6, 1),
+            source: source.to_owned(), spirv: spirv(bytes, &range(7)),
+            entry: "ink_schedule".to_owned(), interface: interface(7, 1),
             ..compaction().clone()
         }
     })

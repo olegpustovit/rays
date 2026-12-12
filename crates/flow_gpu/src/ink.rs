@@ -6,7 +6,6 @@ use std::sync::atomic::Ordering::Relaxed;
 
 // The refined hero reaches 28 and grows by at most three substeps per frame.
 const MAX_SUBSTEPS: u32 = 32;
-const SUBSTEP_HEADROOM: u32 = 3;
 const DISPATCH_BYTES: i64 = 12;
 
 pub(super) struct Transport {
@@ -15,6 +14,8 @@ pub(super) struct Transport {
     dt: f64,
     cap: u32,
     history: core_exec::InkSubsteps,
+    /// the device's count of the last step: the schedule kernel bounds this step by it
+    last: Buffer,
     parameters: Buffer,
     correction: Buffer,
     arguments: Buffer,
@@ -65,20 +66,16 @@ impl Scope {
         let correction = scratch(32)?;
         // Reserve once for every possible warm bound, including an increase after a replay.
         let arguments = scratch(DISPATCH_BYTES * (2 + 2 * i64::from(MAX_SUBSTEPS)))?;
-        let previous = history.load(Relaxed);
-        let cap = std::env::var("RAYS_INK_FIXED_CAP").ok().and_then(|value| value.parse::<u32>().ok())
-            .filter(|value| (1..=MAX_SUBSTEPS).contains(value))
-            .unwrap_or_else(|| match previous {
-                0 => MAX_SUBSTEPS,
-                last => (last + SUBSTEP_HEADROOM).min(MAX_SUBSTEPS),
-            });
+        // The recording always covers every substep slot; the device applies the bound from its own last count.
+        let cap = MAX_SUBSTEPS;
+        let last = self.t.ink_last(&history)?;
         let original_storage = self.alloc_with_trim(&slot, n * 12, true, false)?;
         let alternate = original_storage.0.clone();
         let original = self.placeholder(false, true, i64::MAX, None, &slot, &Ty::Array(Box::new(Ty::Vec3)), original_storage, None, n);
         let predicted = if limited { Some(scratch(n * 12)?) } else { None };
         let extent = self.encode_extent(&rates.buffer.0, n)?;
         let mut state = self.s.borrow_mut();
-        state.ink_transport = Some(Transport { extent, spacing, dt, cap, history, parameters, correction, arguments, seed: seed.buffer.0.clone(), scratch: alternate, predicted });
+        state.ink_transport = Some(Transport { extent, spacing, dt, cap, history, last, parameters, correction, arguments, seed: seed.buffer.0.clone(), scratch: alternate, predicted });
         Ok(Some(Value::Record(vec![("params".into(), params), ("original".into(), original)].into())))
     }
 
@@ -145,7 +142,7 @@ impl Transport {
         let compiled = pipelines::get(&scope.t.0.pipelines, kernels::ink_schedule())?;
         gpu_r(b::set_pipeline(encoder, &compiled.pipeline))?;
         gpu_r(b::set_bytes(encoder, 1, &bytes))?;
-        for (binding, buffer) in [(0, &self.extent), (2, &self.parameters), (3, &self.correction), (4, &self.arguments), (5, tiles.unwrap_or(&self.extent))] {
+        for (binding, buffer) in [(0, &self.extent), (2, &self.parameters), (3, &self.correction), (4, &self.arguments), (5, tiles.unwrap_or(&self.extent)), (6, &self.last)] {
             gpu_r(b::set_buffer(encoder, binding, buffer))?;
         }
         gpu_r(b::dispatch_threads(encoder, (1, 1, 1), (1, 1, 1)))?;
