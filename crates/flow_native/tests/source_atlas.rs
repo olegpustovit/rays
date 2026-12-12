@@ -7,69 +7,60 @@ use flow_eval as e;
 use flow_native::{drawing, workspace_gpu as wg};
 use rays::{canvas, image};
 
-fn frame_views() {
-    views(&[("overview", None, 1.0), ("zoom", None, 8.0),
-            ("strata", Some(include_str!("../../../sketches/source_strata.rays")), 1.0),
-            ("ledger", Some(include_str!("../../../sketches/source_ledger.rays")), 1.0),
-            ("contour", Some(include_str!("../../../sketches/source_contour.rays")), 1.0)]);
-}
-
-// Netwerk compiles a stipple kernel set for each of its five dot levels: its own case.
-fn netwerk_views() {
+fn netwerk_view(name: &str, zoom: f64) {
     let netwerk = include_str!("../../../sketches/source_netwerk.rays");
     flow_ir::fallback::reset();
-    views(&[("netwerk_overview", Some(netwerk), 1.0), ("netwerk_zoom", Some(netwerk), 8.0)]);
+    view(name, Some(netwerk), zoom);
     // every mark stays a kernel: a palette picked per frame among stored ink tables included. Known
     // and older than this check: the margin ticks are interpreted (a capture still reads a state).
     let interpreted: Vec<_> = flow_ir::fallback::seen().into_iter().filter(|(site, reason, _)| reason.starts_with("no kernel") && !site.starts_with("picture/tick_")).collect();
     assert!(interpreted.is_empty(), "{interpreted:?}");
 }
 
-fn views(views: &[(&str, Option<&str>, f64)]) {
+fn view(name: &str, sketch: Option<&str>, zoom: f64) {
     if !common::gpu() { return; }
-    for &(name, sketch, zoom) in views {
-        let (_, lowered) = match sketch { Some(sketch) => atlas::fixture_of(sketch, zoom), None => atlas::fixture(zoom) };
-        let ws = wg::create(None);
-        wg::qualification(&ws);
-        let prepared = drawing::prepare(&drawing::PrepareOptions { gpu: Some(wg::config(&ws, true)), states: lowered.states.clone(), ..Default::default() },
-                                        &lowered.evaluated.plan, &atlas::result(&lowered, "picture")).unwrap();
-        let state = e::create_state();
-        let size = (960, 640);
-        let c = canvas::create(size.0, size.1).unwrap();
-        let frame = |k| {
-            let live = input::Frame { size, frame: k, tick: k, dt: 1. / 60., pointer: (400., 200.), ..input::at_time(k as f64 / 60.) };
-            wg::with_backend(&ws, true, &mut |gpu| {
-                let resident = wg::resident(gpu, &ws);
-                let scene = drawing::render_prepared(&prepared, &live, size, &drawing::RenderOptions { state: Some(state.clone()), gpu: Some(wg::marks(&ws)), resident, ..Default::default() }).unwrap();
-                assert!(drawing::borrows_gpu(&prepared), "{name}: mark attributes left the device");
-                canvas::render(None, &c, &scene).unwrap();
-            });
-            wg::frame(&ws, None);
-        };
-        for k in 1..=8 { frame(k); }
-        let before = wg::image_stats(&ws).0;
-        for k in 9..=12 { frame(k); }
-        let after = wg::image_stats(&ws).0;
-        // the Source Atlas sheet reads each of its 96 label slots' owner on the host, twice (a word
-        // each): the owners array itself stays on the device; no other sketch reads a word
-        let labels = if sketch.is_none() { 4 * 96 * 2 * 4 } else { 0 };
-        assert_eq!(after.payload_readback_bytes - before.payload_readback_bytes, labels, "{name}: frame payload readback");
-        println!("{name}: warm payload readback {}, GPU buffers {}", after.payload_readback_bytes - before.payload_readback_bytes, after.buffer_creations - before.buffer_creations);
-        assert_eq!(after.buffer_creations, before.buffer_creations, "{name}: warm GPU buffer allocation");
-        // a still camera: every resident region (the slot owners, the corners, their fused siblings) is held
-        assert_eq!(after.resident_dispatches, before.resident_dispatches, "{name}: a still camera dispatched a region");
-        let path = format!("{}/../../fixtures/source_atlas/{name}.png", env!("CARGO_MANIFEST_DIR"));
-        if std::env::var("RAYS_UPDATE_FIXTURES").as_deref() == Ok("1") { canvas::save_png(&c, &path).unwrap(); }
-        let golden = image::load(&path).unwrap();
-        assert_eq!(image::dimensions(&golden), size);
-        let expected = image::pixels(&golden).unwrap();
-        let actual = canvas::pixels(&c).unwrap();
-        let changed = actual.iter().zip(expected.chunks_exact(4)).filter(|(a, b)| (a.r - b[0] as i64).abs().max((a.g - b[1] as i64).abs()).max((a.b - b[2] as i64).abs()) > 4).count();
-        assert!(changed * 1000 < actual.len() * 5, "{name}: {changed} pixels differ by more than 4/255 (limit 0.5%)");
-        image::destroy(&golden).unwrap();
-        canvas::destroy(&c).unwrap();
-        wg::close(&ws);
-    }
+    let (_, lowered) = match sketch { Some(sketch) => atlas::fixture_of(sketch, zoom), None => atlas::fixture(zoom) };
+    let ws = wg::create(None);
+    wg::qualification(&ws);
+    let prepared = drawing::prepare(&drawing::PrepareOptions { gpu: Some(wg::config(&ws, true)), states: lowered.states.clone(), ..Default::default() },
+                                    &lowered.evaluated.plan, &atlas::result(&lowered, "picture")).unwrap();
+    let state = e::create_state();
+    let size = (960, 640);
+    let c = canvas::create(size.0, size.1).unwrap();
+    let frame = |k| {
+        let live = input::Frame { size, frame: k, tick: k, dt: 1. / 60., pointer: (400., 200.), ..input::at_time(k as f64 / 60.) };
+        wg::with_backend(&ws, true, &mut |gpu| {
+            let resident = wg::resident(gpu, &ws);
+            let scene = drawing::render_prepared(&prepared, &live, size, &drawing::RenderOptions { state: Some(state.clone()), gpu: Some(wg::marks(&ws)), resident, ..Default::default() }).unwrap();
+            assert!(drawing::borrows_gpu(&prepared), "{name}: mark attributes left the device");
+            canvas::render(None, &c, &scene).unwrap();
+        });
+        wg::frame(&ws, None);
+    };
+    for k in 1..=8 { frame(k); }
+    let before = wg::image_stats(&ws).0;
+    for k in 9..=12 { frame(k); }
+    let after = wg::image_stats(&ws).0;
+    let path = format!("{}/../../fixtures/source_atlas/{name}.png", env!("CARGO_MANIFEST_DIR"));
+    if std::env::var("RAYS_UPDATE_FIXTURES").as_deref() == Ok("1") { canvas::save_png(&c, &path).unwrap(); }
+    let actual = canvas::pixels(&c).unwrap();
+    canvas::destroy(&c).unwrap();
+    // Close the live device before asserting so a mismatch reports within the case cap.
+    wg::close(&ws);
+    // the Source Atlas sheet reads each of its 96 label slots' owner on the host, twice (a word
+    // each): the owners array itself stays on the device; no other sketch reads a word
+    let labels = if sketch.is_none() { 4 * 96 * 2 * 4 } else { 0 };
+    assert_eq!(after.payload_readback_bytes - before.payload_readback_bytes, labels, "{name}: frame payload readback");
+    println!("{name}: warm payload readback {}, GPU buffers {}", after.payload_readback_bytes - before.payload_readback_bytes, after.buffer_creations - before.buffer_creations);
+    assert_eq!(after.buffer_creations, before.buffer_creations, "{name}: warm GPU buffer allocation");
+    // a still camera: every resident region (the slot owners, the corners, their fused siblings) is held
+    assert_eq!(after.resident_dispatches, before.resident_dispatches, "{name}: a still camera dispatched a region");
+    let golden = image::load(&path).unwrap();
+    assert_eq!(image::dimensions(&golden), size);
+    let expected = image::pixels(&golden).unwrap();
+    let changed = actual.iter().zip(expected.chunks_exact(4)).filter(|(a, b)| (a.r - b[0] as i64).abs().max((a.g - b[1] as i64).abs()).max((a.b - b[2] as i64).abs()) > 4).count();
+    assert!(changed * 1000 < actual.len() * 5, "{name}: {changed} pixels differ by more than 4/255 (limit 0.5%)");
+    image::destroy(&golden).unwrap();
 }
 
 // A mark attribute that calls a local function whose captures follow a state (a camera) is still
@@ -443,7 +434,15 @@ fn loop_ints(start: i64, refused: bool) {
 }
 
 fn main() {
-    let mut cases: Vec<(&str, fn())> = vec![("source_atlas_fixture_views", frame_views), ("source_netwerk_fixture_views", netwerk_views), ("local_function_reading_state_stays_a_kernel", local_function_kernel),
+    let mut cases: Vec<(&str, fn())> = vec![
+                                             ("source_atlas_fixture_overview", || view("overview", None, 1.0)),
+                                             ("source_atlas_fixture_zoom", || view("zoom", None, 8.0)),
+                                             ("source_atlas_fixture_strata", || view("strata", Some(include_str!("../../../sketches/source_strata.rays")), 1.0)),
+                                             ("source_atlas_fixture_ledger", || view("ledger", Some(include_str!("../../../sketches/source_ledger.rays")), 1.0)),
+                                             ("source_atlas_fixture_contour", || view("contour", Some(include_str!("../../../sketches/source_contour.rays")), 1.0)),
+                                             ("source_netwerk_fixture_overview", || netwerk_view("netwerk_overview", 1.0)),
+                                             ("source_netwerk_fixture_zoom", || netwerk_view("netwerk_zoom", 8.0)),
+                                             ("local_function_reading_state_stays_a_kernel", local_function_kernel),
                                              ("intermediate_map_stays_on_the_device", intermediate_stays_resident),
                                              ("resident_map_is_reused", resident_map_is_reused),
                                              ("resident_int_map_is_reused", resident_int_map_is_reused),
