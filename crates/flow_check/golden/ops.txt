@@ -58,6 +58,7 @@ array/segment_sum|value|Array|scalar|pos=values:array:any,offsets:array:int|opt=
 array/segment_min|value|Array|scalar|pos=values:array:any,offsets:array:int|opt=|rest=-|kw=|choices=|any=false|live=false|ar=false|pk=true
 array/segment_max|value|Array|scalar|pos=values:array:any,offsets:array:int|opt=|rest=-|kw=|choices=|any=false|live=false|ar=false|pk=true
 array/segment_argmax|value|Array|scalar|pos=values:array:any,offsets:array:int|opt=|rest=-|kw=|choices=|any=false|live=false|ar=false|pk=true
+ink/transport_plan|value|Array|scalar|pos=rates:array:float,dye:array:vec3,spacing:vec3,dt:float,limited:bool|opt=|rest=-|kw=|choices=|any=false|live=false|ar=false|pk=true
 array/half|value|Array|scalar|pos=array:array:float|opt=|rest=-|kw=|choices=|any=false|live=false|ar=false|pk=true
 draw/image|draw|Drawing|scalar|pos=image:image|opt=|rest=-|kw=at:vec3,scale:float,angle:float|choices=|any=false|live=false|ar=false|pk=false
 draw/background|draw|Drawing|scalar|pos=color:color|opt=|rest=-|kw=|choices=|any=false|live=false|ar=false|pk=false

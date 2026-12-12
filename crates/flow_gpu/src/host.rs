@@ -1,4 +1,8 @@
 //! The GPU host owns bounded runner/pipeline caches, resident fold buffers, display storage and topology validation. Rc resources stay on their creating thread; Send+Sync proxies carry IDs/guards and resolve through a thread-local owner registry. Foreign-thread calls return a typed ownership error or decline the resident fold.
+
+#[path = "ink.rs"]
+mod ink;
+
 use crate::kernels;
 use crate::pipelines::{self, is_vulkan};
 use crate::run::{self, gpu as gpu_r, Options, Uint32Holder};
@@ -706,6 +710,8 @@ fn scope_of(g: &Guard) -> Option<Rc<Scope>> {
 
 struct SState {
     table: Vec<Rc<Placeholder>>,
+    ink_transport: Option<ink::Transport>,
+    ink_schedule_result: Option<(Buffer, core_exec::InkSubsteps)>,
     literal_extents: Vec<(usize, f64)>,
     ledger: bool,
     reuse_scratch: bool,
@@ -1986,11 +1992,22 @@ impl Scope {
             names.len() as u64
         });
         let opts = Options { profile_tag, uint32_cpu: self.uint32, commands: Some(commands), encoder: Some(encoder.clone()), reset_status: Some(reset_status), count: count.clone(), into: Some((output.0.clone(), cell.0.clone())), into_more: more, sparse_tiles, ..Options::default() };
-        let r = run::dispatch(&run_, &opts, Some(&bound), Some(&bound_table), &inputs);
-        if r.is_ok() {
-            self.t.0.dispatches.set(self.t.0.dispatches.get() + 1);
+        let transport = {
+            let mut state = self.s.borrow_mut();
+            if state.ink_transport.as_ref().is_some_and(|p| p.uses(&bound_tables)) {
+                state.ink_transport.take()
+            } else {
+                None
+            }
+        };
+        let r = match transport {
+            Some(transport) => transport.encode(self, &run_, &opts, &Some(&bound), &bound_tables, &inputs),
+            None => run::dispatch(&run_, &opts, Some(&bound), Some(&bound_table), &inputs).map(|_| 1),
+        };
+        if let Ok(dispatches) = r {
+            self.t.0.dispatches.set(self.t.0.dispatches.get() + dispatches);
             if opts.sparse_tiles.is_some() {
-                self.t.0.sparse_volume_dispatches.set(self.t.0.sparse_volume_dispatches.get() + 1);
+                self.t.0.sparse_volume_dispatches.set(self.t.0.sparse_volume_dispatches.get() + dispatches);
             }
         }
         // the outputs past the first take a copy of its count cell, encoded after the dispatch
@@ -2050,7 +2067,6 @@ impl Scope {
     /// an array it does not hold, one of unknown count, or a non-finite element.
     fn extent(&self, v: &Value) -> Result<Option<(f64, f64)>, Diagnostic> {
         if self.find(v).is_some_and(|p| p.half.get()) { return Ok(None); }
-        const LANES: i64 = 16 * 1024;
         // Only an array the device made: `find` would pin a host array to look at it.
         let found = match v {
             Value::Floats(1, a) => self.lookup(Arc::as_ptr(a) as usize).or_else(|| flow_eval::device::held_by_device(v).then(|| self.durable(v)).flatten()),
@@ -2066,6 +2082,21 @@ impl Scope {
         if let Some((_, x)) = self.s.borrow().literal_extents.iter().rev().find(|(key, _)| *key == p.key) {
             return Ok(Some((*x, *x)));
         }
+        let input = self.encode_extent(&p.buffer.0, p.length)?;
+        self.flush()?;
+        let epoch = self.s.borrow().epoch;
+        if epoch > b::completed_epoch(&self.queue) {
+            gpu_r(b::complete_through(&self.queue, epoch))?;
+        }
+        let bytes = gpu_r(b::read_buffer(&input, 0, 12))?;
+        self.t.0.count_bytes.set(self.t.0.count_bytes.get() + 12);
+        let word = |i: usize| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()) as f64;
+        let (lo, hi, bad) = (word(0), word(1), word(2));
+        Ok((bad == 0.0 && lo.is_finite() && hi.is_finite()).then_some((lo, hi)))
+    }
+
+    fn encode_extent(&self, buffer: &Buffer, length: i64) -> Result<Buffer, Diagnostic> {
+        const LANES: i64 = 16 * 1024;
         let compiled = pipelines::get(&self.t.0.pipelines, kernels::extent())?;
         let out = {
             let mut cached = self.t.0.extent_out.borrow_mut();
@@ -2085,8 +2116,8 @@ impl Scope {
             }
         };
         let (_, encoder) = self.commands()?;
-        let mut input = p.buffer.0.clone();
-        let (mut points, mut lanes, mut triples, mut pass) = (p.length, p.length.min(LANES), 0, 0);
+        let mut input = buffer.clone();
+        let (mut points, mut lanes, mut triples, mut pass) = (length, length.min(LANES), 0, 0);
         loop {
             let mut bound = [0u8; 12];
             run::put_i32(&mut bound, 0, points as i32);
@@ -2104,16 +2135,7 @@ impl Scope {
             triples = 1;
             pass += 1;
         }
-        self.flush()?;
-        let epoch = self.s.borrow().epoch;
-        if epoch > b::completed_epoch(&self.queue) {
-            gpu_r(b::complete_through(&self.queue, epoch))?;
-        }
-        let bytes = gpu_r(b::read_buffer(&input, 0, 12))?;
-        self.t.0.count_bytes.set(self.t.0.count_bytes.get() + 12);
-        let word = |i: usize| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()) as f64;
-        let (lo, hi, bad) = (word(0), word(1), word(2));
-        Ok((bad == 0.0 && lo.is_finite() && hi.is_finite()).then_some((lo, hi)))
+        Ok(input)
     }
 
     fn read_count(&self, cell: &Buffer) -> Result<i64, Diagnostic> {
@@ -2319,6 +2341,7 @@ impl Scope {
             return Ok(());
         }
         self.flush()?;
+        self.check_ink_transport()?;
         let table: Vec<Rc<Placeholder>> = self.s.borrow().table.clone();
         let mut first = i64::MAX;
         for p in table.iter().rev() {
@@ -2433,6 +2456,8 @@ impl Scope {
             slots.extend(std::mem::take(&mut s.extra_slots));
             s.touched.clear();
             s.literal_extents.clear();
+            s.ink_transport = None;
+            s.ink_schedule_result = None;
             s.invoked = 0;
             s.exact = s.cut;
             s.cut = i64::MAX;
@@ -2965,6 +2990,13 @@ impl Scope {
             flow_eval::device::add(&placeholder, read)?;
             return Ok(Some(placeholder));
         }
+        let validate_schedule = {
+            let state = self.s.borrow();
+            state.ink_schedule_result.is_some() || state.ink_transport.is_some()
+        };
+        if validate_schedule {
+            self.settle_inner()?;
+        }
         let Some(mut holder) = self.retain_float(v) else { return Ok(None) };
         // The registry's reader must not own its own weakly keyed placeholder.
         let Some(placeholder) = holder.resident.take() else { return Ok(None) };
@@ -3071,6 +3103,8 @@ fn new_scope(t: &T, uint32: bool, signed: bool, resolve: Option<core_exec::Resol
         work_stamp: Cell::new(0),
         volume_tiles: RefCell::new(None),
         s: RefCell::new(SState {
+            ink_transport: None,
+            ink_schedule_result: None,
             literal_extents: Vec::new(),
             ledger: std::env::var_os("RAYS_BENCH_BUFFER_LEDGER").is_some(),
             reuse_scratch,
@@ -3140,6 +3174,9 @@ impl core_exec::Resident for HostResident {
     }
     fn unfold(&self, packed: &Packed, args: &[Value], steps: i64, source: &Value, locals: &[Value], live_: &Frame) -> Result<Option<Value>, Diagnostic> {
         scope_of(&self.0).map_or(Ok(None), |s| s.invoke(steps, Some(source), packed, args, locals, live_))
+    }
+    fn ink_transport_plan(&self, rates: &Value, dye: &Value, spacing: [f64; 3], dt: f64, limited: bool, history: core_exec::InkSubsteps) -> Result<Option<Value>, Diagnostic> {
+        scope_of(&self.0).map_or(Ok(None), |s| s.ink_transport_plan(rates, dye, spacing, dt, limited, history))
     }
     fn compact(&self, mask: &Value) -> Result<Option<Value>, Diagnostic> {
         scope_of(&self.0).map_or(Ok(None), |s| s.compact(mask))

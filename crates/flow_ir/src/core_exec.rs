@@ -34,6 +34,27 @@ pub fn resident_overflow() -> Diagnostic {
 }
 pub fn is_resident_overflow(d: &Diagnostic) -> bool { d.code == RESIDENT_OVERFLOW }
 
+pub const INK_TRANSPORT_RETRY: &str = "E_INK_TRANSPORT_RETRY";
+pub type InkSubsteps = Arc<std::sync::atomic::AtomicU32>;
+pub const INK_SUBSTEPS_OVERFLOW: u32 = u32::MAX;
+thread_local! { static INK_TRANSPORT: std::cell::RefCell<Option<Option<InkSubsteps>>> = const { std::cell::RefCell::new(None) }; }
+
+/// Allow GPU scheduling only inside a solver transaction that can replay an overflow.
+pub fn with_ink_transport<T>(history: Option<InkSubsteps>, run: impl FnOnce() -> T) -> T {
+    INK_TRANSPORT.with(|mode| {
+        struct Restore<'a>(&'a std::cell::RefCell<Option<Option<InkSubsteps>>>, Option<Option<InkSubsteps>>);
+        impl Drop for Restore<'_> { fn drop(&mut self) { self.0.replace(self.1.take()); } }
+        let history = if mode.borrow().as_ref().is_some_and(Option::is_none) { None } else { history };
+        let _restore = Restore(mode, mode.replace(Some(history)));
+        run()
+    })
+}
+
+fn ink_substeps() -> Option<InkSubsteps> {
+    if std::env::var_os("RAYS_INK_HOST_TRANSPORT").is_some() { return None; }
+    INK_TRANSPORT.with(|mode| mode.borrow().as_ref()?.clone())
+}
+
 fn ix(n: i64) -> usize { n as usize }
 
 /// A resident fold's device: inside a qualifying top-level loop of a drawing, a region's array may
@@ -51,6 +72,8 @@ pub trait Resident: Send + Sync {
     fn invoke_all(&self, _region: &Packed, _tys: &[Ty], _args: &[Value], _locals: &[Value], _live: &Frame) -> Result<Option<Value>, Diagnostic> { Ok(None) }
     /// the region run `steps` passes in each lane over its one carried input, every pass kept
     fn unfold(&self, _region: &Packed, _args: &[Value], _steps: i64, _source: &Value, _locals: &[Value], _live: &Frame) -> Result<Option<Value>, Diagnostic> { Ok(None) }
+    /// Optional device schedule for conservative dye transport. Empty params select the Lisp loop.
+    fn ink_transport_plan(&self, _rates: &Value, _dye: &Value, _spacing: [f64; 3], _dt: f64, _limited: bool, _history: InkSubsteps) -> Result<Option<Value>, Diagnostic> { Ok(None) }
     fn compact(&self, _value: &Value) -> Result<Option<Value>, Diagnostic> { Ok(None) }
     fn coerce(&self, _ty: &Ty, _value: &Value) -> Result<Option<Value>, Diagnostic> { Ok(None) }
     fn concat(&self, _a: &Value, _b: &Value) -> Result<Option<Value>, Diagnostic> { Ok(None) }
@@ -633,6 +656,23 @@ fn primitive(track: bool, locals: &[Ty], operation: &Primitive, args: &[(Symbol,
             Arc::new(move |st| {
                 let rows = rows_parallel();
                 op::reduce_array(Some(&*rows), operation, Some(&st.values[ix(offsets)]), &st.values[ix(values)])
+            })
+        }
+        Primitive::InkTransportPlan => {
+            let (rates, dye, spacing, dt, limited) = (arg(args, "rates").unwrap(), arg(args, "dye").unwrap(),
+                arg(args, "spacing").unwrap(), arg(args, "dt").unwrap(), arg(args, "limited").unwrap());
+            let fallback = generic();
+            Arc::new(move |st| {
+                if let (Some(resident), Some(history)) = (st.resident.as_ref().filter(|_| st.resident_on), ink_substeps()) {
+                    if let (Value::Vec3(x, y, z), Value::Float(dt), Value::Bool(limited)) =
+                        (&st.values[ix(spacing)], &st.values[ix(dt)], &st.values[ix(limited)])
+                    {
+                        if let Some(plan) = resident.ink_transport_plan(&st.values[ix(rates)], &st.values[ix(dye)], [*x, *y, *z], *dt, *limited, history)? {
+                            return Ok(plan);
+                        }
+                    }
+                }
+                fallback(st)
             })
         }
         Primitive::ArraySegmentArgmax => {
@@ -1826,6 +1866,7 @@ impl Ctx {
             },
             Expr::Prim(operation, args) => {
                 let run = primitive(self.track, &program.locals, operation, args);
+                if matches!(operation, Primitive::InkTransportPlan) { return run; }
                 let constant = matches!(operation, Primitive::ArrayInt | Primitive::ArrayFloat | Primitive::ArrayVec3 | Primitive::ArrayVec4).then(|| c::primitive_name(operation));
                 let named_args = if constant.is_some() { args.clone() } else { Vec::new() };
                 let record_type = match operation {
