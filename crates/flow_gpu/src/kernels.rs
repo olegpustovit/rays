@@ -176,7 +176,15 @@ pub fn planes() -> &'static Kernel {
 pub fn binary16_narrow() -> &'static Kernel {
     static KERNEL: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
     KERNEL.get_or_init(|| Kernel {
-        source: String::new(),
+        source: format!(r#"#include <metal_stdlib>
+using namespace metal;
+kernel void binary16_narrow(device const float* source [[buffer(0)]],
+    device half* target [[buffer(1)]], constant uint& count [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]]) {{
+    uint i = gid.x + gid.y * {}u;
+    if (i < count) target[i] = half(clamp(source[i], -65504.0f, 65504.0f));
+}}
+"#, flow_shader::emit::NATIVE_ROW_THREADS),
         spirv: spirv(include_bytes!("../../../fixtures/shaders/flow_gpu/binary16_narrow.comp.spv"), &range(3)),
         entry: "binary16_narrow".to_owned(), uniform_bytes: 4,
         interface: interface(3, 2), ..compaction_uint32().clone()

@@ -329,6 +329,18 @@ fn binary16_storage_keeps_float32_arithmetic() {
     assert!(widths.contains(&16) && widths.contains(&32));
     assert!(conversions >= 2, "one load widens and one store narrows");
 
+    let metal = tp::ok(emit::kernel(&emit::Options {
+        fast: true,
+        half_tables: vec![0],
+        half_outputs: vec![0],
+        ..Default::default()
+    }, &program));
+    assert_eq!(metal.interface, kernel.interface);
+    assert!(metal.source.contains("device const half* gather0"));
+    assert!(metal.source.contains("device half* output"));
+    assert!(metal.source.contains("float(gather0["));
+    assert!(metal.source.contains("]=half("));
+
     let sparse = tp::ok(spirv::kernel(&spirv::Options {
         tiled: true, sparse_shape: Some([8, 8, 8]), ..options
     }, &program));

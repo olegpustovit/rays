@@ -357,7 +357,7 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
     let data = Rc::new(Data {
         id,
         gpu: gpu_.clone(),
-        binary16_storage: is_vulkan(),
+        binary16_storage: ogpu_core::impl_::backend().is_ok_and(|name| matches!(name.as_str(), "metal" | "vulkan")),
         pipelines: pipelines::create(_clock, &renderer::renderer::gpu_device(gpu_)),
         runners: RefCell::new(List::new(64, runners_release)),
         created,
@@ -2565,7 +2565,7 @@ impl Scope {
 
     fn half_fill(&self, count: i64, v: f64) -> Result<Option<Value>, Diagnostic> {
         if !self.live_ok() || count <= 0 || count > u32::MAX as i64 { return Ok(None); }
-        if !is_vulkan() { return Err(value::fail("E_ARRAY_STORAGE", "Native binary16 array storage requires Vulkan.")); }
+        if !self.t.0.binary16_storage { return Err(value::fail("E_ARRAY_STORAGE", "Native binary16 array storage requires Metal or Vulkan.")); }
         let words = (count + 1) / 2;
         let slot = self.half_slot();
         let buffer = self.alloc_with_trim(&slot, words * 4, true, true)?;
@@ -2579,7 +2579,7 @@ impl Scope {
 
     fn half(&self, v: &Value) -> Result<Option<Value>, Diagnostic> {
         if !self.live_ok() { return Ok(None); }
-        if !is_vulkan() { return Err(value::fail("E_ARRAY_STORAGE", "Native binary16 array storage requires Vulkan.")); }
+        if !self.t.0.binary16_storage { return Err(value::fail("E_ARRAY_STORAGE", "Native binary16 array storage requires Metal or Vulkan.")); }
         let Value::Floats(1, data) = v else { return Ok(None) };
         let resident = self.find(v);
         if resident.as_ref().is_some_and(|p| p.half.get()) { return Ok(Some(v.clone())); }
