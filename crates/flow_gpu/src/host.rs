@@ -213,6 +213,7 @@ struct Site {
 #[derive(Default)]
 struct ScratchTrace {
     scope: Option<i64>,
+    revision: Option<u64>,
     sites: Vec<Arc<Vec<Instruction>>>,
     outputs: Vec<ScratchOutput>,
     latest: HashMap<i64, usize>,
@@ -340,6 +341,8 @@ impl SolverScratch {
 
 pub(crate) struct Data {
     dispatch_profile: RefCell<Option<Vec<(String, emit::SpirvLazy)>>>,
+    solver_recordings: Cell<u64>,
+    solver_replays: Cell<u64>,
     sparse_volume_dispatches: Cell<i64>,
     binary16_storage: bool,
     id: i64,
@@ -365,6 +368,8 @@ pub(crate) struct Data {
     retired_buffers: RefCell<Vec<(Buffer, Option<i64>)>>,
     retired_scopes: RefCell<Vec<ScopeRetirement>>,
     solver_scratch: RefCell<Option<SolverScratch>>,
+    resident_outputs: RefCell<Vec<((Buffer, i64), (Buffer, i64))>>,
+    resident_values: RefCell<Vec<Value>>,
     retired_runs: Rc<RefCell<Vec<run::T>>>,
     /// display normals' buffers by byte size
     buffers: RefCell<HashMap<i64, Vec<Buffer>>>,
@@ -532,6 +537,8 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
         retired_buffers: RefCell::new(vec![]),
         retired_scopes: RefCell::new(Vec::new()),
         solver_scratch: RefCell::new(None),
+        resident_outputs: RefCell::new(Vec::new()),
+        resident_values: RefCell::new(Vec::new()),
         retired_runs,
         buffers: RefCell::new(HashMap::new()),
         closed: Cell::new(false),
@@ -540,6 +547,8 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
         resident_payload_bytes: Cell::new(0),
         adopted_uploads: Cell::new(0),
         dispatch_profile: RefCell::new(None),
+        solver_recordings: Cell::new(0),
+        solver_replays: Cell::new(0),
         sparse_volume_dispatches: Cell::new(0),
         adopted_cache: RefCell::new(vec![]),
         adopted_uploaded_bytes: Cell::new(0),
@@ -958,6 +967,7 @@ pub(crate) struct Scope {
     signed: bool,
     queue: Queue,
     work_stamp: Cell<u64>,
+    solver_revision: Cell<Option<u64>>,
     volume_tiles: RefCell<Option<([u32; 3], Buffer, Buffer)>>,
     resolve: Option<core_exec::ResolveFn>,
     s: RefCell<SState>,
@@ -1335,7 +1345,7 @@ impl Scope {
             key: raw(&v).unwrap(),
             hold: v.clone(),
             kind,
-            uint32: self.uint32 && *ty == int_array_ty(),
+            uint32: self.uint32 && matches!(ty, Ty::Array(inner) if **inner == Ty::Int),
             half: Cell::new(false),
             buffer,
             length,
@@ -1455,7 +1465,19 @@ impl Scope {
                 close_publications(slots);
                 false
             });
-            let eligible = arena.ready && arena.previous.sites.first().is_some_and(|code| Arc::ptr_eq(code, &packed.code));
+            let revision = self.solver_revision.get();
+            let same_revision = revision == arena.previous.revision;
+            if !same_revision {
+                arena.release();
+                if !arena.slots.is_empty() {
+                    arena.retired_slots.push(std::mem::take(&mut arena.slots));
+                }
+                arena.predecessor = None;
+                arena.ready = false;
+            }
+            arena.current.revision = revision;
+            let eligible = same_revision && arena.ready
+                && arena.previous.sites.first().is_some_and(|code| Arc::ptr_eq(code, &packed.code));
             if eligible && arena.previous.outputs.iter().any(|value| value.published) {
                 let previous_len = arena.slots.len();
                 let device = device_of(&self.t);
@@ -1500,7 +1522,7 @@ impl Scope {
                 }
             }
             arena.current.scope = Some(self.id);
-            arena.current.matching = true;
+            arena.current.matching = same_revision;
         }
         let SolverScratch { current, previous, slots, .. } = arena;
         let ordinal = current.sites.len();
@@ -1620,6 +1642,7 @@ impl Scope {
                     {
                         let receipt = gpu_r(b::submit_recorded_compute(&recording.native))?;
                         let _ = b::abandon(commands);
+                        self.t.0.solver_replays.set(self.t.0.solver_replays.get() + 1);
                         if self.s.borrow().ledger { eprintln!("resident-replay\t{first}\t{next}"); }
                         return Ok(receipt);
                     }
@@ -1627,6 +1650,7 @@ impl Scope {
                         let receipt = gpu_r(b::submit_recorded_compute(&native))?;
                         let _ = b::abandon(commands);
                         arena.slots.store_recording(first, next, SlotRecording { commands: tape, native });
+                        self.t.0.solver_recordings.set(self.t.0.solver_recordings.get() + 1);
                         if self.s.borrow().ledger { eprintln!("resident-record\t{first}\t{next}"); }
                         self.prime_slot_recordings(arena, first, next);
                         return Ok(receipt);
@@ -2020,17 +2044,16 @@ impl Scope {
     }
 
     fn take(&self, slot: &HSlot) {
-        let mut given: Vec<i64> = vec![];
-        let held: Vec<Rc<Placeholder>> = std::mem::take(&mut *slot.held.borrow_mut());
-        for p in held.iter().rev() {
+        let mut spare = slot.spare.borrow_mut();
+        let first_returned = spare.len();
+        for p in slot.held.borrow_mut().drain(..).rev() {
             if !p.dead.get() {
                 p.dead.set(true);
                 if p.owned.get() {
                     let mut give = |buffer: &(Buffer, i64)| {
                         let id = b::buffer_id(&buffer.0);
-                        if !given.contains(&id) {
-                            given.push(id);
-                            slot.spare.borrow_mut().push(buffer.clone());
+                        if !spare[first_returned..].iter().any(|(other, _)| b::buffer_id(other) == id) {
+                            spare.push(buffer.clone());
                         }
                     };
                     if !b::is_storage_range(&p.buffer.0) { give(&p.buffer); }
@@ -2043,11 +2066,7 @@ impl Scope {
                 }
             }
         }
-        let spent: Vec<(Buffer, i64)> = std::mem::take(&mut *slot.spent.borrow_mut());
-        let mut spare = slot.spare.borrow_mut();
-        for x in spent.into_iter().rev() {
-            spare.push(x);
-        }
+        spare.extend(slot.spent.borrow_mut().drain(..).rev());
     }
 
     fn slot(&self, site: &Rc<Site>, locals: &[Value]) -> Rc<HSlot> {
@@ -2325,30 +2344,34 @@ impl Scope {
     }
 
     /// `packed` is the region with its arguments unbound (`args` are them)
-    fn off(&self, packed: &Packed, reason: &str) -> Option<Value> {
+    fn off(&self, packed: &Packed, reason: &str) {
         let (_, path, _) = flow_ir::packed::site(packed);
         flow_ir::fallback::note(&flow_syntax::symbol::join_path(&path, "/"), reason);
-        None
     }
 
     fn invoke(&self, steps: i64, source: Option<&Value>, packed: &Packed, args: &[Value], locals: &[Value], live_: &Frame) -> Result<Option<Value>, Diagnostic> {
-        Ok(self.invoke_all(steps, source, packed, &[packed.term.ty().clone()], args, locals, live_)?.and_then(|vs| vs.into_iter().next()))
+        let mut scratch = self.t.0.resident_values.try_borrow_mut().ok();
+        let mut nested = Vec::new();
+        let values = scratch.as_deref_mut().unwrap_or(&mut nested);
+        self.invoke_all(steps, source, packed, std::slice::from_ref(packed.term.ty()), args, locals, live_, values)?;
+        Ok(values.pop())
     }
 
     /// `invoke` of a region with an output for each of `tys` (siblings fused into one dispatch):
     /// a placeholder each, every one with its own copy of the count
-    fn invoke_all(&self, steps: i64, source: Option<&Value>, packed: &Packed, tys: &[Ty], args: &[Value], locals: &[Value], live_: &Frame) -> Result<Option<Vec<Value>>, Diagnostic> {
+    fn invoke_all(&self, steps: i64, source: Option<&Value>, packed: &Packed, tys: &[Ty], args: &[Value], locals: &[Value], live_: &Frame, values: &mut Vec<Value>) -> Result<(), Diagnostic> {
+        values.clear();
         let _site = flow_syntax::cook_profile::at_site(|| {
             let (_, path, _) = flow_ir::packed::site(packed);
             flow_syntax::symbol::join_path(&path, "/")
         });
         let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Binding);
         if !self.live_ok() || tys.len() != packed.outputs.len() || (steps > 0 && tys.len() != 1) {
-            return Ok(None);
+            return Ok(());
         }
         // a scalar result (a standalone vector's uniform region) is never a device kernel
         if !tys.iter().all(resident_array_type) {
-            return Ok(None);
+            return Ok(());
         }
         let site = self.site(packed);
         if site.plan.borrow().as_ref().is_none_or(|(captures, _)| !Arc::ptr_eq(captures, &packed.argument_types)) {
@@ -2380,13 +2403,14 @@ impl Scope {
         };
         let Some(run_) = run_ else {
             if steps > 0 {
-                return Ok(None);
+                return Ok(());
             }
             let reason = match flow_ir::packed::gpu_refusals(true, true, packed).first() {
                 Some(d) => d.message.clone(),
                 None => "its output type or kernel is refused".to_owned(),
             };
-            return Ok(self.off(packed, &reason).map(|v| vec![v]));
+            self.off(packed, &reason);
+            return Ok(());
         };
         let index_inputs = run::index_inputs(&run_);
         let plan = self.t.0.direct_binding.get().then(|| {
@@ -2415,7 +2439,10 @@ impl Scope {
             _ => fallback(),
         };
         let level = match level {
-            Err(reason) => return Ok(self.off(packed, &format!("its inputs could not be bound: {reason}")).map(|v| vec![v])),
+            Err(reason) => {
+                self.off(packed, &format!("its inputs could not be bound: {reason}"));
+                return Ok(());
+            },
             Ok(level) => level,
         };
         let Level { mut count, n, held: held_, mut inputs } = level;
@@ -2441,7 +2468,7 @@ impl Scope {
             }
         };
         if !half_inputs.is_empty() || !half_tables.is_empty() {
-            if steps > 0 { return Ok(None); }
+            if steps > 0 { return Ok(()); }
             let shape = sparse.as_ref().map(|(shape, _, _)| *shape);
             let cached = site.half_runs.borrow().iter()
                 .find(|(s, i, t, _)| *s == shape && *i == half_inputs && *t == half_tables)
@@ -2518,10 +2545,10 @@ impl Scope {
         // whose deeper levels went to the device keeps its small ones there too, so its arrays never
         // cross. Native count widths and the actual device allocation limits bound storage.
         if n == 0 || !(held_ || n >= 256 || site.slots.borrow().iter().any(|s| s.capacity.get() > 0)) {
-            return Ok(None);
+            return Ok(());
         }
         if steps > 0 && (count.is_some() || length != n) {
-            return Ok(None);
+            return Ok(());
         }
         if steps > 0 {
             // the kernel's one input is the carried head: bound from its buffer or its array
@@ -2533,7 +2560,7 @@ impl Scope {
                 None => false,
             };
             if !ok {
-                return Ok(None);
+                return Ok(());
             }
         }
         let width = |ty: &Ty| match ty {
@@ -2551,7 +2578,10 @@ impl Scope {
         self.scratch_begin(packed, bound_arrays, bound_tables, &count);
         let exact = self.resolve.is_some() && self.t.0.direct_binding.get() && steps == 0 && count.is_none()
             && length == n && sparse_tiles.is_none() && self.s.borrow().ink_transport.is_none();
-        let mut made: Vec<((Buffer, i64), (Buffer, i64))> = vec![];
+        let mut scratch = self.t.0.resident_outputs.try_borrow_mut().ok();
+        let mut nested = Vec::new();
+        let made = scratch.as_deref_mut().unwrap_or(&mut nested);
+        made.clear();
         for (index, ty) in tys.iter().enumerate() {
             let bytes = 4.max(length * width(ty) * 4 * 1.max(steps));
             let output = if exact { self.scratch_output(index, bytes) } else { None };
@@ -2563,7 +2593,7 @@ impl Scope {
                 (Ok(o), Ok(c)) => made.push((o, c)),
                 (a, b_) => {
                     let failure = a.as_ref().err().or_else(|| b_.as_ref().err()).unwrap().clone();
-                    for x in [a, b_].into_iter().flatten().chain(made.into_iter().flat_map(|(o, c)| [o, c])) {
+                    for x in [a, b_].into_iter().flatten().chain(made.drain(..).flat_map(|(o, c)| [o, c])) {
                         self.give_back(&slot, x);
                     }
                     return Err(failure);
@@ -2575,11 +2605,11 @@ impl Scope {
         let (commands, encoder) = match self.commands() {
             Ok(pair) => pair,
             Err(_) => {
-                for (o, c) in made {
+                for (o, c) in made.drain(..) {
                     self.give_back(&slot, o);
                     self.give_back(&slot, c);
                 }
-                return Ok(None);
+                return Ok(());
             }
         };
         if self.s.borrow().ledger {
@@ -2604,7 +2634,7 @@ impl Scope {
                 eprintln!("resident-buffer\t{}\t{name}/count\t1\t{}", b::buffer_id(&count.0), b::buffer_size(&count.0));
             }
         }
-        self.scratch_outputs(&made, exact);
+        self.scratch_outputs(made, exact);
         let (output, cell) = made[0].clone();
         let more: Vec<Buffer> = made[1..].iter().map(|(o, _)| o.0.clone()).collect();
         let pending_status = self.s.borrow().status_runs.iter().rev()
@@ -2657,7 +2687,7 @@ impl Scope {
         let _placeholders = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Placeholders);
         match r {
             Err(d) => {
-                for (o, c) in made {
+                for (o, c) in made.drain(..) {
                     self.give_back(&slot, o);
                     self.give_back(&slot, c);
                 }
@@ -2668,8 +2698,10 @@ impl Scope {
                     let mut s = self.s.borrow_mut();
                     s.settled = false;
                 }
+                made.clear();
                 slot.spent.borrow_mut().push(cell);
-                Ok(Some(vec![self.placeholder(false, true, i64::MAX, None, &slot, &tys[0], output, None, length * steps)]))
+                values.push(self.placeholder(false, true, i64::MAX, None, &slot, &tys[0], output, None, length * steps));
+                Ok(())
             }
             Ok(_) => {
                 {
@@ -2685,11 +2717,13 @@ impl Scope {
                                 && self.s.borrow().table.iter().any(|q| q.known && q.length == n && matches!(&q.cell, Some((c, _)) if same_buffer(c, cell_)))
                         }
                     };
-                let values: Vec<_> = made.into_iter().zip(tys).map(|((output, cell), ty)| self.placeholder(count.is_some(), known, clamped, count.clone(), &slot, ty, output, Some(cell), length)).collect();
+                values.extend(made.drain(..).zip(tys).map(|((output, cell), ty)| {
+                    self.placeholder(count.is_some(), known, clamped, count.clone(), &slot, ty, output, Some(cell), length)
+                }));
                 if let (Some(x), [value]) = (literal_extent, values.as_slice()) {
                     self.s.borrow_mut().literal_extents.push((raw(value).expect("array placeholder"), x));
                 }
-                Ok(Some(values))
+                Ok(())
             }
         }
     }
@@ -3172,7 +3206,7 @@ impl Scope {
     /// after the loop: `array/range` of a kept array's count over `div` is the index buffer,
     /// counted by that array's cell
     fn range(&self, ty: &Ty, v: &Value, div: i64, length: i64) -> Result<Option<Value>, Diagnostic> {
-        let integer = *ty == int_array_ty();
+        let integer = matches!(ty, Ty::Array(inner) if **inner == Ty::Int);
         if self.uint32 && !(integer || *ty == Ty::Array(Box::new(Ty::Float))) {
             return Ok(None);
         }
@@ -3769,6 +3803,7 @@ fn new_scope(t: &T, uint32: bool, signed: bool, resolve: Option<core_exec::Resol
         queue,
         resolve,
         work_stamp: Cell::new(0),
+        solver_revision: Cell::new(None),
         volume_tiles: RefCell::new(None),
         s: RefCell::new(SState {
             ink_transport: None,
@@ -3840,7 +3875,10 @@ impl core_exec::Resident for HostResident {
         scope_of(&self.0).map_or(Ok(None), |s| s.invoke(0, None, packed, args, locals, live_))
     }
     fn invoke_all(&self, packed: &Packed, tys: &[Ty], args: &[Value], locals: &[Value], live_: &Frame) -> Result<Option<Value>, Diagnostic> {
-        scope_of(&self.0).map_or(Ok(None), |s| Ok(s.invoke_all(0, None, packed, tys, args, locals, live_)?.map(|vs| Value::List(Arc::new(vs)))))
+        let Some(scope) = scope_of(&self.0) else { return Ok(None); };
+        let mut values = Vec::new();
+        scope.invoke_all(0, None, packed, tys, args, locals, live_, &mut values)?;
+        Ok((!values.is_empty()).then(|| Value::List(Arc::new(values))))
     }
     fn unfold(&self, packed: &Packed, args: &[Value], steps: i64, source: &Value, locals: &[Value], live_: &Frame) -> Result<Option<Value>, Diagnostic> {
         scope_of(&self.0).map_or(Ok(None), |s| s.invoke(steps, Some(source), packed, args, locals, live_))
@@ -3925,6 +3963,11 @@ impl HostResidency {
 
 impl G::Residency for HostResidency {
     fn executor(&self) -> &Arc<dyn core_exec::Resident> { &self.executor }
+    fn solver_revision(&self, revision: u64) {
+        if let Some(scope) = scope_of(&self.guard) {
+            scope.solver_revision.set(Some(revision));
+        }
+    }
     fn retain_uint32(&self, v: &Value) -> Option<G::Integers> {
         scope_of(&self.guard).and_then(|s| s.retain_uint32(v)).map(|holder| run::integers(&holder))
     }
@@ -4229,6 +4272,12 @@ pub fn normals(t: &T, positions: &Buffer, count: i64, corners: &Arc<Vec<u32>>) -
             None
         }
     }
+}
+
+/// Native solver recordings made on demand and accepted replay submissions.
+#[doc(hidden)]
+pub fn solver_recording_counts(t: &T) -> (u64, u64) {
+    (t.0.solver_recordings.get(), t.0.solver_replays.get())
 }
 
 /// Disable the direct plan when qualifying its results against general binding.

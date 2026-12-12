@@ -142,6 +142,8 @@ pub mod gpu {
 
     pub trait Residency {
         fn executor(&self) -> &Arc<dyn core_exec::Resident>;
+        /// Identifies a solver's compiled graph and resolved non-state inputs.
+        fn solver_revision(&self, _revision: u64) {}
         fn retain_uint32(&self, value: &super::Value) -> Option<Integers>;
         fn retain_float(&self, value: &super::Value) -> Option<Planes>;
         fn pack_planes(&self, values: &[super::Value; 3]) -> Result<Option<super::Value>, Diagnostic>;

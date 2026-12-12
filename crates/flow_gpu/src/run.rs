@@ -1383,9 +1383,10 @@ pub(crate) fn read_resident_status(t: &T, status: &ResidentStatus, epoch: i64) -
     if epoch > b::completed_epoch(&d.queue) {
         gpu(b::complete_through(&d.queue, epoch))?;
     }
-    let bytes = gpu(b::read_buffer(&status.buffer, 0, 4))?;
+    let mut bytes = [0; 4];
+    gpu(b::read_buffer_into(&status.buffer, 0, &mut bytes))?;
     d.state.borrow_mut().status_reads += 1;
-    let flags = get_i32(&bytes, 0);
+    let flags = i32::from_le_bytes(bytes);
     if flags == 0 { Ok(()) } else { Err(kernel_status(flags)) }
 }
 

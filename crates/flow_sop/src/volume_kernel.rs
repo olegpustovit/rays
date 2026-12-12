@@ -364,8 +364,16 @@ fn resident_record(resident: &dyn flow_ir::core_exec::Resident, value: &Value) -
     })
 }
 
+static NEXT_SOLVER_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn solver_revision() -> u64 {
+    NEXT_SOLVER_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 struct CookState {
     state: E::State,
+    revision: u64,
+    inputs: Vec<i64>,
     epoch: i64,
     ink_substeps: flow_ir::core_exec::InkSubsteps,
     last: Option<(i64, payload::T)>,
@@ -413,7 +421,7 @@ pub fn node(
     let sources_owned = sources.to_vec();
     let state_owned = state.cloned();
     let cooked = cooked_state_gpu.cloned().map(|gpu| (
-        Mutex::new(CookState { state: E::create_state(), epoch: 0, ink_substeps: Default::default(), last: None }), gpu,
+        Mutex::new(CookState { state: E::create_state(), revision: solver_revision(), inputs: Vec::with_capacity(inputs.len()), epoch: 0, ink_substeps: Default::default(), last: None }), gpu,
     ));
     let elems_owned = elems.map(|e| e.to_vec());
     let mut deps = ak::dependencies(&data_val);
@@ -434,6 +442,34 @@ pub fn node(
         Arc::new(move |_node_id, ctx, payloads| {
             if context::cancelled(ctx) {
                 return err("E_CANCELLED", "Volume kernel cancelled.");
+            }
+            let mut active = cooked.as_ref().map(|(state, gpu)| (
+                state.lock().unwrap_or_else(std::sync::PoisonError::into_inner), gpu,
+            ));
+            let epoch = context::state_epoch(ctx);
+            let frame = context::frame(ctx);
+            if let Some((state, _)) = &mut active {
+                let input_ids = payloads.iter().map(payload::data_id);
+                let changed = !state.inputs.iter().copied().eq(input_ids.clone());
+                let reset = epoch != state.epoch || state.last.as_ref().is_some_and(|(previous, _)| frame < *previous);
+                let discontinuity = state.last.as_ref().is_some_and(|(previous, _)| frame > previous.saturating_add(1));
+                if reset {
+                    E::reset_state(&state.state, true);
+                    state.epoch = epoch;
+                    state.ink_substeps = Default::default();
+                    state.last = None;
+                }
+                if reset || discontinuity || changed {
+                    state.revision = solver_revision();
+                    state.inputs.clear();
+                    state.inputs.extend(input_ids);
+                }
+                if let Some((_, payload)) = state.last.as_ref().filter(|(previous, _)| frame == *previous) {
+                    if !changed {
+                        return Ok(Cooked { payload: payload.clone(), instances: None });
+                    }
+                    state.last = None;
+                }
             }
             let vols = lookup(payloads, &sources_owned);
             let geos = geometry_lookup(payloads, &sources_owned);
@@ -473,19 +509,8 @@ pub fn node(
                     _ => err("E_VOLUME", "Volume kernel data must be a record."),
                 }
             };
-            let Some((cooked, gpu)) = &cooked else { return force(&options); };
-            let mut cooked = cooked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let epoch = context::state_epoch(ctx);
-            let frame = context::frame(ctx);
-            if epoch != cooked.epoch || cooked.last.as_ref().is_some_and(|(previous, _)| frame < *previous) {
-                E::reset_state(&cooked.state, true);
-                cooked.epoch = epoch;
-                cooked.ink_substeps = Default::default();
-                cooked.last = None;
-            }
-            if let Some((_, payload)) = cooked.last.as_ref().filter(|(previous, _)| frame == *previous) {
-                return Ok(Cooked { payload: payload.clone(), instances: None });
-            }
+            let Some((mut cooked, gpu)) = active else { return force(&options); };
+            let revision = cooked.revision;
             let base_resolve = options.resolve.clone().expect("volume resolver");
             let new_scope = |options: &mut executor::ForceOptions| {
                 options.resolve = Some(base_resolve.clone());
@@ -500,6 +525,7 @@ pub fn node(
                     }
                 });
                 let scope = gpu.backend.as_ref()?.residency_with_resolver(true, Some(resolve.clone()))?;
+                scope.solver_revision(revision);
                 options.resolve = Some(resolve);
                 Some(scope)
             };
