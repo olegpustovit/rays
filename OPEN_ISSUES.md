@@ -248,11 +248,19 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   | Donor ink | 8.28 → 3.30 | 33,413 → 3,570 | 1 / 1 |
   | Limited ink | 9.22 → 3.49 | 35,381 → 3,731 | 1 / 1 |
 
-  Enable `RAYS_BENCH_HOST_PHASES=1` with `RAYS_BENCH=1` for exclusive per-phase samples. Remaining
-  allocations are concentrated in binding. The generated range plan uses zero allocations for 45 of
-  47 Smoke A dispatches. Fallback input preparation uses 413 allocations, capture rewriting 262,
-  other binding 1,787, and executor evaluation 692. Set `RAYS_BENCH_BINDING_REJECTION=1` to see why a site cannot reuse
-  its binding plan. Resident submissions now lease their own status buffers, and scratch retirement
+  Enable `RAYS_BENCH_HOST_PHASES=1` with `RAYS_BENCH=1` for exclusive per-phase samples and
+  `RAYS_BENCH_HOST_SITES=1` for per-dispatch allocation attribution. Planned volume captures and
+  reusable dispatch scratch bring Smoke A to 1,087 allocations and 2.66 ms of preparation, including
+  1.21 ms of command encoding. All 47 dispatches use the binding plan. Set
+  `RAYS_BENCH_BINDING_REJECTION=1` to diagnose a plan miss.
+
+  Fixed command replay also needs stable buffer identities. A diagnostic run that kept scratch
+  local to each site cut the number of Smoke A dispatches changing output bindings between frames
+  from 33 to 3. Those remaining outputs feed the next step. Growing a publication ring when a reader
+  pins an output changes which prior buffer feeds the next slot, so a replay needs stable solver
+  state separate from publication or bindings that account for the actual predecessor.
+
+  Resident submissions now lease their own status buffers, and scratch retirement
   is gated by queue completion. Nonblocking verdict polling and a detached lazy state journal are
   tested together. The solver still validates before publishing its device grids. Connecting that
   path to deferred verdicts, removing warm allocations, and bringing preparation under 1 ms remain

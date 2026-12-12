@@ -52,11 +52,18 @@ fn solver_range_plan_matches_general_binding() {
         .replace(" :solid (array/float n 0.0)", "")
         .replace(":dt 0.04", ":dt 0.04 :turbulence 0.2");
     let root = root(&source, "simulation", config);
+    let snapshot = |volume| {
+        volume::materialise(&volume).unwrap();
+        volume::grids(&volume).iter()
+            .map(|(name, grid)| (name.clone(), grid.values.iter().map(|value| value.to_bits()).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+    };
     let run = |enabled| {
         host::use_direct_binding(&host, enabled);
         let mut session = session::create(8, 8 << 20).unwrap();
         let mut fallback = 0;
         let mut frames = Vec::new();
+        let mut retained = Vec::new();
         for frame in 0..6 {
             let capture = Capture::start(mem_sys::local_alloc_count);
             let cooked = cook(&mut session, &root, frame);
@@ -64,11 +71,14 @@ fn solver_range_plan_matches_general_binding() {
                 fallback += capture.finish()[Phase::FallbackBinding as usize].entries;
             }
             let volume = payload::volume(&cooked.payload).unwrap();
-            volume::materialise(&volume).unwrap();
-            frames.push(volume::grids(&volume).iter()
-                .map(|(name, grid)| (name.clone(), grid.values.iter().map(|value| value.to_bits()).collect::<Vec<_>>()))
-                .collect::<Vec<_>>());
+            if enabled {
+                // Check the published outputs after later steps have used their scratch.
+                retained.push(volume);
+            } else {
+                frames.push(snapshot(volume));
+            }
         }
+        frames.extend(retained.into_iter().map(snapshot));
         session::close(&mut session);
         (frames, fallback)
     };
