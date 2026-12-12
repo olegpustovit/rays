@@ -153,7 +153,7 @@ pub(crate) struct Placeholder {
 
 impl Placeholder {
     fn idle_scratch(&self) -> bool {
-        self.owned.get() && !self.dead.get() && !self.counted && self.last_handle()
+        self.owned.get() && !self.dead.get() && !self.counted && !b::is_storage_range(&self.buffer.0) && self.last_handle()
     }
 
     fn last_handle(&self) -> bool {
@@ -209,6 +209,78 @@ struct Site {
     half_runs: RefCell<Vec<(Option<[u32; 3]>, Vec<i64>, Vec<i64>, run::T)>>,
 }
 
+#[derive(Default)]
+struct ScratchTrace {
+    scope: Option<i64>,
+    sites: Vec<Arc<Vec<Instruction>>>,
+    outputs: Vec<ScratchOutput>,
+    latest: HashMap<i64, usize>,
+    matching: bool,
+}
+
+struct ScratchOutput {
+    buffer_id: i64,
+    first: i64,
+    last: i64,
+    bytes: i64,
+    external: bool,
+}
+
+impl ScratchTrace {
+    fn exclude(&mut self, id: i64) {
+        if let Some(&index) = self.latest.get(&id) { self.outputs[index].external = true; }
+    }
+}
+
+/// One backing allocation for the working buffers of a repeated dense step.
+/// Learn the dispatched sequence before choosing offsets. Published and
+/// CPU-read values keep dedicated allocations.
+#[derive(Default)]
+struct SolverScratch {
+    current: ScratchTrace,
+    previous: ScratchTrace,
+    ready: bool,
+    storage: Option<Buffer>,
+    ranges: Vec<Option<Buffer>>,
+}
+
+impl SolverScratch {
+    fn release(&mut self) {
+        for range in self.ranges.drain(..).flatten() {
+            let _ = b::destroy_buffer(&range);
+        }
+        if let Some(storage) = self.storage.take() { destroy_resident(&storage); }
+    }
+
+    fn prepare(&mut self, device: &b::Device) -> Result<bool, Diagnostic> {
+        let first = self.previous.outputs.iter().map(|value| value.first).collect::<Vec<_>>();
+        let last = self.previous.outputs.iter().map(|value| value.last).collect::<Vec<_>>();
+        let sizes = self.previous.outputs.iter().map(|value| if value.external { -1 } else { value.bytes }).collect::<Vec<_>>();
+        let Some(layout) = core_exec::arena_buffer_layout(&first, &last, &sizes, 256) else { return Ok(false); };
+        if layout.bytes == 0 { return Ok(false); }
+        run::admit(layout.bytes)?;
+        let storage = gpu_r(b::create_buffer(device, BufferDescriptor {
+            label: Some("Flow solver scratch arena".to_owned()), size: layout.bytes, usage: vec![BufferUsage::Storage],
+        }, None))?;
+        let mut ranges = Vec::with_capacity(layout.offsets.len());
+        for (offset, size) in layout.offsets.into_iter().zip(sizes) {
+            let view = offset.map(|offset| b::storage_range(&storage, offset, size)).transpose();
+            match view {
+                Ok(view) => ranges.push(view),
+                Err(error) => {
+                    for range in ranges.into_iter().flatten() { let _ = b::destroy_buffer(&range); }
+                    let _ = b::destroy_buffer(&storage);
+                    return Err(run::diagnostic(&error));
+                }
+            }
+        }
+        mem::charge(&RESIDENT_OWNER, resident_bytes(&storage));
+        self.storage = Some(storage);
+        self.ranges = ranges;
+        Ok(true)
+    }
+}
+
 pub(crate) struct Data {
     dispatch_profile: RefCell<Option<Vec<(String, emit::SpirvLazy)>>>,
     sparse_volume_dispatches: Cell<i64>,
@@ -235,6 +307,7 @@ pub(crate) struct Data {
     /// scope, when the scope that outgrew it has committed; destroyed once that epoch completes
     retired_buffers: RefCell<Vec<(Buffer, Option<i64>)>>,
     retired_scopes: RefCell<Vec<ScopeRetirement>>,
+    solver_scratch: RefCell<Option<SolverScratch>>,
     retired_runs: Rc<RefCell<Vec<run::T>>>,
     /// display normals' buffers by byte size
     buffers: RefCell<HashMap<i64, Vec<Buffer>>>,
@@ -401,6 +474,7 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
         iota_uint32_hint: Cell::new(0),
         retired_buffers: RefCell::new(vec![]),
         retired_scopes: RefCell::new(Vec::new()),
+        solver_scratch: RefCell::new(None),
         retired_runs,
         buffers: RefCell::new(HashMap::new()),
         closed: Cell::new(false),
@@ -1067,6 +1141,9 @@ impl Scope {
         }
         record(&self.t, r.epoch);
         let mut state = self.s.borrow_mut();
+        if state.ledger {
+            eprintln!("resident-submit\t{}\t{}", self.id, r.epoch);
+        }
         state.epoch = r.epoch;
         for (_, status, epoch) in state.status_runs.iter_mut().rev().take_while(|(_, _, epoch)| *epoch == 0) {
             *epoch = r.epoch;
@@ -1266,7 +1343,124 @@ impl Scope {
     }
 
     fn give_back(&self, slot: &HSlot, (buffer, bytes): (Buffer, i64)) {
+        if b::is_storage_range(&buffer) { return; }
         slot.free.borrow_mut().entry(bytes).or_default().push(buffer);
+    }
+
+    fn scratch_begin(
+        &self, packed: &Packed, arrays: &[Option<Buffer>], tables: &[Option<(Buffer, i64)>],
+        count: &Option<(Buffer, i64, i64)>,
+    ) {
+        if self.resolve.is_none() || !self.t.0.direct_binding.get() { return; }
+        let mut saved = self.t.0.solver_scratch.borrow_mut();
+        let arena = saved.get_or_insert_with(SolverScratch::default);
+        if arena.current.scope.is_some_and(|scope| scope != self.id) { return; }
+        if arena.current.scope.is_none() {
+            if arena.ready && arena.storage.is_none() && arena.previous.sites.first().is_some_and(|code| Arc::ptr_eq(code, &packed.code)) {
+                let replacements = arena.previous.outputs.iter().filter(|value| !value.external)
+                    .map(|value| value.buffer_id).collect::<HashSet<_>>();
+                let sites = self.t.0.sites.borrow();
+                for (_, site) in sites.iter() {
+                    for slot in site.slots.borrow().iter() {
+                        slot.free.borrow_mut().retain(|_, buffers| {
+                            buffers.retain(|buffer| {
+                                if replacements.contains(&b::buffer_id(buffer)) {
+                                    destroy_resident(buffer);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            !buffers.is_empty()
+                        });
+                    }
+                }
+                if arena.prepare(&device_of(&self.t)).unwrap_or(false) {
+                    self.t.0.resident_buffers.set(self.t.0.resident_buffers.get() + 1);
+                    if self.s.borrow().ledger {
+                        if let Some(buffer) = &arena.storage {
+                            eprintln!("resident-arena\t{}\t{}", b::buffer_id(buffer), b::buffer_size(buffer));
+                        }
+                    }
+                }
+            }
+            arena.current.scope = Some(self.id);
+            arena.current.matching = true;
+        }
+        let SolverScratch { current, previous, .. } = arena;
+        let ordinal = current.sites.len();
+        if previous.sites.get(ordinal).is_none_or(|code| !Arc::ptr_eq(code, &packed.code)) {
+            current.matching = false;
+        }
+        current.sites.push(packed.code.clone());
+        let inputs = arrays.iter().flatten()
+            .chain(tables.iter().flatten().map(|(buffer, _)| buffer))
+            .chain(count.iter().map(|(buffer, _, _)| buffer));
+        for id in inputs.map(b::buffer_id) {
+            if let Some(&index) = current.latest.get(&id) {
+                current.outputs[index].last = ordinal as i64;
+            } else {
+                previous.exclude(id);
+            }
+        }
+    }
+
+    fn scratch_output(&self, index: usize, bytes: i64) -> Option<Buffer> {
+        let saved = self.t.0.solver_scratch.borrow();
+        let arena = saved.as_ref().filter(|arena| arena.current.scope == Some(self.id) && arena.current.matching)?;
+        let output = arena.current.outputs.len() + index;
+        if arena.previous.outputs.get(output)?.external { return None; }
+        let view = arena.ranges.get(output)?.as_ref()?;
+        if b::buffer_size(view) != bytes || self.s.borrow().table.iter().any(|placeholder| {
+            !placeholder.dead.get() && !placeholder.last_handle() && b::storage_ranges_overlap(view, &placeholder.buffer.0)
+        }) {
+            return None;
+        }
+        if self.s.borrow().ledger {
+            eprintln!("resident-range\t{}\t{bytes}", b::buffer_id(view));
+        }
+        Some(view.clone())
+    }
+
+    fn scratch_outputs(&self, made: &[((Buffer, i64), (Buffer, i64))], exact: bool) {
+        let mut saved = self.t.0.solver_scratch.borrow_mut();
+        let Some(arena) = saved.as_mut().filter(|arena| arena.current.scope == Some(self.id)) else { return; };
+        let current = &mut arena.current;
+        let ordinal = current.sites.len() as i64 - 1;
+        for ((buffer, bytes), _) in made {
+            let buffer_id = b::buffer_id(buffer);
+            current.latest.insert(buffer_id, current.outputs.len());
+            current.outputs.push(ScratchOutput { buffer_id, first: ordinal, last: ordinal, bytes: *bytes, external: !exact });
+        }
+    }
+
+    fn scratch_exclude(&self, buffer: &Buffer) {
+        let mut saved = self.t.0.solver_scratch.borrow_mut();
+        if let Some(arena) = saved.as_mut().filter(|arena| arena.current.scope == Some(self.id)) {
+            arena.current.exclude(b::buffer_id(buffer));
+        }
+    }
+
+    fn scratch_close(&self, submitted: bool) {
+        let mut saved = self.t.0.solver_scratch.borrow_mut();
+        let Some(arena) = saved.as_mut().filter(|arena| arena.current.scope == Some(self.id)) else { return; };
+        let same = submitted && arena.current.matching
+            && arena.current.sites.len() == arena.previous.sites.len()
+            && arena.current.outputs.len() == arena.previous.outputs.len()
+            && arena.current.outputs.iter().zip(&arena.previous.outputs).all(|(a, b)| a.bytes == b.bytes);
+        arena.ready = same;
+        if same {
+            for (current, previous) in arena.current.outputs.iter_mut().zip(&arena.previous.outputs) {
+                current.external |= previous.external;
+            }
+        } else {
+            arena.release();
+        }
+        std::mem::swap(&mut arena.current, &mut arena.previous);
+        arena.current.scope = None;
+        arena.current.sites.clear();
+        arena.current.outputs.clear();
+        arena.current.latest.clear();
     }
 
     /// An exact cook can use a large allocation across sites after the last value releases it.
@@ -1275,7 +1469,7 @@ impl Scope {
         let state = self.s.borrow();
         let fits = |buffer: &Buffer| {
             let capacity = b::buffer_size(buffer);
-            capacity >= bytes && capacity <= maximum
+            !b::is_storage_range(buffer) && capacity >= bytes && capacity <= maximum
         };
         let candidate = state.table.iter().rev().filter(|p| p.idle_scratch() && fits(&p.buffer.0)).filter(|p| {
             state.table.iter().all(|other| !same_buffer(&p.buffer.0, &other.buffer.0) || other.dead.get() || other.idle_scratch())
@@ -1619,7 +1813,7 @@ impl Scope {
                             slot.spare.borrow_mut().push(buffer.clone());
                         }
                     };
-                    give(&p.buffer);
+                    if !b::is_storage_range(&p.buffer.0) { give(&p.buffer); }
                     // Fixed-size solver passes never read these count cells at settle.
                     if self.resolve.is_some() && p.known && !p.counted {
                         if let Some(cell) = &p.cell {
@@ -2134,9 +2328,18 @@ impl Scope {
         }
         // an output and a count cell for each type, all or none
         let buffers_phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::OutputBuffers);
+        self.scratch_begin(packed, bound_arrays, bound_tables, &count);
+        let exact = self.resolve.is_some() && self.t.0.direct_binding.get() && steps == 0 && count.is_none()
+            && length == n && sparse_tiles.is_none() && self.s.borrow().ink_transport.is_none();
         let mut made: Vec<((Buffer, i64), (Buffer, i64))> = vec![];
-        for ty in tys {
-            match (self.alloc_with_trim(&slot, 4.max(length * width(ty) * 4 * 1.max(steps)), true, false), self.alloc(&slot, 24)) {
+        for (index, ty) in tys.iter().enumerate() {
+            let bytes = 4.max(length * width(ty) * 4 * 1.max(steps));
+            let output = if exact { self.scratch_output(index, bytes) } else { None };
+            let output = match output {
+                Some(buffer) => Ok((buffer, bytes)),
+                None => self.alloc_with_trim(&slot, bytes, true, false),
+            };
+            match (output, self.alloc(&slot, 24)) {
                 (Ok(o), Ok(c)) => made.push((o, c)),
                 (a, b_) => {
                     let failure = a.as_ref().err().or_else(|| b_.as_ref().err()).unwrap().clone();
@@ -2162,11 +2365,26 @@ impl Scope {
         if self.s.borrow().ledger {
             let (_, path, _) = flow_ir::packed::site(packed);
             let name = flow_syntax::symbol::join_path(&path, "/");
+            eprintln!("resident-dispatch\t{}\t{name}", self.id);
+            for (index, input) in bound_arrays.iter().enumerate() {
+                if let Some(buffer) = input {
+                    eprintln!("resident-input\t{}\tarray\t{index}", b::buffer_id(buffer));
+                }
+            }
+            for (index, table) in bound_tables.iter().enumerate() {
+                if let Some((buffer, _)) = table {
+                    eprintln!("resident-input\t{}\ttable\t{index}", b::buffer_id(buffer));
+                }
+            }
+            if let Some((buffer, _, _)) = &count {
+                eprintln!("resident-input\t{}\tcount\t0", b::buffer_id(buffer));
+            }
             for ((output, count), ty) in made.iter().zip(tys) {
                 eprintln!("resident-buffer\t{}\t{name}\t{}\t{}", b::buffer_id(&output.0), width(ty), b::buffer_size(&output.0));
                 eprintln!("resident-buffer\t{}\t{name}/count\t1\t{}", b::buffer_id(&count.0), b::buffer_size(&count.0));
             }
         }
+        self.scratch_outputs(&made, exact);
         let (output, cell) = made[0].clone();
         let more: Vec<Buffer> = made[1..].iter().map(|(o, _)| o.0.clone()).collect();
         let pending_status = self.s.borrow().status_runs.iter().rev()
@@ -2603,6 +2821,7 @@ impl Scope {
 
     fn finish(&self, v: &Value) -> Result<Value, Diagnostic> {
         let Some(p) = self.find(v) else { return Ok(v.clone()) };
+        self.scratch_exclude(&p.buffer.0);
         if self.s.borrow().durables.contains(&p.key) {
             return Ok(flow_eval::device::thaw(v));
         }
@@ -2651,7 +2870,8 @@ impl Scope {
 
     fn close(&self) {
         let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Retire);
-        let _ = self.flush();
+        let submitted = self.flush().is_ok() && self.s.borrow().epoch > 0;
+        self.scratch_close(submitted);
         self.t.0.showing.set(None);
         let (retirement, touched_slots, mut table, detached_cells) = {
             let mut s = self.s.borrow_mut();
@@ -2679,7 +2899,7 @@ impl Scope {
         let mut retirement = retirement;
         let mut seen = HashSet::new();
         let mut add = |slot: &Rc<HSlot>, entry: (Buffer, i64)| {
-            if seen.insert(b::buffer_id(&entry.0)) {
+            if !b::is_storage_range(&entry.0) && seen.insert(b::buffer_id(&entry.0)) {
                 retirement.buffers.push((slot.clone(), entry));
             }
         };
@@ -3023,6 +3243,7 @@ impl Scope {
     }
 
     fn detach(&self, p: &Placeholder) {
+        self.scratch_exclude(&p.buffer.0);
         if self.s.borrow().ledger {
             eprintln!("resident-keep\t{}\t{}\t{}", b::buffer_id(&p.buffer.0), p.kind.max(1), b::buffer_size(&p.buffer.0));
         }
@@ -3072,6 +3293,7 @@ impl Scope {
             return Some(holder.clone());
         }
         let p = self.find(value_).filter(|p| p.uint32 && !self.s.borrow().durables.contains(&p.key))?;
+        if b::is_storage_range(&p.buffer.0) { return None; }
         self.settle_inner().ok()?;
         let aliases: Vec<(Rc<Placeholder>, i64)> = {
             let table = self.s.borrow().table.clone();
@@ -3125,6 +3347,7 @@ impl Scope {
             return Some(share_planes(holder));
         }
         let p = self.find(value_).filter(|p| !p.uint32 && p.kind > 0 && !self.s.borrow().durables.contains(&p.key) && !self.s.borrow().adopted.contains(&p.key))?;
+        if b::is_storage_range(&p.buffer.0) { return None; }
         self.settle_inner().ok()?;
         let aliases: Vec<Rc<Placeholder>> = self.s.borrow().table.iter().rev().filter(|a| !a.dead.get() && same_buffer(&a.buffer.0, &p.buffer.0)).cloned().collect();
         let count = self.count_of(&p).ok()?;
@@ -3563,6 +3786,7 @@ pub fn close(t: &T) {
     d.shown_unsettled.borrow_mut().clear();
     d.runners.borrow_mut().clear();
     d.sites.borrow_mut().clear();
+    if let Some(mut arena) = d.solver_scratch.borrow_mut().take() { arena.release(); }
     for runner in d.retired_runs.borrow_mut().drain(..) {
         run::close(&runner, true);
         let totals = add_run(&d.retired.borrow(), &runner);
