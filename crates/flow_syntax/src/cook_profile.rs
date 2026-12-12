@@ -121,7 +121,7 @@ impl Drop for Capture {
 
 pub struct Site(Option<Option<usize>>, PhantomData<Rc<()>>);
 
-pub fn at_site(name: impl FnOnce() -> String) -> Site {
+pub fn at_site(name: &dyn Fn() -> String) -> Site {
     let previous = SAMPLE.with(|cell| {
         let mut sample = cell.borrow_mut();
         let sample = sample.as_mut()?;
@@ -191,7 +191,7 @@ mod tests {
         let capture = Capture::start_with_sites(count, true);
         add(3);
         {
-            let _site = at_site(|| {
+            let _site = at_site(&|| {
                 add(13); // profiling overhead is ignored
                 "solver/pressure".to_owned()
             });

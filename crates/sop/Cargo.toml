@@ -18,5 +18,8 @@ lru = { path = "../lru" }
 parallel = { path = "../parallel" }
 cfmt = { path = "../../pxui/crates/open/cfmt" }
 
+[dev-dependencies]
+mem_sys = { path = "../../pxui/crates/open/mem_sys", features = ["counting"] }
+
 [lints]
 workspace = true

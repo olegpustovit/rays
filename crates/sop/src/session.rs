@@ -865,18 +865,7 @@ struct Memo {
 /// Empties the per-cook memo but keeps each node's Vec, so the next cook pushes without allocating. A
 /// graph that keeps growing its node ids drops the map once it is large.
 fn clear_results(results: &mut Results) {
-    clear_keep_capacity(results);
-}
-
-/// Clears a per-node table, keeping each node's Vec (a large table is dropped instead).
-fn clear_keep_capacity<V>(table: &mut HashMap<i64, Vec<V>>) {
-    if table.len() > 4096 {
-        table.clear();
-    } else {
-        for entries in table.values_mut() {
-            entries.clear();
-        }
-    }
+    if results.len() > 4096 { results.clear(); } else { results.values_mut().for_each(Vec::clear); }
 }
 
 fn memo_find(memo: &Memo, n: &node::T) -> Option<Result<Output, Diagnostic>> {
@@ -1454,7 +1443,8 @@ fn evaluate_many(memo: &mut Memo, session: &mut T, context: &context::T, roots: 
                     && matches!(cached_output(&mut predictions, &memo.results, session, context, n), Prediction::Missing)
             })
             .collect();
-        clear_keep_capacity(&mut predictions);
+        // keeps each node's Vec, as clear_results does
+        if predictions.len() > 4096 { predictions.clear(); } else { predictions.values_mut().for_each(Vec::clear); }
         session.predictions.replace(predictions);
         found
     };
@@ -1747,7 +1737,9 @@ fn release_dropped(session: &mut T, result: &Result<Output, Diagnostic>) {
 /// resident consumer. Counts are scoped to this cook.
 pub fn cook(session: &mut T, cpu_consumers: Option<i64>, context: &context::T, n: &node::T) -> Result<Output, Diagnostic> {
     let hooks = session.hooks.clone();
-    mem::session_hooks::enter(&hooks, || cook_in(session, cpu_consumers, context, n))
+    let mut cooked = None;
+    mem::session_hooks::enter(&hooks, &mut || cooked = Some(cook_in(session, cpu_consumers, context, n)));
+    cooked.expect("the session's cook ran")
 }
 
 fn cook_in(session: &mut T, cpu_consumers: Option<i64>, context: &context::T, n: &node::T) -> Result<Output, Diagnostic> {

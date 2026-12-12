@@ -391,17 +391,26 @@ impl flow_ir::flow_ir::gpu::Replay for ReplayEntry {
 
 /// Replay is on by default; `RAYS_SOLVER_REPLAY=0` is the off switch. The integer cases in `source_atlas` fail with it
 /// on or off (they fail on the base too, see OPEN_ISSUES.md).
-static REPLAY_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 0 follows the environment, 1 forces replay on, 2 off.
+static REPLAY_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Turns replay on for this process (the solver benchmark's replay cases).
 pub fn enable_replay() {
-    REPLAY_FORCED.store(true, std::sync::atomic::Ordering::Relaxed);
+    REPLAY_FORCED.store(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Turns replay off for this process (the solver benchmark's evaluated cases).
+pub fn disable_replay() {
+    REPLAY_FORCED.store(2, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn replay_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    REPLAY_FORCED.load(std::sync::atomic::Ordering::Relaxed)
-        || *ON.get_or_init(|| !std::env::var_os("RAYS_SOLVER_REPLAY").is_some_and(|value| value == "0"))
+    match REPLAY_FORCED.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => *ON.get_or_init(|| !std::env::var_os("RAYS_SOLVER_REPLAY").is_some_and(|value| value == "0")),
+    }
 }
 
 /// Replays the solver's last step from the ring when this node's cached entry for the next slot pair fits: the
@@ -424,22 +433,23 @@ fn replay_step(cooked: &mut CookState, gpu: &gpu::Config, frame: i64) -> Result<
         Ok(())
     })?;
     let payload = entry.payload.clone();
-    check_replay(cooked, frame, &payload);
+    check_replay(cooked, frame, &payload)?;
     cooked.last = Some((frame, payload.clone()));
     Ok(Some(Cooked { payload, instances: None }))
 }
 
 /// The drift check: compares this evaluated or replayed step with the previous one (`RAYS_SOLVER_REPLAY_CHECK`).
-fn check_replay(cooked: &mut CookState, frame: i64, payload: &payload::T) {
-    if !replay_check() { return; }
+fn check_replay(cooked: &mut CookState, frame: i64, payload: &payload::T) -> Result<(), Diagnostic> {
+    if !replay_check() { return Ok(()); }
     let next = replay_frame(&cooked.state, payload);
     if let Some(previous) = cooked.replay.as_ref() {
         REPLAY_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(drift) = replay_drift(previous, &next) {
-            panic!("solver replay drift at frame {frame}: {drift}");
+            return Err(V::fail("E_SOLVER_REPLAY_DRIFT", &format!("solver replay drift at frame {frame}: {drift}")));
         }
     }
     cooked.replay = Some(next);
+    Ok(())
 }
 
 /// What a warm replay of one evaluated step must reproduce: the state plane after the step and the
@@ -732,6 +742,9 @@ pub fn node(
                 // ponytail: replay out-of-range Courant steps with the host count in a fresh scope.
                 if let Some(first) = scope.take() { first.executor().close(); }
                 scope = new_scope(&mut options);
+                // The host-counted schedule is another program: a fresh revision keeps the device step's scratch layout
+                // (ranges sized for its intermediates) from backing outputs this step publishes.
+                if let Some(retry) = &scope { retry.solver_revision(solver_revision()); }
                 attach_tiles(&scope)?;
                 options.resident = scope.as_ref().map(|s| s.executor().clone());
                 result = step(&options, None);
@@ -746,7 +759,7 @@ pub fn node(
             if let Some(scope) = scope { scope.executor().close(); }
             let result = result?;
             cooked.last = Some((frame, result.payload.clone()));
-            check_replay(&mut cooked, frame, &result.payload);
+            check_replay(&mut cooked, frame, &result.payload)?;
             Ok(result)
         }),
     ))

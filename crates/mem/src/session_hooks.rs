@@ -32,34 +32,36 @@ impl Drop for Restore {
 }
 
 /// Runs `f` with `hooks` as this thread's session.
-pub fn enter<R>(hooks: &Hooks, f: impl FnOnce() -> R) -> R {
+pub fn enter(hooks: &Hooks, f: &mut dyn FnMut()) {
     let previous = CURRENT.with(|current| current.replace(Some(Arc::clone(hooks))));
     let _restore = Restore(previous);
     f()
 }
 
-/// Registers `f` with the session this thread is cooking in. False when there is none.
-pub fn register(f: impl FnOnce() + Send + 'static) -> bool {
+/// Registers `hook` with the session this thread is cooking in. False when there is none.
+pub fn register(hook: Hook) -> bool {
     CURRENT.with(|current| match current.borrow().as_ref() {
         Some(hooks) => {
-            hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Box::new(f));
+            hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(hook);
             true
         }
         None => false,
     })
 }
 
-/// Registers `f` at most once until it runs: `flag` is set while the hook is pending and cleared when it
-/// runs, so a cook that registers on every step adds one hook per session. False when there is no session.
-pub fn register_once(flag: &Arc<AtomicBool>, f: impl FnOnce() + Send + 'static) -> bool {
+/// Registers the hook `make` builds at most once until it runs: `flag` is set while the hook is pending and
+/// cleared when it runs, so a cook that registers on every step adds one hook per session (and builds no hook
+/// while one is pending). False when there is no session.
+pub fn register_once(flag: &Arc<AtomicBool>, make: &mut dyn FnMut() -> Hook) -> bool {
     if flag.load(Ordering::SeqCst) {
         return true;
     }
     let pending = Arc::clone(flag);
-    let registered = register(move || {
+    let f = make();
+    let registered = register(Box::new(move || {
         pending.store(false, Ordering::SeqCst);
         f();
-    });
+    }));
     if registered {
         flag.store(true, Ordering::SeqCst);
     }

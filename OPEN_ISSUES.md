@@ -918,6 +918,8 @@ These five failures reproduce on pre-volume `afe0b4b8c` with the atlas cases run
 
 ## Resident solver validation
 
+- Replayed ink frames bypass the status and overflow checks and can reuse a stale transport
+  substep count. The fix is in progress on `vol-replay-status`.
 - On macOS, `cargo t -p flow_sop` timed out after four minutes. A separate `--list` run was still compiling `rdk_geom` and `flow_ir` under the runner's build subprocess. No test case had started.
 - Session close hooks (`mem::session_hooks`): the solver registers `release_scratch` for its host, and the Lisp node registers its per-node evaluator and graph close, both with the session being cooked. Counted in one run: hooks registered and run at each session close, the evaluator closed, the host found and released. The arena is freed at session close.
 - Still held after both sessions close: 27 buffers, 6 from the test's fixtures and 21 from the device and reference runs' last state (`kept_value` in `flow_ir`). Clearing the Lisp body cache does not release them. The owner is not identified. The ink test therefore asserts only the arena is freed; the budget and held-count regression is not yet in place.

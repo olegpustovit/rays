@@ -124,7 +124,7 @@ fn resident_submissions_keep_independent_verdicts() {
 
     let first = scope();
     let bad = first.executor();
-    let (_, journal) = tp::ok(flow_eval::transaction_pending(&state, &mut || {
+    let journal = tp::ok(flow_eval::transaction_pending(&state, &mut || {
         assert_eq!(advance(1)?, Value::Int(2));
         let grid = bad.invoke(&code, &[], &[], &input::at_time(1.0))?.expect("first device dispatch");
         // A scalar extent submits the first commands without consuming their kernel verdict.
