@@ -6,9 +6,12 @@ layout(set = 0, binding = 2, std430) writeonly buffer Predict { float predict[];
 layout(set = 0, binding = 3, std430) writeonly buffer Correct { float correct[]; };
 layout(set = 0, binding = 4, std430) writeonly buffer Groups { uint groups[]; };
 layout(set = 0, binding = 5, std430) readonly buffer Tiles { uint tiles[]; };
-// Word 0: this step's substep count (its clamped count; 0 only when the extent is cut).
+// Word 0: this step's substep count (0 when the step is skipped).
 // Word 1: the number of steps that needed more substeps than the slots (clamped to them).
+// Word 2: the number of steps skipped for a non-finite rate or flux.
 layout(set = 0, binding = 6, std430) buffer Last { uint last[]; };
+// Word 0: 1 when ink_flux_check found a non-finite flux component (zeroed before that dispatch).
+layout(set = 0, binding = 7, std430) readonly buffer FluxBad { uint flux_bad[]; };
 void main() {
     const uint slots = config[0];
     const float rate = max(0.0, extent[1]);
@@ -16,13 +19,14 @@ void main() {
     for (uint i = 0; i < slots; ++i) {
         if (rate <= uintBitsToFloat(config[8 + i * 5])) { count = i + 1; break; }
     }
-    // Needing more substeps than the slots clamps to them and counts the step. A cut extent schedules none.
     uint clamped = 0u;
-    if (extent[2] != 0.0) count = 0;
+    uint skipped = 0u;
+    // A non-finite rate or flux skips the step: its output is the seed copy below.
+    if (extent[2] != 0.0 || flux_bad[0] != 0u) { count = 0; skipped = 1u; }
     else if (count == 0u) { count = slots; clamped = 1u; }
-    last[1] += clamped;
     last[0] = count;
-    // Keep every later solver read defined even when this transaction will retry.
+    last[1] += clamped;
+    last[2] += skipped;
     const uint scheduled = max(1u, count);
     for (uint j = 0; j < 4; ++j) {
         float value = count == 0 ? 0.0 : uintBitsToFloat(config[9 + (count - 1) * 5 + j]);
@@ -36,14 +40,19 @@ void main() {
     uint x = config[1] != 0 ? tiles[0] : config[2];
     uint y = config[1] != 0 ? tiles[1] : config[3];
     uint z = config[1] != 0 ? tiles[2] : config[4];
+    // slot 1: the final copy, when the ping-pong ends in the scratch
     groups[3] = (scheduled & 1u) == 0 ? config[5] : 0;
     groups[4] = config[6];
     groups[5] = config[7];
-    // Every recorded slot is written; a slot past the scheduled count dispatches no groups.
+    // slot 2: the seed copy, when the step is skipped
+    groups[6] = count == 0 ? config[5] : 0;
+    groups[7] = count == 0 ? config[6] : 0;
+    groups[8] = count == 0 ? config[7] : 0;
+    // Every recorded slot is written; a slot past the count dispatches no groups.
     for (uint i = 0; i < slots; ++i) {
-        uint at = 6 + i * 6;
+        uint at = 9 + i * 6;
         for (uint stage = 0; stage < 2; ++stage) {
-            groups[at + stage * 3] = i < scheduled ? x : 0;
+            groups[at + stage * 3] = i < count ? x : 0;
             groups[at + stage * 3 + 1] = y;
             groups[at + stage * 3 + 2] = z;
         }

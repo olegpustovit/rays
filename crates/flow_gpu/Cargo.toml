@@ -9,6 +9,10 @@ license.workspace = true
 name = "flow_gpu"
 path = "src/lib.rs"
 
+[features]
+# test-only write hooks (flow_native's dev-dependencies enable it)
+test-support = []
+
 [dependencies]
 flow_syntax = { path = "../flow_syntax" }
 flow_check = { path = "../flow_check" }

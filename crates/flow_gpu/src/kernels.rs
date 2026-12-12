@@ -297,8 +297,21 @@ pub fn ink_schedule() -> &'static Kernel {
     KERNEL.get_or_init(|| {
         let (source, bytes) = shader!("ink_schedule");
         Kernel {
-            source: source.to_owned(), spirv: spirv(bytes, &range(7)),
-            entry: "ink_schedule".to_owned(), interface: interface(7, 1),
+            source: source.to_owned(), spirv: spirv(bytes, &range(8)),
+            entry: "ink_schedule".to_owned(), interface: interface(8, 1),
+            ..compaction().clone()
+        }
+    })
+}
+
+/// The flux's non-finite components (bits): one thread a float, the flag word zeroed first.
+pub fn ink_flux_check() -> &'static Kernel {
+    static KERNEL: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
+    KERNEL.get_or_init(|| {
+        let (source, bytes) = shader!("ink_flux_check");
+        Kernel {
+            source: source.to_owned(), spirv: spirv(bytes, &range(3)),
+            entry: "ink_flux_check".to_owned(), interface: interface(3, 1),
             ..compaction().clone()
         }
     })

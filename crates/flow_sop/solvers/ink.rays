@@ -89,7 +89,7 @@
    (flux : (array vec3)) (dt : float) (limited : bool)]
   (let* [rates (exact (ink_transport_rates s flux))
          h (fluid_spacing s)
-         plan (ink/transport_plan rates dye h dt limited)]
+         plan (ink/transport_plan rates dye flux h dt limited)]
     (if (int/gt (array/count plan.params) 0)
       (ink_transport_device s dye flux rates plan.params plan.original limited)
       (let* [rate (reduce (fn [(a : float) (b : float)] (max a b)) 0.0 (exact rates))

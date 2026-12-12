@@ -757,6 +757,83 @@ fn ink_limited_parity() {
     solver_parity_source("ink_limited", true, &source);
 }
 
+/// A non-finite flux (NaN or +inf poisoned into the device velocity between frames) skips the ink step: the device copies
+/// the seed and the host raises E_NONFINITE. An evaluated step raises in its own frame. A replayed step reads its counter
+/// frame-late, so it returns the seed dye in its own frame and raises in the next. Replay and evaluation must agree.
+fn ink_nonfinite_flux_raises(poison: f32) {
+    const FRAMES: i64 = 6;
+    const POISON_AT: usize = 3;
+    let (host, _, config) = native();
+    use context::dependencies::{self as deps, Fact};
+    let mut factories = lisp_sop::factories();
+    let size = [8, 8, 4];
+    use flow_syntax::{ty::Ty, value::Value};
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    let grid = |value| solver_fixture::constant_grid(resident.as_ref(), 256, Ty::Vec3, value);
+    let dye = grid(Value::Vec3(1.0, 0.5, 0.25));
+    factories.push(solver_fixture::volume_factory("nonfinite_seed", size, [1.0; 3], vec![("dye".into(), dye)]));
+    let flux = grid(Value::Vec3(14.0, 0.0, 0.0));
+    let velocity = flux.handle.clone();
+    let sources = vec![ok(volume::create_device(size, [0.0; 3], [1.0; 3], vec![("velocity".into(), flux)]))];
+    resident.close();
+    drop(scope);
+    let name = "nonfinite_source";
+    let args = node::build::Args { dependencies: deps::one(Fact::Frame), ..node::build::args(name) };
+    let source_node = node::build::make(args, None, Arc::new(move |_, _, _| {
+        let volume = sources[0].clone();
+        Ok(node::Cooked { payload: payload::T::Volume(volume), instances: None })
+    }));
+    let factory = sop::edit_graph::factory(sop::edit_graph::factory_args(name, name, &["Benchmark"]), 0,
+        Arc::new(move |_| Ok(source_node.clone())));
+    factories.push(sop::edit_graph::with_output(factory, "volume"));
+    let source = r#"(workspace nonfinite_transport
+      (defnode sop/nonfinite_probe :output volume [(seed : volume) (flow : volume)]
+        (let* [s (volume_shape [8 8 4] [0 0 0] [1 1 1])
+               dye (sop/volume_grid seed "dye" :type "vec3")
+               velocity (sop/volume_grid flow "velocity" :type "vec3")
+               faces (fluid_faces s (array/float 256 0.0))
+               flux (exact (fluid_at_faces s velocity faces))]
+          (sop/volume_pack (state [previous (assoc s :dye dye)]
+            (assoc s :dye (ink_transport s previous.dye flux 0.05))))))
+      (graph simulation :context sop (sop/nonfinite_probe (sop/nonfinite_seed) (sop/nonfinite_source))))"#;
+    let checked = check_solver(source, &factories);
+    let root = lower_solver(&checked, factories, config);
+    let run = |epoch, replay: bool| {
+        if replay { flow_sop::volume_kernel::enable_replay() } else { flow_sop::volume_kernel::disable_replay() }
+        let mut session = session::create(8, 24 << 20).unwrap();
+        let mut frames: Vec<Result<Vec<u64>, String>> = Vec::new();
+        for frame in 0..FRAMES {
+            // cell 0's x velocity starts finite in every run: frame 0 restores it, the poisoned frame writes the test value
+            if frame == 0 { host::poison_grid(&host, &velocity, 0, 14.0).unwrap(); }
+            if frame == POISON_AT as i64 { host::poison_grid(&host, &velocity, 0, poison).unwrap(); }
+            let ctx = context::create(context::Options { frame: Some(frame), state_epoch: Some(epoch), ..Default::default() }).unwrap();
+            let outcome = match session::cook(&mut session, None, &ctx, &root) {
+                Ok(output) => {
+                    let volume = payload::volume(&output.payload).unwrap();
+                    ok(volume::materialise(&volume));
+                    Ok(volume::find(&volume, "dye").unwrap().values.iter().map(|value| value.to_bits()).collect())
+                }
+                Err(diagnostic) => Err(diagnostic.code.to_string()),
+            };
+            frames.push(outcome);
+        }
+        session::close(&mut session);
+        frames
+    };
+    let replayed = run(1, true);
+    let evaluated = run(2, false);
+    let counted = host::ink_non_finite_count(&host);
+    host::close(&host);
+    let raised = |frames: &[Result<Vec<u64>, String>], frame: usize| matches!(&frames[frame], Err(code) if code == "E_NONFINITE");
+    assert!(replayed[POISON_AT - 1].is_ok() && evaluated[POISON_AT - 1].is_ok(), "frames before the poison must cook");
+    assert!(raised(&evaluated, POISON_AT), "an evaluated non-finite step raises in its own frame: {:?}", evaluated[POISON_AT]);
+    assert!(!raised(&replayed, POISON_AT), "the replayed step is served before its counter is read");
+    assert_eq!(replayed[POISON_AT], Ok(replayed[POISON_AT - 1].clone().unwrap()), "a skipped step keeps its input dye (the seed copy)");
+    assert!(raised(&replayed, POISON_AT + 1), "a replayed non-finite step raises in the next frame: {:?}", replayed[POISON_AT + 1]);
+    assert!(counted > 0, "the device must count the skipped steps");
+}
+
 /// Replay must not change what a frame computes. The source is constant, so the replay key holds, while the ink
 /// substep bound climbs frame by frame: an evaluated frame records a longer stream each time, and a replayed frame
 /// would keep the stream it recorded. Replayed and evaluated runs must agree on dispatches and dye in every frame.
@@ -1907,6 +1984,8 @@ fn main() {
         ("gpu_ink_256_a_evaluated", || { flow_sop::volume_kernel::disable_replay(); workload("ink", [256; 3], false) }),
         ("ink_replay_courant_ramp", ink_replay_courant_ramp),
         ("ink_replay_overflow_detected", ink_replay_overflow_detected),
+        ("ink_nonfinite_flux_nan_raises", || ink_nonfinite_flux_raises(f32::NAN)),
+        ("ink_nonfinite_flux_inf_raises", || ink_nonfinite_flux_raises(f32::INFINITY)),
         ("gpu_ink_256_b", || workload("ink", [256; 3], true)),
     ];
     cases.push(("gpu_smoke_scalar_storage_kernel_parity", smoke_scalar_storage_kernel_parity));

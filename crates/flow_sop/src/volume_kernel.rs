@@ -726,13 +726,6 @@ pub fn node(
                     #[cfg(test)]
                     STATE_STEPS.set(STATE_STEPS.get() + 1);
                     let result = force(options);
-                    if let Some(history) = &history {
-                        use std::sync::atomic::Ordering::Relaxed;
-                        if history.load(Relaxed) == flow_ir::core_exec::INK_SUBSTEPS_OVERFLOW {
-                            history.store(0, Relaxed);
-                            return Err(V::fail(flow_ir::core_exec::INK_TRANSPORT_RETRY, "Retry ink transport with its host-counted Courant schedule."));
-                        }
-                    }
                     result
                 }))
             };
