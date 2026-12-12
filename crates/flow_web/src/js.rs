@@ -684,7 +684,7 @@ fn signature(primitive: &Primitive) -> Option<Vec<&'static str>> {
         P::Fma | P::CheckedFma => vec!["a", "b", "c"],
         P::CheckedMul => vec!["a", "b"],
         P::Fail(..) | P::FailDiagnostic(_) => vec![],
-        P::TextConcat | P::SequenceConcat | P::Rand | P::ColorParse | P::ArrayHalf => return None,
+        P::TextConcat | P::SequenceConcat | P::Rand | P::ColorParse | P::ArrayHalf | P::InkTransportPlan => return None,
     })
 }
 
@@ -815,6 +815,7 @@ fn expression(ctx: &mut Context, e: &Expr) -> Result<String, Diagnostic> {
             FrameField::PointerY => "input.pointer[1]".to_owned(),
             FrameField::Input => "rt.frameValue(input)".to_owned(),
         },
+        Expr::Prim(Primitive::InkTransportPlan, _) => "new Map([[\"params\", rt.array_vec4(0n)], [\"original\", rt.array_vec3(0n)]])".to_owned(),
         Expr::Prim(primitive, args) => call(primitive, args)?,
         Expr::Vec(ns) => format!("Float64Array.of({})", ns.iter().map(|n| format!("rt.float({})", local(*n))).collect::<Vec<_>>().join(", ")),
         Expr::Fields(fields) => format!("new Map([{}])", fields.iter().map(|(name, n)| format!("[{}, {}]", escape(name), local(*n))).collect::<Vec<_>>().join(", ")),
