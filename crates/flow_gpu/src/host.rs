@@ -2758,6 +2758,9 @@ impl Scope {
     fn count_value(&self, v: &Value) -> Result<Option<i64>, Diagnostic> {
         match self.find(v) {
             None => Ok(None),
+            // Resolver-backed dense arrays carry their exact length when queued. The
+            // enclosing execution still settles the work and checks its status.
+            Some(p) if p.known && self.resolve.is_some() => Ok(Some(p.length)),
             Some(p) => {
                 self.settle_inner()?;
                 Ok(Some(self.count_of(&p)?))
