@@ -1640,6 +1640,13 @@ pub fn build_call(
     parameters: &[(Symbol, Value)],
 ) -> Result<BodyResult, String> {
     let checked: &Workspace = &env.checked;
+    if definition.kind.qualified == "sop/smoke_solve"
+        && matches!(get(parameters, "storage"), Some(Value::Text(mode)) if mode.as_ref() == b"half")
+        && env.o.gpu.fast && env.o.gpu.backend.as_ref().is_some_and(|gpu| !gpu.binary16_storage())
+    {
+        let diagnostic = fail("E_ARRAY_STORAGE", "Native binary16 array storage requires Vulkan.");
+        return Ok(lisp_body_failed(checked, definition, inputs, parameters, diagnostic));
+    }
     let make_capture_factories = |aliases: &[(usize, Vec<(i64, i64)>)]| -> Vec<(String, Factory)> {
         inputs
             .iter()

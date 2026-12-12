@@ -417,6 +417,11 @@ type PhostInputs = flow_ir::packed::host::Inputs;
 struct OwnerBackend(i64);
 
 impl G::Backend for OwnerBackend {
+    fn binary16_storage(&self) -> bool {
+        service(self.0).and_then(|d| owner(&d).ok())
+            .is_some_and(|(_, host)| h::backend(&host).binary16_storage())
+    }
+
     fn residency(&self, fast: bool) -> Option<Box<dyn G::Residency>> {
         self.residency_with_resolver(fast, None)
     }
@@ -531,6 +536,13 @@ struct ProxyResident {
 }
 
 impl c::Resident for ProxyResident {
+    fn half(&self, value: &Value) -> Result<Option<Value>, Diagnostic> {
+        let value = value.clone();
+        in_scope(&self.shared, &self.guard, move |r| r.executor().half(&value))
+    }
+    fn half_fill(&self, count: i64, value: f64) -> Result<Option<Value>, Diagnostic> {
+        in_scope(&self.shared, &self.guard, move |r| r.executor().half_fill(count, value))
+    }
     fn fill(&self, ty: &Ty, length: i64, value: &Value) -> Result<Option<Value>, Diagnostic> {
         let (ty, value) = (ty.clone(), value.clone());
         in_scope(&self.shared, &self.guard, move |r| r.executor().fill(&ty, length, &value))
@@ -721,6 +733,11 @@ struct ProxyBackend {
 }
 
 impl G::Backend for ProxyBackend {
+    fn binary16_storage(&self) -> bool {
+        let real = self.real.clone();
+        route(&self.shared, false, move || real.binary16_storage()).unwrap_or(false)
+    }
+
     fn residency(&self, fast: bool) -> Option<Box<dyn G::Residency>> {
         self.residency_with_resolver(fast, None)
     }

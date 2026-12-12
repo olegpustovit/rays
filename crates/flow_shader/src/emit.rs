@@ -97,6 +97,9 @@ pub struct Options {
     pub uint32_outputs: Vec<i64>,
     pub uint32_inputs: Vec<i64>,
     pub uint32_tables: Vec<i64>,
+    pub half_inputs: Vec<i64>,
+    pub half_tables: Vec<i64>,
+    pub half_outputs: Vec<i64>,
     pub unfold: Option<i64>,
 }
 
@@ -118,6 +121,9 @@ impl Default for Options {
             uint32_outputs: vec![],
             uint32_inputs: vec![],
             uint32_tables: vec![],
+            half_inputs: vec![],
+            half_tables: vec![],
+            half_outputs: vec![],
             unfold: None,
         }
     }
@@ -437,6 +443,9 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<Kernel, Diagnost
                     uint32_outputs: o.uint32_outputs.clone(),
                     uint32_inputs: o.uint32_inputs.clone(),
                     uint32_tables: o.uint32_tables.clone(),
+                    half_inputs: o.half_inputs.clone(),
+                    half_tables: o.half_tables.clone(),
+                    half_outputs: o.half_outputs.clone(),
                     unfold: o.unfold,
                 },
                 &p,
@@ -1706,7 +1715,12 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
             text
         }
     };
-    let digest = format!("{:032x}", digest(format!("{prefix}{signature}{body}").as_bytes()));
+    let storage = if o.half_inputs.is_empty() && o.half_tables.is_empty() && o.half_outputs.is_empty() {
+        String::new()
+    } else {
+        format!("binary16{:?}{:?}{:?}", o.half_inputs, o.half_tables, o.half_outputs)
+    };
+    let digest = format!("{:032x}", digest(format!("{prefix}{signature}{body}{storage}").as_bytes()));
     let entry = format!("kernel_{digest}");
     let source = format!("{prefix}kernel void {entry}(\n  {signature}) {{\n{body}}}\n");
     let mut interface: Vec<Binding> = (0..(layout.count_base + if layout.counts.is_none() { 0 } else { 2 }))

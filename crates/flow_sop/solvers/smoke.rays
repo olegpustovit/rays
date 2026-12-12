@@ -14,17 +14,33 @@
     (* weight (+ (* 0.5 (smoke_curl_waves q phase))
                  (* 0.25 (smoke_curl_waves (+ [0.6 -1.7 2.4] (* 1.91 q)) (* -1.37 phase)))))))
 
-; One step for a V0 volume with centre velocity, density and temperature.
-; The source grids are rates per second. +Y is up. All grids share the state's shape.
-(defn smoke_solve_step :context value
+; A half-storage step transports its scalar fields separately so that the
+; full-resolution intermediate arrays hold one component at a time.
+(defn smoke_transport_scalar :context value
+  [(shape : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (field : (array float)) (rate : (array float)) (velocity : (array vec3))
+   (solid : (array float)) (masked : bool) (has_solid_grid : bool)
+   (dt : float) (tier_b : bool) (cubic : bool) (open_top : bool) (loss : float)]
+  (let* [decay (exp (* (- 0.0 loss) dt))
+         emit (fn [(c : int) (q : float)]
+                (if (if has_solid_grid (< (array/nth solid c) 0.5) true)
+                  (fluid_finite (+ (if (= loss 0.0) q (* q decay)) (* dt (array/nth rate c))))
+                  0.0))]
+    (array/half
+      (if open_top
+        (fluid_transport_finish_boundary float fluid_sample_float 0.0
+          shape field velocity solid masked dt tier_b cubic true emit)
+        (fluid_transport_finish float fluid_sample_float 0.0
+          shape field velocity solid masked dt tier_b cubic emit)))))
+
+(defn smoke_solve_velocity :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)
          :density (array float) :temperature (array float)})
    (source : {:velocity (array vec3) :density (array float) :temperature (array float)})
    (solid : (array float)) (dt : float) (buoyancy : float) (confinement : float) (sweeps : int) (tier_b : bool) (cubic : bool)
-   (open_top : bool) (cooling : float) (dissipation : float)
-   (turbulence : float) (turbulence_scale : float) (time : float)]
-  (let* [masked (fluid_has_solids solid) faces (fluid_faces_boundary v solid open_top)
-         forced (fluid_transport_finish vec3 fluid_sample_vec3 [0.0 0.0 0.0]
+   (open_top : bool)
+   (turbulence : float) (turbulence_scale : float) (time : float) (masked : bool) (has_solid_grid : bool)]
+  (let* [forced (fluid_transport_finish vec3 fluid_sample_vec3 [0.0 0.0 0.0]
                   v v.velocity v.velocity solid masked dt tier_b cubic
                   (fn [(c : int) (adv : vec3)]
                     (let* [force (+ (array/nth source.velocity c)
@@ -35,13 +51,21 @@
                                      turbulence_scale time (array/nth v.density c)))))]
                       (fluid_finite3 (+ adv (* dt total))))))
          confined (if (= confinement 0.0) forced (fluid_confine v forced (* dt confinement)))
+         faces (if has_solid_grid (fluid_faces_boundary v solid open_top) (array/vec3 0))
          pressure (fluid_step_pressure_boundary v masked faces
-                    (fluid_velocity_divergence_with_mask_boundary v confined faces masked open_top) sweeps tier_b open_top)
-         velocity (fluid_project_centres_with_mask_boundary v faces confined pressure masked open_top)
-         scalars (map (fn [(d : float) (temp : float)] [d temp]) v.density v.temperature)
+                    (fluid_velocity_divergence_with_mask_boundary v confined faces masked open_top) sweeps tier_b open_top)]
+    (fluid_project_centres_with_mask_boundary v faces confined pressure masked open_top)))
+
+(defn smoke_transport_f32 :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)
+         :density (array float) :temperature (array float)})
+   (source : {:velocity (array vec3) :density (array float) :temperature (array float)})
+   (velocity : (array vec3)) (solid : (array float)) (masked : bool) (has_solid_grid : bool)
+   (dt : float) (tier_b : bool) (cubic : bool) (open_top : bool) (cooling : float) (dissipation : float)]
+  (let* [scalars (map (fn [(d : float) (temp : float)] [d temp]) v.density v.temperature)
          decay [(exp (* (- 0.0 dissipation) dt)) (exp (* (- 0.0 cooling) dt))]
          emit (fn [(c : int) (q : vec2)]
-                (if (< (array/nth solid c) 0.5)
+                (if (if has_solid_grid (< (array/nth solid c) 0.5) true)
                   (let* [damped (if (and (= cooling 0.0) (= dissipation 0.0)) q (* q decay))
                          r (+ damped (* dt [(array/nth source.density c) (array/nth source.temperature c)]))]
                     [(fluid_finite r.x) (fluid_finite r.y)])
@@ -55,6 +79,40 @@
          temperature (map (fn [(q : vec2)] q.y) advanced)]
     {:nx v.nx :ny v.ny :nz v.nz :origin v.origin :size v.size
      :velocity velocity :density density :temperature temperature}))
+
+; One step for a V0 volume with centre velocity, density and temperature.
+; The source grids are rates per second. +Y is up. All grids share the state's shape.
+(defn smoke_solve_step :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)
+         :density (array float) :temperature (array float)})
+   (source : {:velocity (array vec3) :density (array float) :temperature (array float)})
+   (solid : (array float)) (dt : float) (buoyancy : float) (confinement : float) (sweeps : int) (tier_b : bool) (cubic : bool)
+   (open_top : bool) (cooling : float) (dissipation : float)
+   (turbulence : float) (turbulence_scale : float) (time : float)]
+  (let* [masked (fluid_has_solids solid)
+         has_solid_grid (int/gt (array/count solid) 0)
+         velocity (smoke_solve_velocity v source solid dt buoyancy confinement sweeps tier_b cubic open_top turbulence turbulence_scale time masked has_solid_grid)]
+    (smoke_transport_f32 v source velocity solid masked has_solid_grid dt tier_b cubic open_top cooling dissipation)))
+
+(defn smoke_solve_step_with_storage :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)
+         :density (array float) :temperature (array float)})
+   (source : {:velocity (array vec3) :density (array float) :temperature (array float)})
+   (solid : (array float)) (dt : float) (buoyancy : float) (confinement : float) (sweeps : int) (tier_b : bool) (cubic : bool)
+   (open_top : bool) (cooling : float) (dissipation : float)
+   (turbulence : float) (turbulence_scale : float) (time : float) (half : bool)]
+  (let* [masked (fluid_has_solids solid)
+         has_solid_grid (int/gt (array/count solid) 0)
+         velocity (smoke_solve_velocity v source solid dt buoyancy confinement sweeps tier_b cubic open_top turbulence turbulence_scale time masked has_solid_grid)]
+    (if half
+      (let* [shape {:nx v.nx :ny v.ny :nz v.nz :origin v.origin :size v.size}]
+        {:nx v.nx :ny v.ny :nz v.nz :origin v.origin :size v.size
+         :velocity velocity
+         :density (smoke_transport_scalar shape v.density source.density velocity solid masked has_solid_grid
+                    dt tier_b cubic open_top dissipation)
+         :temperature (smoke_transport_scalar shape v.temperature source.temperature velocity solid masked has_solid_grid
+                        dt tier_b cubic open_top cooling)})
+      (smoke_transport_f32 v source velocity solid masked has_solid_grid dt tier_b cubic open_top cooling dissipation))))
 
 (defn smoke_solve_with_advection :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)

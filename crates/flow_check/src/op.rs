@@ -645,6 +645,8 @@ fn array_ops()->Vec<Op>{
     ops.push(with_defaults(mk("array/segment_argmax",context::value(),signature(vec![("values",arr(Ty::Any)),("offsets",arr(Ty::Int))],vec![],None,vec![]),argmax_out,Arc::new(|_,_,a|segment_argmax(None,a.get_arg("offsets")?,a.get_arg("values")?))),"Array"));
     let scatter_out:Out=Arc::new(|ts|scatter_type(ts));
     ops.push(with_defaults(mk("array/scatter_add",context::value(),signature(vec![("indices",arr(Ty::Int)),("values",arr(Ty::Any)),("size",Ty::Int)],vec![],None,vec![]),scatter_out,Arc::new(|_,_,a|scatter_add(a.get_arg("indices")?,a.get_arg("values")?,a.get_arg("size")?))),"Array"));
+    ops.push(value_op("array/half", vec![("array", arr(Ty::Float))], vec![], None, vec![],
+        arr(Ty::Float), "Array", Arc::new(|_, _, args| value::binary16_array(args.get_arg("array")?))));
     ops.push(value_op("array/compact",vec![("mask",arr(Ty::Int))],vec![],None,vec![],arr(Ty::Int),"Array",Arc::new(|_,_,a|{let Value::IntArray(mask)=a.get_arg("mask")? else{return Err(fail("E_ARRAY_TYPE","Compaction needs an integer mask array."))};if mask.iter().any(|x|*x!=0&&*x!=1){return Err(fail("E_ARRAY_MASK","Compact mask entries must be 0 or 1."))}let mut result=value::array_buffer(mask.iter().filter(|x|**x==1).count())?;result.extend(mask.iter().enumerate().filter_map(|(i,x)|if *x==1{Some(i as i64)}else{None}));Ok(Value::IntArray(Arc::new(result)))})));
     ops.push(value_op("array/scan_sum",vec![("array",arr(Ty::Int))],vec![],None,vec![],arr(Ty::Int),"Array",Arc::new(|_,_,a|{let Value::IntArray(xs)=a.get_arg("array")? else{return Err(fail("E_ARRAY_TYPE","Prefix sum needs an integer array."))};let mut out=value::array_buffer(xs.len().checked_add(1).ok_or_else(array_memory_error)?)?;let mut sum=0i64;out.push(sum);for x in xs.iter(){sum=packed_ops::integer_apply(packed_ops::Integer::Iadd,sum,*x)?;out.push(sum)}Ok(Value::IntArray(Arc::new(out)))})));
     let grade_out:Out=Arc::new(|ts|grade_type(ts));
@@ -1054,7 +1056,7 @@ mod tests{
         let values=Value::IntArray(Arc::new(vec![2,4,7]));
         let offsets=Value::IntArray(Arc::new(vec![0,2,2,3]));
         assert_eq!((sum.body)(&input::at_time(0.),&|_,_|Err(fail("E_NODE","unexpected node")), &vec![("values".into(),values),("offsets".into(),offsets)]).unwrap(),Value::IntArray(Arc::new(vec![6,0,7])));
-        assert_eq!(all().len(),203);
+        assert_eq!(all().len(),204);
         let names=all().iter().map(|op|op.name.as_str()).collect::<std::collections::HashSet<_>>();
         assert_eq!(names.len(),all().len());
         let row_dispatch=|start:i64,finish:i64,work:&(dyn Fn(i64)+Send+Sync)|{for row in start..=finish{work(row)}};

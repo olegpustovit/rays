@@ -163,6 +163,7 @@ pub mod gpu {
     }
 
     pub trait Backend: Send + Sync {
+        fn binary16_storage(&self) -> bool { false }
         fn residency(&self, _fast: bool) -> Option<Box<dyn Residency>> { None }
         /// A resident scope whose captured data sources can resolve through the current cook.
         fn residency_with_resolver(&self, fast: bool, _resolve: Option<super::core_exec::ResolveFn>) -> Option<Box<dyn Residency>> {

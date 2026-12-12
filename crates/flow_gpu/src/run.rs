@@ -86,6 +86,7 @@ pub struct Fate {
     count: i64,
     width: i64,
     uint32: bool,
+    half: bool,
     materialised: Arc<AtomicI64>,
     materialised_bytes: Arc<AtomicI64>,
 }
@@ -188,7 +189,7 @@ pub fn uint32_input(array: &Arc<Vec<f64>>) -> bool {
 }
 
 fn typed_held(array: &Arc<Vec<f64>>, uint32: bool) -> Option<(Buffer, i64)> {
-    held_storage(array).filter(|(kept, _)| kept.uint32 == uint32).map(|(kept, length)| (kept.buffer.clone(), length))
+    held_storage(array).filter(|(kept, _)| !kept.fate.half && kept.uint32 == uint32).map(|(kept, length)| (kept.buffer.clone(), length))
 }
 
 /// ... as an input, when it covers `length` floats
@@ -280,7 +281,7 @@ fn same_values(old: &Arc<Vec<f64>>, new: &Arc<Vec<f64>>) -> bool {
 
 /// on the creating thread: recycle or destroy what collected or read holders gave back (a buffer a
 /// reader is still converting waits for the next drain)
-fn drain_pool(pool: &Pool) {
+pub(crate) fn drain_pool(pool: &Pool) {
     let mut s = pool.0.s.borrow_mut();
     s.tick += 1;
     if s.tick % 64 == 0 {
@@ -346,9 +347,9 @@ fn drain_pool(pool: &Pool) {
     }
 }
 
-fn take_free(pool: &Pool, length: i64) -> Option<(Buffer, i64)> {
+fn take_free(pool: &Pool, length: i64, maximum: i64) -> Option<(Buffer, i64)> {
     let mut s = pool.0.s.borrow_mut();
-    let at = s.free.iter().rposition(|(_, capacity)| *capacity >= length && *capacity <= 2 * length)?;
+    let at = s.free.iter().rposition(|(_, capacity)| *capacity >= length && *capacity <= maximum)?;
     let (buffer, capacity) = s.free.remove(at);
     s.free_ages.remove(&b::buffer_id(&buffer));
     mem::release(&FREE_OWNER, capacity);
@@ -396,11 +397,34 @@ fn reclaim(pool: &Pool, device: &Device) {
 }
 
 pub fn recycled(pool: &Pool, device: &Device, length: i64) -> Option<(Buffer, i64)> {
-    if let Some(found) = take_free(pool, length) {
+    recycled_at_most(pool, device, length, 2 * length)
+}
+
+pub(crate) fn recycled_at_most(pool: &Pool, device: &Device, length: i64, maximum: i64) -> Option<(Buffer, i64)> {
+    if let Some(found) = take_free(pool, length, maximum) {
         return Some(found);
     }
     reclaim(pool, device);
-    take_free(pool, length)
+    take_free(pool, length, maximum)
+}
+
+// Only returned buffers are eligible. Retained holders can still be read by
+// another frame or renderer, even after the runner has retired them.
+pub(crate) fn trim_free(pool: &Pool, bytes: i64) -> i64 {
+    drain_pool(pool);
+    let mut state = pool.0.s.borrow_mut();
+    let mut released = 0;
+    while released < bytes {
+        let largest = state.free.iter().enumerate()
+            .max_by_key(|(_, (buffer, capacity))| (*capacity, std::cmp::Reverse(b::buffer_id(buffer))));
+        let Some((index, _)) = largest else { break };
+        let (buffer, capacity) = state.free.remove(index);
+        state.free_ages.remove(&b::buffer_id(&buffer));
+        mem::release(&FREE_OWNER, capacity);
+        let _ = b::destroy_buffer(&buffer);
+        released += capacity;
+    }
+    released
 }
 
 /// Tell the pool's pacing of bytes made outside it.
@@ -1502,14 +1526,20 @@ fn materialise_owned(fate: &Fate, shared: &Shared, id: i64) -> Result<Arc<Vec<Ve
             planes[i % fate.width as usize][i / fate.width as usize] = value;
         }
     } else {
-        let bytes = (readback.as_ref().ok_or_else(|| e_gpu("Run.materialise: storage was released"))?)(0, (length * 4) as usize)
+        let stride = if fate.half { 2 } else { 4 };
+        let size = (length * stride + 3) & !3;
+        let bytes = (readback.as_ref().ok_or_else(|| e_gpu("Run.materialise: storage was released"))?)(0, size as usize)
             .map_err(|error| diagnostic(&error))?;
-        for (i, word) in bytes.chunks_exact(4).enumerate() {
-            let word = u32::from_le_bytes(word.try_into().unwrap());
-            planes[i % fate.width as usize][i / fate.width as usize] =
-                if fate.uint32 { word as f64 } else { f32::from_bits(word) as f64 };
+        for (i, word) in bytes.chunks_exact(stride as usize).take(length as usize).enumerate() {
+            let value = if fate.half {
+                flow_syntax::value::binary16_to_float(u16::from_le_bytes(word.try_into().unwrap()))
+            } else {
+                let word = u32::from_le_bytes(word.try_into().unwrap());
+                if fate.uint32 { word as f64 } else { f32::from_bits(word) as f64 }
+            };
+            planes[i % fate.width as usize][i / fate.width as usize] = value;
         }
-        fate.materialised_bytes.fetch_add(length * 4, Ordering::SeqCst);
+        fate.materialised_bytes.fetch_add(length * stride, Ordering::SeqCst);
         fate.materialised.fetch_add(1, Ordering::SeqCst);
     }
     let planes = Arc::new(planes);
@@ -1737,7 +1767,7 @@ impl gpu::PlanesOps for Held {
     }
 }
 
-fn hold(t: &T, uint32: bool, buffer: &Buffer, capacity: i64, count: i64, width: i64, epoch: i64, settled: bool) -> (gpu::Planes, Rc<Kept>) {
+fn hold(t: &T, uint32: bool, half: bool, buffer: &Buffer, capacity: i64, count: i64, width: i64, epoch: i64, settled: bool) -> (gpu::Planes, Rc<Kept>) {
     let d = &*t.0;
     mem::charge(&HELD_OWNER, capacity);
     let id = NEXT_KEPT.fetch_add(1, Ordering::SeqCst);
@@ -1745,7 +1775,7 @@ fn hold(t: &T, uint32: bool, buffer: &Buffer, capacity: i64, count: i64, width: 
         lock: Mutex::new(()), planes: Mutex::new(None), interleaved: Mutex::new(None),
         destroyed: AtomicBool::new(false), retired: AtomicBool::new(false), readers: AtomicI64::new(0),
         readback: Mutex::new(Some(b::owned_readback(buffer).expect("kept output owns mapped storage"))),
-        count, width, uint32,
+        count, width, uint32, half,
         materialised: d.materialised.clone(), materialised_bytes: d.materialised_bytes.clone(),
     });
     let settled = Arc::new(AtomicBool::new(settled));
@@ -1814,7 +1844,7 @@ fn keep_storage(uint32: bool, index: Option<i64>, output: &Output) -> Result<(gp
     };
     match taken {
         Some((buffer, capacity)) => {
-            let (planes, kept) = hold(t, uint32, &buffer, capacity, output.count, width, output.epoch, false);
+            let (planes, kept) = hold(t, uint32, false, &buffer, capacity, output.count, width, output.epoch, false);
             Ok((planes, Some(kept)))
         }
         None => {
@@ -1851,10 +1881,19 @@ pub(crate) fn retained_interleaved(placeholder: &Arc<Vec<f64>>) -> Option<Arc<dy
             values
         } else {
             let readback = fate.readback.lock().unwrap();
-            let bytes = (readback.as_ref().ok_or_else(|| e_gpu("Run.materialise: storage was released"))?)(0, length * 4)
+            let stride = if fate.half { 2 } else { 4 };
+            let size = (length * stride + 3) & !3;
+            let bytes = (readback.as_ref().ok_or_else(|| e_gpu("Run.materialise: storage was released"))?)(0, size)
                 .map_err(|error| diagnostic(&error))?;
-            let (values, _) = unpack_array(&bytes, length)?;
-            fate.materialised_bytes.fetch_add(length as i64 * 4, Ordering::SeqCst);
+            let values = if fate.half {
+                let mut values = value::array_buffer(length)?;
+                values.extend(bytes.chunks_exact(2).take(length)
+                    .map(|word| value::binary16_to_float(u16::from_le_bytes(word.try_into().unwrap()))));
+                values
+            } else {
+                unpack_array(&bytes, length)?.0
+            };
+            fate.materialised_bytes.fetch_add((length * stride) as i64, Ordering::SeqCst);
             fate.materialised.fetch_add(1, Ordering::SeqCst);
             values
         };
@@ -2006,29 +2045,41 @@ pub fn keep_uint32(output: &Output, index: Option<i64>) -> Result<Uint32Holder, 
     Ok(integer_holder(output.owner.0.domain, planes, kept))
 }
 
-fn adopt_storage(t: &T, uint32: bool, buffer: &Buffer, count: i64, width: i64) -> Result<(gpu::Planes, Rc<Kept>), Diagnostic> {
+fn adopt_storage(t: &T, uint32: bool, half: bool, buffer: &Buffer, count: i64, width: i64) -> Result<(gpu::Planes, Rc<Kept>), Diagnostic> {
     let d = &*t.0;
     if d.state.borrow().closed || me() != d.domain {
         return Err(e_gpu("GPU owner is closed or called from another domain."));
     }
-    if width < 1 || width > 4 || (uint32 && width != 1) || count < 0 || count > b::buffer_size(buffer) / (4 * width) {
+    if width < 1 || width > 4 || (uint32 && width != 1) || count < 0 || count > b::buffer_size(buffer) / ((if half { 2 } else { 4 }) * width) {
         return Err(e_gpu("Adopted array exceeds its buffer or has an invalid width."));
     }
     if b::release_mapped_view(buffer).is_err() {
         return Err(e_gpu("Adopted array requires mapped storage for worker reads."));
     }
     drain(d, &mut d.state.borrow_mut());
-    Ok(hold(t, uint32, buffer, b::buffer_size(buffer), count, width, b::completed_epoch(&d.queue), true))
+    Ok(hold(t, uint32, half, buffer, b::buffer_size(buffer), count, width, b::completed_epoch(&d.queue), true))
 }
 
 pub fn adopt_uint32(t: &T, buffer: &Buffer, count: i64) -> Result<Uint32Holder, Diagnostic> {
-    let (planes, kept) = adopt_storage(t, true, buffer, count, 1)?;
+    let (planes, kept) = adopt_storage(t, true, false, buffer, count, 1)?;
     Ok(integer_holder(t.0.domain, planes, Some(kept)))
 }
 
 /// Transfer a caller-owned, completed and status-validated buffer without copying or reading it.
 pub fn adopt_float(t: &T, buffer: &Buffer, count: i64, width: i64) -> Result<gpu::Planes, Diagnostic> {
-    adopt_storage(t, false, buffer, count, width).map(|(planes, _)| planes)
+    adopt_storage(t, false, false, buffer, count, width).map(|(planes, _)| planes)
+}
+
+pub(crate) fn adopt_half(t: &T, buffer: &Buffer, count: i64) -> Result<gpu::Planes, Diagnostic> {
+    adopt_storage(t, false, true, buffer, count, 1).map(|(planes, _)| planes)
+}
+
+pub fn pin_half(placeholder: &Arc<Vec<f64>>) -> Option<Pin> {
+    let kept = kept_placeholder(placeholder)?;
+    if !kept.fate.half || kept.fate.destroyed() || !kept.settled.load(Ordering::SeqCst) {
+        return None;
+    }
+    Some(borrow(&kept))
 }
 
 /// A display's borrow of the held buffer a settled output's placeholder (`keep`'s `resident`)
@@ -2049,7 +2100,7 @@ pub(crate) fn pin_snapshot(snapshot: &Arc<Vec<f64>>) -> Option<Pin> {
                 return None;
             }
             let kept = kept_of(*id)?;
-            if kept.uint32 || kept.fate.destroyed() || !kept.settled.load(Ordering::SeqCst) {
+            if kept.uint32 || kept.fate.half || kept.fate.destroyed() || !kept.settled.load(Ordering::SeqCst) {
                 return None;
             }
             let cached = kept.fate.interleaved.lock().unwrap();
@@ -2067,7 +2118,7 @@ fn kept_placeholder(placeholder: &Arc<Vec<f64>>) -> Option<Rc<Kept>> {
 /// `pin` of a float array, or (`uint32`) of an integer array's words, which a holder's `integers` stand for.
 pub fn pin_words(placeholder: &Arc<Vec<f64>>, uint32: bool) -> Option<Pin> {
     let kept = kept_placeholder(placeholder)?;
-    if kept.uint32 != uint32 || kept.fate.destroyed() || !kept.settled.load(Ordering::SeqCst) {
+    if kept.uint32 != uint32 || kept.fate.half || kept.fate.destroyed() || !kept.settled.load(Ordering::SeqCst) {
         None
     } else {
         Some(borrow(&kept))
@@ -2239,6 +2290,9 @@ pub mod private {
     pub fn pool_free_buffers(pool: &Pool) -> usize {
         pool.0.s.borrow().free.len()
     }
+    pub fn pool_trim_free(pool: &Pool, bytes: i64) -> i64 {
+        trim_free(pool, bytes)
+    }
     pub fn pool_drain(pool: &Pool) {
         drain_pool(pool)
     }
@@ -2348,6 +2402,16 @@ pub fn encode_float_fill(encoder: &ComputeEncoder, pipelines: &pipelines::T, buf
     gpu(b::set_buffer(encoder, 0, buffer))?;
     gpu(b::set_bytes(encoder, 1, &bound))?;
     gpu(b::dispatch_threads(encoder, dispatch_grid(count * row.len() as i64), (GROUP, 1, 1)))
+}
+
+pub(crate) fn encode_binary16(encoder: &ComputeEncoder, pipelines: &pipelines::T, source: &Buffer, target: &Buffer, count: i64) -> Result<(), Diagnostic> {
+    if count == 0 { return Ok(()); }
+    let compiled = pipelines::get(pipelines, kernels::binary16_narrow())?;
+    gpu(b::set_pipeline(encoder, &compiled.pipeline))?;
+    gpu(b::set_buffer(encoder, 0, source))?;
+    gpu(b::set_buffer(encoder, 1, target))?;
+    gpu(b::set_bytes(encoder, 2, &(count as u32).to_le_bytes()))?;
+    gpu(b::dispatch_threads(encoder, dispatch_grid(count), (GROUP, 1, 1)))
 }
 
 pub fn compact_blocks(count: i64) -> i64 {

@@ -287,6 +287,29 @@ fn native_free_budget_size_classes() {
         f.working_set.set(None); run::close(&pooled, true); run::close_pool(&pool);
     });
 }
+fn pressure_trims_idle_pool_without_touching_held_outputs() {
+    with_fixture(|Fixture { device, queue, cache, kernel, values, .. }| {
+        let pool = run::pool();
+        let runner = run::create_owned(Some(&pool), device, queue, cache, kernel);
+        let held = settled(&runner, values);
+        let readbacks = run::private::readback_bytes(&runner);
+        let free_owner = mem::cache_in(mem::Pool::Device, "flow_gpu.free");
+        let before = mem::bytes(&free_owner);
+        run::private::pool_give(&pool, device, 4096);
+        run::private::pool_give(&pool, device, 8192);
+        assert_eq!(run::private::pool_trim_free(&pool, 4097), 8192);
+        assert_eq!(run::private::pool_free_buffers(&pool), 1);
+        assert_eq!(mem::bytes(&free_owner), before + 4096);
+        assert_eq!(run::private::held_buffers(&runner), 1);
+        assert_eq!(run::private::readback_bytes(&runner), readbacks);
+        assert_eq!(run::private::pool_trim_free(&pool, 4097), 4096);
+        assert_eq!(mem::bytes(&free_owner), before);
+        held.release(false);
+        run::close(&runner, true);
+        run::close_pool(&pool);
+    });
+}
+
 fn evicted_and_pinned_holders() {
     with_fixture(|Fixture { device, queue, cache, kernel, values, .. }| {
         let pool = run::pool();
@@ -371,6 +394,7 @@ pub const CASES: &[(&str, fn())] = &[
         ("retired_holders_and_discard", retired_holders_and_discard),
         ("clobber_and_idle_ageing", clobber_and_idle_ageing),
         ("native_free_budget_size_classes", native_free_budget_size_classes),
+        ("pressure_trims_idle_pool_without_touching_held_outputs", pressure_trims_idle_pool_without_touching_held_outputs),
         ("evicted_and_pinned_holders", evicted_and_pinned_holders),
         ("slot_shrink_hysteresis", slot_shrink_hysteresis),
         ("failed_table_upload_retries", failed_table_upload_retries),

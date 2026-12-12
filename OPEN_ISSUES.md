@@ -469,3 +469,182 @@ Vulkan ICB re-encoding rebinds its slot. Open:
 - The dark 120-frame sequence at 64 spp took 502 s wall time, with 526 ms median warm cook
   and 2.63 s median trace. Both 1080p sequences, stills, reference comparisons and timing
   CSVs are under `D:/rays-vol-out/hero/round2`.
+
+### RTX 2080 Ti resident solver memory
+
+- `246de30a7` avoids dense solid and face grids when the domain has no
+  obstacles. Coarse multigrid levels compute their box boundary weights
+  during restriction. The odd-grid regression compares explicit and
+  analytic weights for both closed and open-top domains.
+- `b9a65fc75` releases dead resident locals and reuses their device
+  buffers across dispatched regions. Buffer reuse requires all value
+  handles to be released. The 32^3 cold/warm zero host-grid-allocation
+  regression also gates peak resident scratch at 3,145,728 bytes and
+  measured 2,658,760 bytes.
+- The 256^3 RTX three-step run dropped from 3,336,278,040 to
+  2,080,556,088 device bytes after the cold step and from 4,007,366,680
+  to 2,684,535,864 bytes after the last warm step. All grids were finite
+  with density 1.060000. On kyiv-win the before and after per-buffer
+  ledgers are in the vol-rtx5-grid256-before and vol-rtx5-grid256-final
+  output directories under D:/rays-vol-out.
+- Windows qualification still has open test results. The confined-smoke
+  Vulkan parity case hit the existing 5 s cap. The flow_ir library suite
+  reported 12 failures. The stateful-slice failure independently
+  reproduced with the vol-rtx4 executor and the same expected and
+  observed values.
+- **512^3 remains open.** The committed path reached full-resolution
+  pressure correction, then refused an allocation that would have taken
+  the ledger to 11.03 GB against the 10.98 GB budget. The driver reported
+  4.83 GB of process private memory before stepping and sampled private
+  memory reached 11.73 GB. An additional experiment that freed idle
+  current-scope buffers advanced through the next red pressure pass.
+  The black pass still needed another full-resolution scalar and was
+  refused at 11.50 GB requested. The experiment is recorded in
+  D:/rays-vol-out/vol-rtx5-grid512-idle. Cold and warm 512^3 timings and
+  the private-memory target remain open.
+
+### RTX 2080 Ti pressure allocation follow-up
+
+- `603df7d44` reclaims idle scratch in a stable size and buffer-ID order
+  before widening an output allocation under pressure. It waits for the
+  queue before destruction and checks live aliases before reclaiming a
+  current-scope output. The 32^3 cold/warm resident gate passed in 3.198 s.
+- The 512^3 probe completed its first pressure cycle and reached the
+  final full-resolution correction in the second cycle. The next
+  allocation would have brought the ledger to 11.11 GB against 10.98 GB.
+  The step returned a budget diagnostic. Peak sampled private bytes
+  were 13.17 GB. The completed step, warm timings, and half-precision
+  solver storage with parity coverage remain open. R16F volume textures
+  are available to rendering. The solver's resident array bindings still
+  use f32 for scalar fields.
+- Windows private bytes were 230 MB before the fixtures, 2.40 GB after
+  device seed allocation, 4.55 GB after device source allocation, and
+  4.78 GB after lowering. The two fixture fills added 4.32 GB private and
+  4.29 GB Vulkan allocation. The driver creates those buffers device
+  local and initializes them through vkCmdFillBuffer. Lowering added
+  221 MB after both fixtures already existed.
+- The 256^3 instrumented run measured warm GPU steps from 33.4 to
+  158.4 ms with the same 147 dispatches and one wait at every step.
+  The per-dispatch GPU times accounted for the increase. Warm pipeline
+  compilations stayed at zero. NVIDIA samples showed P0 at 7,000 MHz
+  memory in the early warm steps and P5 at 810 MHz in the late slow steps.
+  The control without per-buffer logging completed eight steps with
+  warm GPU times of 26.8-33.7 ms and final density 1.160000.
+- The confined-smoke Vulkan parity case also timed out at the unchanged
+  5 s cap on origin/vol-rtx4.
+
+### RTX 2080 Ti binary16 smoke storage
+
+- `b12c2624f`, `33cf5e3db`, and `2277413df` add opt-in
+  `:storage :half` for smoke density and temperature. The default is
+  f32. Vulkan binary16 buffers use two bytes per scalar and widen on
+  reads. The shared buffer pool now caps reuse by the requested capacity
+  class for compact buffers. Metal smoke cooks return `E_ARRAY_STORAGE` for `:half`.
+- A standalone Vulkan 32^3 run completed three confined multigrid
+  steps, with uniform density 1.058594 against the 1.060000 f32
+  reference. Its warm GPU times were 3.132 and 3.141 ms, and the
+  full invocation took 7.278 s. The two automated cases compare each
+  density and temperature cell against the same three-step analytic
+  reference, using absolute tolerances of 0.0025 for half and 0.00001
+  for f32. Both cases exceeded the 5 s cap on Windows. The automated
+  parity gate remains open.
+- The guarded 512^3 Tier A run used 40 pressure sweeps and zero
+  confinement, with three planned steps and timing-only output. Step 0
+  completed in 662.542 ms GPU and 2423.994 ms wall. Its post-step
+  allocation was 9,126,811,448 bytes. The highest observed allocation
+  sample was 10,737,424,952 bytes. Step 1 requested 11.01 GB against
+  the 10.98 GB budget and returned E_ARRAY_MEMORY. The process took
+  10.706 s and peaked at 11,941,466,112 sampled private bytes.
+  Both fixture scalars had 268,435,456-byte buffers, while the
+  retained step scalars showed 536,870,912-byte buffers. Retaining
+  binary16 output at this scale and completing warm steps remain
+  open. The earlier confined Tier B probe also hit the device budget.
+- Benchmark logs and allocation samples are in
+  D:/rays-vol-out/vol-rtx7-grid512-pool and
+  D:/rays-vol-out/vol-rtx7-grid32-scalars.
+
+### RTX binary16 retention on cold and warm cooks
+
+- 3d79b56ef fixes cold retention. Binary16 conversion now uses the known
+  dense length while the producer is still queued. A dynamic producer
+  must settle before its count cell is read. In the 512^3 ledger, both
+  published scalar buffers fell from 536,870,912 to 268,435,456 bytes.
+- The guarded Tier A invocation planned five steps at 40 pressure
+  sweeps and zero confinement. Step 0 completed in 798.431 ms GPU and
+  3897.148 ms wall. It ended with 9,663,682,360 device bytes. The
+  highest observed device allocation sample was 10,468,988,728 bytes
+  and peak sampled private bytes were 12,800,221,184. Step 1 requested
+  11.01 GB against the 10.98 GB budget while allocating a full-size
+  scalar transport buffer. The process exited after 11.737 s.
+  Both retained scalar buffers are compact. Warm steps and the
+  full-grid finite scan remain open because step 1 did not complete.
+  The confined Tier B run was not repeated.
+- The two storage parity cases now use 16^3 over two steps, check
+  retained format on both frames, and keep the 0.0025 absolute half
+  tolerance. Both still hit the 5 s cap on the first run. The fixture
+  was calling complete_through even for an already completed epoch,
+  which the backend rejects. The revised wait compiles and still
+  needs a Vulkan rerun. No caps changed.
+- Logs are under D:/rays-vol-out/vol-rtx8-grid512-tier-a and
+  D:/rays-vol-out/vol-rtx8-parity16.log.
+
+### RTX 2080 Ti final 512^3 qualification
+
+- `bc4d60f8d` releases previous cook locals, recycles returned holders
+  at the cook boundary, and trims idle pool and slot buffers before
+  refusing an allocation. The GPU pool regression passed in 0.452 s
+  and all five focused resident IR cases passed. The smoke manifest
+  golden and default f32 direct-step comparison also passed.
+- The guarded Vulkan Tier A run used five planned steps, 40 pressure
+  sweeps and zero confinement. Step 0 was 687.461 ms GPU and 3792.458 ms
+  wall. Step 1 was 745.952 ms GPU and 1116.128 ms wall. Both ended
+  at 9,663,682,360 device bytes. On step 1 the allocator reclaimed
+  536,870,912 and 1,610,612,736 bytes of idle scratch in two trims.
+  Both retained scalars stayed binary16 at 268,435,456 bytes apiece.
+  Scalar transport still produces a 536,870,912-byte f32 working
+  buffer before narrowing. The final finite scan and confined run
+  did not run.
+- Step 2 reclaimed another 536,870,912 bytes and then refused the next
+  536,870,912-byte request. Exactly 10,737,424,184 bytes were resident
+  and attributed before that request, against a 10,980,319,232-byte
+  budget. The request would have reached 11,274,295,096 bytes, a gap
+  of 293,975,864. Device owners were flow_gpu.held 8,053,063,680,
+  flow_gpu.resident 2,684,355,640, and flow_gpu.slots 4,864 bytes.
+  The held total equals the fixed fixtures (3,758,096,384 bytes)
+  plus two state records (2,147,483,648 bytes each). Volume cooking
+  checkpoints both state maps before the frame advances, so the old
+  input can still be retained for rollback after the next input has
+  become current. Idle reclamation cannot discard that live holder.
+  Peak sampled private bytes were 12,233,105,408. Whole-run wall
+  time was 12.423 s.
+- The cold command had one submit and one wait, as did the rtx7 cold
+  reference. Two rtx8 cold timings with the conversion were about
+  2.24 s and 3.90 s wall. The longer cold time varies between runs
+  and does not correspond to an additional queue wait. The RTX
+  samples moved from P8 at startup through P5 to P0 during this run.
+  No persistent conversion-specific cold sync was identified.
+- Both 16^3 Vulkan parity cases still reached the unchanged 5 s cap
+  on a rerun. Device and fixture setup took 0.21-0.25 s. Workspace
+  checking and lowering consumed roughly 4.4-4.5 s before the first
+  cook. The tested reduction to just the smoke library did not
+  materially cut that cost. The production fixture and its existing
+  assertions remain in place. The automated parity gate is open.
+- Qualification remains 256^3 and 192x512x192. The current 512^3
+  workload requires a 12 GB or larger device class for further
+  qualification. Exact loss-of-admission logs and GPU clock samples
+  are in D:/rays-vol-out/vol-rtx9-grid512-final.
+
+### Binary16 smoke parity gate
+
+- The edit-loop case bypasses workspace lowering. It runs the
+  resident scalar update on an 8^3 grid for two steps in f32 and
+  binary16, checks the native two-byte output layout, and compares
+  every cell at 0.0025 absolute tolerance. The full workspace
+  parity pair is registered only with RAYS_SLOW=1. The RTX case
+  passed in 0.362 s under the default cap. The opt-in f32 and
+  binary16 workspace cases passed in 6.018 s and 6.393 s.
+- The volume transaction's rollback checkpoint retains a second
+  full state on the device while advancing the frame. A lazy
+  or host-side checkpoint for resident solvers would release about
+  1 GB of device pressure at 512^3. The binary16 path still uses
+  f32 transport scratch before narrowing.

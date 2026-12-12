@@ -41,6 +41,8 @@ fn ix(n: i64) -> usize { n as usize }
 /// The no-device default of every method declines (`Ok(None)`, `None`), finishes a value as itself and
 /// closes and settles nothing, so an implementation overrides what its device does.
 pub trait Resident: Send + Sync {
+    fn half(&self, _value: &Value) -> Result<Option<Value>, Diagnostic> { Ok(None) }
+    fn half_fill(&self, _count: i64, _value: f64) -> Result<Option<Value>, Diagnostic> { Ok(None) }
     fn fill(&self, _ty: &Ty, _length: i64, _value: &Value) -> Result<Option<Value>, Diagnostic> { Ok(None) }
     /// run the region with these arguments on the device (`locals`: the draw's); None leaves it to the CPU
     fn invoke(&self, _region: &Packed, _args: &[Value], _locals: &[Value], _live: &Frame) -> Result<Option<Value>, Diagnostic> { Ok(None) }
@@ -941,6 +943,29 @@ fn mentions(acc: Vec<i64>, s: &Statement) -> Vec<i64> {
     all
 }
 
+// Lowered conditionals assign their merged value at the end of both arms.
+// The two writes must be its only mentions inside the conditional, so no arm
+// can read the previous iteration's value before replacing it.
+fn resident_local_definition(statement: &Statement, mentions: &[i64]) -> Option<i64> {
+    fn final_assignment(block: &[Statement]) -> Option<i64> {
+        match &block.last()?.node {
+            StatementNode::Assign(local, _) => Some(*local),
+            _ => None,
+        }
+    }
+
+    match &statement.node {
+        StatementNode::Assign(local, _) | StatementNode::Invoke { result: local, .. } =>
+            (!c::reads(statement).contains(local)).then_some(*local),
+        StatementNode::If { yes, no, .. } => {
+            let local = final_assignment(yes)?;
+            (final_assignment(no) == Some(local)
+                && mentions.iter().filter(|n| **n == local).count() == 2).then_some(local)
+        }
+        _ => None,
+    }
+}
+
 /// A loop whose arrays can stay on the device between its statements: its body holds regions,
 /// scalar statements, ifs, array/compact, retyping and array/count, and no statement reads an
 /// array's contents on the host.
@@ -950,7 +975,7 @@ fn resident_loop(program: &Program, s: &Statement) -> bool {
     let expr = |e: &Expr| -> bool {
         match e {
             Expr::Constant(_) | Expr::Local(_) | Expr::Field(..) | Expr::Frame(_) | Expr::CallIndex(_) => true,
-            Expr::Prim(Primitive::ArrayCompact | Primitive::Coerce(_) | Primitive::ArrayCount, _) => true,
+            Expr::Prim(Primitive::ArrayCompact | Primitive::ArrayHalf | Primitive::Coerce(_) | Primitive::ArrayCount, _) => true,
             Expr::Prim(_, args) => scalars(&args.iter().map(|(_, n)| *n).collect::<Vec<_>>()),
             Expr::Vec(ns) | Expr::Items(ns) => scalars(ns),
             Expr::Fields(xs) => scalars(&xs.iter().map(|(_, n)| *n).collect::<Vec<_>>()),
@@ -1682,6 +1707,7 @@ struct Ctx {
     clobber: bool,
     in_loop: std::cell::Cell<bool>,
     aliases: Vec<Vec<i64>>,
+    resident_references: Vec<usize>,
 }
 
 fn addr(s: &Statement) -> usize { s as *const Statement as usize }
@@ -1933,6 +1959,35 @@ impl Ctx {
         let kept: Vec<&Statement> = if in_loop { statements.iter().filter(|s| !self.hoisted(s)).collect() } else { statements.iter().collect() };
         let top = !in_loop;
         let arena_dying: Option<&Vec<Vec<i64>>> = if top_body { self.planned.as_ref().map(|p| &p.dying) } else { None };
+        // A block may release values it defines and uses entirely within the block.
+        // A value read before its first assignment can be carried across loop iterations.
+        let mut resident_dying = vec![Vec::new(); kept.len()];
+        if !self.resident_references.is_empty() {
+            let mut first_local = BTreeSet::new();
+            let mut seen = BTreeSet::new();
+            let mut references = vec![0; self.program.locals.len()];
+            let uses: Vec<_> = kept.iter().map(|statement| {
+                let uses = mentions(Vec::new(), statement);
+                if let Some(local) = resident_local_definition(statement, &uses).filter(|n| !seen.contains(n)) {
+                    first_local.insert(local);
+                }
+                for n in &uses {
+                    if let Some(count) = references.get_mut(ix(*n)) { *count += 1; }
+                }
+                seen.extend(uses.iter().copied());
+                uses
+            }).collect();
+            let mut used: BTreeSet<_> = self.program.results.iter().copied().collect();
+            for (index, uses) in uses.into_iter().enumerate().rev() {
+                for n in uses {
+                    if self.resident_references.get(ix(n)).is_some_and(|total| *total == references[ix(n)])
+                        && (top_body || first_local.contains(&n)) && used.insert(n)
+                    {
+                        resident_dying[index].push(n);
+                    }
+                }
+            }
+        }
         let mut runs: Vec<Run> = Vec::with_capacity(kept.len());
         for s in kept.iter() {
             let remembered_kind = matches!(s.node, StatementNode::Iterate { .. } | StatementNode::Counted { .. } | StatementNode::Invoke { .. });
@@ -2002,6 +2057,11 @@ impl Ctx {
                 if let Err(d) = run(st) {
                     return Err(if d.span.is_none() { Diagnostic { span: spans[i].clone(), ..d } } else { d });
                 }
+                if st.resident_on && st.marks.is_none() {
+                    for n in &resident_dying[i] {
+                        st.values[ix(*n)] = Value::NoGeo;
+                    }
+                }
             }
             Ok(())
         })
@@ -2034,6 +2094,26 @@ impl Ctx {
     fn statement(&self, s: &Statement) -> Run {
         let program = self.program.clone();
         match &s.node {
+            StatementNode::Assign(n, Expr::Prim(Primitive::ArrayHalf, args)) if args.len() == 1 => {
+                let (n, arg) = (ix(*n), ix(args[0].1));
+                Arc::new(move |st| {
+                    let source = &st.values[arg];
+                    let mut source = if source.is_data_source() {
+                        e::host::force_reference(source, &st.live, None, None, st.resolve.clone())?
+                    } else {
+                        source.clone()
+                    };
+                    if let Some(resident) = st.resident.clone().filter(|_| st.resident_on) {
+                        if let Some(device) = resident.half(&source)? {
+                            st.values[n] = device;
+                            return Ok(());
+                        }
+                        source = resident.finish(&source)?;
+                    }
+                    st.values[n] = v::binary16_array(&e::device::thaw(&source))?;
+                    Ok(())
+                })
+            }
             StatementNode::Assign(n, e @ Expr::Prim(op @ (Primitive::ArrayCompact | Primitive::Coerce(Ty::Array(_))), args)) if args.len() == 1 => {
                 // in a resident fold the device compacts and retypes its own arrays; the host otherwise
                 let value = self.expression(e);
@@ -2658,6 +2738,20 @@ pub fn prepare(program: &Program, clobber: bool, remember_loops: bool, approx: &
         }
     }
     let constants: Vec<Value> = program.constants.iter().map(c::value_of_literal).collect();
+    let mut resident_references = Vec::new();
+    if !remember_loops {
+        resident_references.resize(program.locals.len(), 0);
+        for statement in &program.body {
+            for n in mentions(Vec::new(), statement) {
+                if let Some(count) = resident_references.get_mut(ix(n)) { *count += 1; }
+            }
+        }
+        for slot in &program.state_slots {
+            for index in &slot.source.iter {
+                if let c::Iteration::LocalIndex(n) = index { resident_references[ix(*n)] += 1; }
+            }
+        }
+    }
     let slot_keys: Vec<SlotKey> = program
         .state_slots
         .iter()
@@ -2746,6 +2840,7 @@ pub fn prepare(program: &Program, clobber: bool, remember_loops: bool, approx: &
         clobber,
         in_loop: std::cell::Cell::new(false),
         aliases,
+        resident_references,
     };
     let body = ctx.block(&program.body, true);
     let pooled = program.locals.len() > 256 || program.locals.iter().all(plain);
@@ -2883,7 +2978,14 @@ fn general_values(prepared: &Prepared, live: &Frame, o: &Options) -> Result<Valu
         if program.results.len() != 1 { return Err(v::fail("E_CORE", "Expected one core result.")); }
         Ok(st.values[ix(program.results[0])].clone())
     })();
-    if prepared.pooled { *prepared.pool.lock().unwrap() = Some(std::mem::take(&mut st.values)); }
+    if prepared.pooled {
+        if o.resident.is_some() {
+            // Returned values and committed state own their handles. Keeping
+            // the prior cook's locals would also pin superseded device grids.
+            st.values.fill(Value::NoGeo);
+        }
+        *prepared.pool.lock().unwrap() = Some(std::mem::take(&mut st.values));
+    }
     if let Some(mut a) = st.arena.take() {
         arena_finish(&mut a);
         *prepared.arena_pool.lock().unwrap() = Some(a);
@@ -3043,6 +3145,54 @@ fn store_value(target: &mut Value, i: i64, x: &Value) -> Result<(), Diagnostic> 
             v::list_arg(other)?;
             Err(range_error())
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn conditional_resident_local_is_defined_in_both_arms_without_an_old_read() {
+    let source = c::Source { site: vec![], owner: vec![], instance: 0, prefix: vec![], iter: vec![], span: None };
+    let assign = |target, expr| Statement { id: 0, source: source.clone(), node: StatementNode::Assign(target, expr) };
+    let local = |target, input| assign(target, Expr::Local(input));
+    let conditional = |yes, no| Statement { id: 0, source: source.clone(), node: StatementNode::If { condition: 0, yes, no } };
+
+    let merged = conditional(vec![local(1, 2)], vec![local(1, 3)]);
+    assert_eq!(resident_local_definition(&merged, &mentions(vec![], &merged)), Some(1));
+
+    let old_read = conditional(vec![local(4, 1), local(1, 4)], vec![local(1, 3)]);
+    assert_eq!(resident_local_definition(&old_read, &mentions(vec![], &old_read)), None);
+
+    let one_arm = conditional(vec![local(1, 2)], vec![local(4, 3)]);
+    assert_eq!(resident_local_definition(&one_arm, &mentions(vec![], &one_arm)), None);
+}
+
+#[cfg(test)]
+#[test]
+fn resident_cook_returns_result_and_recycles_only_the_local_storage() {
+    struct Device;
+    impl Resident for Device {}
+    let data = Arc::new(vec![2.0, 3.0]);
+    let ty = Ty::Array(Box::new(Ty::Float));
+    let source = c::Source { site: vec![], owner: vec![], instance: 0, prefix: vec![], iter: vec![], span: None };
+    let program = Program {
+        constants: vec![c::Literal::Array { width: 1, data: data.clone() }],
+        locals: vec![ty; 257],
+        body: vec![Statement { id: 0, source, node: StatementNode::Assign(0, Expr::Constant(0)) }],
+        results: vec![0],
+        state_slots: vec![],
+        regions: vec![],
+        call_slots: 0,
+    };
+    let prepared = prepare(&program, false, false, &Paths::default(), true);
+    let options = Options { resident: Some(Arc::new(Device)), ..Default::default() };
+    let live = input::at_time(0.0);
+    for _ in 0..2 {
+        let result = general_values(&prepared, &live, &options).unwrap();
+        assert_eq!(result, Value::Floats(1, data.clone()));
+        let pool = prepared.pool.lock().unwrap();
+        let locals = pool.as_ref().unwrap();
+        assert_eq!(locals.len(), program.locals.len());
+        assert!(locals.iter().all(|value| matches!(value, Value::NoGeo)));
     }
 }
 

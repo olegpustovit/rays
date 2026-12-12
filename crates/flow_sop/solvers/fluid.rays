@@ -60,14 +60,16 @@
   (fluid_faces_boundary s solid false))
 
 (defn fluid_faces_boundary :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (solid : (array float)) (open_top : bool)]
+  (let* [has_solid_grid (int/gt (array/count solid) 0)
+         fluid (fn [(n : int)] (if has_solid_grid (< (array/nth solid n) 0.5) true))]
   (fluid_map_cells s (fn [(c : int)]
-    (let* [open (fn [(n : int)] (if (and (not (int/eq n c)) (< (array/nth solid n) 0.5)) 1.0 0.0))]
-      (if (< (array/nth solid c) 0.5)
+    (let* [open (fn [(n : int)] (if (and (not (int/eq n c)) (fluid n)) 1.0 0.0))]
+      (if (fluid c)
         (let* [up (fluid_neighbour s c 0 1 0)]
           [(open (fluid_neighbour s c 1 0 0))
            (if (and open_top (int/eq up c)) 1.0 (open up))
            (open (fluid_neighbour s c 0 0 1))])
-        [0.0 0.0 0.0])))))
+        [0.0 0.0 0.0]))))))
 
 (defn fluid_face_lower :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array vec3)) (c : int)]
   (let* [i (fluid_neighbour s c -1 0 0) j (fluid_neighbour s c 0 -1 0) k (fluid_neighbour s c 0 0 -1)
@@ -554,7 +556,12 @@
 
 (defn fluid_residual_cell_boundary :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (faces : (array vec3)) (rhs : (array float)) (p : (array float)) (c : int) (open_top : bool)]
-  (let* [w (fluid_pressure_weights_boundary s faces c open_top) pc (array/nth p c) centre [pc pc pc]]
+  (fluid_residual_cell_with_weights s rhs p c open_top (fluid_pressure_weights_boundary s faces c open_top)))
+
+(defn fluid_residual_cell_with_weights :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (rhs : (array float)) (p : (array float)) (c : int) (open_top : bool)
+   (w : {:lo vec3 :hi vec3})]
+  (let* [pc (array/nth p c) centre [pc pc pc]]
     (- (array/nth rhs c)
        (+ (dot w.lo (- (fluid_pressure_side s p c -1) centre))
           (dot w.hi (- (fluid_pressure_upper s p c open_top) centre))))))
@@ -568,6 +575,7 @@
   [(fine : {:nx int :ny int :nz int :origin vec3 :size vec3}) (coarse : {:nx int :ny int :nz int :origin vec3 :size vec3})
    (faces : (array vec3)) (rhs : (array float)) (p : (array float)) (open_top : bool)]
   (let* [rx (int/div fine.nx coarse.nx) ry (int/div fine.ny coarse.ny) rz (int/div fine.nz coarse.nz)
+         analytic (int/eq (array/count faces) 0)
          plane (int/mul rx ry) count (int/mul plane rz)]
     (fluid_map_cells coarse (fn [(c : int)]
       (let* [row (int/div c coarse.nx)
@@ -578,9 +586,11 @@
                      (let* [i (int/add x (int/mod a.index rx))
                             j (int/add y (int/mod (int/div a.index rx) ry))
                             k (int/add z (int/div a.index plane))
-                            cell (grid_index fine i j k)]
+                            cell (grid_index fine i j k)
+                            weights (if analytic (fluid_box_weights fine i j k open_top)
+                                        (fluid_pressure_weights_boundary fine faces cell open_top))]
                        {:index (int/add a.index 1)
-                        :sum (+ a.sum (fluid_residual_cell_boundary fine faces rhs p cell open_top))})))]
+                        :sum (+ a.sum (fluid_residual_cell_with_weights fine rhs p cell open_top weights))})))]
         (/ block.sum (float count)))))))
 
 ; An axis with odd length stays intact so restriction averages complete aggregates.
@@ -629,7 +639,7 @@
                                  (fluid_relax_boundary shape level.faces level.rhs level.pressure (if finest finest_sweeps coarse_sweeps) first_color true open_top))
                            coarse_zero (array/float (grid_count coarse) 0.0)]
                       {:depth (int/add st.depth 1)
-                       :level {:shape coarse :faces (fluid_faces_boundary coarse coarse_zero open_top)
+                       :level {:shape coarse :faces (array/vec3 0)
                                :rhs (fluid_restrict_residual_boundary shape coarse level.faces level.rhs pre open_top) :pressure coarse_zero}
                        :history {:a {:shape shape :faces level.faces :rhs level.rhs :pressure pre} :b h.a :c h.b :d h.c :e h.d :f h.e}}))))
                 :until (fn [prev next] (= prev.depth next.depth)))

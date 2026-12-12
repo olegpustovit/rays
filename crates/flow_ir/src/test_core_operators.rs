@@ -40,6 +40,7 @@ const CASES: &[(&str, &str)] = &[
     ("text/blank?", r##"(text/blank? (if (> t 0.) " \t\r\n" " "))"##),
     ("array/grade", "(array/nth (array/grade (array/float 13 t) :descending true) 0)"),
     ("array/index_of", "(array/nth (array/index_of (array/int 13 (frame/index)) (array/int 13 3)) 0)"),
+    ("array/half", "(array/nth (array/half (array/float 4 (+ t 0.0003))) 1)"),
     ("array/compact", "(array/count (array/compact (array/int 13 (if (> t 0.) 1 0))))"),
     ("array/scan_sum", "(array/nth (array/scan_sum (array/int 13 (frame/index))) 13)"),
     ("array/scatter_add", "(array/nth (array/scatter_add (array/int 7 0) (array/vec3 7 [t 1 2]) 3) 0)"),

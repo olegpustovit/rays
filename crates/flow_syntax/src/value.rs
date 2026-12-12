@@ -1078,3 +1078,32 @@ mod tests {
         assert_eq!(malformed.code, "E_DIAGNOSTIC_MAP");
     }
 }
+
+/// Round a float to the finite range and spacing of IEEE 754 binary16.
+pub fn round_binary16(x: f64) -> f64 {
+    let magnitude = x.abs().min(65504.0) as f32;
+    if x.is_nan() { return x; }
+    let exponent = (((magnitude.to_bits() >> 23) & 255) as i32 - 127).max(-14);
+    let quantum = f64::from_bits(((exponent - 10 + 1023) as u64) << 52);
+    ((f64::from(magnitude) / quantum).round_ties_even() * quantum).copysign(x)
+}
+
+pub fn binary16_array(v: &Value) -> Result<Value, rays_diagnostic::Diagnostic> {
+    let Value::Floats(1, data) = v else { return Err(fail("E_ARRAY_TYPE", "Half storage requires a scalar float array.")) };
+    let mut result = array_buffer(data.len())?;
+    result.extend(data.iter().copied().map(round_binary16));
+    Ok(Value::Floats(1, Arc::new(result)))
+}
+
+/// Widen IEEE 754 binary16 exactly, including signed zeros and subnormals.
+pub fn binary16_to_float(bits: u16) -> f64 {
+    let sign = u64::from(bits & 0x8000) << 48;
+    let exponent = u64::from((bits >> 10) & 31);
+    let mantissa = u64::from(bits & 1023);
+    if exponent == 0 {
+        let magnitude = mantissa as f64 * (1.0 / 16_777_216.0);
+        return f64::from_bits(magnitude.to_bits() | sign);
+    }
+    let exponent = if exponent == 31 { 2047 } else { exponent + 1008 };
+    f64::from_bits(sign | (exponent << 52) | (mantissa << 42))
+}

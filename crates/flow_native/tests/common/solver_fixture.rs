@@ -10,7 +10,16 @@ fn ok<T>(result: Result<T, rays_diagnostic::Diagnostic>) -> T {
 }
 
 pub fn constant_grid(resident: &dyn Resident, n: i64, ty: Ty, value: Value) -> volume::DeviceGrid {
-    let filled = ok(resident.fill(&Ty::Array(Box::new(ty)), n, &value)).expect("native grid fill");
+    constant_grid_with_storage(resident, n, ty, value, false)
+}
+
+fn constant_grid_with_storage(resident: &dyn Resident, n: i64, ty: Ty, value: Value, half: bool) -> volume::DeviceGrid {
+    let filled = if half {
+        let Value::Float(x) = value else { panic!("half fixture needs a scalar") };
+        ok(resident.half_fill(n, x))
+    } else {
+        ok(resident.fill(&Ty::Array(Box::new(ty)), n, &value))
+    }.expect("native grid fill");
     let held = ok(resident.keep(&filled)).expect("resident grid fill");
     let Value::Floats(components, handle) = &held else { panic!("native float grid fill") };
     let components = *components;
@@ -27,11 +36,19 @@ pub fn fixture(resident: &dyn Resident, name: &str, resolution: [i64; 3], smoke:
 }
 
 pub fn sized_fixture(resident: &dyn Resident, name: &str, resolution: [i64; 3], size: [f64; 3], smoke: bool, k: f64) -> edit_graph::Factory {
+    sized_fixture_with_storage(resident, name, resolution, size, smoke, k, false)
+}
+
+pub fn fixture_with_storage(resident: &dyn Resident, name: &str, resolution: [i64; 3], smoke: bool, k: f64, half: bool) -> edit_graph::Factory {
+    sized_fixture_with_storage(resident, name, resolution, [1.0; 3], smoke, k, half)
+}
+
+fn sized_fixture_with_storage(resident: &dyn Resident, name: &str, resolution: [i64; 3], size: [f64; 3], smoke: bool, k: f64, half: bool) -> edit_graph::Factory {
     let n = ok(volume::cell_count(resolution)) as i64;
     let velocity = constant_grid(resident, n, Ty::Vec3, Value::Vec3(0.0, k * 0.1, 0.0));
     let mut grids = vec![("velocity".to_owned(), velocity)];
     if smoke {
-        let scalar = constant_grid(resident, n, Ty::Float, Value::Float(k));
+        let scalar = constant_grid_with_storage(resident, n, Ty::Float, Value::Float(k), half);
         grids.push(("density".to_owned(), scalar.clone()));
         grids.push(("temperature".to_owned(), scalar));
     } else {

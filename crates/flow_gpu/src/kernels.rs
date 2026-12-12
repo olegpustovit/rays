@@ -173,6 +173,16 @@ pub fn planes() -> &'static Kernel {
     })
 }
 
+pub fn binary16_narrow() -> &'static Kernel {
+    static KERNEL: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
+    KERNEL.get_or_init(|| Kernel {
+        source: String::new(),
+        spirv: spirv(include_bytes!("../../../fixtures/shaders/flow_gpu/binary16_narrow.comp.spv"), &range(3)),
+        entry: "binary16_narrow".to_owned(), uniform_bytes: 4,
+        interface: interface(3, 2), ..compaction_uint32().clone()
+    })
+}
+
 pub fn fill_vectors() -> &'static Kernel {
     static KERNEL: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
     KERNEL.get_or_init(|| {

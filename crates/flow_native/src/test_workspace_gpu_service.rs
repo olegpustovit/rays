@@ -135,6 +135,10 @@ impl Calls {
 struct Stub(Calls);
 
 impl G::Backend for Stub {
+    fn binary16_storage(&self) -> bool {
+        self.0.hit();
+        true
+    }
     fn residency(&self, fast: bool) -> Option<Box<dyn G::Residency>> {
         self.0.hit();
         assert!(fast);
@@ -192,6 +196,14 @@ impl G::IntegersOps for StubIntegers {
 struct StubResident(Calls);
 
 impl Resident for StubResident {
+    fn half(&self, value: &Value) -> Result<Option<Value>, Diagnostic> {
+        self.0.hit();
+        Ok(Some(value.clone()))
+    }
+    fn half_fill(&self, count: i64, value: f64) -> Result<Option<Value>, Diagnostic> {
+        self.0.hit();
+        Ok(Some(Value::Floats(1, Arc::new(vec![value; count as usize]))))
+    }
     fn fill(&self, _: &Ty, _: i64, _: &Value) -> Result<Option<Value>, Diagnostic> {
         self.0.hit();
         Ok(Some(Value::IntArray(Arc::new(vec![0]))))
@@ -242,11 +254,16 @@ fn a_worker_reaches_the_resident_scope_only_through_the_owner_pump() {
                 }
             }
             let _finish = Finish(&done);
-            let scope = gpu.backend.as_ref().unwrap().residency(true).expect("residency");
+            let backend = gpu.backend.as_ref().unwrap();
+            assert!(backend.binary16_storage());
+            let scope = backend.residency(true).expect("residency");
             let r = scope.executor();
             let value = Value::IntArray(Arc::new(vec![0]));
             let array_int = Ty::Array(Box::new(Ty::Int));
             r.settle().unwrap();
+            let scalar = Value::Floats(1, Arc::new(vec![0.5]));
+            assert_eq!(r.half_fill(1, 0.5).unwrap(), Some(scalar.clone()));
+            assert_eq!(r.half(&scalar).unwrap(), Some(scalar));
             assert_eq!(r.compact(&value).unwrap(), Some(value.clone()));
             assert_eq!(r.coerce(&array_int, &value).unwrap(), Some(value.clone()));
             assert!(r.finish(&value).unwrap() == value && r.count(&value).unwrap() == Some(1));
@@ -263,7 +280,7 @@ fn a_worker_reaches_the_resident_scope_only_through_the_owner_pump() {
         }
         worker.join().unwrap();
     });
-    assert_eq!(calls.count.load(Ordering::SeqCst), 12);
+    assert_eq!(calls.count.load(Ordering::SeqCst), 15);
     wg::close(&service);
 }
 
