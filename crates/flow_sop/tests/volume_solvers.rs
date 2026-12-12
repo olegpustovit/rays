@@ -931,3 +931,42 @@ fn confined_smoke_stays_finite_and_bounded_at_high_cfl() {
     let fastest = rows.iter().map(|r| r.0).fold(0.0, f64::max);
     assert!(fastest > 0.1 && fastest < 0.3 + 2.0 * impulse, "fastest {fastest}, buoyancy impulse {impulse}");
 }
+
+// Dye weight is the Boussinesq coefficient: a dye blob sinks along -Y only when weight is positive.
+// Zero velocity and no ambient term isolate the buoyancy force from transport. One probe per case
+// keeps each under the 5 s budget.
+const DYE_WEIGHT_BODY: &str = "(let* [s (volume_shape [6 8 6] [0 0 0] [1 1.5 1])
+     n (grid_count s) zero (array/float n 0.0) empty (array/vec3 n [0 0 0])
+     drop (fn [(p : vec3)] (max 0.0 (- 1.0 (* 3.0 (length (- p [0.5 0.9 0.5]))))))
+     dye (grid_map s (fn [(p : vec3)] (* (drop p) [0.2 0.5 0.9])))
+     seed (assoc (assoc s :velocity empty) :dye dye)
+     source {:velocity empty :dye empty}
+     mass (fn [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3) :dye (array vec3)})]
+       (reduce (fn [(a : float) (b : float)] (+ a b)) 0.0
+         (exact (fluid_map_cells v (fn [(c : int)] (dot (array/nth v.dye c) [1.0 1.0 1.0]))))))
+     moment (fn [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3) :dye (array vec3)})]
+       (reduce (fn [(a : float) (b : float)] (+ a b)) 0.0
+         (exact (fluid_map_cells v (fn [(c : int)] (let* [p (grid_position v c)] (* (dot (array/nth v.dye c) [1.0 1.0 1.0]) p.y)))))))
+     result (iterate 4 seed (fn [st] (ink_solve_step st source zero 0.06 WEIGHT 8 true false 0.0 true)))
+     m0 (mass seed) m1 (mass result)
+     cy0 (/ (moment seed) m0) cy1 (/ (moment result) m1)]
+  (array/vec3 1 [(- cy1 cy0) (/ (- m1 m0) m0) 0.0]))";
+
+fn dye_weight_probe(weight: &str) -> (f64, f64) {
+    let rows = probe_at(8, &DYE_WEIGHT_BODY.replace("WEIGHT", weight));
+    (rows[0].0, rows[0].1)
+}
+
+#[test]
+fn ink_positive_dye_weight_sinks_the_blob_and_conserves_mass() {
+    let (sink, dm) = dye_weight_probe("1.0");
+    assert!(dm.abs() < 1e-5, "positive weight changed mass by relative {dm}");
+    assert!(sink < -1e-3, "positive weight did not sink the blob: centroid dy {sink}");
+}
+
+#[test]
+fn ink_zero_dye_weight_leaves_the_blob_in_place() {
+    let (still, dm) = dye_weight_probe("0.0");
+    assert!(dm.abs() < 1e-5, "zero weight changed mass by relative {dm}");
+    assert!(still.abs() < 1e-9, "zero weight moved the blob: centroid dy {still}");
+}

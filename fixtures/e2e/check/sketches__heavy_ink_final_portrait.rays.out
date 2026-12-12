@@ -1,0 +1,3 @@
+exit 1
+File "sketches/heavy_ink_final_portrait.rays", line 123, characters 30-41:
+Warning [W_SOFT_RANGE]: :scattering 65.8 is outside the slider range 0–10. Allowed, but check it

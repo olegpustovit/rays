@@ -1151,6 +1151,51 @@ R window settings
 FILE gpu_sea.rays
 D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
 NONE
+FILE heavy_ink_final_candidate.rays
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D W_SOFT_RANGE: :scattering 65.8 is outside the slider range 0–10. Allowed, but check it
+NONE
+FILE heavy_ink_final_landscape.rays
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D W_SOFT_RANGE: :scattering 65.8 is outside the slider range 0–10. Allowed, but check it
+NONE
+FILE heavy_ink_final_portrait.rays
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D W_SOFT_RANGE: :scattering 65.8 is outside the slider range 0–10. Allowed, but check it
+NONE
+FILE heavy_ink_many32_a100.rays
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D W_SOFT_RANGE: :scattering 65.8 is outside the slider range 0–10. Allowed, but check it
+NONE
+FILE heavy_ink_puff46.rays
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D W_SOFT_RANGE: :scattering 65.8 is outside the slider range 0–10. Allowed, but check it
+NONE
 FILE hero_ui.rays
 D E_UNKNOWN_KIND: Unknown operator “sop/attr”.
 D E_UNKNOWN_KIND: Unknown operator “sop/with_attr”.
