@@ -44,6 +44,51 @@ fn cook(session: &mut session::T, root: &node::T, frame: i64) -> session::Output
     ok(session::cook(session, None, &context, root))
 }
 
+fn solver_range_plan_matches_general_binding() {
+    use flow_syntax::cook_profile::{Capture, Phase};
+
+    let (host, _, config) = native();
+    let source = solver_source("smoke", [8, 12, 8], 3, true)
+        .replace(" :solid (array/float n 0.0)", "")
+        .replace(":dt 0.04", ":dt 0.04 :turbulence 0.2");
+    let root = root(&source, "simulation", config);
+    let run = |enabled| {
+        host::use_direct_binding(&host, enabled);
+        let mut session = session::create(8, 8 << 20).unwrap();
+        let mut fallback = 0;
+        let mut frames = Vec::new();
+        for frame in 0..6 {
+            let capture = Capture::start(mem_sys::local_alloc_count);
+            let cooked = cook(&mut session, &root, frame);
+            if frame >= 4 {
+                fallback += capture.finish()[Phase::FallbackBinding as usize].entries;
+            }
+            let volume = payload::volume(&cooked.payload).unwrap();
+            volume::materialise(&volume).unwrap();
+            frames.push(volume::grids(&volume).iter()
+                .map(|(name, grid)| (name.clone(), grid.values.iter().map(|value| value.to_bits()).collect::<Vec<_>>()))
+                .collect::<Vec<_>>());
+        }
+        session::close(&mut session);
+        (frames, fallback)
+    };
+    let (general, full_fallbacks) = run(false);
+    let (planned, planned_fallbacks) = run(true);
+    host::close(&host);
+    assert_eq!(planned.len(), general.len());
+    for (frame, (planned, general)) in planned.iter().zip(&general).enumerate() {
+        assert_eq!(planned.len(), general.len());
+        for ((key, planned), (reference_key, general)) in planned.iter().zip(general) {
+            assert_eq!(key, reference_key, "frame {frame} grid name");
+            assert_eq!(planned.len(), general.len(), "frame {frame}, grid {key} length");
+            if let Some((index, (got, want))) = planned.iter().zip(general).enumerate().find(|(_, (a, b))| a != b) {
+                panic!("frame {frame}, grid {key}, lane {index}: planned {} != reference {}", f64::from_bits(*got), f64::from_bits(*want));
+            }
+        }
+    }
+    assert!(planned_fallbacks < full_fallbacks, "warm fallbacks: planned {planned_fallbacks}, general {full_fallbacks}");
+}
+
 fn resident_volume_uses_device_budget() {
     use flow_syntax::{ty::Ty, value::Value};
 
@@ -1315,6 +1360,7 @@ fn main() {
         ("gpu_smoke_step_consumes_resident_volumes", smoke_step_consumes_resident_volumes),
         ("gpu_scene_workload", scene_workload),
         ("resident_volume_uses_device_budget", resident_volume_uses_device_budget),
+        ("solver_range_plan_matches_general_binding", solver_range_plan_matches_general_binding),
         ("gpu_lowering_profile_smoke", || lowering_profile("smoke", [32; 3])),
         ("gpu_lowering_profile_ink", || lowering_profile("ink", [16; 3])),
         ("gpu_lowering_shader_hash_smoke", || lowering_shader_hash("smoke", [32; 3], 0xdafab733b103b4be)),

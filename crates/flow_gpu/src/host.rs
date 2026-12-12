@@ -14,7 +14,7 @@ use input::Frame;
 use ogpu_core::backend::{self as b, Buffer, Commands, ComputeEncoder, Queue};
 use ogpu_core::types::{BufferDescriptor, BufferUsage};
 use rays_diagnostic::Diagnostic;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -192,12 +192,14 @@ struct Site {
     slots: RefCell<Vec<Rc<HSlot>>>,
     shown: RefCell<Option<Rc<Runner>>>,
     /// from its first unbound region
-    plan: RefCell<Option<Option<phost::Plan>>>,
+    plan: RefCell<Option<(Arc<std::sync::OnceLock<Vec<Ty>>>, Option<Arc<phost::Plan>>)>>,
+    range_memos: RefCell<Vec<phost::RangeMemo>>,
+    binding_rejected: Cell<bool>,
     /// the uniform widths and code of the region: a site outlives its lowering, so it keeps no
     /// `Packed.t`, which holds that lowering's whole program and source
     shape: RefCell<Option<(Vec<usize>, Arc<Vec<Instruction>>)>>,
     /// the plan's inputs, refilled per call
-    inputs: RefCell<Option<phost::Inputs>>,
+    inputs: RefCell<Option<BindingBuffers>>,
     /// its kernel run n passes in a lane, by n
     unfolds: RefCell<Vec<(i64, Option<run::T>)>>,
     half_runs: RefCell<Vec<(Option<[u32; 3]>, Vec<i64>, Vec<i64>, run::T)>>,
@@ -235,6 +237,7 @@ pub(crate) struct Data {
     closed: Cell<bool>,
     /// buffers a resident fold's slots made
     resident_buffers: Cell<i64>,
+    direct_binding: Cell<bool>,
     resident_payload_bytes: Cell<i64>,
     adopted_uploads: Cell<i64>,
     /// the large host arrays scopes uploaded and the buffers that hold them (weak: an array that
@@ -398,6 +401,7 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
         buffers: RefCell::new(HashMap::new()),
         closed: Cell::new(false),
         resident_buffers: Cell::new(0),
+        direct_binding: Cell::new(true),
         resident_payload_bytes: Cell::new(0),
         adopted_uploads: Cell::new(0),
         dispatch_profile: RefCell::new(None),
@@ -867,14 +871,45 @@ fn int_array_ty() -> Ty {
 }
 
 
-/// What `planned`/`prepared` hand `invoke`: a region's inputs and its device bindings.
-struct Level {
-    count: Option<(Buffer, i64, i64)>,
-    n: i64,
-    held: bool,
+struct BindingBuffers {
     inputs: phost::Inputs,
     bound_arrays: Vec<Option<Buffer>>,
     bound_tables: Vec<Option<(Buffer, i64)>>,
+}
+
+enum LevelInputs<'a> {
+    Planned(RefMut<'a, BindingBuffers>),
+    Prepared(BindingBuffers),
+}
+
+impl AsMut<BindingBuffers> for LevelInputs<'_> {
+    fn as_mut(&mut self) -> &mut BindingBuffers {
+        match self {
+            Self::Planned(inputs) => inputs,
+            Self::Prepared(inputs) => inputs,
+        }
+    }
+}
+
+impl Drop for LevelInputs<'_> {
+    fn drop(&mut self) {
+        if let Self::Planned(buffers) = self {
+            buffers.bound_arrays.clear();
+            buffers.bound_tables.clear();
+            buffers.inputs.arrays.fill(EMPTY_INPUT.clone());
+            buffers.inputs.tables.fill(EMPTY_INPUT.clone());
+        }
+    }
+}
+
+static EMPTY_INPUT: LazyLock<Arc<Vec<f64>>> = LazyLock::new(|| Arc::new(Vec::new()));
+
+/// What `planned`/`prepared` hand `invoke`: a region's inputs and its device bindings.
+struct Level<'a> {
+    count: Option<(Buffer, i64, i64)>,
+    n: i64,
+    held: bool,
+    inputs: LevelInputs<'a>,
 }
 
 fn resident_array_type(ty: &Ty) -> bool {
@@ -1546,6 +1581,8 @@ impl Scope {
             slots: RefCell::new(vec![]),
             shown: RefCell::new(None),
             plan: RefCell::new(None),
+            range_memos: RefCell::new(Vec::new()),
+            binding_rejected: Cell::new(false),
             shape: RefCell::new(None),
             inputs: RefCell::new(None),
         });
@@ -1693,16 +1730,22 @@ impl Scope {
 
     /// A region's inputs, through its site's plan (from the arguments, nothing bound or
     /// evaluated).
-    fn planned(&self, site: &Site, plan: &phost::Plan, args: &[Value], live_: &Frame, index_inputs: &[bool]) -> Result<Level, String> {
+    fn planned<'a>(&self, site: &'a Site, plan: &phost::Plan, args: &[Value], live_: &Frame, index_inputs: &[bool]) -> Result<Level<'a>, String> {
         let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::CachedBinding);
         let mut device: Option<(Buffer, i64, i64)> = None;
         let mut agree = true;
         let mut n = i64::MAX;
         let mut held_ = false;
+        let mut memos = site.range_memos.borrow_mut();
+        memos.resize_with(plan.plan_sources.len(), phost::RangeMemo::default);
         for s in 0..plan.plan_sources.len() {
             let (i, mul, div) = match &plan.plan_sources[s] {
                 phost::Argument::Argument(i) => (*i, 1, 1),
                 phost::Argument::ArgumentRange(i, mul, div) => (*i, *mul, *div),
+                phost::Argument::IndexLength(length) => {
+                    n = n.min(length.read(&mut memos[s], args, self.resolve.as_ref())?);
+                    continue;
+                }
             };
             let arg = &args[i as usize];
             match self.find(arg) {
@@ -1723,43 +1766,55 @@ impl Scope {
                 None => n = n.min(value::array_length(arg).unwrap_or(0) as i64 * mul / div),
             }
         }
-        let (widths, code) = site.shape.borrow().clone().unwrap();
+        let shape = site.shape.borrow();
+        let (widths, code) = shape.as_ref().unwrap();
         let mut slot_inputs = site.inputs.borrow_mut();
         if slot_inputs.is_none() {
-            *slot_inputs = Some(phost::Inputs {
-                arrays: vec![Arc::new(vec![]); plan.plan_sources.len()],
-                uniforms: widths.iter().map(|w| vec![0.0; *w]).collect(),
-                tables: vec![Arc::new(vec![]); plan.plan_uniforms.len()],
-                frame: vec![0.0; code.len()],
-                count: 0,
+            *slot_inputs = Some(BindingBuffers {
+                inputs: phost::Inputs {
+                    arrays: vec![EMPTY_INPUT.clone(); plan.plan_sources.len()],
+                    uniforms: widths.iter().map(|w| vec![0.0; *w]).collect(),
+                    tables: vec![EMPTY_INPUT.clone(); plan.plan_uniforms.len()],
+                    frame: vec![0.0; code.len()],
+                    count: 0,
+                },
+                bound_arrays: Vec::with_capacity(plan.plan_sources.len()),
+                bound_tables: Vec::with_capacity(plan.plan_uniforms.len()),
             });
         }
-        let inputs = slot_inputs.as_mut().unwrap();
-        let mut bound_arrays: Vec<Option<Buffer>> = vec![];
+        let BindingBuffers { inputs, bound_arrays, bound_tables } = slot_inputs.as_mut().unwrap();
+        bound_arrays.clear();
         for s in 0..plan.plan_sources.len() {
             bound_arrays.push(match &plan.plan_sources[s] {
                 phost::Argument::Argument(i) => self.bound(&args[*i as usize]),
-                phost::Argument::ArgumentRange(..) if index_inputs.get(s) == Some(&true) => None,
-                phost::Argument::ArgumentRange(..) => self.iota(Some(self.integer_source(&code, s as i64)), n),
+                _ if index_inputs.get(s) == Some(&true) => None,
+                _ => self.iota(Some(self.integer_source(code, s as i64)), n),
             });
         }
-        let mut bound_tables: Vec<Option<(Buffer, i64)>> = vec![];
+        bound_tables.clear();
         for u in 0..plan.plan_uniforms.len() {
-            bound_tables.push(self.bound_table_of(&args[plan.plan_uniforms[u] as usize]));
+            bound_tables.push(self.bound_table_of(plan.plan_uniforms[u].value(args)));
         }
         for s in 0..plan.plan_sources.len() {
             inputs.arrays[s] = match &plan.plan_sources[s] {
-                phost::Argument::Argument(i) if self.find(&args[*i as usize]).is_none() => phost::floats(&args[*i as usize]).ok().flatten().unwrap_or_else(|| Arc::new(vec![])),
-                _ => Arc::new(vec![]),
+                phost::Argument::Argument(i) if self.find(&args[*i as usize]).is_none() => phost::floats(&args[*i as usize]).ok().flatten().unwrap_or_else(|| EMPTY_INPUT.clone()),
+                _ => EMPTY_INPUT.clone(),
             };
         }
         for u in 0..plan.plan_uniforms.len() {
-            let v = &args[plan.plan_uniforms[u] as usize];
-            let table = if self.find(v).is_some() { Some(Arc::new(vec![])) } else { phost::floats(v).ok().flatten() };
+            let v = plan.plan_uniforms[u].value(args);
+            let resolved;
+            let v = if v.is_data_source() {
+                resolved = self.resolve.as_ref().ok_or("uniform capture needs a resolver")?(v).map_err(|d| d.message)?;
+                &resolved
+            } else { v };
+            let resident = self.find(v).is_some();
+            held_ |= resident;
+            let table = if resident { Some(EMPTY_INPUT.clone()) } else { phost::floats(v).ok().flatten() };
             match table {
                 Some(table) => inputs.tables[u] = table,
                 None => {
-                    inputs.tables[u] = Arc::new(vec![]);
+                    inputs.tables[u] = EMPTY_INPUT.clone();
                     let c = &mut inputs.uniforms[u];
                     match v {
                         Value::Vec2(x, y) => {
@@ -1788,12 +1843,13 @@ impl Scope {
         if !agree {
             return Err("two device counts bound it".to_owned());
         }
-        Ok(Level { count: device, n: if n == i64::MAX { 0 } else { n }, held: held_, inputs: inputs.clone(), bound_arrays, bound_tables })
+        let inputs = LevelInputs::Planned(RefMut::map(slot_inputs, |slot| slot.as_mut().unwrap()));
+        Ok(Level { count: device, n: if n == i64::MAX { 0 } else { n }, held: held_, inputs })
     }
 
     /// Bound and prepared: a region's device count, its count, whether it reads a placeholder, and
     /// its device inputs with the buffers bound in place of placeholders and ranges.
-    fn prepared(&self, packed: &Packed, live_: &Frame, index_inputs: &[bool]) -> Result<Level, String> {
+    fn prepared<'a>(&self, packed: &Packed, live_: &Frame, index_inputs: &[bool]) -> Result<Level<'a>, String> {
         let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::FallbackBinding);
         let count = self.device_count(packed)?;
         let shapes = phost::source_shapes(packed);
@@ -1846,7 +1902,8 @@ impl Scope {
             count: values.count,
         };
         let inputs = phost::device_inputs(&device_values).map_err(|d| d.message)?;
-        Ok(Level { count, n: values.count, held: resident, inputs, bound_arrays: bound_inputs, bound_tables })
+        let inputs = LevelInputs::Prepared(BindingBuffers { inputs, bound_arrays: bound_inputs, bound_tables });
+        Ok(Level { count, n: values.count, held: resident, inputs })
     }
 
     /// `packed` is the region with its arguments unbound (`args` are them)
@@ -1872,7 +1929,7 @@ impl Scope {
             return Ok(None);
         }
         let site = self.site(packed);
-        if site.plan.borrow().is_none() {
+        if site.plan.borrow().as_ref().is_none_or(|(captures, _)| !Arc::ptr_eq(captures, &packed.argument_types)) {
             let plan = phost::plan(packed);
             if let Err(reason) = plan.as_ref() {
                 if std::env::var_os("RAYS_BENCH_BINDING_REJECTION").is_some() {
@@ -1880,7 +1937,9 @@ impl Scope {
                     eprintln!("resident binding plan {}: {reason}", flow_syntax::symbol::join_path(&path, "/"));
                 }
             }
-            *site.plan.borrow_mut() = Some(plan.ok());
+            site.range_memos.borrow_mut().clear();
+            site.binding_rejected.set(false);
+            *site.plan.borrow_mut() = Some((packed.argument_types.clone(), plan.ok().map(Arc::new)));
             *site.shape.borrow_mut() = Some((phost::view(packed).uniform_widths, packed.code.clone()));
         }
         // `steps` > 0: the kernel run that many passes in each lane, its output `steps` times as long
@@ -1908,25 +1967,37 @@ impl Scope {
             return Ok(self.off(packed, &reason).map(|v| vec![v]));
         };
         let index_inputs = run::index_inputs(&run_);
-        let plan = site.plan.borrow().clone();
+        let plan = self.t.0.direct_binding.get().then(|| {
+            site.plan.borrow().as_ref().and_then(|(_, plan)| plan.clone())
+        }).flatten();
+        let fallback = || {
+            let bound = {
+                let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::CaptureRewrite);
+                phost::bind_arguments(packed, args, Some(false))
+            };
+            match bound {
+                Ok(bound) => self.prepared(&bound, live_, index_inputs),
+                Err(d) => Err(d.message),
+            }
+        };
         let level = match plan {
-            Some(Some(plan)) if self.resolve.is_none() || !args.iter().any(Value::is_data_source) => self.planned(&site, &plan, args, live_, index_inputs),
-            _ => {
-                let bound = {
-                    let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::CaptureRewrite);
-                    phost::bind_arguments(packed, args, Some(false))
-                };
-                match bound {
-                    Ok(bound) => self.prepared(&bound, live_, index_inputs),
-                    Err(d) => Err(d.message),
-                }
-            },
+            Some(plan) if self.resolve.is_none() || !args.iter().any(Value::is_data_source) => {
+                self.planned(&site, &plan, args, live_, index_inputs).or_else(|reason| {
+                    if !site.binding_rejected.replace(true) && std::env::var_os("RAYS_BENCH_BINDING_REJECTION").is_some() {
+                        let (_, path, _) = flow_ir::packed::site(packed);
+                        eprintln!("resident binding plan {}: {reason}", flow_syntax::symbol::join_path(&path, "/"));
+                    }
+                    fallback()
+                })
+            }
+            _ => fallback(),
         };
         let level = match level {
             Err(reason) => return Ok(self.off(packed, &format!("its inputs could not be bound: {reason}")).map(|v| vec![v])),
             Ok(level) => level,
         };
-        let Level { mut count, n, held: held_, inputs, bound_arrays, bound_tables } = level;
+        let Level { mut count, n, held: held_, mut inputs } = level;
+        let BindingBuffers { inputs, bound_arrays, bound_tables } = inputs.as_mut();
         let sparse = self.volume_tiles.borrow().as_ref().filter(|(shape, _, _)| {
             steps == 0 && count.is_none() && n == shape.map(i64::from).into_iter().product::<i64>()
                 && flow_ir::packed::site(packed).1.iter().any(|name| name.as_str().starts_with("sparse_volume_pass__"))
@@ -2099,7 +2170,6 @@ impl Scope {
                 status
             }
         };
-        let mut inputs = inputs;
         inputs.count = n;
         let bound = |i: i64| bound_arrays.get(i as usize).cloned().flatten();
         let bound_table = |u: i64| bound_tables.get(u as usize).cloned().flatten();
@@ -2109,7 +2179,7 @@ impl Scope {
             names.len() as u64
         });
         let opts = Options { profile_tag, uint32_cpu: self.uint32, commands: Some(commands), encoder: Some(encoder.clone()), reset_status: Some(false), status: Some(status.buffer.clone()), count: count.clone(), into: Some((output.0.clone(), cell.0.clone())), into_more: more, sparse_tiles, ..Options::default() };
-        let r = run::dispatch(&run_, &opts, Some(&bound), Some(&bound_table), &inputs);
+        let r = run::dispatch(&run_, &opts, Some(&bound), Some(&bound_table), inputs);
         if r.is_ok() {
             self.t.0.dispatches.set(self.t.0.dispatches.get() + 1);
             if opts.sparse_tiles.is_some() {
@@ -3665,8 +3735,12 @@ pub fn normals(t: &T, positions: &Buffer, count: i64, corners: &Arc<Vec<u32>>) -
     }
 }
 
-/// Cumulative successful operations, including evicted runners and closed owners. Inspect on the
-/// creating thread, outside measured frame work.
+/// Disable the direct plan when qualifying its results against general binding.
+#[doc(hidden)]
+pub fn use_direct_binding(t: &T, enabled: bool) {
+    t.0.direct_binding.set(enabled);
+}
+
 /// Start labeling resident dispatches. Drain the queue before restarting a capture.
 pub fn start_dispatch_profile(t: &T) {
     *t.0.dispatch_profile.borrow_mut() = Some(Vec::new());
@@ -3676,6 +3750,8 @@ pub fn finish_dispatch_profile(t: &T) -> Vec<(String, emit::SpirvLazy)> {
     t.0.dispatch_profile.borrow_mut().take().unwrap_or_default()
 }
 
+/// Cumulative successful operations, including evicted runners and closed owners.
+/// Inspect on the creating thread outside measured frame work.
 pub fn stats(t: &T) -> Stats {
     let d = &*t.0;
     assert!(me() == d.domain, "Host.stats: creating domain required");

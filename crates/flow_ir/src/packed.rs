@@ -4189,10 +4189,170 @@ pub mod host {
         Ok(ValueInputs { arrays, uniforms, frame, count: count as i64 })
     }
 
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone, Debug)]
+    enum ScalarInput {
+        Constant(i64),
+        Field(CaptureField),
+        Product(Box<Self>, Box<Self>),
+    }
+
+    #[derive(Clone, Debug)]
+    struct CaptureField {
+        base: Capture,
+        fields: Vec<Symbol>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum Capture {
+        Argument(i64),
+        Constant(Value),
+    }
+
+    impl Capture {
+        pub fn value<'a>(&'a self, args: &'a [Value]) -> &'a Value {
+            match self {
+                Self::Argument(index) => &args[*index as usize],
+                Self::Constant(value) => value,
+            }
+        }
+    }
+
+    fn capture(value: Value) -> Capture {
+        match argument_index(&value) {
+            Ok(Some((_, index))) => Capture::Argument(index),
+            _ => Capture::Constant(value),
+        }
+    }
+
+    impl CaptureField {
+        fn read(&self, args: &[Value], resolve: Option<&Resolve>) -> Result<i64, &'static str> {
+            let resolve_field = |mut value: Value| {
+                // A captured record can contain argument markers in its fields.
+                // Substitute these before asking the SOP resolver for a live value.
+                if let Ok(Some((_, index))) = argument_index(&value) {
+                    value = args.get(index as usize).ok_or("range capture argument is unavailable")?.clone();
+                }
+                if value.is_data_source() {
+                    resolve.ok_or("range capture needs a resolver")?(&value).map_err(|_| "range capture could not be resolved")
+                } else {
+                    Ok(value)
+                }
+            };
+            let mut value = self.base.value(args).clone();
+            for key in &self.fields {
+                let Value::Record(record) = resolve_field(value)? else { return Err("range capture parent is not a record") };
+                value = record.get_str(key.as_str()).ok_or("range capture field is missing")?.clone();
+            }
+            match resolve_field(value)? {
+                Value::Int(value) => Ok(value),
+                _ => Err("range capture field is not an integer"),
+            }
+        }
+    }
+
+    impl ScalarInput {
+        fn bind(&self, args: &[Value], resolve: Option<&Resolve>, inputs: &mut Vec<i64>) -> Result<(), &'static str> {
+            match self {
+                Self::Constant(_) => {}
+                Self::Field(field) => inputs.push(field.read(args, resolve)?),
+                Self::Product(a, b) => {
+                    a.bind(args, resolve, inputs)?;
+                    b.bind(args, resolve, inputs)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn evaluate(&self, inputs: &mut impl Iterator<Item = i64>) -> Result<i64, &'static str> {
+            match self {
+                Self::Constant(value) => Ok(*value),
+                Self::Field(_) => inputs.next().ok_or("missing generated range input"),
+                Self::Product(a, b) => a.evaluate(inputs)?.checked_mul(b.evaluate(inputs)?)
+                    .ok_or("generated range length overflowed"),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct IndexLength(ScalarInput);
+
+    #[derive(Default)]
+    pub struct RangeMemo {
+        inputs: Vec<i64>,
+        previous: Vec<i64>,
+        length: Option<i64>,
+    }
+
+    impl IndexLength {
+        pub fn read(&self, memo: &mut RangeMemo, args: &[Value], resolve: Option<&Resolve>) -> Result<i64, &'static str> {
+            memo.inputs.clear();
+            self.0.bind(args, resolve, &mut memo.inputs)?;
+            if let Some(length) = memo.length.filter(|_| memo.inputs == memo.previous) {
+                return Ok(length);
+            }
+            let n = self.0.evaluate(&mut memo.inputs.iter().copied())?;
+            let n = op::array_count(None, "array/range", &Value::Int(n)).map(|n| n as i64)
+                .map_err(|_| "generated range length is outside the array limit")?;
+            std::mem::swap(&mut memo.inputs, &mut memo.previous);
+            memo.length = Some(n);
+            Ok(n)
+        }
+    }
+
+    fn plan_index_length(residual: ResidualId, term: &Term) -> Option<IndexLength> {
+        fn field(term: &Term, lookup: &dyn Fn(&str) -> Option<CaptureField>) -> Option<CaptureField> {
+            let Node::RefBinding(id) = term.node else { return None };
+            let reference = term.arena().ref_binding(id);
+            let mut selected = lookup(term.name(reference.name))?;
+            selected.fields.extend(term.arena().name_ids(reference.fields).iter().map(|name| flow_syntax::symbol::intern(term.name(*name))));
+            Some(selected)
+        }
+
+        fn expression(residual: ResidualId, term: &Term, lookup: &dyn Fn(&str) -> Option<CaptureField>, depth: u8) -> Option<ScalarInput> {
+            let next = depth.checked_sub(1)?;
+            match term.node {
+                Node::Lit(id) => match term.arena().literal(id) {
+                    flow_check::term_arena::Literal::Int(value) => Some(ScalarInput::Constant(value)),
+                    _ => None,
+                },
+                Node::RefBinding(_) => Some(ScalarInput::Field(field(term, lookup)?)),
+                Node::Op(id) if term.name(term.arena().op(id).op) == "int/mul" => {
+                    let [a, b] = term.children() else { return None };
+                    Some(ScalarInput::Product(
+                        Box::new(expression(residual, &term.child(*a), lookup, next)?),
+                        Box::new(expression(residual, &term.child(*b), lookup, next)?),
+                    ))
+                }
+                Node::CallFn(id) => {
+                    let call = term.arena().call_fn(id);
+                    let name = term.name(call.name);
+                    if lookup(name).is_some() { return None; }
+                    let definition = E::residual::residual_definition(residual, name)?;
+                    let args = term.arena().term_ids(call.args);
+                    if args.len() != definition.inputs.len() { return None; }
+                    let bindings = args.iter().zip(&definition.inputs).map(|(&arg, (name, _, _))| {
+                        Some((name.as_str(), field(&term.child(arg), lookup)?))
+                    }).collect::<Option<Vec<_>>>()?;
+                    let body = call.body.map_or(definition.body, |body| term.child(body));
+                    expression(residual, &body, &|name| {
+                        bindings.iter().find(|(key, _)| *key == name).map(|(_, input)| input.clone())
+                    }, next)
+                }
+                _ => None,
+            }
+        }
+
+        expression(residual, term, &|name| {
+            let value = binding_of(residual, name)?;
+            Some(CaptureField { base: capture(value), fields: vec![] })
+        }, 16).map(IndexLength)
+    }
+
+    #[derive(Clone, Debug)]
     pub enum Argument {
         Argument(i64),
         ArgumentRange(i64, i64, i64),
+        IndexLength(IndexLength),
     }
 
     #[derive(Clone)]
@@ -4200,7 +4360,7 @@ pub mod host {
         /// each source: a Core argument, or `array/range` of one's count times `mul` over `div`
         pub plan_sources: Vec<Argument>,
         /// each uniform: a Core argument
-        pub plan_uniforms: Vec<i64>,
+        pub plan_uniforms: Vec<Capture>,
         /// frame instructions' values
         pub plan_frames: Vec<(usize, Arc<dyn Fn(&Live) -> f64 + Send + Sync>)>,
     }
@@ -4224,8 +4384,11 @@ pub mod host {
             plan_sources.push(match shape(*r, term) {
                 Shape::Value(v) => Argument::Argument(argument(&v).ok_or("source is not a direct argument")?),
                 Shape::Range(v, mul, div) => Argument::ArgumentRange(argument(&v).ok_or("range count is not a direct argument")?, mul, div),
-                Shape::Opaque(_) if index_range(*r, term).is_some() => return Err("generated range length requires evaluation"),
-                Shape::Opaque(_) => return Err("source requires evaluation"),
+                Shape::Opaque(_) => {
+                    let (residual, count) = index_range(*r, term).ok_or("source requires evaluation")?;
+                    let length = plan_index_length(residual, &count).ok_or("generated range length requires general evaluation")?;
+                    Argument::IndexLength(length)
+                }
             });
         }
         let mut plan_uniforms = Vec::new();
@@ -4237,7 +4400,16 @@ pub mod host {
                 },
                 v => v.clone(),
             };
-            plan_uniforms.push(argument(&v).ok_or("uniform is not a direct argument")?);
+            let uniform = capture(v);
+            if let Capture::Constant(value) = &uniform {
+                let scalar_source = matches!(value, Value::Source(source) if matches!(source.ty, Ty::Int | Ty::Float | Ty::Bool | Ty::Vec2 | Ty::Vec3 | Ty::Vec4));
+                if !scalar_source && !matches!(value, Value::Int(_) | Value::Float(_) | Value::Bool(_)
+                    | Value::Vec2(..) | Value::Vec3(..) | Value::Vec4(..) | Value::Floats(1..=4, _) | Value::IntArray(_))
+                {
+                    return Err("uniform is neither an argument nor a numeric literal");
+                }
+            }
+            plan_uniforms.push(uniform);
         }
         let mut plan_frames: Vec<(usize, Arc<dyn Fn(&Live) -> f64 + Send + Sync>)> = Vec::new();
         for (i, instruction) in t.code.iter().enumerate() {
@@ -4260,6 +4432,20 @@ pub mod host {
             }
         }
         Ok(Plan { plan_sources, plan_uniforms, plan_frames })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn generated_range_memo_tracks_nested_shape_arguments() {
+        let marker = |index| value::source_value("$core/argument", Ty::Int, vec![("index".into(), Value::Int(index))].into());
+        let shape = Capture::Constant(Value::Record(vec![("nx".into(), marker(0)), ("ny".into(), marker(1))].into()));
+        let field = |name| ScalarInput::Field(CaptureField { base: shape.clone(), fields: vec![flow_syntax::symbol::intern(name)] });
+        let length = IndexLength(ScalarInput::Product(Box::new(field("nx")), Box::new(field("ny"))));
+        let mut memo = RangeMemo::default();
+        for (x, y, expected) in [(8, 12, 96), (8, 12, 96), (12, 8, 96), (12, 10, 120)] {
+            assert_eq!(length.read(&mut memo, &[Value::Int(x), Value::Int(y)], None), Ok(expected));
+            assert_eq!(memo.previous, [x, y]);
+        }
     }
 
     pub fn device_inputs(values: &ValueInputs) -> Result<Inputs, Diagnostic> {
