@@ -970,3 +970,13 @@ fn ink_zero_dye_weight_leaves_the_blob_in_place() {
     assert!(dm.abs() < 1e-5, "zero weight changed mass by relative {dm}");
     assert!(still.abs() < 1e-9, "zero weight moved the blob: centroid dy {still}");
 }
+
+#[test]
+fn ink_moves_dye_on_a_finite_flux_control() {
+    let rows = probe("(let* [s (volume_shape [4 2 2] [0 0 0] [4 2 2]) n (grid_count s)
+                pulse (grid_map s (fn [(p : vec3)] [(+ p.x 1.0) 0.5 0.25]))
+                flux (grid_map s (fn [(p : vec3)] [0.4 0.0 0.0]))
+                dye (ink_transport s pulse flux 0.8)]
+          (map (fn [(i : int)] (- (array/nth dye i) (array/nth pulse i))) (array/range n :type int)))");
+    assert!(rows.iter().any(|&(x, _, _)| x.abs() > 1e-9), "the control must transport dye: {rows:?}");
+}
