@@ -794,6 +794,36 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   drop. The allocation responsible for the system-wide transient
   remains unowned.
 
+## Stretched ink ribbons experiment (rejected for the hero)
+
+The user rejected this look because the broad spirals read as artificial.
+This branch preserves the experiment for comparison. The heavy-ink lane
+takes over the hero look.
+
+- The ribbon scene starts with clear water and layers fifteen sustained
+  slit pours into two counter-rotating cells and a vertical shear layer.
+  Buoyancy was reduced from 0.72 to 0.15. Viscosity, the front key and fill,
+  path-traced transfer, cubic interpolation and `:prefilter 1` match the
+  previous hero.
+- The selected frame 97 preview at 270x480 and 128 spp measured 80.14%
+  coverage, 12.03 blurred edge crossings and 2.08 px median edge width.
+  Segmentation uses a 1.5 px Gaussian, the existing blue-channel foreground
+  threshold and the 65th percentile of foreground luma. Connected lit
+  regions of at least 70 pixels and at most 15% of the frame are measured
+  by the ratio of their principal axes. The median aspect is 4.70 for
+  ten regions, versus 2.92 for fifteen regions in reference 1.
+- The scene reads as a few large wrapped ribbons. It still lacks the
+  reference's denser packing of smaller folds. The preview median RGB
+  is #3A577D and sits slightly above the reference palette target.
+  The narrower landscape framing improved left-third coverage from
+  24.8% to 69.1% in the 480x270 framing check.
+- The reframed 1920x1080 landscape completed at 1024 spp with 61.10%
+  coverage. After two host-memory guard stops it resumed at 384 spp
+  and traced the remaining 640 samples in 328.95 s. The existing
+  1080x1920 portrait remains at 256 spp. No MP4 was rendered for this
+  experiment. Images and corrected comparisons are in
+  `D:/rays-vol-out/hero/ribbons`.
+
 ## Windows/Vulkan atlas fixtures
 
 These five failures reproduce on pre-volume `afe0b4b8c` with the atlas cases run separately.
