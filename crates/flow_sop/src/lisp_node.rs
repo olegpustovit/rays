@@ -325,6 +325,7 @@ fn cook_body(
     node_id: i64,
     context: &context::T,
     payloads: &[payload::T],
+    evaluator: &Mutex<Option<session::T>>,
 ) -> Result<Cooked, Diagnostic> {
     let previous = COOKED_INPUTS.with(|inputs| {
         std::mem::replace(&mut *inputs.borrow_mut(), payloads.iter().cloned().enumerate().collect())
@@ -333,12 +334,16 @@ fn cook_body(
     let body = body(context)?;
     // The public node owns the cache entry. The body uses Session's payload/instance rules with
     // only per-cook sharing retained.
-    let mut evaluator = session::create(0, 0).expect("an empty session");
-    session::set_parallel_override(&mut evaluator, Some(false));
+    // One evaluator per node, kept across cooks: its consumer plan and memo pools are reused while the body is.
+    let mut slot = evaluator.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let evaluator = slot.get_or_insert_with(|| {
+        let mut created = session::create(0, 0).expect("an empty session");
+        session::set_parallel_override(&mut created, Some(false));
+        created
+    });
     // The body's kernel nodes (labelled flow.xxx or lisp_xxx) are implementation: the enclosing
     // session traces the failure to this node, not through a card the author never wrote.
-    let output = session::cook(&mut evaluator, context::cpu_consumers(context, node_id), context, &body);
-    session::close(&mut evaluator);
+    let output = session::cook(evaluator, context::cpu_consumers(context, node_id), context, &body);
     match output {
         Ok(output) => Ok(Cooked { payload: output.payload, instances: output.instances }),
         Err(mut error) => {
@@ -442,6 +447,7 @@ pub fn node(options: &NodeOptions, build_body: BuildFn, inputs: &[node::T]) -> R
         let framed = dependencies::mem(dependencies::Fact::Frame, construction);
         let timed = dependencies::mem(dependencies::Fact::Time, construction);
         let (label_owned, inputs_owned, arguments_owned) = (label.to_owned(), inputs.to_vec(), arguments);
+        let evaluator_slot = Arc::new(Mutex::new(None::<session::T>));
         let (build_body, geometry_inputs, cache, slots, kind) = (build_body.clone(), geometry_inputs.clone(), cache.clone(), slots.clone(), kind.clone());
         let made = build::make(
             build::Args {
@@ -455,6 +461,7 @@ pub fn node(options: &NodeOptions, build_body: BuildFn, inputs: &[node::T]) -> R
             },
             None,
             Arc::new(move |node_id, context, payloads| {
+                let evaluator = Arc::clone(&evaluator_slot);
                 let _scope = argument_scope(kind.clone(), slots.clone(), arguments_owned.clone(), cache.clone());
                 let wrong = geometry_inputs
                     .iter()
@@ -484,7 +491,7 @@ pub fn node(options: &NodeOptions, build_body: BuildFn, inputs: &[node::T]) -> R
                         Err(message) => return Err(port::error("E_PARAM", &message)),
                     }
                 };
-                cook_body(&body, node_id, context, payloads)
+                cook_body(&body, node_id, context, payloads, &evaluator)
             }),
         );
         Ok(build::with_facts(facts, &made))

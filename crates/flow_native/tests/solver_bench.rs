@@ -1200,6 +1200,8 @@ fn solver_workload(solver: &str, resolution: [i64; 3], tier_b: bool, explicit_ma
     let profile = std::env::var("RAYS_BENCH_KERNELS").as_deref() == Ok("1");
     let profile_all = std::env::var("RAYS_BENCH_KERNELS").as_deref() == Ok("all");
     let dump_dir = std::env::var_os("RAYS_BENCH_SPIRV").map(std::path::PathBuf::from);
+    // RAYS_BENCH_WARM=<file>: record a backtrace per allocation made by frame 4's cook and write them to <file>.
+    let warm_path = std::env::var_os("RAYS_BENCH_WARM");
     let mut wall_ms = Vec::new();
     let mut gpu_ms = Vec::new();
     flow_ir::fallback::reset();
@@ -1228,13 +1230,18 @@ fn solver_workload(solver: &str, resolution: [i64; 3], tier_b: bool, explicit_ma
         let alloc_count = mem_sys::local_alloc_count();
         let alloc_bytes = mem_sys::alloc_bytes_total();
         let started = Instant::now();
+        let warm = (frame == 4 && warm_path.is_some()).then(mem_sys::warm_scope);
         let cooked = ok(session::cook(&mut session, None, &ctx, &root));
+        drop(warm);
         let cook_elapsed = started.elapsed();
         let cooked_ms = cook_elapsed.as_secs_f64() * 1e3;
         let allocations = mem_sys::local_alloc_count() - alloc_count;
         let bytes = mem_sys::alloc_bytes_total() - alloc_bytes;
         let cpu_ms = cpu_elapsed_ms(cpu_start);
         let profile = capture.map(flow_syntax::cook_profile::Capture::finish_with_sites);
+        if let (4, Some(path)) = (frame, &warm_path) {
+            std::fs::write(path, mem_sys::take_reports().join("\n====\n")).unwrap();
+        }
         let cache_after = session::stats(&session);
         let submitted = ogpu::gpu_timing(&queue).submitted_epoch;
         if submitted > ogpu::completed_epoch(&queue) {
