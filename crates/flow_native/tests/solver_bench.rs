@@ -331,6 +331,32 @@ fn sample_line(line: &str) {
     }
 }
 
+fn cpu_elapsed_ms(start: Option<u64>) -> Option<f64> {
+    let end = thread_cpu_ns()?;
+    Some(end.checked_sub(start?)? as f64 / 1e6)
+}
+
+#[cfg(windows)]
+fn thread_cpu_ns() -> Option<u64> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn GetThreadTimes(thread: isize, created: *mut [u32; 2], exited: *mut [u32; 2],
+            kernel: *mut [u32; 2], user: *mut [u32; 2]) -> i32;
+    }
+    let (mut created, mut exited, mut kernel, mut user) = ([0; 2], [0; 2], [0; 2], [0; 2]);
+    // FILETIME is two aligned DWORDs in low-to-high order, in units of 100 ns.
+    let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+    let ticks = |[low, high]: [u32; 2]| (u64::from(high) << 32) | u64::from(low);
+    (ok != 0).then(|| (ticks(kernel) + ticks(user)) * 100)
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn thread_cpu_ns() -> Option<u64> { mem_sys::profile::thread_cpu_time_ns().ok() }
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+fn thread_cpu_ns() -> Option<u64> { None }
+
 fn solver_source(solver: &str, [nx, ny, nz]: [i64; 3], sweeps: i64, tier_b: bool) -> String {
     format!(r#"(workspace solver_bench
       (defn box :context value [(k : float)]
@@ -790,10 +816,13 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     factories.push(fixture("bench_source", 0.5));
     resident.close();
     drop(scope);
+    let transport = if solver == "ink" && std::env::var_os("RAYS_BENCH_LIMITED").is_some() {
+        r#":dye_advection "limited""#
+    } else { "" };
     let source = format!(r#"(workspace solver_bench
         (graph simulation :context sop
             (sop/{solver}_solve (sop/bench_seed) (sop/bench_source)
-              :dt 0.04 :sweeps 40 :tier_b {tier_b})))"#);
+              :dt 0.04 :sweeps 40 :tier_b {tier_b} {transport})))"#);
     let checked = check_solver(&source, &factories);
     let root = lower_solver(&checked, factories, config);
     sample_line("workload ready");
@@ -824,8 +853,16 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
             sample_line(&format!("frame {frame}: start Unix ms {}", std::time::UNIX_EPOCH.elapsed().unwrap().as_millis()));
         }
         let cache_before = session::stats(&session);
+        let cpu_start = thread_cpu_ns();
+        mem_sys::local_reset();
+        let alloc_count = mem_sys::local_alloc_count();
+        let alloc_bytes = mem_sys::alloc_bytes_total();
         let started = Instant::now();
         let cooked = cook(&mut session, &root, frame);
+        let cooked_ms = started.elapsed().as_secs_f64() * 1e3;
+        let allocations = mem_sys::local_alloc_count() - alloc_count;
+        let bytes = mem_sys::alloc_bytes_total() - alloc_bytes;
+        let cpu_ms = cpu_elapsed_ms(cpu_start);
         let cache_after = session::stats(&session);
         let submitted = ogpu::gpu_timing(&queue).submitted_epoch;
         if submitted > ogpu::completed_epoch(&queue) {
@@ -835,6 +872,7 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
         let timing_after = ogpu::gpu_timing(&queue);
         let time = (timing_after.gpu_seconds - timing_before.gpu_seconds) * 1_000.0;
         let after = host::stats(&host);
+        sample_line(&format!("host step {frame}: cook {cooked_ms:.3} ms; cook CPU {cpu_ms:?} ms; {allocations} thread allocations; {bytes} process bytes"));
         assert_eq!(volume::resolution(&payload::volume(&cooked.payload).unwrap()), resolution);
         assert!(after.resident_dispatches > before.resident_dispatches && time > 0.0, "frame {frame} must execute on the device");
         sample_line(&format!("frame {frame}: wall {wall:.3} ms, GPU {time:.3} ms, {} resident dispatches, {} payload bytes, {} status reads, {} submissions, {} host waits",
@@ -944,16 +982,27 @@ fn scene_workload() {
         if profile_frame {
             host::start_dispatch_profile(&host);
         }
+        let cpu_start = thread_cpu_ns();
         let started = Instant::now();
+        mem_sys::local_reset();
+        let alloc_count = mem_sys::local_alloc_count();
+        let alloc_bytes = mem_sys::alloc_bytes_total();
         let output = cook(&mut session, &root, frame);
+        let cooked_ms = started.elapsed().as_secs_f64() * 1e3;
+        let allocations = mem_sys::local_alloc_count() - alloc_count;
+        let bytes = mem_sys::alloc_bytes_total() - alloc_bytes;
+        let cpu_ms = cpu_elapsed_ms(cpu_start);
         let submitted = ogpu::gpu_timing(&queue).submitted_epoch;
         if submitted > ogpu::completed_epoch(&queue) {
             ogpu::complete_through(&queue, submitted).unwrap();
         }
+        let wall = started.elapsed().as_secs_f64() * 1e3;
         let after = ogpu::gpu_timing(&queue);
-        sample_line(&format!("scene step {frame}: wall {:.1} ms, GPU {:.1} ms, {} submissions, {} payload bytes",
-            started.elapsed().as_secs_f64() * 1e3, (after.gpu_seconds - timing.gpu_seconds) * 1e3,
-            after.submitted_epoch - timing.submitted_epoch, host::stats(&host).payload_readback_bytes - before.payload_readback_bytes));
+        sample_line(&format!("host step {frame}: cook {cooked_ms:.3} ms; cook CPU {cpu_ms:?} ms; {allocations} thread allocations; {bytes} process bytes"));
+        sample_line(&format!("scene step {frame}: wall {wall:.3} ms, GPU {:.3} ms, {} submissions, {} host waits, {} payload bytes",
+            (after.gpu_seconds - timing.gpu_seconds) * 1e3,
+            after.submitted_epoch - timing.submitted_epoch, after.host_waits - timing.host_waits,
+            host::stats(&host).payload_readback_bytes - before.payload_readback_bytes));
         if profile_frame {
             let names = host::finish_dispatch_profile(&host);
             let samples = ogpu::take_dispatch_timings(&queue);
