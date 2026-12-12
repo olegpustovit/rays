@@ -213,10 +213,32 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   ink_drop 4.28 s (retry), smoke/ink solve-node match 4.69 / 4.15 s on M1 debug.
 - **Run caps on Windows:** `flow_sop --lib` and `rays_editor` exceed the 60 s run. `rays_editor` also fails ~20 grouped
   UI/inspector cases (run_ui_frames, run_movers, inspector/spreadsheet/text cases) at base 41e69474a on Windows.
-- **Solver host gap and two ink submissions.** `d7fb693ea` reuses fixed-size count cells and skips reading
-  counts already known to the host. On M1 the median host gap fell from 67.7 to 48.8 ms for donor and
-  from 161.2 to 71.2 ms for limited ink on the animated 192×336×192 fixture. Warm ink still needs two
-  submissions. The host chooses the transport substep count from the projected flux's maximum Courant number.
+- **Warm ink submissions fixed on Metal (`f3dea2a9d`).** The GPU selects the dye substep count from the
+  projected-flux extent and enables the passes with indirect arguments. Shared-grid ink went from two
+  warm submissions to one, with zero new device buffers from frame 4. Output retention still waits once
+  and reads a four-byte schedule verdict. Hostpath owns the retention wait. The refined hero path
+  still uses two submissions per warm step. Vulkan qualification is assigned to the RTX lane.
+
+  M1 Metal debug, animated 192×336×192, two runs per mode with frames 3–22 of `solver_grid scene FILE ink 23`.
+  Before and after use the same build with and without `RAYS_INK_HOST_TRANSPORT=1`. Times are milliseconds.
+
+  | Transport | GPU median/p90 before | GPU median/p90 after | Wall median/p90 before | Wall median/p90 after |
+  |---|---:|---:|---:|---:|
+  | Donor | 280.0 / 317.0 | 265.6 / 296.0 | 337.9 / 386.7 | 314.0 / 364.4 |
+  | Limited | 377.1 / 427.1 | 354.0 / 403.0 | 440.2 / 552.2 | 416.0 / 503.0 |
+
+  With the original pass layout, comparing caps of 16 and 32 at the same live counts added about 0.26 ms
+  GPU per disabled donor substep and 0.31 ms per disabled limited substep, estimated from the median
+  differences. Warm encoding now uses the last count plus three, up to 32. The ping-pong schedule copies
+  the final buffer once on even counts and publishes it directly on odd counts.
+
+  The animated scene needed 8–14 donor and 11–15 limited substeps. The compact `sketches/ink_drop.rays`
+  stayed at 2 for 120 frames. The 256×448×256 refined hero plume reached 28 over 120 frames. The device
+  schedule allows 32 substeps. A step that exceeds its adaptive bound rolls back and retries with the host count.
+  The donor and limited Metal regressions compare all dye bits for three changing counts and one forced replay.
+  The standalone compact sketch verified one submission, one wait, and zero allocations on frames 4–7.
+  The capped residency case stalls during Metal device creation in Foundation bundle-directory enumeration
+  on the shared M1 build tree. Its assertions were not reached in the capped run.
 - **Resident path-tracer volumes.** `eb017fd37` prepares supported device grids and builds
   their majorants on the GPU. Host-backed scenes use the CPU preparation path.
 - **Session accounting (vol-cpu):** device grids charge as float32; editor cook ceiling 2 GiB (was 4 GiB ponytail).
