@@ -760,13 +760,39 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   2.95 px by the same measures. The rear releases increased coverage
   from 66.14% over the previous preview while keeping the fold edges
   crisp. Coverage and edge count remain below the look targets.
+- The final 256 spp frame 112 portrait still has a faint stripe train on
+  the upper fold behind the hanging ribbon. On the native crop
+  `final-upper-fold-100pct.png` (portrait bounds x=635..886, y=294..566),
+  Hann-windowed luma transects after a 12 px Gaussian high-pass peak
+  near 16.4 and 17.8 px. Variance in the 14-20 px band is 1.19e-4 and
+  8.24e-5 for luma normalized to [0,1] (2.78 and 2.31 code values RMS),
+  versus 3.13e-6 (0.45 RMS) on a neighbouring unstriped patch. The
+  remaining pattern is wider than the 10-12 px bands reduced by the
+  prefilter. Its sampling or transport origin remains open.
+- In the final frame 112 portrait, the blue-channel coverage proxy is
+  71.27%, the blurred edge score is 10.89, and median normal edge width
+  is 2.51 px. At 256 spp, the 1920x1080 landscape traced in 214.65 s
+  (0.838 s/spp), and the 1080x1920 portrait in 283.83 s (1.109 s/spp).
+  Both completed all seven 32-spp checkpoints on the RTX 2080 Ti.
+  The 640x360 sequence covers frames 50-169 at 64 spp, encoded as a
+  verified 120-frame H.264 MP4 at 30 fps. Median output-frame cook and
+  trace times were 209.28 ms and 7.329 s. The stills, comparisons,
+  encoded sequence and timing CSVs are under
+  `D:/rays-vol-out/hero/round5`.
 - On kyiv-win, one full-grid fused 1080x1920 export at eight samples per
   batch was stopped after free RAM fell from 11.72 GB to 2.85 GB in about
   one second. Renderer working set stayed near 2.15 GB. The one-sample
   retry traced with 6.48 GB dedicated and 1.68 GB shared GPU memory, and
-  stayed near 8.8 GB available RAM through startup. The eight-sample
-  transient needs a matched rerun before attributing it to a particular
-  driver or application allocation.
+  stayed near 8.8 GB available RAM through startup. A matched 32-spp
+  repro at 1080x1920 completed with batch 1. Its tracing counters stayed
+  near 7.29 GB dedicated and 1.68 GB shared. Batch 8 completed its first
+  dispatch with 7.19 GB dedicated and 0.88 GB shared. Available memory
+  later fell from 13.55 GB to 6.72 GB in one poll while renderer private
+  commit (8.52 GB), GPU residency and WSL working set (8.34 GB) held
+  steady. A compiler was active, so the guard stopped at its 8 GiB
+  overlap floor. No new per-process GPU spill was observed during the
+  drop. The allocation responsible for the system-wide transient
+  remains unowned.
 
 ## Windows/Vulkan atlas fixtures
 
