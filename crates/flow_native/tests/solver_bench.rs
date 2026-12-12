@@ -1039,9 +1039,26 @@ fn step_keeps_state_resident_extra(solver: &str, n: i64, tier_b: bool, submissio
     for frame in 0..6 {
         let before = host::stats(&host);
         let timing = ogpu::gpu_timing(&queue);
+        let ctx = context::create(context::Options { frame: Some(frame), ..Default::default() }).unwrap();
+        let measure = n == 128 && frame >= 4;
+        if measure { mem_sys::local_reset(); }
+        let capture = measure.then(|| flow_syntax::cook_profile::Capture::start(mem_sys::local_alloc_count));
+        let before_alloc = mem_sys::local_alloc_count();
         let started = Instant::now();
-        let cooked = cook(&mut session, &root, frame);
-        sample_line(&format!("{solver} frame {frame} cooked in {:?}", started.elapsed()));
+        let cooked = ok(session::cook(&mut session, None, &ctx, &root));
+        let elapsed = started.elapsed();
+        let allocations = mem_sys::local_alloc_count() - before_alloc;
+        if let Some(capture) = capture {
+            use flow_syntax::cook_profile::Phase;
+            let totals = capture.finish();
+            let wait = std::time::Duration::from_nanos(totals[Phase::DeviceWait as usize].nanos);
+            let prep = elapsed.saturating_sub(wait);
+            assert!(
+                allocations == 0 && prep < std::time::Duration::from_millis(1),
+                "{solver} tier_b={tier_b} frame {frame}: {allocations} Rust allocations, {prep:?} CPU preparation"
+            );
+        }
+        sample_line(&format!("{solver} frame {frame} cooked in {elapsed:?}"));
         let volume = payload::volume(&cooked.payload).unwrap();
         let after = host::stats(&host);
         let done = ogpu::gpu_timing(&queue);
@@ -1572,6 +1589,7 @@ fn main() {
         ("gpu_lowering_shader_hash_smoke", || lowering_shader_hash("smoke", [32; 3], 0xdafab733b103b4be)),
         ("gpu_lowering_shader_hash_ink", || lowering_shader_hash("ink", [16; 3], 0x23e241c3ff159e79)),
         ("gpu_smoke_step_keeps_state_resident", || step_keeps_state_resident("smoke", 32, false, 1)),
+        ("gpu_smoke_128_step_keeps_state_resident", || step_keeps_state_resident("smoke", 128, false, 1)),
         ("gpu_smoke_b_step_keeps_state_resident", || step_keeps_state_resident("smoke", 64, true, 1)),
         ("gpu_open_smoke_b_step_keeps_state_resident", || step_keeps_state_resident_extra("smoke", 64, true, 1, " :open_top true")),
         ("gpu_ink_step_keeps_state_resident", || step_keeps_state_resident("ink", 32, true, 1)),
