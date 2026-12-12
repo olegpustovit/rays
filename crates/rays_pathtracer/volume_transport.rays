@@ -40,14 +40,21 @@
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float)) (p : vec3)]
   (let* [q (- (/ (* (- p s.origin) [(float s.nx) (float s.ny) (float s.nz)]) s.size) [0.5 0.5 0.5])
          ix (floor q.x) iy (floor q.y) iz (floor q.z)
-         tx (- q.x (float ix)) ty (- q.y (float iy)) tz (- q.z (float iz))]
-    (fold [total 0.] [tap (range 64)]
-      (let* [i (int/mod tap 4) j (int/mod (int/div tap 4) 4) k (int/div tap 16)
-             x (int/sub (int/add ix i) 1) y (int/sub (int/add iy j) 1) z (int/sub (int/add iz k) 1)
-             wx (medium-spline-weight tx i) wy (medium-spline-weight ty j) wz (medium-spline-weight tz k)
-             value (grid_cell s density x y z)
-             weight (* wx (* wy wz))]
-        (+ total (* weight value))))))
+         tx (- q.x (float ix)) ty (- q.y (float iy)) tz (- q.z (float iz))
+         wx [(medium-spline-weight tx 0) (medium-spline-weight tx 1)
+             (medium-spline-weight tx 2) (medium-spline-weight tx 3)]
+         clamp-x (fn [(x : int)] (min (max x 0) (int/sub s.nx 1)))
+         x0 (clamp-x (int/sub ix 1)) x1 (clamp-x ix)
+         x2 (clamp-x (int/add ix 1)) x3 (clamp-x (int/add ix 2))]
+    (fold [total 0.] [row (range 16)]
+      (let* [j (int/mod row 4) k (int/div row 4)
+             y (int/sub (int/add iy j) 1) z (int/sub (int/add iz k) 1)
+             base (grid_index s 0 y z)
+             a (array/nth density (int/add base x0)) b (array/nth density (int/add base x1))
+             c (array/nth density (int/add base x2)) d (array/nth density (int/add base x3))
+             wy (medium-spline-weight ty j) wz (medium-spline-weight tz k)
+             value (+ (+ (* wx.x a) (* wx.y b)) (+ (* wx.z c) (* wx.w d)))]
+        (+ total (* (* wy wz) value))))))
 
 ; Walk the clipped brick intervals. A free flight that crosses a brick wall is discarded. The
 ; exponential's memorylessness allows a fresh draw in the next brick, where the rate can differ.
