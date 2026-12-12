@@ -236,8 +236,8 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   their majorants on the GPU. The CLI regression checks the resident route and zero volume readback
   for each of three written solver frames. A separate three-frame case covers host-backed scenes,
   which use CPU preparation.
-- **Session accounting:** resident volume grids are charged by the device allocator. Host cook
-  accounting includes their float64 planes when materialised. The editor cook ceiling is 2 GiB.
+- **Session accounting:** resident volume grids are charged by the device allocator. On cache
+  insertion, the host cook budget includes any materialised float64 planes. The editor cook ceiling is 2 GiB.
   The Vulkan solver budget regression retains a resident grid above the host ceiling and checks
   `E_ARRAY_MEMORY` when a device allocation exceeds its ceiling.
 - **Solver lowering is 2.73 s for smoke and 3.36 s for ink**, above the 1.5 s target.
