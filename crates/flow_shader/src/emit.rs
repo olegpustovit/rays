@@ -483,9 +483,9 @@ struct Gen {
     index_inputs: Vec<bool>,
     gather_uint32: Vec<bool>,
     output_flags: Vec<bool>,
-    input_half: Vec<bool>,
-    gather_half: Vec<bool>,
-    output_half: Vec<bool>,
+    input_half: Vec<i64>,
+    gather_half: Vec<i64>,
+    output_half: Vec<i64>,
     uint32_uniforms: Vec<i64>,
     signed_words: bool,
     references: Vec<i64>,
@@ -707,7 +707,7 @@ impl Gen {
                 );
                 if self.gather_uint32[u(k)] {
                     raw
-                } else if self.gather_half[u(k)] {
+                } else if self.gather_half.contains(&k) {
                     format!("float({raw})")
                 } else {
                     format!("as_type<float>({raw})")
@@ -1014,7 +1014,7 @@ impl Gen {
                 let value = format!("input{input}[i*{width}+{component}]");
                 if self.input_uint32[u(*input)] {
                     self.float_of_word(&value)
-                } else if self.input_half[u(*input)] {
+                } else if self.input_half.contains(input) {
                     format!("float({value})")
                 } else {
                     value
@@ -1257,7 +1257,7 @@ impl Gen {
                     for (component, slot) in registers.iter().enumerate() {
                         let v = if self.output_uint32(k) {
                             format!("uint({})", self.int_of(*slot))
-                        } else if self.output_half[k] {
+                        } else if self.output_half.contains(&(k as i64)) {
                             format!("half({})", self.float_of(*slot))
                         } else {
                             self.float_of(*slot)
@@ -1557,9 +1557,9 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     {
         return Err(fail_d("Binary16 storage requires fast floating-point buffers."));
     }
-    let input_half: Vec<_> = (0..view.widths.len()).map(|i| o.half_inputs.contains(&(i as i64))).collect();
-    let gather_half: Vec<_> = layout.gathers.iter().map(|(_, (table, _))| o.half_tables.contains(table)).collect();
-    let output_half: Vec<_> = (0..outputs).map(|i| o.half_outputs.contains(&(i as i64))).collect();
+    let gather_half = layout.gathers.iter().enumerate()
+        .filter_map(|(k, (_, (table, _)))| o.half_tables.contains(table).then_some(k as i64))
+        .collect();
     let is_raster = raster.is_some();
     let mut g = Gen {
         strand_stats: o.strand_stats,
@@ -1576,9 +1576,9 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
         index_inputs: index_inputs.clone(),
         gather_uint32: gather_uint32.clone(),
         output_flags: output_flags.clone(),
-        input_half,
+        input_half: o.half_inputs.clone(),
         gather_half,
-        output_half,
+        output_half: o.half_outputs.clone(),
         uint32_uniforms: uint32_uniforms.clone(),
         signed_words: o.signed_words,
         references: vec![0; size],
@@ -1658,11 +1658,11 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     let mut arguments: Vec<String> = Vec::new();
     for index in 0..view.widths.len() {
         if index_inputs[index] { continue; }
-        let storage = if input_uint32[index] { "uint" } else if g.input_half[index] { "half" } else { "float" };
+        let storage = if input_uint32[index] { "uint" } else if g.input_half.contains(&(index as i64)) { "half" } else { "float" };
         arguments.push(format!("device const {storage}* input{index} [[buffer({index})]]"));
     }
     for k in 0..outputs {
-        let storage = if output_flags[k] { "uint" } else if g.output_half[k] { "half" } else { "float" };
+        let storage = if output_flags[k] { "uint" } else if g.output_half.contains(&(k as i64)) { "half" } else { "float" };
         arguments.push(format!("device {storage}* {} [[buffer({})]]", output_name(k), count + k as i64));
     }
     arguments.push(format!("constant uint* uniforms [[buffer({})]]", layout.uniform_binding));
@@ -1671,7 +1671,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
         arguments.push(format!("device const int* table [[buffer({binding})]]"));
     }
     for k in 0..layout.gathers.len() {
-        let storage = if g.gather_half[k] { "half" } else { "uint" };
+        let storage = if g.gather_half.contains(&(k as i64)) { "half" } else { "uint" };
         arguments.push(format!("device const {storage}* gather{k} [[buffer({})]]", layout.gather_base + k as i64));
     }
     if layout.counts.is_some() {
