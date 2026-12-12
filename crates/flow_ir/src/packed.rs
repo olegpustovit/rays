@@ -4263,7 +4263,7 @@ pub mod host {
             Ok(())
         }
 
-        fn evaluate(&self, inputs: &mut impl Iterator<Item = i64>) -> Result<i64, &'static str> {
+        fn evaluate(&self, inputs: &mut dyn Iterator<Item = i64>) -> Result<i64, &'static str> {
             match self {
                 Self::Constant(value) => Ok(*value),
                 Self::Field(_) => inputs.next().ok_or("missing generated range input"),

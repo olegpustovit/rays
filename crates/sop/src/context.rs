@@ -349,25 +349,25 @@ pub fn append_cache_projection(buffer: &mut Vec<u8>, deps: dependencies::T, valu
     if deps == dependencies::STATIC {
         return;
     }
-    fn digits(buffer: &mut Vec<u8>, tag: u8, value: impl std::fmt::Display) {
+    fn digits(buffer: &mut Vec<u8>, tag: u8, value: &dyn std::fmt::Display) {
         buffer.push(tag);
         let _ = write!(buffer, "{value}");
         buffer.push(b';');
     }
     if dependencies::mem(Fact::Frame, deps) {
-        digits(buffer, b'f', value.frame);
+        digits(buffer, b'f', &value.frame);
     }
     if dependencies::mem(Fact::Time, deps) {
-        digits(buffer, b't', value.time.to_bits() as i64);
+        digits(buffer, b't', &(value.time.to_bits() as i64));
     }
     if dependencies::mem(Fact::Seed, deps) {
-        digits(buffer, b's', value.seed);
+        digits(buffer, b's', &value.seed);
     }
     if dependencies::mem(Fact::Domains, deps) {
-        digits(buffer, b'd', value.domains);
+        digits(buffer, b'd', &value.domains);
     }
     if dependencies::mem(Fact::Grain, deps) {
-        digits(buffer, b'g', value.grain);
+        digits(buffer, b'g', &value.grain);
     }
     if dependencies::mem(Fact::CookState, deps) {
         buffer.push(b'S');

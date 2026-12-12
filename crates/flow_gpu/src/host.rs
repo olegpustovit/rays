@@ -19,7 +19,7 @@ use input::Frame;
 use ogpu_core::backend::{self as b, Buffer, Commands, ComputeEncoder, Queue};
 use ogpu_core::types::{BufferDescriptor, BufferUsage};
 use rays_diagnostic::Diagnostic;
-use std::cell::{Cell, RefCell, RefMut};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -206,7 +206,7 @@ struct Site {
     /// `Packed.t`, which holds that lowering's whole program and source
     shape: RefCell<Option<(Vec<usize>, Arc<Vec<Instruction>>)>>,
     /// the plan's inputs, refilled per call
-    inputs: RefCell<Option<BindingBuffers>>,
+    inputs: Rc<RefCell<Option<BindingBuffers>>>,
     /// its kernel run n passes in a lane, by n
     unfolds: RefCell<Vec<(i64, Option<run::T>)>>,
     half_runs: RefCell<Vec<(Option<[u32; 3]>, Vec<i64>, Vec<i64>, run::T)>>,
@@ -270,13 +270,20 @@ struct SlotRecording {
     native: b::RecordedCompute,
 }
 
-type PublicationSlots = SolverSlots<Vec<Option<Buffer>>, SlotRecording>;
+type PublicationSlots = SolverSlots;
+
+/// The pair's recording, as `submit_solver_commands` stored it.
+fn slot_recording(slots: &PublicationSlots, predecessor: usize, destination: usize) -> Option<&SlotRecording> {
+    slots.recording(predecessor, destination).and_then(|recorded| recorded.downcast_ref())
+}
 
 /// Retired publication buffers go to `spare` (up to `keep`); the rest are destroyed.
 fn close_publications(slots: &mut PublicationSlots, spare: &mut Vec<Buffer>, keep: usize) {
-    for buffer in slots.drain_storage().flatten().flatten() {
-        if spare.len() < keep { spare.push(buffer); } else { destroy_resident(&buffer); }
-    }
+    slots.drain_storage(&mut |storage| {
+        for buffer in storage.into_iter().flatten() {
+            if spare.len() < keep { spare.push(buffer); } else { destroy_resident(&buffer); }
+        }
+    });
 }
 
 impl SolverScratch {
@@ -1067,27 +1074,31 @@ struct BindingBuffers {
     bound_tables: Vec<Option<(Buffer, i64)>>,
 }
 
-enum LevelInputs<'a> {
-    Planned(RefMut<'a, BindingBuffers>),
+enum LevelInputs {
+    /// The site's buffers, taken for this call: dropping the level clears them and hands them back.
+    Planned(Option<BindingBuffers>, Rc<RefCell<Option<BindingBuffers>>>),
     Prepared(BindingBuffers),
 }
 
-impl AsMut<BindingBuffers> for LevelInputs<'_> {
+impl AsMut<BindingBuffers> for LevelInputs {
     fn as_mut(&mut self) -> &mut BindingBuffers {
         match self {
-            Self::Planned(inputs) => inputs,
+            Self::Planned(inputs, _) => inputs.as_mut().expect("planned inputs are handed back only on drop"),
             Self::Prepared(inputs) => inputs,
         }
     }
 }
 
-impl Drop for LevelInputs<'_> {
+impl Drop for LevelInputs {
     fn drop(&mut self) {
-        if let Self::Planned(buffers) = self {
-            buffers.bound_arrays.clear();
-            buffers.bound_tables.clear();
-            buffers.inputs.arrays.fill(EMPTY_INPUT.clone());
-            buffers.inputs.tables.fill(EMPTY_INPUT.clone());
+        if let Self::Planned(buffers, site) = self {
+            if let Some(mut buffers) = buffers.take() {
+                buffers.bound_arrays.clear();
+                buffers.bound_tables.clear();
+                buffers.inputs.arrays.fill(EMPTY_INPUT.clone());
+                buffers.inputs.tables.fill(EMPTY_INPUT.clone());
+                *site.borrow_mut() = Some(buffers);
+            }
         }
     }
 }
@@ -1095,11 +1106,11 @@ impl Drop for LevelInputs<'_> {
 static EMPTY_INPUT: LazyLock<Arc<Vec<f64>>> = LazyLock::new(|| Arc::new(Vec::new()));
 
 /// What `planned`/`prepared` hand `invoke`: a region's inputs and its device bindings.
-struct Level<'a> {
+struct Level {
     count: Option<(Buffer, i64, i64)>,
     n: i64,
     held: bool,
-    inputs: LevelInputs<'a>,
+    inputs: LevelInputs,
 }
 
 fn resident_array_type(ty: &Ty) -> bool {
@@ -1216,7 +1227,7 @@ impl Scope {
                 let pair = self.t.0.solver_scratch.borrow().as_ref().and_then(|arena| {
                     if arena.current.scope != Some(self.id) || !arena.current.matching { return None; }
                     let (first, next) = (arena.predecessor?, arena.current.destination?);
-                    Some(arena.slots.recording(first, next).map(|recording| recording.commands.clone()))
+                    Some(slot_recording(&arena.slots, first, next).map(|recording| recording.commands.clone()))
                 });
                 if let Some(expected) = pair { gpu_r(b::defer_compute(&encoder, expected))?; }
                 self.s.borrow_mut().pending = Some((c.clone(), encoder.clone()));
@@ -1547,7 +1558,7 @@ impl Scope {
                 // The solver and the session can each still own an earlier frame.
                 // Prime the three ordinary slots while the plan is cold.
                 if arena.slots.prime(3, &mut create).is_ok() {
-                    arena.current.destination = arena.slots.reserve(arena.predecessor, completed, create).ok();
+                    arena.current.destination = arena.slots.reserve(arena.predecessor, completed, &mut create).ok();
                 }
                 if arena.slots.len() > previous_len {
                     let created = arena.previous.outputs.iter().filter(|value| value.published).count() as i64
@@ -1646,7 +1657,7 @@ impl Scope {
     }
 
     fn prime_slot_recordings(&self, arena: &mut SolverScratch, first: usize, next: usize) {
-        let Some(recording) = arena.slots.recording(first, next) else { return; };
+        let Some(recording) = slot_recording(&arena.slots, first, next) else { return; };
         let mut built = Vec::new();
         for src in 0..arena.slots.len() {
             for dst in 0..arena.slots.len() {
@@ -1665,7 +1676,7 @@ impl Scope {
                     }
                 }
                 if let Ok(native) = b::record_compute(&self.queue, &commands) {
-                    built.push((src, dst, SlotRecording { commands: commands.into(), native }));
+                    built.push((src, dst, Rc::new(SlotRecording { commands: commands.into(), native })));
                 }
             }
         }
@@ -1681,7 +1692,7 @@ impl Scope {
             let mut saved = self.t.0.solver_scratch.borrow_mut();
             if let Some(arena) = saved.as_mut().filter(|arena| arena.current.scope == Some(self.id) && arena.current.matching) {
                 if let (Some(first), Some(next)) = (arena.predecessor, arena.current.destination) {
-                    if let Some(recording) = arena.slots.recording(first, next)
+                    if let Some(recording) = slot_recording(&arena.slots, first, next)
                         .filter(|recording| Rc::ptr_eq(&recording.commands, &tape) || b::same_compute_commands(&recording.commands, &tape))
                     {
                         let receipt = gpu_r(b::submit_recorded_compute(&recording.native))?;
@@ -1693,7 +1704,7 @@ impl Scope {
                     if let Ok(native) = b::record_compute(&self.queue, &tape) {
                         let receipt = gpu_r(b::submit_recorded_compute(&native))?;
                         let _ = b::abandon(commands);
-                        arena.slots.store_recording(first, next, SlotRecording { commands: tape, native });
+                        arena.slots.store_recording(first, next, Rc::new(SlotRecording { commands: tape, native }));
                         self.t.0.solver_recordings.set(self.t.0.solver_recordings.get() + 1);
                         if self.s.borrow().ledger { eprintln!("resident-record\t{first}\t{next}"); }
                         self.prime_slot_recordings(arena, first, next);
@@ -2114,7 +2125,7 @@ impl Scope {
             range_memos: RefCell::new(Vec::new()),
             binding_rejected: Cell::new(false),
             shape: RefCell::new(None),
-            inputs: RefCell::new(None),
+            inputs: Rc::new(RefCell::new(None)),
         });
         self.t.0.sites.borrow_mut().add((code, mode), site.clone());
         site
@@ -2255,7 +2266,7 @@ impl Scope {
 
     /// A region's inputs, through its site's plan (from the arguments, nothing bound or
     /// evaluated).
-    fn planned<'a>(&self, site: &'a Site, plan: &phost::Plan, args: &[Value], live_: &Frame, index_inputs: &[bool]) -> Result<Level<'a>, String> {
+    fn planned(&self, site: &Site, plan: &phost::Plan, args: &[Value], live_: &Frame, index_inputs: &[bool]) -> Result<Level, String> {
         if !plan.plan_frames.is_empty() { self.s.borrow_mut().frame_dependent = true; }
         let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::CachedBinding);
         let mut device: Option<(Buffer, i64, i64)> = None;
@@ -2367,13 +2378,13 @@ impl Scope {
         if !agree {
             return Err("two device counts bound it".to_owned());
         }
-        let inputs = LevelInputs::Planned(RefMut::map(slot_inputs, |slot| slot.as_mut().unwrap()));
+        let inputs = LevelInputs::Planned(slot_inputs.take(), Rc::clone(&site.inputs));
         Ok(Level { count: device, n: if n == i64::MAX { 0 } else { n }, held: held_, inputs })
     }
 
     /// Bound and prepared: a region's device count, its count, whether it reads a placeholder, and
     /// its device inputs with the buffers bound in place of placeholders and ranges.
-    fn prepared<'a>(&self, packed: &Packed, live_: &Frame, index_inputs: &[bool]) -> Result<Level<'a>, String> {
+    fn prepared(&self, packed: &Packed, live_: &Frame, index_inputs: &[bool]) -> Result<Level, String> {
         let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::FallbackBinding);
         let count = self.device_count(packed)?;
         let shapes = phost::source_shapes(packed);
@@ -2448,7 +2459,7 @@ impl Scope {
     /// a placeholder each, every one with its own copy of the count
     fn invoke_all(&self, steps: i64, source: Option<&Value>, packed: &Packed, tys: &[Ty], args: &[Value], locals: &[Value], live_: &Frame, values: &mut Vec<Value>) -> Result<(), Diagnostic> {
         values.clear();
-        let _site = flow_syntax::cook_profile::at_site(|| {
+        let _site = flow_syntax::cook_profile::at_site(&|| {
             let (_, path, _) = flow_ir::packed::site(packed);
             flow_syntax::symbol::join_path(&path, "/")
         });
@@ -3886,14 +3897,14 @@ fn new_scope(t: &T, uint32: bool, signed: bool, resolve: Option<core_exec::Resol
     let id = NEXT_SCOPE.fetch_add(1, Ordering::SeqCst);
     // the solver scratch goes when the session that cooks it closes (outside a session it stays until host close)
     let host_id = t.0.id;
-    mem::session_hooks::register_once(&t.0.scratch_hook, move || {
+    mem::session_hooks::register_once(&t.0.scratch_hook, &mut || Box::new(move || {
         // the host's data lives on the thread that created it: another thread leaves the scratch to the host's close
         let data = HOSTS.with(|hosts| hosts.borrow().get(&host_id).and_then(std::rc::Weak::upgrade));
         if let Some(data) = data {
             let owner = T(data);
             if !owner.0.closed.get() { release_scratch(&owner); }
         }
-    });
+    }));
     let reuse_scratch = uint32 && resolve.is_some();
     if reuse_scratch {
         flow_eval::device::prune_readers();
@@ -4619,7 +4630,7 @@ fn replay(t: &T, accept: &dyn Fn(&dyn flow_ir::flow_ir::gpu::Replay) -> bool) ->
     let published = cached.as_any().downcast_ref::<Published>()?;
     let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Submission);
     let receipt = {
-        let recording = arena.slots.recording(predecessor, destination)?;
+        let recording = slot_recording(&arena.slots, predecessor, destination)?;
         gpu_r(b::submit_recorded_compute(&recording.native)).ok()?
     };
     drop(_phase);

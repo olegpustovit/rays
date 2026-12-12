@@ -433,22 +433,23 @@ fn replay_step(cooked: &mut CookState, gpu: &gpu::Config, frame: i64) -> Result<
         Ok(())
     })?;
     let payload = entry.payload.clone();
-    check_replay(cooked, frame, &payload);
+    check_replay(cooked, frame, &payload)?;
     cooked.last = Some((frame, payload.clone()));
     Ok(Some(Cooked { payload, instances: None }))
 }
 
 /// The drift check: compares this evaluated or replayed step with the previous one (`RAYS_SOLVER_REPLAY_CHECK`).
-fn check_replay(cooked: &mut CookState, frame: i64, payload: &payload::T) {
-    if !replay_check() { return; }
+fn check_replay(cooked: &mut CookState, frame: i64, payload: &payload::T) -> Result<(), Diagnostic> {
+    if !replay_check() { return Ok(()); }
     let next = replay_frame(&cooked.state, payload);
     if let Some(previous) = cooked.replay.as_ref() {
         REPLAY_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(drift) = replay_drift(previous, &next) {
-            panic!("solver replay drift at frame {frame}: {drift}");
+            return Err(V::fail("E_SOLVER_REPLAY_DRIFT", &format!("solver replay drift at frame {frame}: {drift}")));
         }
     }
     cooked.replay = Some(next);
+    Ok(())
 }
 
 /// What a warm replay of one evaluated step must reproduce: the state plane after the step and the
@@ -758,7 +759,7 @@ pub fn node(
             if let Some(scope) = scope { scope.executor().close(); }
             let result = result?;
             cooked.last = Some((frame, result.payload.clone()));
-            check_replay(&mut cooked, frame, &result.payload);
+            check_replay(&mut cooked, frame, &result.payload)?;
             Ok(result)
         }),
     ))

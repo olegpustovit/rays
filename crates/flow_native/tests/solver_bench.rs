@@ -470,26 +470,7 @@ fn report_cook_profile(frame: i64, totals: [flow_syntax::cook_profile::Totals; f
     }
 }
 
-#[cfg(windows)]
-fn thread_cpu_ns() -> Option<u64> {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentThread() -> isize;
-        fn GetThreadTimes(thread: isize, created: *mut [u32; 2], exited: *mut [u32; 2],
-            kernel: *mut [u32; 2], user: *mut [u32; 2]) -> i32;
-    }
-    let (mut created, mut exited, mut kernel, mut user) = ([0; 2], [0; 2], [0; 2], [0; 2]);
-    // FILETIME is two aligned DWORDs in low-to-high order, in units of 100 ns.
-    let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
-    let ticks = |[low, high]: [u32; 2]| (u64::from(high) << 32) | u64::from(low);
-    (ok != 0).then(|| (ticks(kernel) + ticks(user)) * 100)
-}
-
-#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn thread_cpu_ns() -> Option<u64> { mem_sys::profile::thread_cpu_time_ns().ok() }
-
-#[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
-fn thread_cpu_ns() -> Option<u64> { None }
 
 fn solver_source(solver: &str, [nx, ny, nz]: [i64; 3], sweeps: i64, tier_b: bool) -> String {
     format!(r#"(workspace solver_bench
