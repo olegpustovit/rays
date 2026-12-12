@@ -220,6 +220,24 @@ fn one_force_lowers_129_residuals_once() {
 }
 
 #[test]
+fn cpu_and_resident_cooks_reuse_their_own_prepared_values() {
+    struct Resident;
+    impl crate::core_exec::Resident for Resident {}
+
+    let value = Value::List(Arc::new(vec![composition_value("(+ t 2.0)")]));
+    let program = ok(executor::compile(&value, &Default::default()));
+    let live = live_at(0.25);
+    let expected = force_reference(&value, &live);
+    let cpu = executor::ForceOptions { strict: true, ..Default::default() };
+    let resident = executor::ForceOptions { resident: Some(Arc::new(Resident)), ..cpu.clone() };
+    for (options, should_lower) in [(&cpu, true), (&resident, true), (&cpu, false), (&resident, false)] {
+        let (actual, attempts) = executor::private::force_with_lower_attempts(&program, options, &live);
+        assert!(same(&actual, &expected));
+        assert_eq!(attempts != 0, should_lower, "resident: {}, lowering attempts: {attempts}", options.resident.is_some());
+    }
+}
+
+#[test]
 fn strict_uniform_reductions() {
     for reducer in ["+", "min"] {
         for wrapped in [false, true] {

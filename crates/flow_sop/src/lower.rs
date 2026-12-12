@@ -2984,11 +2984,12 @@ impl CookServices {
                 let inputs: Vec<node::T> = captures.iter().map(|(_, _, n)| n.clone()).collect();
                 let captures: Vec<(i64, Ty)> = captures.iter().map(|(id, ty, _)| (*id, ty.clone())).collect();
                 let state_slots = program.state_slots.len();
+                let resident = !reference && gpu.fast && state_slots == 0 && gpu.backend.is_some();
                 // Preparing cannot fail: a node replaced before it cooks (a Lisp call's inlined body
                 // under its factory node, `lisp_sop::root`) never pays for it.
                 let prepared: Arc<LazyPrepared> = Arc::new(LazyLock::new(Box::new(move || {
                     let _phase = flow_syntax::phase_timer::measure("lower.structural_prepare");
-                    flow_ir::core_exec::prepare(&program, false, false, &W::Paths::new(), false)
+                    flow_ir::core_exec::prepare_value(&program, resident)
                 })));
                 let n = build::make(
                     build::Args {

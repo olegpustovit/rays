@@ -1961,8 +1961,9 @@ impl Ctx {
         let arena_dying: Option<&Vec<Vec<i64>>> = if top_body { self.planned.as_ref().map(|p| &p.dying) } else { None };
         // A block may release values it defines and uses entirely within the block.
         // A value read before its first assignment can be carried across loop iterations.
-        let mut resident_dying = vec![Vec::new(); kept.len()];
+        let mut resident_dying = Vec::new();
         if !self.resident_references.is_empty() {
+            resident_dying.resize_with(kept.len(), Vec::new);
             let mut first_local = BTreeSet::new();
             let mut seen = BTreeSet::new();
             let mut references = vec![0; self.program.locals.len()];
@@ -2058,8 +2059,8 @@ impl Ctx {
                     return Err(if d.span.is_none() { Diagnostic { span: spans[i].clone(), ..d } } else { d });
                 }
                 if st.resident_on && st.marks.is_none() {
-                    for n in &resident_dying[i] {
-                        st.values[ix(*n)] = Value::NoGeo;
+                    if let Some(dying) = resident_dying.get(i) {
+                        for n in dying { st.values[ix(*n)] = Value::NoGeo; }
                     }
                 }
             }
@@ -2695,6 +2696,15 @@ fn state_root(st: &State) -> Result<ResidualId, Diagnostic> {
 /// program's arena drops is filled with NaN or `min_int` as it dies, so a read past its last use
 /// fails loudly.
 pub fn prepare(program: &Program, clobber: bool, remember_loops: bool, approx: &Paths, fast: bool) -> Prepared {
+    prepare_impl(program, clobber, remember_loops, approx, fast, true)
+}
+
+/// A value cook only needs device-buffer lifetimes when it can dispatch resident arrays.
+pub fn prepare_value(program: &Program, resident: bool) -> Prepared {
+    prepare_impl(program, false, false, &Paths::new(), false, resident)
+}
+
+fn prepare_impl(program: &Program, clobber: bool, remember_loops: bool, approx: &Paths, fast: bool, resident: bool) -> Prepared {
     let program = Arc::new(program.clone());
     let track = builds(&program.body);
     let (device_ok, groups) = core_draw::device_groups(
@@ -2739,7 +2749,7 @@ pub fn prepare(program: &Program, clobber: bool, remember_loops: bool, approx: &
     }
     let constants: Vec<Value> = program.constants.iter().map(c::value_of_literal).collect();
     let mut resident_references = Vec::new();
-    if !remember_loops {
+    if resident && !remember_loops {
         resident_references.resize(program.locals.len(), 0);
         for statement in &program.body {
             for n in mentions(Vec::new(), statement) {
