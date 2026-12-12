@@ -347,24 +347,8 @@ fn solver_source(solver: &str, [nx, ny, nz]: [i64; 3], sweeps: i64, tier_b: bool
 
 fn check_solver(source: &str, factories: &[sop::edit_graph::Factory]) -> flow_check::workspace::Workspace {
     let forms = syntax::parse(source).unwrap();
-    // Load the authored solvers and their volume primitives without unrelated SOP definitions.
-    let solver = if source.contains("sop/ink_solve") {
-        [
-            include_str!("../../flow_sop/nodes/volume_solve_ink.rays").split_once("(defnode sop/ink_solve_refined").unwrap().0,
-            include_str!("../../flow_sop/solvers/ink.rays").split_once("(defn ink_restrict_dye").unwrap().0,
-        ]
-    } else {
-        [include_str!("../../flow_sop/nodes/volume_solve_smoke.rays"), include_str!("../../flow_sop/solvers/smoke.rays")]
-    };
-    let library = [
-        include_str!("../../flow_sop/nodes/volume.rays"),
-        include_str!("../../flow_sop/nodes/volume_create.rays").split_once("(defn vol_valid_box").unwrap().0,
-        include_str!("../../flow_sop/solvers/fluid.rays"),
-        solver[0], solver[1],
-    ].join("\n");
-    let library = syntax::parse(&library).unwrap();
     let catalog = ok(flow_sop::catalog::of_factories(flow_sop::manifest::VERSION, &[], None, factories));
-    let (checked, diagnostics) = flow_sop::catalog::check_workspace(flow_sop::operators::all(), false, Some(&library), &catalog, &forms);
+    let (checked, diagnostics) = flow_sop::catalog::check_workspace(flow_sop::operators::all(), false, None, &catalog, &forms);
     checked.unwrap_or_else(|| panic!("{diagnostics:?}"))
 }
 
@@ -780,12 +764,40 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     if !enabled() { return; }
     let [nx, ny, nz] = resolution;
     let (host, queue, config) = native();
-    let source = solver_source(solver, resolution, 40, tier_b);
     sample_line(&format!("{solver} {nx}x{ny}x{nz} tier {}, building workload", if tier_b { "B" } else { "A" }));
-    let root = root(&source, "simulation", config);
+    use flow_syntax::{ty::Ty, value::Value};
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    let cells = ok(volume::cell_count(resolution)) as i64;
+    let grid = |ty, value| solver_fixture::constant_grid(resident.as_ref(), cells, ty, value);
+    let solid = grid(Ty::Float, Value::Float(0.0));
+    let fixture = |name, k: f64| {
+        let mut grids = vec![
+            ("velocity".into(), grid(Ty::Vec3, Value::Vec3(0.0, k * 0.1, 0.0))),
+            ("solid".into(), solid.clone()),
+        ];
+        if solver == "smoke" {
+            let scalar = grid(Ty::Float, Value::Float(k));
+            grids.push(("density".into(), scalar.clone()));
+            grids.push(("temperature".into(), scalar));
+        } else {
+            grids.push(("dye".into(), grid(Ty::Vec3, Value::Vec3(k, k * 0.5, 0.0))));
+        }
+        solver_fixture::volume_factory(name, resolution, [1.0; 3], grids)
+    };
+    let mut factories = lisp_sop::factories();
+    factories.push(fixture("bench_seed", 1.0));
+    factories.push(fixture("bench_source", 0.5));
+    resident.close();
+    drop(scope);
+    let source = format!(r#"(workspace solver_bench
+        (graph simulation :context sop
+            (sop/{solver}_solve (sop/bench_seed) (sop/bench_source)
+              :dt 0.04 :sweeps 40 :tier_b {tier_b})))"#);
+    let checked = check_solver(&source, &factories);
+    let root = lower_solver(&checked, factories, config);
     sample_line("workload ready");
-    // Both constant source volumes stay cached: at 256^3 each is 9 f64 grids (1.2 GB), and a smaller
-    // budget evicts them, so every step would rebuild them on the CPU.
+    // Both constant source volumes stay cached across steps.
     // RAYS_BENCH_SESSION_BYTES replays another session budget (the editor's is 256 MiB).
     let budget = std::env::var("RAYS_BENCH_SESSION_BYTES").ok().and_then(|b| b.parse().ok()).unwrap_or(4i64 << 30);
     let mut session = session::create(8, budget).unwrap();
