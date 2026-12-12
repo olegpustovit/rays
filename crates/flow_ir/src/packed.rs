@@ -4402,8 +4402,11 @@ pub mod host {
             };
             let uniform = capture(v);
             if let Capture::Constant(value) = &uniform {
-                let scalar_source = matches!(value, Value::Source(source) if matches!(source.ty, Ty::Int | Ty::Float | Ty::Bool | Ty::Vec2 | Ty::Vec3 | Ty::Vec4));
-                if !scalar_source && !matches!(value, Value::Int(_) | Value::Float(_) | Value::Bool(_)
+                let supported_source = matches!(value, Value::Source(source) if
+                    matches!(source.ty, Ty::Int | Ty::Float | Ty::Bool | Ty::Vec2 | Ty::Vec3 | Ty::Vec4)
+                    || (source.name == "sop/volume_grid" && matches!(&source.ty,
+                        Ty::Array(element) if matches!(element.as_ref(), Ty::Float | Ty::Vec3))));
+                if !supported_source && !matches!(value, Value::Int(_) | Value::Float(_) | Value::Bool(_)
                     | Value::Vec2(..) | Value::Vec3(..) | Value::Vec4(..) | Value::Floats(1..=4, _) | Value::IntArray(_))
                 {
                     if std::env::var_os("RAYS_BENCH_BINDING_REJECTION").is_some() {

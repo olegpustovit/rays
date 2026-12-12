@@ -508,6 +508,7 @@ struct Data {
     pipelines: pipelines::T,
     kernel: Kernel,
     layout: Vec<Entry>,
+    capture_offsets: Vec<usize>,
     domain: ThreadId,
     pool: Pool,
     /// made for this runner alone: closed with it
@@ -676,12 +677,21 @@ pub fn create_owned(pool_: Option<&Pool>, device: &Device, queue: &Queue, pipeli
         Some(p) => (p.clone(), false),
         None => (pool(), true),
     };
+    let layout = entries(kernel);
+    let capture_offsets = layout.iter()
+        .filter_map(|entry| match *entry {
+            Entry::UniformAt(_, offset, width) => Some((offset, width)),
+            _ => None,
+        })
+        .flat_map(|(offset, width)| (0..width).map(move |component| offset + 4 * component))
+        .collect();
     T(Rc::new(Data {
         device: device.clone(),
         queue: queue.clone(),
         pipelines: pipelines.clone(),
         kernel: kernel.clone(),
-        layout: entries(kernel),
+        layout,
+        capture_offsets,
         domain: me(),
         pool: pool_,
         own_pool,
@@ -1021,11 +1031,7 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
             }
         }
     }
-    let captures: Vec<usize> = d.layout.iter().flat_map(|e| match *e {
-        Entry::UniformAt(_, offset, width) => (0..width).map(|c| offset + 4 * c).collect(),
-        _ => vec![],
-    }).collect();
-    let compiled = pipelines::specialized(&d.pipelines, kernel, &captures, &st.uniforms).unwrap_or(compiled);
+    let compiled = pipelines::specialized(&d.pipelines, kernel, &d.capture_offsets, &st.uniforms).unwrap_or(compiled);
     // a buffer this runner's last dispatch still reads is not rewritten under it
     if o.commands.is_none() && st.last_epoch > b::completed_epoch(&d.queue) {
         gpu(b::complete_through(&d.queue, st.last_epoch))?;

@@ -1438,7 +1438,7 @@ fn prepare_invoke(packed_region: Packed, args: Vec<i64>, result: i64, on_device:
                 return Ok(());
             }
         }
-        let region = bound.clone()?;
+        let region = bound.as_ref().map_err(Clone::clone)?;
         let bind = |st: &State, validate: Option<bool>, region: &Packed| -> Result<Packed, Diagnostic> {
             if args.is_empty() {
                 Ok(region.clone())
@@ -1452,12 +1452,12 @@ fn prepare_invoke(packed_region: Packed, args: Vec<i64>, result: i64, on_device:
         let held = !st.kept.is_empty() && args.iter().any(|n| st.kept.contains(n));
         let argv = |st: &State| -> Vec<Value> { args.iter().map(|n| st.values[ix(*n)].clone()).collect() };
         let resident = match st.resident.clone() {
-            Some(r) if st.resident_on => match r.invoke(&region, &argv(st), &st.values, &st.live)? {
+            Some(r) if st.resident_on => match r.invoke(region, &argv(st), &st.values, &st.live)? {
                 Some(value) => {
                     st.values[ix(result)] = value;
                     true
                 }
-                None => match device_fold(&*r, &region, &argv(st), &st.live)? {
+                None => match device_fold(&*r, region, &argv(st), &st.live)? {
                     Some(value) => {
                         st.values[ix(result)] = value;
                         true
@@ -1471,7 +1471,7 @@ fn prepare_invoke(packed_region: Packed, args: Vec<i64>, result: i64, on_device:
                     }
                 },
             },
-            Some(r) if held && !on_device => match r.invoke(&region, &argv(st), &st.values, &st.live)? {
+            Some(r) if held && !on_device => match r.invoke(region, &argv(st), &st.values, &st.live)? {
                 Some(value) => {
                     st.values[ix(result)] = value;
                     true
@@ -1499,8 +1499,7 @@ fn prepare_invoke(packed_region: Packed, args: Vec<i64>, result: i64, on_device:
                 return Ok(());
             }
         }
-        let unbound = region.clone();
-        let mut bound_region = bind(st, if held { Some(false) } else { None }, &region)?;
+        let mut bound_region = bind(st, if held { Some(false) } else { None }, region)?;
         let mut device_done = false;
         if let (Some(device), Some(sink)) = (st.device.clone(), st.marks.as_ref()) {
             if on_device {
@@ -1521,7 +1520,7 @@ fn prepare_invoke(packed_region: Packed, args: Vec<i64>, result: i64, on_device:
         if let Some(r) = st.resident.clone() {
             if held && !st.kept.is_empty() {
                 release_kept(&*r, st)?;
-                bound_region = bind(st, None, &unbound)?;
+                bound_region = bind(st, None, region)?;
             }
         }
         let destination: Option<Arc<c::region::Destination>> = match st.arena.as_mut() {

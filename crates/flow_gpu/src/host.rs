@@ -1798,9 +1798,6 @@ impl Scope {
             });
         }
         bound_tables.clear();
-        for u in 0..plan.plan_uniforms.len() {
-            bound_tables.push(self.bound_table_of(plan.plan_uniforms[u].value(args)));
-        }
         for s in 0..plan.plan_sources.len() {
             inputs.arrays[s] = match &plan.plan_sources[s] {
                 phost::Argument::Argument(i) if self.find(&args[*i as usize]).is_none() => phost::floats(&args[*i as usize]).ok().flatten().unwrap_or_else(|| EMPTY_INPUT.clone()),
@@ -1814,6 +1811,7 @@ impl Scope {
                 resolved = self.resolve.as_ref().ok_or("uniform capture needs a resolver")?(v).map_err(|d| d.message)?;
                 &resolved
             } else { v };
+            bound_tables.push(self.bound_table_of(v));
             let resident = self.find(v).is_some();
             held_ |= resident;
             let table = if resident { Some(EMPTY_INPUT.clone()) } else { phost::floats(v).ok().flatten() };

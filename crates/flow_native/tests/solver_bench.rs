@@ -86,7 +86,8 @@ fn solver_range_plan_matches_general_binding() {
             }
         }
     }
-    assert!(planned_fallbacks < full_fallbacks, "warm fallbacks: planned {planned_fallbacks}, general {full_fallbacks}");
+    assert!(full_fallbacks > 0, "general binding must exercise the fallback");
+    assert_eq!(planned_fallbacks, 0, "warm frames must use the binding plan for every dispatch");
 }
 
 fn resident_volume_uses_device_budget() {
