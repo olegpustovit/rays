@@ -710,7 +710,20 @@ pub mod workspace {
                 Err(std::env::VarError::NotPresent) => 8,
                 Err(std::env::VarError::NotUnicode(_)) => return Err(fail("RAYS_RENDER_MAX_BATCH must be an integer from 1 to 8.".into())),
             };
-            let batch = (1..=max_batch).rev().find(|n| samples % n == 0);
+            let checkpoint_every = match std::env::var("RAYS_RENDER_CHECKPOINT_EVERY") {
+                Ok(value) if !raster && frames == 1 => Some(value.parse::<i64>().ok().filter(|n| *n > 0)
+                    .ok_or_else(|| fail("RAYS_RENDER_CHECKPOINT_EVERY must be a positive sample count.".into()))?),
+                Err(std::env::VarError::NotPresent) => None,
+                _ => return Err(fail("RAYS_RENDER_CHECKPOINT_EVERY requires one path-traced still and a positive sample count.".into())),
+            };
+            let batch = (1..=max_batch).rev().find(|n| samples % n == 0 && checkpoint_every.is_none_or(|step| step % n == 0));
+            let checkpoints = checkpoint_every.map(|interval| {
+                let source = workspace_doc::to_text(doc)?;
+                let wavefront = std::env::var_os("RAYS_PT_WAVEFRONT");
+                let identity = (source, &doc.import_sources, camera, width, height, samples, first, batch, wavefront);
+                crate::render_checkpoint::Checkpoints::new(std::path::Path::new(path), interval, identity)
+                    .map_err(|e| fail(format!("prepare render checkpoint: {e}")))
+            }).transpose()?;
             let mut raster_canvas: Option<rays::canvas::Canvas> = None;
             let mut tracer_slot: Option<trace::PathTracer> = None;
             let rendered = (|| -> Result<(), Diagnostic> {
@@ -818,14 +831,29 @@ pub mod workspace {
                 trace::set_lights(tracer, &scene_input.lights)?;
                 trace::set_world(tracer, walk::world(scene).as_ref())?;
                 trace::reset(tracer);
+                if let Some(checkpoints) = &checkpoints {
+                    trace::enable_checkpoints(tracer)?;
+                    if let Some((count, data)) = checkpoints.latest(samples).map_err(|e| format!("load render checkpoint: {e}"))? {
+                        trace::restore_checkpoint(tracer, &camera, count, &data)?;
+                        eprintln!("render resumed_samples={count}");
+                    }
+                }
                 let started = std::time::Instant::now();
                 let report = std::env::var_os("RAYS_RENDER_PROGRESS").is_some();
                 let mut progress = -1;
                 while trace::samples(tracer) < samples {
                     trace::render(tracer, &camera)?;
                     trace::flush(tracer)?;
+                    let count = trace::samples(tracer);
+                    if let Some(checkpoints) = &checkpoints {
+                        if count < samples && count % checkpoints.interval == 0 {
+                            checkpoints.save(count, &trace::checkpoint(tracer)?)
+                                .map_err(|e| format!("save render checkpoint: {e}"))?;
+                            eprintln!("render checkpoint_samples={count}");
+                        }
+                    }
                     if report {
-                        let percent = 100 * trace::samples(tracer) / samples;
+                        let percent = 100 * count / samples;
                         if percent / 5 != progress {
                             progress = percent / 5;
                             eprintln!("RAYS_PROGRESS {percent}");

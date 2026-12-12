@@ -336,3 +336,9 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   density floor and gamma and frames farther from the left slab. The new
   transport regression checks a nonuniform two-cell field against its analytic
   transmittance to distinguish sample-time cutoff from a baked ramp.
+- After host memory pressure interrupted both long stills, the offline exporter
+  gained optional sample checkpoints. `RAYS_RENDER_CHECKPOINT_EVERY=256` saves
+  ungraded film accumulation between chunks of a single still. Rerunning the
+  render with the same output, scene, settings and executable resumes from the
+  latest completed chunk with the next random stream. The new CLI regression
+  compares resumed and uninterrupted output byte for byte.
