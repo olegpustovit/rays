@@ -240,6 +240,8 @@ pub struct T {
     last_node: Option<LastNode>,
     times: Arc<Mutex<HashMap<i64, NodeTiming>>>,
     closed: bool,
+    /// run at close: the owners that registered while cooking this session release their state
+    hooks: mem::session_hooks::Hooks,
     materialized: Vec<(Output, rdk_core::geometry::T)>,
     /// Some in a worker snapshot while it records its cache traffic
     journal: Option<Vec<CacheEvent>>,
@@ -340,6 +342,7 @@ pub fn create(max_entries: i64, max_payload_bytes: i64) -> Result<T, String> {
         last_node: None,
         times: Arc::new(Mutex::new(HashMap::new())),
         closed: false,
+        hooks: mem::session_hooks::new(),
         materialized: Vec::new(),
         journal: None,
         parallel_override: None,
@@ -1202,6 +1205,7 @@ fn snapshot(session: &T) -> T {
         last_node: None,
         times: Arc::new(Mutex::new(HashMap::new())),
         closed: session.closed,
+        hooks: mem::session_hooks::new(),
         materialized: session.materialized.clone(),
         journal: None,
         parallel_override: Some(false),
@@ -1742,6 +1746,11 @@ fn release_dropped(session: &mut T, result: &Result<Output, Diagnostic>) {
 /// forwarders. `cpu_consumers` declares the root's external use; `None` is unknown, zero is a known
 /// resident consumer. Counts are scoped to this cook.
 pub fn cook(session: &mut T, cpu_consumers: Option<i64>, context: &context::T, n: &node::T) -> Result<Output, Diagnostic> {
+    let hooks = session.hooks.clone();
+    mem::session_hooks::enter(&hooks, || cook_in(session, cpu_consumers, context, n))
+}
+
+fn cook_in(session: &mut T, cpu_consumers: Option<i64>, context: &context::T, n: &node::T) -> Result<Output, Diagnostic> {
     if session.closed {
         return Err(traced(n, crate::support::diagnostic("session_closed", "cannot cook with a closed procedural session")));
     }
@@ -1850,6 +1859,7 @@ pub fn clear(session: &mut T) {
 pub fn close(session: &mut T) {
     if !session.closed {
         clear(session);
+        mem::session_hooks::run(&session.hooks);
         session.closed = true;
     }
 }

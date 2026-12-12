@@ -511,6 +511,8 @@ pub fn node(options: &NodeOptions, build_body: BuildFn, inputs: &[node::T]) -> R
         let (label_owned, inputs_owned, arguments_owned) = (label.to_owned(), inputs.to_vec(), arguments);
         let evaluator_slot = Arc::new(Mutex::new(None::<session::T>));
         let graph_slot = Arc::new(Mutex::new(None::<Reused>));
+        // the evaluator and the reused graph are released when the session that cooked them closes
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (build_body, geometry_inputs, cache, slots, kind) = (build_body.clone(), geometry_inputs.clone(), cache.clone(), slots.clone(), kind.clone());
         let made = build::make(
             build::Args {
@@ -525,6 +527,16 @@ pub fn node(options: &NodeOptions, build_body: BuildFn, inputs: &[node::T]) -> R
             None,
             Arc::new(move |node_id, context, payloads| {
                 let evaluator = Arc::clone(&evaluator_slot);
+                let graph_owned = Arc::clone(&graph_slot);
+                let owner_flag = Arc::clone(&released);
+                let owned_evaluator = Arc::clone(&evaluator_slot);
+                mem::session_hooks::register_once(&owner_flag, move || {
+                    let closed = owned_evaluator.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                    if let Some(mut closed) = closed {
+                        session::close(&mut closed);
+                    }
+                    *graph_owned.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                });
                 let graph = GraphReuse { slot: &graph_slot, reusable: graph_reusable && slots.is_empty() };
                 let _scope = argument_scope(kind.clone(), slots.clone(), arguments_owned.clone(), cache.clone());
                 let wrong = geometry_inputs

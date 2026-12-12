@@ -404,6 +404,8 @@ pub(crate) struct Data {
     retired_buffers: RefCell<Vec<(Buffer, Option<i64>)>>,
     retired_scopes: RefCell<Vec<ScopeRetirement>>,
     solver_scratch: RefCell<Option<SolverScratch>>,
+    /// pending while the session that cooks the solver scratch is open: its close releases the scratch
+    scratch_hook: Arc<std::sync::atomic::AtomicBool>,
     resident_outputs: RefCell<Vec<((Buffer, i64), (Buffer, i64))>>,
     resident_values: RefCell<Vec<Value>>,
     retired_runs: Rc<RefCell<Vec<run::T>>>,
@@ -573,6 +575,7 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
         retired_buffers: RefCell::new(vec![]),
         retired_scopes: RefCell::new(Vec::new()),
         solver_scratch: RefCell::new(None),
+        scratch_hook: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         resident_outputs: RefCell::new(Vec::new()),
         resident_values: RefCell::new(Vec::new()),
         retired_runs,
@@ -3879,6 +3882,16 @@ fn new_scope(t: &T, uint32: bool, signed: bool, resolve: Option<core_exec::Resol
         drain_retired(t, &queue);
     }
     let id = NEXT_SCOPE.fetch_add(1, Ordering::SeqCst);
+    // the solver scratch goes when the session that cooks it closes (outside a session it stays until host close)
+    let host_id = t.0.id;
+    mem::session_hooks::register_once(&t.0.scratch_hook, move || {
+        // the host's data lives on the thread that created it: another thread leaves the scratch to the host's close
+        let data = HOSTS.with(|hosts| hosts.borrow().get(&host_id).and_then(std::rc::Weak::upgrade));
+        if let Some(data) = data {
+            let owner = T(data);
+            if !owner.0.closed.get() { release_scratch(&owner); }
+        }
+    });
     let reuse_scratch = uint32 && resolve.is_some();
     if reuse_scratch {
         flow_eval::device::prune_readers();

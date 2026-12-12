@@ -836,6 +836,10 @@ These five failures reproduce on pre-volume `afe0b4b8c` with the atlas cases run
 ## Resident solver validation
 
 - On macOS, `cargo t -p flow_sop` timed out after four minutes. A separate `--list` run was still compiling `rdk_geom` and `flow_ir` under the runner's build subprocess. No test case had started.
+- Session close hooks (`mem::session_hooks`): the solver registers `release_scratch` for its host, and the Lisp node registers its per-node evaluator and graph close, both with the session being cooked. Counted in one run: hooks registered and run at each session close, the evaluator closed, the host found and released. The arena is freed at session close.
+- Still held after both sessions close: 27 buffers, 6 from the test's fixtures and 21 from the device and reference runs' last state (`kept_value` in `flow_ir`). Clearing the Lisp body cache does not release them. The owner is not identified. The ink test therefore asserts only the arena is freed; the budget and held-count regression is not yet in place.
+- `gpu_ink_refined_keeps_state_resident` ran 5 times on the hook branch: 4 pass, 1 fails with one allocation at warm frame 58. The device session now starts cold after the reference session releases the arena, so the 50-frame warm-up is marginal for some runs. Not yet investigated.
+
 ## Solver scratch ownership (open before merge)
 
 - The solver scratch (`host::release_scratch`: arena, rings, spares, 104 MiB at 128^3) is still released only by an explicit call or at `host::close`. Nothing ties it to the session or node that owns it.
