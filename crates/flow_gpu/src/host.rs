@@ -1762,6 +1762,27 @@ impl Scope {
     }
 
     /// a slot's buffer sizes repeat the last draw's; close hands them back
+    /// Releases retired scopes, oldest first, until `slot` holds a spare or free buffer `permitted`
+    /// accepts for `bytes`. Returns false when nothing in flight is left to release.
+    fn reclaim_until(&self, slot: &HSlot, bytes: i64, permitted: &dyn Fn(&Buffer) -> bool) -> bool {
+        loop {
+            let next = {
+                let mut retired = self.t.0.retired_scopes.borrow_mut();
+                if retired.is_empty() { return false; }
+                retired.sort_by_key(|scope| scope.epoch);
+                retired.remove(0)
+            };
+            if b::complete_through(&self.queue, next.epoch).is_err() {
+                self.t.0.retired_scopes.borrow_mut().push(next);
+                return false;
+            }
+            next.release(&self.t, &self.queue);
+            let fit = slot.spare.borrow().iter().any(|(buffer, n)| *n == bytes && permitted(buffer))
+                || slot.free.borrow().get(&bytes).is_some_and(|bs| bs.iter().any(|buffer| permitted(buffer)));
+            if fit { return true; }
+        }
+    }
+
     fn alloc(&self, slot: &HSlot, bytes: i64) -> Result<(Buffer, i64), Diagnostic> {
         self.alloc_with_trim(slot, bytes, false, false)
     }
@@ -1779,6 +1800,11 @@ impl Scope {
             if let Some(at) = bs.iter().rposition(permitted) {
                 return Ok((bs.swap_remove(at), bytes));
             }
+        }
+        // retired scopes still in flight are the only buffers left to reuse: release them oldest first
+        // (waiting on the device for each) until one fits, rather than creating past the warm set
+        if self.reclaim_until(slot, bytes, &permitted) {
+            return self.alloc_with_trim(slot, bytes, trim, narrow);
         }
         // a large buffer comes from what retained outputs gave back; sizes by class, so a mesh
         // whose count moves between frames finds one
