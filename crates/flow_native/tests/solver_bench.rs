@@ -824,9 +824,8 @@ fn ink_replay_courant_ramp() {
     assert_ne!(evaluated.first().map(|frame| &frame.1), evaluated.last().map(|frame| &frame.1), "the flow must move dye over the run");
 }
 
-/// A replayed ink step whose speed exceeds the substep cap: the device counts the overflow, the host reads the counter
-/// through the frame-delayed channel, invalidates the replays it covers (the next frame evaluates). Detection, not
-/// parity: the overflowed replayed frame is only flagged once its counter is read, so its output is not compared here.
+/// A replayed ink step whose speed exceeds the substep slots: the device clamps it to them and counts the step, on the
+/// replayed and the evaluated path alike. Replay must still equal evaluation exactly, frame by frame.
 fn ink_replay_overflow_detected() {
     const FRAMES: i64 = 16;
     let (host, _, config) = native();
@@ -864,20 +863,35 @@ fn ink_replay_overflow_detected() {
       (graph simulation :context sop (sop/overflow_probe (sop/overflow_seed) (sop/overflow_source))))"#;
     let checked = check_solver(source, &factories);
     let root = lower_solver(&checked, factories, config);
-    flow_sop::volume_kernel::enable_replay();
-    let mut session = session::create(8, 24 << 20).unwrap();
-    for frame in 0..FRAMES {
-        let ctx = context::create(context::Options { frame: Some(frame), state_epoch: Some(1), ..Default::default() }).unwrap();
-        let output = ok(session::cook(&mut session, None, &ctx, &root));
-        let volume = payload::volume(&output.payload).unwrap();
-        ok(volume::materialise(&volume));
-    }
-    session::close(&mut session);
+    let run = |epoch, replay: bool| {
+        if replay { flow_sop::volume_kernel::enable_replay() } else { flow_sop::volume_kernel::disable_replay() }
+        let mut session = session::create(8, 24 << 20).unwrap();
+        let mut frames = Vec::new();
+        for frame in 0..FRAMES {
+            let ctx = context::create(context::Options { frame: Some(frame), state_epoch: Some(epoch), ..Default::default() }).unwrap();
+            let before = host::stats(&host).resident_dispatches;
+            let output = ok(session::cook(&mut session, None, &ctx, &root));
+            let dispatches = host::stats(&host).resident_dispatches - before;
+            let volume = payload::volume(&output.payload).unwrap();
+            ok(volume::materialise(&volume));
+            let bits = volume::find(&volume, "dye").unwrap().values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+            frames.push((dispatches, bits));
+        }
+        session::close(&mut session);
+        frames
+    };
+    let overflows_before = host::ink_overflow_count(&host);
+    let replayed = run(1, true);
     let (_, replays) = host::solver_recording_counts(&host);
-    let overflows = host::ink_overflow_count(&host);
+    let counted = host::ink_overflow_count(&host) - overflows_before;
+    let evaluated = run(2, false);
     host::close(&host);
     assert!(replays > 0, "the constant source must replay ink steps");
-    assert!(overflows > 0, "a replayed step past the substep cap must report its overflow through the counter");
+    assert!(counted > 0, "steps past the substep slots must be counted by the device");
+    for (frame, ((replay_dispatches, replay_bits), (eval_dispatches, eval_bits))) in replayed.iter().zip(&evaluated).enumerate() {
+        assert_eq!(replay_dispatches, eval_dispatches, "frame {frame}: replayed and evaluated dispatch counts");
+        assert!(replay_bits == eval_bits, "frame {frame}: a replayed frame changed dye");
+    }
 }
 
 fn ink_transport_schedule_parity(limited: bool) {

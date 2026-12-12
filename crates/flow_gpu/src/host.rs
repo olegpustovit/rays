@@ -22,7 +22,7 @@ use rays_diagnostic::Diagnostic;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::thread::ThreadId;
 
@@ -263,11 +263,10 @@ struct SolverScratch {
     /// buffers of retired publication rings, still charged, reused by size by the next ring (capped)
     spare: Vec<Buffer>,
     predecessor: Option<usize>,
-    /// the device's substep-overflow counter (word 1 of this solver's ink `last` buffer), when its step scheduled ink
-    ink_last: Option<Buffer>,
-    /// the counter as last read, and the overflow flags of replays submitted since (read only once they complete)
-    ink_seen: u32,
-    overflow_pending: Vec<(i64, Arc<AtomicBool>)>,
+    /// the device's substep-overflow counter of this solver's ink schedule, when its step scheduled ink
+    ink_last: Option<InkCounter>,
+    /// the epoch of the newest replay whose counter is not read yet (read once it completes)
+    ink_pending: Option<i64>,
 }
 
 struct SlotRecording {
@@ -392,6 +391,7 @@ pub(crate) struct Data {
     solver_recordings: Cell<u64>,
     solver_replays: Cell<u64>,
     ink_overflows: Cell<u64>,
+    ink_warned: Cell<bool>,
     sparse_volume_dispatches: Cell<i64>,
     binary16_storage: bool,
     id: i64,
@@ -418,7 +418,7 @@ pub(crate) struct Data {
     retired_scopes: RefCell<Vec<ScopeRetirement>>,
     solver_scratch: RefCell<Option<SolverScratch>>,
     /// the device's last substep count, one per solver (keyed by its count cell): the schedule kernel bounds each step by it
-    ink_last: RefCell<Vec<(std::sync::Weak<std::sync::atomic::AtomicU32>, Buffer)>>,
+    ink_last: RefCell<Vec<(std::sync::Weak<std::sync::atomic::AtomicU32>, InkCounter)>>,
     /// pending while the session that cooks the solver scratch is open: its close releases the scratch
     scratch_hook: Arc<std::sync::atomic::AtomicBool>,
     resident_outputs: RefCell<Vec<((Buffer, i64), (Buffer, i64))>>,
@@ -609,6 +609,7 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
         solver_recordings: Cell::new(0),
         solver_replays: Cell::new(0),
         ink_overflows: Cell::new(0),
+        ink_warned: Cell::new(false),
         sparse_volume_dispatches: Cell::new(0),
         adopted_cache: RefCell::new(vec![]),
         adopted_uploaded_bytes: Cell::new(0),
@@ -987,7 +988,7 @@ struct SState {
     table: Vec<Rc<Placeholder>>,
     ink_transport: Option<ink::Transport>,
     ink_schedule_result: Option<(Buffer, core_exec::InkSubsteps)>,
-    ink_last: Option<Buffer>,
+    ink_last: Option<InkCounter>,
     literal_extents: Vec<(usize, f64)>,
     ledger: bool,
     reuse_scratch: bool,
@@ -1763,8 +1764,7 @@ impl Scope {
                     let holders = arena.slots.lease_count(destination).saturating_sub(1 + arena.current.lease.is_some() as usize);
                     let dispatches = self.s.borrow().dispatched;
                     if let Some(last) = self.s.borrow().ink_last.clone() { arena.ink_last = Some(last); }
-                    let overflowed = Arc::new(AtomicBool::new(false));
-                    arena.slots.cache(destination, Arc::new(Published { reads, entry, dispatches, overflowed }), holders);
+                    arena.slots.cache(destination, Arc::new(Published { reads, entry, dispatches }), holders);
                 }
             }
             for (current, previous) in arena.current.outputs.iter_mut().zip(&arena.previous.outputs) {
@@ -3908,12 +3908,6 @@ fn new_scope(t: &T, uint32: bool, signed: bool, resolve: Option<core_exec::Resol
     if !t.0.retired_buffers.borrow().is_empty() {
         drain_retired(t, &queue);
     }
-    // An evaluated scope may submit its own ink schedule, which rewrites the overflow counter: settle the pending
-    // replays first (read if they completed, else invalidate them), so the counter is only read between replays.
-    if let Some(arena) = t.0.solver_scratch.borrow_mut().as_mut() {
-        probe_overflows(t, arena, b::completed_epoch(&queue));
-        for (_, flag) in arena.overflow_pending.drain(..) { flag.store(true, Ordering::Relaxed); }
-    }
     let id = NEXT_SCOPE.fetch_add(1, Ordering::SeqCst);
     // the solver scratch goes when the session that cooks it closes (outside a session it stays until host close)
     let host_id = t.0.id;
@@ -4191,13 +4185,37 @@ pub fn trim_resident_scratch(t: &T) -> i64 {
     released + run::trim_free(&t.0.shared, i64::MAX)
 }
 
+/// The device's substep-overflow counter of one solver's ink schedule (word 1 of its `last` buffer). It only grows, so
+/// `seen` holds the value last read and each read reports the steps counted since.
+#[derive(Clone)]
+pub(crate) struct InkCounter {
+    pub(crate) buffer: Buffer,
+    seen: Rc<Cell<u32>>,
+}
+
 impl T {
+    /// Diagnostic: report the overflows the device counted since the last read. Reads only a completed counter.
+    pub(crate) fn note_ink_overflows(&self, counter: &InkCounter) {
+        let Ok(bytes) = gpu_r(b::read_buffer(&counter.buffer, 4, 4)) else { return };
+        let count = u32::from_le_bytes(bytes.try_into().expect("overflow counter word"));
+        let new = count.wrapping_sub(counter.seen.get());
+        if new == 0 { return; }
+        counter.seen.set(count);
+        self.0.ink_overflows.set(self.0.ink_overflows.get() + u64::from(new));
+        if !self.0.ink_warned.replace(true) {
+            eprintln!("warning: ink transport needed more than {0} substeps on some step; those steps are clamped to {0} (less accurate, the same on replay and on evaluation)", ink::MAX_SUBSTEPS);
+        }
+        if std::env::var_os("RAYS_INK_SUBSTEPS").is_some() {
+            eprintln!("ink-overflow: {new} step(s) clamped to {}", ink::MAX_SUBSTEPS);
+        }
+    }
+
     /// The device's last substep count for the solver that holds `history`: created once, zero before its first count.
-    pub(crate) fn ink_last(&self, history: &flow_ir::core_exec::InkSubsteps) -> Result<Buffer, Diagnostic> {
+    pub(crate) fn ink_last(&self, history: &flow_ir::core_exec::InkSubsteps) -> Result<InkCounter, Diagnostic> {
         let d = &*self.0;
         let mut kept = d.ink_last.borrow_mut();
-        if let Some((_, buffer)) = kept.iter().find(|(weak, _)| weak.upgrade().is_some_and(|live| Arc::ptr_eq(&live, history))) {
-            return Ok(buffer.clone());
+        if let Some((_, counter)) = kept.iter().find(|(weak, _)| weak.upgrade().is_some_and(|live| Arc::ptr_eq(&live, history))) {
+            return Ok(counter.clone());
         }
         let buffer = gpu_r(b::create_mapped_buffer(&device_of(self), BufferDescriptor {
             label: Some("Flow ink substep count".to_owned()), size: 8, usage: vec![BufferUsage::Storage, BufferUsage::CopyDst],
@@ -4209,8 +4227,9 @@ impl T {
         gpu_r(b::flush_mapped(&buffer, 8))?;
         d.resident_buffers.set(d.resident_buffers.get() + 1);
         mem::charge(&RESIDENT_OWNER, resident_bytes(&buffer));
-        kept.push((Arc::downgrade(history), buffer.clone()));
-        Ok(buffer)
+        let counter = InkCounter { buffer, seen: Rc::new(Cell::new(0)) };
+        kept.push((Arc::downgrade(history), counter.clone()));
+        Ok(counter)
     }
 }
 
@@ -4267,8 +4286,8 @@ pub fn close(t: &T) {
     }
     run::close_pool(&d.shared);
     release_scratch(t);
-    for (_, buffer) in d.ink_last.borrow_mut().drain(..) {
-        destroy_resident(&buffer);
+    for (_, counter) in d.ink_last.borrow_mut().drain(..) {
+        destroy_resident(&counter.buffer);
     }
     let mut doomed: Vec<Buffer> = vec![];
     doomed.extend(d.iota.borrow_mut().take().map(|x| x.0));
@@ -4480,7 +4499,7 @@ pub fn solver_recording_counts(t: &T) -> (u64, u64) {
     (t.0.solver_recordings.get(), t.0.solver_replays.get())
 }
 
-/// Substep overflows the device reported on replayed ink steps (their replays were invalidated).
+/// Steps the device counted as needing more substeps than the slots: clamped to them, on every path.
 #[doc(hidden)]
 pub fn ink_overflow_count(t: &T) -> u64 {
     t.0.ink_overflows.get()
@@ -4643,8 +4662,6 @@ struct Published {
     reads: Vec<usize>,
     entry: Arc<dyn flow_ir::flow_ir::gpu::Replay>,
     dispatches: i64,
-    /// set when the device's overflow counter moved while a replay of this step was pending: it is no longer replayed
-    overflowed: Arc<AtomicBool>,
 }
 
 impl flow_ir::flow_ir::gpu::Replay for Published {
@@ -4657,24 +4674,13 @@ impl flow_ir::flow_ir::gpu::Replay for Published {
     }
 }
 
-/// Reads the device's overflow counter once every pending replay has completed; never waits. A moved counter means a
-/// substep overflow ran since the last read, so the replays pending then are invalidated (the next frame evaluates) and
-/// the overflows are counted.
+/// Reads the device's overflow counter once the newest pending replay has completed. Diagnostic only: the clamp is already
+/// in the replayed result, so the read never decides what a frame computes.
 fn probe_overflows(t: &T, arena: &mut SolverScratch, completed: i64) {
-    let (Some(last), Some(&(newest, _))) = (arena.ink_last.as_ref(), arena.overflow_pending.last()) else { return };
-    if newest > completed { return; }
-    let Ok(bytes) = gpu_r(b::read_buffer(last, 4, 4)) else { return };
-    let count = u32::from_le_bytes(bytes.try_into().expect("overflow counter word"));
-    if count != arena.ink_seen {
-        let overflows = count.wrapping_sub(arena.ink_seen) as u64;
-        t.0.ink_overflows.set(t.0.ink_overflows.get() + overflows);
-        for (_, flag) in &arena.overflow_pending { flag.store(true, Ordering::Relaxed); }
-        if std::env::var_os("RAYS_INK_SUBSTEPS").is_some() {
-            eprintln!("ink-overflow: {overflows} substep overflow(s), {} replay(s) invalidated", arena.overflow_pending.len());
-        }
-        arena.ink_seen = count;
-    }
-    arena.overflow_pending.clear();
+    let Some(epoch) = arena.ink_pending else { return };
+    if epoch > completed { return; }
+    arena.ink_pending = None;
+    if let Some(counter) = arena.ink_last.as_ref() { t.note_ink_overflows(counter); }
 }
 
 /// Replays the cached step that follows the solver's last step, if one passes `accept` and its slot is free:
@@ -4699,7 +4705,7 @@ fn replay(t: &T, accept: &dyn Fn(&dyn flow_ir::flow_ir::gpu::Replay) -> bool) ->
         }
         let Some(cached) = arena.slots.cached(destination).cloned() else { continue };
         let fits = cached.as_any().downcast_ref::<Published>()
-            .is_some_and(|published| accept(published.entry.as_ref()) && !published.overflowed.load(Ordering::Relaxed));
+            .is_some_and(|published| accept(published.entry.as_ref()));
         if fits { chosen = Some((destination, cached)); break; }
     }
     let (destination, cached) = chosen?;
@@ -4718,7 +4724,7 @@ fn replay(t: &T, accept: &dyn Fn(&dyn flow_ir::flow_ir::gpu::Replay) -> bool) ->
     for retired in &mut arena.retired_slots {
         for slot in 0..retired.len() { retired.mark_used(slot, epoch); }
     }
-    if arena.ink_last.is_some() { arena.overflow_pending.push((epoch, published.overflowed.clone())); }
+    if arena.ink_last.is_some() { arena.ink_pending = Some(epoch); }
     arena.predecessor = Some(destination);
     let entry = published.entry.clone();
     let published_dispatches = published.dispatches;

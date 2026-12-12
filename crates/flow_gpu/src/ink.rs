@@ -4,8 +4,8 @@
 use super::*;
 use std::sync::atomic::Ordering::Relaxed;
 
-// The refined hero reaches 28 and grows by at most three substeps per frame.
-const MAX_SUBSTEPS: u32 = 32;
+// Every step records these slots: a step that needs more is clamped to them, and the device counts it.
+pub(super) const MAX_SUBSTEPS: u32 = 32;
 const DISPATCH_BYTES: i64 = 12;
 
 pub(super) struct Transport {
@@ -14,8 +14,8 @@ pub(super) struct Transport {
     dt: f64,
     cap: u32,
     history: core_exec::InkSubsteps,
-    /// the device's count of the last step: the schedule kernel bounds this step by it
-    last: Buffer,
+    /// the device's substep-overflow counter for this solver (the schedule kernel increments it on a clamp)
+    last: InkCounter,
     parameters: Buffer,
     correction: Buffer,
     arguments: Buffer,
@@ -66,7 +66,7 @@ impl Scope {
         let correction = scratch(32)?;
         // Reserve once for every possible warm bound, including an increase after a replay.
         let arguments = scratch(DISPATCH_BYTES * (2 + 2 * i64::from(MAX_SUBSTEPS)))?;
-        // The recording always covers every substep slot; the device applies the bound from its own last count.
+        // The recording always covers every substep slot; the device clamps the count to them.
         let cap = MAX_SUBSTEPS;
         let last = self.t.ink_last(&history)?;
         let original_storage = self.alloc_with_trim(&slot, n * 12, true, false)?;
@@ -80,12 +80,13 @@ impl Scope {
     }
 
     pub(super) fn check_ink_transport(&self) -> Result<(), Diagnostic> {
-        let (result, pending) = {
+        let (result, pending, counter) = {
             let state = self.s.borrow();
-            (state.ink_schedule_result.clone(), state.ink_transport.is_some())
+            (state.ink_schedule_result.clone(), state.ink_transport.is_some(), state.ink_last.clone())
         };
         if let Some((result, history)) = result {
             let count = self.read_count(&result)?;
+            if let Some(counter) = &counter { self.t.note_ink_overflows(counter); }
             history.store(if count == 0 { core_exec::INK_SUBSTEPS_OVERFLOW } else { count as u32 }, Relaxed);
             if std::env::var_os("RAYS_INK_SUBSTEPS").is_some() {
                 if count == 0 {
@@ -142,7 +143,7 @@ impl Transport {
         let compiled = pipelines::get(&scope.t.0.pipelines, kernels::ink_schedule())?;
         gpu_r(b::set_pipeline(encoder, &compiled.pipeline))?;
         gpu_r(b::set_bytes(encoder, 1, &bytes))?;
-        for (binding, buffer) in [(0, &self.extent), (2, &self.parameters), (3, &self.correction), (4, &self.arguments), (5, tiles.unwrap_or(&self.extent)), (6, &self.last)] {
+        for (binding, buffer) in [(0, &self.extent), (2, &self.parameters), (3, &self.correction), (4, &self.arguments), (5, tiles.unwrap_or(&self.extent)), (6, &self.last.buffer)] {
             gpu_r(b::set_buffer(encoder, binding, buffer))?;
         }
         gpu_r(b::dispatch_threads(encoder, (1, 1, 1), (1, 1, 1)))?;
