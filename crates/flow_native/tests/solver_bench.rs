@@ -610,7 +610,7 @@ fn ink_limited_parity() {
             ":dye (array/vec3 n [k (* k 0.5) 0.0])",
             ":dye (exact (grid_map s (fn [(p : vec3)] [(* k p.x) (* k p.y) (* k p.z)])))",
         );
-    solver_parity_source_shared("ink_limited", true, &source);
+    solver_parity_source("ink_limited", true, &source);
 }
 
 fn ink_limited_transport_native_parity() {
@@ -648,7 +648,7 @@ fn force_parity_probe_contract() {
     assert!(force_parity_armed_from(Some("1")));
 }
 
-// The limited ink fixture has the same typed graph on the CPU and GPU.
+// Both reference and device cooks use the same typed solver graph.
 // Switch the resident executor between cooks so checking and lowering are shared.
 struct ParityBackend {
     native: Arc<dyn gpu::Backend>,
@@ -669,7 +669,7 @@ impl gpu::Backend for ParityBackend {
     }
 }
 
-fn solver_parity_source_shared(solver: &str, tier_b: bool, source: &str) {
+fn solver_parity_source(solver: &str, tier_b: bool, source: &str) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (host, _, mut config) = native();
     let backend = Arc::new(ParityBackend { native: config.backend.take().unwrap(), enabled: AtomicBool::new(false) });
@@ -692,31 +692,6 @@ fn solver_parity_source_shared(solver: &str, tier_b: bool, source: &str) {
         volume::materialise(&got).unwrap();
         frames.push((frame, want, got, host::stats(&host).resident_dispatches > before));
     }
-    session::close(&mut device_session);
-    host::close(&host);
-    assert_parity(solver, tier_b, frames);
-}
-
-fn solver_parity_source(solver: &str, tier_b: bool, source: &str) {
-    let (host, _, config) = native();
-    let cpu = root(source, "simulation", gpu::default());
-    let device = root(source, "simulation", config);
-    let mut cpu_session = session::create(8, 8 << 20).unwrap();
-    let mut device_session = session::create(8, 8 << 20).unwrap();
-    // Cook and materialise first, then close the device before asserting: a mismatch must not
-    // unwind through live GPU Drop (that hung cargo-t to the 60 s run cap).
-    let mut frames = Vec::with_capacity(2);
-    for frame in 0..2 {
-        let before = host::stats(&host);
-        let want = payload::volume(&cook(&mut cpu_session, &cpu, frame).payload).unwrap();
-        let got = payload::volume(&cook(&mut device_session, &device, frame).payload).unwrap();
-        // Materialise while the host still holds device storage; asserts run after close.
-        volume::materialise(&want).unwrap();
-        volume::materialise(&got).unwrap();
-        let dispatches = host::stats(&host).resident_dispatches > before.resident_dispatches;
-        frames.push((frame, want, got, dispatches));
-    }
-    session::close(&mut cpu_session);
     session::close(&mut device_session);
     host::close(&host);
     assert_parity(solver, tier_b, frames);
