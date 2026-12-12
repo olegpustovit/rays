@@ -408,7 +408,29 @@ pub(crate) fn recycled_at_most(pool: &Pool, device: &Device, length: i64, maximu
         return Some(found);
     }
     reclaim(pool, device);
-    take_free(pool, length, maximum)
+    if let Some(found) = take_free(pool, length, maximum) {
+        return Some(found);
+    }
+    // A holder that another thread is still reading gives its buffer back when the read ends: its
+    // release is deferred by drain_pool. Wait for those reads (serving the owner's requests meanwhile)
+    // before a miss creates a buffer. Bounded: about a second.
+    for _ in 0..5000 {
+        if !readers_pending(pool) { break; }
+        service();
+        std::thread::sleep(std::time::Duration::from_micros(200));
+        drain_pool(pool);
+        if let Some(found) = take_free(pool, length, maximum) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Some released holder is still being read on another thread (drain_pool keeps it for the next drain).
+fn readers_pending(pool: &Pool) -> bool {
+    let released = pool.0.shared.released.lock().unwrap().clone();
+    let s = pool.0.s.borrow();
+    released.iter().any(|id| s.held.get(id).is_some_and(|(_, _, fate)| fate.readers.load(Ordering::SeqCst) > 0))
 }
 
 // Only returned buffers are eligible. Retained holders can still be read by
