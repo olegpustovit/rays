@@ -845,3 +845,4 @@ These five failures reproduce on pre-volume `afe0b4b8c` with the atlas cases run
   14,165 pixels. The fixture allows less than 0.5% of pixels to differ by that amount.
 - `source_netwerk_fixture_overview` and `source_netwerk_fixture_zoom` each
   dispatch four extra regions across the still-camera frames. The expected count is zero.
+- Heavy ink (volumetrics): E_VOLUME_SCATTERING requires the same scattering coefficient in every channel, so the renderer only takes grey scattering. Per-channel absorption works, but an inky material cannot get a per-channel albedo, so its blue hue has to come from absorption alone. Chromatic scattering would be the proper renderer fix. ponytail: revisit when the volume path accepts a per-channel scattering vector (trigger: an ink look that needs a saturated steel-blue albedo).
