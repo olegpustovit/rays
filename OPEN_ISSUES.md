@@ -342,3 +342,15 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   render with the same output, scene, settings and executable resumes from the
   latest completed chunk with the next random stream. The new CLI regression
   compares resumed and uninterrupted output byte for byte.
+- Fine voxel checker texture remains on thin edges, particularly at the upper
+  right of the approved landscape. Replace trilinear density reconstruction
+  with tricubic or B-spline sampling and retain the sample-time remap.
+- The reference has more and smaller folds at the same framing. A larger dye
+  grid or flow-map detail using the new bake are candidates for the next pass.
+- At frame 270, the final 1920×1080 landscape and 1080×1920 portrait used
+  1024 spp and traced in 79.7 and 68.4 minutes respectively. Both saved the
+  three 256-sample checkpoints. The 640×360 sequence has 120 frames at 64 spp
+  (220–339), with median output-frame cook and trace times of 975 ms and
+  36.9 s. The verified JPEGs, comparisons and timing CSVs are under
+  `D:/rays-vol-out/hero/round4`. The approved white plume artifacts are under
+  `D:/rays-vol-out/hero/round2`.
