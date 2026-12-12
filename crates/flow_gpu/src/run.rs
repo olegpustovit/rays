@@ -1152,7 +1152,7 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
         }
     }
     let groups_buffer = if counted.is_some() && o.count.is_some() { Some(ensure(d, &mut st.groups, &mut st.creations, false, 12)?) } else { None };
-    let uniforms = st.uniforms.clone();
+    let uniforms = &st.uniforms;
     let encode = |commands: &Commands| -> Result<(), Diagnostic> {
         let shared = o.encoder.clone();
         let encoder = match &shared {
@@ -1187,7 +1187,7 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
                 gpu(b::set_buffer(&encoder, index + k as i64, output))?;
             }
             let index = index + outputs.len() as i64;
-            gpu(b::set_bytes(&encoder, index, &uniforms))?;
+            gpu(b::set_bytes(&encoder, index, uniforms))?;
             gpu(b::set_buffer(&encoder, index + 1, &status))?;
             if let Some(table) = &table {
                 gpu(b::set_buffer(&encoder, index + 2, table))?;

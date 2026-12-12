@@ -798,6 +798,10 @@ struct Level {
     bound_tables: Vec<Option<(Buffer, i64)>>,
 }
 
+fn resident_array_type(ty: &Ty) -> bool {
+    matches!(ty, Ty::Array(element) if matches!(**element, Ty::Int | Ty::Float | Ty::Vec2 | Ty::Vec3 | Ty::Vec4))
+}
+
 impl Scope {
     fn pack_planes(&self, values: &[Value; 3]) -> Result<Option<Value>, Diagnostic> {
         for value in values {
@@ -1435,9 +1439,7 @@ impl Scope {
             return site.clone();
         }
         self.t.0.site_creations.set(self.t.0.site_creations.get() + 1);
-        let ty = packed.term.ty();
-        let types = [Ty::Array(Box::new(Ty::Int)), Ty::Array(Box::new(Ty::Float)), Ty::Array(Box::new(Ty::Vec2)), Ty::Array(Box::new(Ty::Vec3)), Ty::Array(Box::new(Ty::Vec4))];
-        let run_ = if !flow_ir::packed::gpu_refusals(true, true, packed).is_empty() || !types.contains(ty) {
+        let run_ = if !flow_ir::packed::gpu_refusals(true, true, packed).is_empty() || !resident_array_type(packed.term.ty()) {
             None
         } else {
             self.emit(None, None, packed).ok().map(|msl| run::create(None, &self.t.0.gpu, &self.t.0.pipelines, &msl))
@@ -1770,8 +1772,7 @@ impl Scope {
             return Ok(None);
         }
         // a scalar result (a standalone vector's uniform region) is never a device kernel
-        let types = [Ty::Array(Box::new(Ty::Int)), Ty::Array(Box::new(Ty::Float)), Ty::Array(Box::new(Ty::Vec2)), Ty::Array(Box::new(Ty::Vec3)), Ty::Array(Box::new(Ty::Vec4))];
-        if !tys.iter().all(|ty| types.contains(ty)) {
+        if !tys.iter().all(resident_array_type) {
             return Ok(None);
         }
         let site = self.site(packed);
@@ -2616,20 +2617,21 @@ impl Scope {
     }
 
     fn fill(&self, ty: &Ty, length: i64, v: &Value) -> Result<Option<Value>, Diagnostic> {
-        let row = match (ty, v) {
-            (Ty::Array(t), Value::Float(x)) if **t == Ty::Float => vec![*x],
-            (Ty::Array(t), Value::Vec2(x,y)) if **t == Ty::Vec2 => vec![*x,*y],
-            (Ty::Array(t), Value::Vec3(x,y,z)) if **t == Ty::Vec3 => vec![*x,*y,*z],
-            (Ty::Array(t), Value::Vec4(x,y,z,w)) if **t == Ty::Vec4 => vec![*x,*y,*z,*w],
-            _ => Vec::new(),
+        let (row, width) = match (ty, v) {
+            (Ty::Array(t), Value::Float(x)) if **t == Ty::Float => ([*x, 0.0, 0.0, 0.0], 1),
+            (Ty::Array(t), Value::Vec2(x,y)) if **t == Ty::Vec2 => ([*x, *y, 0.0, 0.0], 2),
+            (Ty::Array(t), Value::Vec3(x,y,z)) if **t == Ty::Vec3 => ([*x, *y, *z, 0.0], 3),
+            (Ty::Array(t), Value::Vec4(x,y,z,w)) if **t == Ty::Vec4 => ([*x, *y, *z, *w], 4),
+            _ => ([0.0; 4], 0),
         };
+        let row = &row[..width];
         if !row.is_empty() && length >= 0 && length <= u32::MAX as i64 / row.len() as i64 && row.iter().all(|x| (*x as f32).is_finite()) {
             let slot = self.range_slot();
             if !self.s.borrow().extra_slots.iter().any(|s| Rc::ptr_eq(s, &slot)) {
                 self.s.borrow_mut().extra_slots.push(slot.clone());
             }
             let buffer = self.alloc(&slot, (length * row.len() as i64 * 4).max(4))?;
-            let result = self.commands().and_then(|(_, encoder)| run::encode_float_fill(&encoder, &self.t.0.pipelines, &buffer.0, length, &row));
+            let result = self.commands().and_then(|(_, encoder)| run::encode_float_fill(&encoder, &self.t.0.pipelines, &buffer.0, length, row));
             return match result {
                 Ok(()) => Ok(Some(self.placeholder(false, true, i64::MAX, None, &slot, ty, buffer, None, length))),
                 Err(e) => { slot.spent.borrow_mut().push(buffer); Err(e) }
