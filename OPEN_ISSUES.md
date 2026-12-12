@@ -710,3 +710,14 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   36.9 s. The verified JPEGs, comparisons and timing CSVs are under
   `D:/rays-vol-out/hero/round4`. The approved white plume artifacts are under
   `D:/rays-vol-out/hero/round2`.
+
+## Windows/Vulkan atlas fixtures
+
+These five failures reproduce on pre-volume `afe0b4b8c` with the atlas cases run separately.
+
+- `source_atlas_fixture_overview` and `source_atlas_fixture_zoom` each read back
+  139,376 payload bytes across four warm frames. The expected total is 3,072 bytes.
+- `source_atlas_fixture_strata` differs from its golden by more than 4/255 in
+  14,165 pixels. The fixture allows less than 0.5% of pixels to differ by that amount.
+- `source_netwerk_fixture_overview` and `source_netwerk_fixture_zoom` each
+  dispatch four extra regions across the still-camera frames. The expected count is zero.
