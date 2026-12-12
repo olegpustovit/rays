@@ -102,21 +102,6 @@ fn smoke_scalar_storage_kernel_parity() {
     host::close(&host);
 }
 
-fn metal_scalar_storage_refusal() {
-    use flow_syntax::value::Value;
-
-    let (host, _, _) = native();
-    let scope = host::resident_exact(&host);
-    let resident = scope.executor();
-    let cells = 8 * 8 * 8;
-    let values = Value::Floats(1, Arc::new(vec![1.0; cells as usize]));
-    assert_eq!(resident.half_fill(cells, 1.0).unwrap_err().code, "E_ARRAY_STORAGE");
-    assert_eq!(resident.half(&values).unwrap_err().code, "E_ARRAY_STORAGE");
-    resident.close();
-    drop(scope);
-    host::close(&host);
-}
-
 // The reference and half cases share this uniform closed-box workload. The
 // fields stay uniform through transport and accumulate their source each step.
 fn smoke_storage_precision(half: bool) {
@@ -133,7 +118,7 @@ fn smoke_storage_precision(half: bool) {
     let mut factories = lisp_sop::factories();
     let scope = host::resident_exact(&host);
     let resident = scope.executor();
-    let compact = half && ogpu_core::impl_::backend().is_ok_and(|name| name == "vulkan");
+    let compact = half;
     factories.push(solver_fixture::fixture_with_storage(resident.as_ref(), "bench_seed", resolution, true, 1.0, compact));
     factories.push(solver_fixture::fixture_with_storage(resident.as_ref(), "bench_source", resolution, true, 0.5, compact));
     resident.close();
@@ -147,15 +132,6 @@ fn smoke_storage_precision(half: bool) {
     let node = lisp_sop::root(&workspace, &workspace.graphs[0]).unwrap();
     mark("lowered");
     let mut session = session::create(8, 24 << 20).unwrap();
-    if half && !compact {
-        let context = context::create(context::Options { frame: Some(0), ..Default::default() }).unwrap();
-        let error = session::cook(&mut session, None, &context, &node).err().expect("native half storage should be refused");
-        assert_eq!(error.code, "E_ARRAY_STORAGE", "{}", rays_diagnostic::to_string(&error));
-        session::close(&mut session);
-        drop(node);
-        host::close(&host);
-        return;
-    }
     let frames = 2;
     let mut output = None;
     for frame in 0..frames {
@@ -1277,19 +1253,10 @@ fn main() {
         ("gpu_ink_256_a", || workload("ink", [256; 3], false)),
         ("gpu_ink_256_b", || workload("ink", [256; 3], true)),
     ];
-    let vulkan = cfg!(any(windows, target_os = "linux"));
-    if vulkan {
-        cases.push(("gpu_smoke_scalar_storage_kernel_parity", smoke_scalar_storage_kernel_parity));
-    } else if cfg!(target_os = "macos") {
-        cases.push(("gpu_smoke_scalar_storage_refusal", metal_scalar_storage_refusal));
-    }
+    cases.push(("gpu_smoke_scalar_storage_kernel_parity", smoke_scalar_storage_kernel_parity));
     if std::env::var("RAYS_SLOW").as_deref() == Ok("1") {
         cases.push(("gpu_smoke_f32_storage_reference", || smoke_storage_precision(false)));
-        if vulkan {
-            cases.push(("gpu_smoke_half_storage_parity", || smoke_storage_precision(true)));
-        } else if cfg!(target_os = "macos") {
-            cases.push(("gpu_smoke_half_storage_workspace_refusal", || smoke_storage_precision(true)));
-        }
+        cases.push(("gpu_smoke_half_storage_parity", || smoke_storage_precision(true)));
     }
     common::window::run(&cases);
 }
