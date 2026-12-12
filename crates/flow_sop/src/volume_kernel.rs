@@ -389,7 +389,7 @@ impl flow_ir::flow_ir::gpu::Replay for ReplayEntry {
     }
 }
 
-/// Replay is opt-in (`RAYS_SOLVER_REPLAY=1`) until the gate passes bit-exact.
+/// Replay is on by default; `RAYS_SOLVER_REPLAY=0` turns it off (the debugging switch).
 static REPLAY_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Turns replay on for this process (the solver benchmark's replay cases).
@@ -400,7 +400,7 @@ pub fn enable_replay() {
 fn replay_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     REPLAY_FORCED.load(std::sync::atomic::Ordering::Relaxed)
-        || *ON.get_or_init(|| std::env::var_os("RAYS_SOLVER_REPLAY").is_some_and(|value| value == "1"))
+        || *ON.get_or_init(|| !std::env::var_os("RAYS_SOLVER_REPLAY").is_some_and(|value| value == "0"))
 }
 
 /// Replays the solver's last step from the ring when this node's cached entry for the next slot pair fits: the

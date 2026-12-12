@@ -216,7 +216,7 @@ pub struct T {
     /// This session's prediction table, kept across cooks (cleared, not reallocated).
     predictions: RefCell<Predictions>,
     /// Payloads of a node's inputs in the current cook, kept across cooks (cleared, not reallocated).
-    payload_pool: Vec<payload::T>,
+    payload_pool: Vec<Vec<payload::T>>,
     clock: Arc<dyn Fn() -> f64 + Send + Sync>,
     max_entries: i64,
     max_payload_bytes: i64,
@@ -1436,7 +1436,9 @@ fn evaluate_branch(memo: &mut Memo, session: &mut T, context: &context::T, root:
 /// the current parent before any journal is applied; a prior branch's eviction may require a
 /// sequential recook. This keeps CLOCK order, retention and counters identical to input-order
 /// execution.
-fn evaluate_many(memo: &mut Memo, session: &mut T, context: &context::T, roots: &[node::T]) -> Result<Vec<(Output, payload::T)>, Diagnostic> {
+/// Evaluates the roots in input order into `out` (payloads only), fanning out to worker threads when that
+/// is safe. The sequential path pushes straight into `out`: no per-cook list.
+fn evaluate_many(memo: &mut Memo, session: &mut T, context: &context::T, roots: &[node::T], out: &mut Vec<payload::T>) -> Result<(), Diagnostic> {
     let count = roots.len();
     let candidates = |memo: &Memo, session: &T| -> Vec<usize> {
         let mut predictions = session.predictions.take();
@@ -1452,24 +1454,27 @@ fn evaluate_many(memo: &mut Memo, session: &mut T, context: &context::T, roots: 
         session.predictions.replace(predictions);
         found
     };
-    let sequential = |memo: &mut Memo, session: &mut T| -> Result<Vec<(Output, payload::T)>, Diagnostic> {
-        roots.iter().map(|root| evaluate_branch(memo, session, context, root)).collect()
+    let sequential = |memo: &mut Memo, session: &mut T, out: &mut Vec<payload::T>| -> Result<(), Diagnostic> {
+        for root in roots {
+            out.push(evaluate_branch(memo, session, context, root)?.1);
+        }
+        Ok(())
     };
     if count < 2
         || context::domains(context) < 2
         || session.parallel_override == Some(false)
         || candidates(memo, session).len() < 2
     {
-        return sequential(memo, session);
+        return sequential(memo, session, out);
     }
     match shared_prefix(memo, session, context, roots) {
-        None => return sequential(memo, session),
+        None => return sequential(memo, session, out),
         Some(Err(error)) => return Err(error),
         Some(Ok(())) => {}
     }
     let indices = candidates(memo, session);
     if indices.len() < 2 {
-        return sequential(memo, session);
+        return sequential(memo, session, out);
     }
     // the shared prefix's device work settles before branches read it
     context::settle(context, true);
@@ -1556,7 +1561,8 @@ fn evaluate_many(memo: &mut Memo, session: &mut T, context: &context::T, roots: 
         };
         outputs.push(result?);
     }
-    Ok(outputs)
+    out.extend(outputs.into_iter().map(|(_, p)| p));
+    Ok(())
 }
 
 /// A zone expands on its caller; its concrete element roots use the same input-order join as
@@ -1566,12 +1572,10 @@ fn cook_node(memo: &mut Memo, session: &mut T, context: &context::T, n: &node::T
         None => build::cook(n, context, geometries),
         Some(expand) => {
             let roots = expand(context, &build::input_array(n), geometries)?;
-            match evaluate_many(memo, session, context, &roots) {
+            let mut payloads = Vec::with_capacity(roots.len());
+            match evaluate_many(memo, session, context, &roots, &mut payloads) {
                 Err(error) => Err(traced(n, error)),
-                Ok(outputs) => {
-                    let payloads: Vec<payload::T> = outputs.into_iter().map(|(_, p)| p).collect();
-                    build::cook(n, context, &payloads)
-                }
+                Ok(()) => build::cook(n, context, &payloads),
             }
         }
     }
@@ -1587,7 +1591,7 @@ fn evaluate_uncached(memo: &mut Memo, session: &mut T, context: &context::T, n: 
     }
     // Without a fan-out the branches run in input order: each payload goes straight into the pooled list.
     let inputs = selected_inputs(n);
-    let mut geometries = std::mem::take(&mut session.payload_pool);
+    let mut geometries = session.payload_pool.pop().unwrap_or_default();
     geometries.clear();
     if inputs.len() < 2 || context::domains(context) < 2 || session.parallel_override == Some(false) {
         for root in inputs.iter() {
@@ -1595,8 +1599,7 @@ fn evaluate_uncached(memo: &mut Memo, session: &mut T, context: &context::T, n: 
             geometries.push(payload);
         }
     } else {
-        let outputs = evaluate_many(memo, session, context, &inputs).map_err(|e| traced(n, e))?;
-        geometries.extend(outputs.into_iter().map(|(_, p)| p));
+        evaluate_many(memo, session, context, &inputs, &mut geometries).map_err(|e| traced(n, e))?;
     }
     // Zero-entry sessions need only the per-cook memo. Speculative worker journals still need semantic
     // keys for ordered parent replay.
@@ -1624,7 +1627,7 @@ fn evaluate_uncached(memo: &mut Memo, session: &mut T, context: &context::T, n: 
         }
         session.last_node = Some(LastNode { node: n.clone(), input_points: geometries.iter().map(payload::element_count).sum(), points: payload::element_count(&output.payload), seconds: 0.0, cache_hit: true });
         session.key_pool = key;
-        session.payload_pool = geometries;
+        session.payload_pool.push(geometries);
         return Ok(output);
     }
     session.misses += 1;
@@ -1682,7 +1685,7 @@ fn evaluate_uncached(memo: &mut Memo, session: &mut T, context: &context::T, n: 
                 }
             }
             session.key_pool = key;
-            session.payload_pool = geometries;
+            session.payload_pool.push(geometries);
             Ok(output)
         }
     }

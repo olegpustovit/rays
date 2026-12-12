@@ -1353,7 +1353,8 @@ fn solver_workload(solver: &str, resolution: [i64; 3], tier_b: bool, explicit_ma
         samples.sort_by(f64::total_cmp);
         ((samples[9] + samples[10]) / 2.0, samples[17])
     };
-    if !probe && !profile {
+    // The warm-budget run has six frames and asserts frame 4 directly; the 20-sample report needs the full run.
+    if !probe && !profile && !warm_budget {
         sample_line(&format!("{solver} {nx}x{ny}x{nz} tier {}: 20 warm samples, wall median/p90 {:?} ms, GPU median/p90 {:?} ms",
             if tier_b { "B" } else { "A" }, quantiles(wall_ms), quantiles(gpu_ms)));
     }
