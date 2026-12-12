@@ -62,8 +62,8 @@ pub struct T {
 
 /// Allocation identities for retained source/checked-term storage, excluding other editor owners.
 /// The caller must keep this document alive for as long as the recorded identities are visited.
-pub fn memory_allocations(value: &T) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
-    let mut memory = w::Memory::default();
+pub fn memory_allocations(value: &T, capacity: (usize, usize)) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    let mut memory = w::Memory::with_capacity(capacity);
     memory.syntax.forms(&value.source);
     memory.syntax.forms(&value.extra);
     memory.workspace(&value.checked);

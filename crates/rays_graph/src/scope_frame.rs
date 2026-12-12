@@ -1195,10 +1195,13 @@ fn gestures(t: &mut Pane, ui: &mut Ui, frame: &rframe::Frame, canvas: &pxui::Han
                     narrow = t.selected.len() > 1;
                 }
                 emit.push(Change::Selected);
-                // the move carries the selection but the cards inside others it holds
-                let (moving, sel) = (&mut t.moving, &t.selected);
-                moving.assign(sel);
-                moving.retain(&mut |q| !sel.iter().any(|a| a.len() < q.len() && q.starts_with(a)));
+                // A click that both lands and releases in this frame cannot start a move
+                // unless the pointer travelled while held. Keep the release's selection logic.
+                if !sig.released || (sig.held && sig.drag != (0.0, 0.0)) {
+                    let (moving, sel) = (&mut t.moving, &t.selected);
+                    moving.assign(sel);
+                    moving.retain(&mut |q| !sel.iter().any(|a| a.len() < q.len() && q.starts_with(a)));
+                }
                 (t.selected_wire, t.drag) = (None, Some(Drag::Moving { dx: 0.0, dy: 0.0, moved: false, narrow }));
             }
             if sig.double_clicked && left && t.context.is_none() && t.editing.is_none() {
@@ -1247,6 +1250,7 @@ fn gestures(t: &mut Pane, ui: &mut Ui, frame: &rframe::Frame, canvas: &pxui::Han
                         emit.push(Change::Moved(mv));
                         dropped(t, ui, dx, dy);
                     }
+                    t.moving.clear();
                 }
             }
         }

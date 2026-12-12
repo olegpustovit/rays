@@ -206,7 +206,7 @@ fn build_lines_into(lines: &mut Vec<LineCk>, starts: &mut Vec<usize>, text: &str
 pub fn lex(source: &str) -> Arc<Vec<Token>> {
     LEX_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if cache.text.as_str() == source { return cache.tokens.clone(); }
+        if !cache.tokens.is_empty() && cache.text.as_str() == source { return cache.tokens.clone(); }
         let prefix = cache.text.as_bytes().iter().zip(source.as_bytes()).take_while(|(a, b)| a == b).count();
         let first_line = if cache.lines.is_empty() { 0 } else { cache.lines.partition_point(|l| l.start <= prefix).saturating_sub(1) };
         let LexCache { tokens, lines, starts, .. } = &mut *cache;

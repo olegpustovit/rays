@@ -447,8 +447,9 @@ fn e_click(settled: bool) {
         assert_ne!(before, p.selected(), "click did not change selection");
         p.idle(6, q);
     }
-    check(name, acc.n / rounds, native_total(rounds), ceil);
+    let native = native_total(rounds);
     p.close();
+    check(name, acc.n / rounds, native, ceil);
     eprintln!("{name} wall {:.2}s", started.elapsed().as_secs_f64());
 }
 
@@ -491,8 +492,9 @@ fn e_toggle(settled: bool) {
             acc.off();
         }
     }
-    check(name, acc.n / rounds, native_total(rounds), ceil);
+    let native = native_total(rounds);
     p.close();
+    check(name, acc.n / rounds, native, ceil);
     eprintln!("{name} wall {:.2}s", started.elapsed().as_secs_f64());
 }
 
