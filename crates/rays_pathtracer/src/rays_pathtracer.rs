@@ -1989,7 +1989,9 @@ pub fn set_volume(t: &mut PathTracer, volume: Option<&Volume>) -> Result<(), Str
     let next = if let Some(v) = volume {
         let bounds = v.majorants()?;
         let upload = |name, values: &[f64]| upload_volume_values(&t.device, name, values);
-        let density = upload("pathtracer-density", &v.density)?;
+        let prefiltered = v.look.prefilter_density.then(|| v.prefiltered_density());
+        let samples = prefiltered.as_deref().unwrap_or(&v.density);
+        let density = upload("pathtracer-density", samples)?;
         let majorants = match upload("pathtracer-majorants", &bounds) {
             Ok(buffer) => buffer,
             Err(error) => {
@@ -2013,7 +2015,7 @@ pub fn set_volume(t: &mut PathTracer, volume: Option<&Volume>) -> Result<(), Str
             }
         };
         let sampled_density = volume_texture_enabled(v).then(|| {
-            crate::volume_prepare::SampledDensity::from_host(&t.device, &t.queue, v.resolution, &v.density)
+            crate::volume_prepare::SampledDensity::from_host(&t.device, &t.queue, v.resolution, samples)
         }).and_then(|result| volume_texture_result(t, result));
         let density = if sampled_density.is_some() {
             let _ = b::destroy_buffer(&density);
@@ -2098,8 +2100,28 @@ pub fn set_scene_volume(t: &mut PathTracer, volume: Option<&SceneVolume>) -> Res
     }
     prepare_scene_volume(t)?;
     let (density, majorants) = t.volume_prepare.as_ref().unwrap().prepare(&t.device, &t.queue, volume, &source_density)?;
-    let temperature_uses_density = volume.description.temperature.is_some() && source_temperature.is_none();
-    let temperature = volume.description.temperature.as_ref().map(|_| source_temperature.unwrap_or_else(|| density.clone()));
+    let temperature_uses_density = volume.description.temperature.is_some()
+        && source_temperature.is_none() && !volume.description.look.prefilter_density;
+    let temperature = match (volume.description.temperature.is_some(), source_temperature) {
+        (false, _) => None,
+        (true, Some(temperature)) => Some(temperature),
+        (true, None) if temperature_uses_density => Some(density.clone()),
+        (true, None) => {
+            let mut raw = volume.clone();
+            raw.description.look.prefilter_density = false;
+            match t.volume_prepare.as_ref().unwrap().prepare(&t.device, &t.queue, &raw, &source_density) {
+                Ok((temperature, unused_majorants)) => {
+                    let _ = b::destroy_buffer(&unused_majorants);
+                    Some(temperature)
+                }
+                Err(error) => {
+                    let _ = b::destroy_buffer(&density);
+                    let _ = b::destroy_buffer(&majorants);
+                    return Err(error);
+                }
+            }
+        }
+    };
     let mut tables = VolumeTables {
         description: volume.description.clone(),
         density: Some(density),
@@ -2248,6 +2270,11 @@ pub mod private {
     pub use crate::lisp_kernel::CACHE_DIR as kernel_cache;
     pub use crate::lisp_kernel::forget_memory_cache;
     pub use crate::lisp_kernel::film_grade_cpu;
+
+    /// The installed host density prefilter, exposed to the transport regression.
+    pub fn prefiltered_density(volume: &Volume) -> Vec<f64> {
+        volume.prefiltered_density()
+    }
 
     /// What the tracer's device has allocated, for its tests.
     pub fn device_bytes(t: &PathTracer) -> i64 {

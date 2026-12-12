@@ -742,6 +742,22 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   payload readbacks or materializations. The fixture also bounds private
   footprint growth and Rust heap growth.
 
+- Refined frame 127 exposed bands with a 10.4-11.7 px period on the
+  1080x1920 portrait (about 0.0052-0.0058 world units at the target plane).
+  Raw density planes contained one- or two-cell sheet boundaries. The
+  one-cell binomial prefilter before reconstruction and remap reduced the
+  9-13 px band's peak power by at least 87% on each of three matched
+  transects. Median width on five matched 10-90% fold transects at 270x480
+  was 2.20 px without the prefilter and 2.25 px with it. The hero uses
+  `:prefilter 1` with cubic reconstruction.
+- On kyiv-win, one full-grid fused 1080x1920 export at eight samples per
+  batch was stopped after free RAM fell from 11.72 GB to 2.85 GB in about
+  one second. Renderer working set stayed near 2.15 GB. The one-sample
+  retry traced with 6.48 GB dedicated and 1.68 GB shared GPU memory, and
+  stayed near 8.8 GB available RAM through startup. The eight-sample
+  transient needs a matched rerun before attributing it to a particular
+  driver or application allocation.
+
 ## Windows/Vulkan atlas fixtures
 
 These five failures reproduce on pre-volume `afe0b4b8c` with the atlas cases run separately.

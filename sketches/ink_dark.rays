@@ -94,6 +94,7 @@
                               :density_floor 1.52
                               :density_gamma 0.5
                               :interpolation "Cubic"
+                              :prefilter 1
                               :scatter_octaves 3
                               :light_resolution 128
                               :steps 160

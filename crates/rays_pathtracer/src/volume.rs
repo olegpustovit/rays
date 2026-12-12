@@ -46,7 +46,7 @@ fn majorant_grid_with_halo(resolution: [usize; 3], density: &[f64], halo_cells: 
                 let bound = if max == 0. {
                     0.
                 } else {
-                    let margin = if halo_cells == 2 { 64. } else { 8. };
+                    let margin = if halo_cells >= 2 { 64. } else { 8. };
                     (max * (1. + margin * f32::EPSILON as f64)).max(f32::MIN_POSITIVE as f64) as f32
                 };
                 bounds.push(f64::from(bound));
@@ -134,9 +134,37 @@ impl Volume {
         Ok(())
     }
 
+    pub(crate) fn density_halo(&self) -> usize {
+        1 + usize::from(self.look.cubic_density) + usize::from(self.look.prefilter_density)
+    }
+
+    pub(crate) fn prefiltered_density(&self) -> Vec<f64> {
+        let [nx, ny, nz] = self.resolution;
+        let taps = [(-1, 0.25), (0, 0.5), (1, 0.25)];
+        let offset = |index: usize, delta, size| index.saturating_add_signed(delta).min(size - 1);
+        let mut result = Vec::with_capacity(self.density.len());
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let mut sample = 0.;
+                    for (dz, wz) in taps {
+                        for (dy, wy) in taps {
+                            let row = nx * (offset(y, dy, ny) + ny * offset(z, dz, nz));
+                            for (dx, wx) in taps {
+                                sample += self.density[row + offset(x, dx, nx)] * (wx * wy * wz);
+                            }
+                        }
+                    }
+                    result.push(sample);
+                }
+            }
+        }
+        result
+    }
+
     pub fn majorants(&self) -> Result<Vec<f64>, String> {
         self.validate_medium()?;
-        let halo = if self.look.cubic_density { 2 } else { 1 };
+        let halo = self.density_halo();
         let mut bounds = majorant_grid_with_halo(self.resolution, &self.density, halo)?;
         if self.look.remaps() {
             // the remap is monotone, so the remapped bound bounds every remapped trilinear sample;
@@ -289,7 +317,7 @@ pub fn scene_volume(scene: &rays::scene3::Scene3) -> Result<Option<SceneVolume>,
         temperature,
         look: m.look,
     };
-    let flow_bake = if m.flow_per_sample || m.look.cubic_density { None } else { renderer::volume_flow_bake::Input::new(v, m) };
+    let flow_bake = if m.flow_per_sample || m.look.cubic_density || m.look.prefilter_density { None } else { renderer::volume_flow_bake::Input::new(v, m) };
     Ok(Some(SceneVolume { description, source: v.clone(), density_scale: m.density_scale, flow_bake }))
 }
 

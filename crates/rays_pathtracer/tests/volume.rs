@@ -134,6 +134,39 @@ fn cubic_slab_suppresses_cell_frequency() {
     assert!(linear > 0.002 && cubic < 0.00002, "linear {linear}, cubic {cubic}");
 }
 
+fn prefilter_suppresses_two_cell_power_on_tilted_sheet() {
+    let [nx, ny, nz] = [32, 24, 1];
+    let density = (0..ny).flat_map(|y| (0..nx).map(move |x| {
+        let from_sheet = y as f64 - 0.5 * x as f64;
+        f64::from((2. ..4.).contains(&from_sheet))
+    })).collect();
+    let mut volume = rays_pathtracer::volume::Volume {
+        resolution: [nx, ny, nz], origin: [0.; 3], size: [32., 24., 1.],
+        density: Arc::new(density), absorption: [1.; 3], scattering: [0.; 3],
+        spectral: false, flow: None, anisotropy: 0., temperature: None,
+        look: rays::volume::Look { density_floor: 0.2, density_gamma: 0.5, ..Default::default() },
+    };
+    let energy = |look: rays::volume::Look, samples: &[f64]| {
+        // Centre-to-centre transect follows the tilted edge. A half-cell slope
+        // puts the lattice error at one cycle every two x cells.
+        let amplitude = (4..28).map(|x| {
+            let y = x as f64 * 0.5 + 1.75;
+            let lo = y.floor() as usize;
+            let w = y.fract();
+            let rho = samples[x + nx * lo] * (1. - w) + samples[x + nx * (lo + 1)] * w;
+            let sign = if x % 2 == 0 { 1. } else { -1. };
+            sign * look.remap(rho)
+        }).sum::<f64>() / 24.;
+        amplitude * amplitude
+    };
+    let raw = energy(volume.look, &volume.density);
+    let unfiltered_threshold = 0.001;
+    assert!(raw > unfiltered_threshold, "unfiltered two-cell energy {raw}");
+    volume.look.prefilter_density = true;
+    let filtered = energy(volume.look, &rays_pathtracer::rays_pathtracer::private::prefiltered_density(&volume));
+    assert!(filtered < unfiltered_threshold && filtered < raw * 0.05, "{raw} -> {filtered}");
+}
+
 fn cubic_slab_transmittance() {
     let n = 8192;
     let density = (0..17).map(|i| if i == 7 || i == 8 { 1. } else { 0. }).collect();
@@ -1055,6 +1088,7 @@ fn main() {
             ("spectral_slab", spectral_slab),
             ("cubic_slab_suppresses_cell_frequency", cubic_slab_suppresses_cell_frequency),
             ("cubic_slab_transmittance", cubic_slab_transmittance),
+            ("prefilter_suppresses_two_cell_power_on_tilted_sheet", prefilter_suppresses_two_cell_power_on_tilted_sheet),
             ("flow_detail_resets", flow_detail_resets),
             ("sparse_brick_crossing", sparse_brick_crossing),
             ("white_furnace", white_furnace),

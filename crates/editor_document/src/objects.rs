@@ -124,6 +124,7 @@ pub mod volume {
                 fl("density_floor", "Density floor", "Look", 0., 0., 2., Some(0.), None),
                 fl("density_gamma", "Density gamma", "Look", 1., 0.25, 4., Some(0.01), Some(16.)),
                 chc("interpolation", "Density interpolation", &["Linear", "Cubic"], "Linear"),
+                int("prefilter", "Density prefilter radius", "Look", 0, 0, 1, Some(0), Some(1)),
                 chc("emission_ramp", "Emission ramp", &RAMP_LABELS, "Constant"),
                 fl("emission_kelvin", "Kelvin per unit heat", "Emission", 1000., 100., 4000., Some(0.), Some(100_000.)),
                 fl("phase_back", "Back lobe g", "Look", 0., -0.95, 0.95, Some(-0.999), Some(0.999)),
@@ -165,6 +166,7 @@ pub mod volume {
         )?;
         let look = rvolume::look(rvolume::Look {
             cubic_density: r.c("interpolation") == "Cubic",
+            prefilter_density: r.i("prefilter") == 1,
             density_floor: r.f("density_floor"),
             density_gamma: r.f("density_gamma"),
             ramp: if r.c("emission_ramp") == "Blackbody" { rvolume::Ramp::Blackbody } else { rvolume::Ramp::Constant },

@@ -221,12 +221,20 @@ majorants to cover every spline tap. Flow detail still applies after density
 reconstruction and uses the per-sample flow path with cubic. The raster preview
 and temperature samples retain linear reconstruction.
 
+Set `:prefilter 1` to apply a positive one-cell binomial filter along each
+axis when the path tracer installs the density grid. The default `:prefilter 0`
+preserves the original cells. The filter suppresses near-cell-period bands
+where a steep remap sharpens a thin oblique sheet, at the cost of smoothing
+some fine detail. It leaves the simulation, raster preview and temperature
+untouched. The brick majorants include one additional cell around their
+linear or cubic support. Prefiltering precedes per-sample flow modulation.
+
 On Vulkan, cubic groups the positive spline weights into eight trilinear
 samples of an R32Float volume texture. The texture and majorants come from the
 same scaled density. The storage-buffer spline remains available when the
 texture path is unavailable or `RAYS_PT_VOLUME_TEXTURE=0` is set. On an RTX 2080 Ti,
-the 270?480 folded-ink preview at 96 spp took 29.81 ms/spp with linear
-reconstruction and 83.08 ms/spp with Vulkan cubic (2.79?). If cubic cost
+the 270x480 folded-ink preview at 96 spp took 29.81 ms/spp with linear
+reconstruction and 83.08 ms/spp with Vulkan cubic (2.79x). If cubic cost
 becomes a priority, consider baking cubic-upsampled density into a
 filterable texture on the GPU each frame and sampling that texture
 trilinearly. The majorants would also need to bound the baked texture.

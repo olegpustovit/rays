@@ -41,6 +41,8 @@ pub enum Ramp {
 pub struct Look {
     /// Smooth cubic B-spline density reconstruction for path tracing.
     pub cubic_density: bool,
+    /// A one-cell binomial density filter before path-traced interpolation.
+    pub prefilter_density: bool,
     /// Density remap per sample on the scaled density: `max(0, rho - floor)^gamma`.
     pub density_floor: f64,
     pub density_gamma: f64,
@@ -65,6 +67,7 @@ impl Default for Look {
     fn default() -> Look {
         Look {
             cubic_density: false,
+            prefilter_density: false,
             density_floor: 0.0,
             density_gamma: 1.0,
             ramp: Ramp::Constant,
