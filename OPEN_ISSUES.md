@@ -261,7 +261,12 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   state separate from publication or recordings keyed by both predecessor and destination.
   Disabling cross-site scratch reuse also raises the 32³ tier-B residency fixture's scratch peak
   from 2,264,920 to 3,575,640 bytes, exceeding its 3,145,728-byte ceiling. A fixed layout must
-  assign nonoverlapping scratch lifetimes to shared buffers to preserve that ceiling.
+  assign nonoverlapping scratch lifetimes to shared buffers to preserve that ceiling. Feeding
+  one 32³ tier-B dispatch trace into `core_exec::arena_buffers` produced a 2,022,144-byte
+  assignment for the 51 traced kernel outputs, before status, counts, publication pins and
+  other commands. Two copies of that assignment would cost 4,044,288 bytes. Replay needs to
+  distinguish queue-ordered transient scratch from state and publication storage that overlap
+  between frames.
 
   Resident submissions now lease their own status buffers, and scratch retirement
   is gated by queue completion. Nonblocking verdict polling and a detached lazy state journal are
