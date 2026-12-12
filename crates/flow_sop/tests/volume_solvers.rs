@@ -576,6 +576,18 @@ fn velocity_maccormack_corrects_and_limits_each_component() {
 }
 
 #[test]
+fn ink_viscosity_damps_shear_and_preserves_uniform_velocity() {
+    let rows = probe(
+        "(let* [s (volume_shape [4 1 1] [0 0 0] [4 1 1])
+         velocity (grid_map s (fn [(p : vec3)] [(if (< p.x 2.0) scale (- 0.0 scale)) 0.75 0.0]))]
+       (ink_diffuse_velocity s velocity 0.25))",
+    );
+    assert!(rows.iter().all(|&(x, y, z)| x.abs() < 1.0 && (y - 0.75).abs() < 1e-12 && z == 0.0));
+    assert!(rows[0].0 > rows[1].0 && rows[1].0 > 0.0);
+    assert!(rows.iter().map(|row| row.0).sum::<f64>().abs() < 1e-12);
+}
+
+#[test]
 fn limited_refined_flux_preserves_divergence_and_dye_mass() {
     let rows = probe(
         "(let* [s (volume_shape [2 2 1] [0 0 0] [2 2 1])

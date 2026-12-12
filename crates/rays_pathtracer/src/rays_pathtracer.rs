@@ -822,6 +822,42 @@ pub fn samples(t: &PathTracer) -> i64 {
     t.completed * t.spp
 }
 
+/// Use host-visible accumulation for an offline render that saves checkpoints.
+pub fn enable_checkpoints(t: &mut PathTracer) -> Result<(), String> {
+    flush(t)?;
+    if samples(t) != 0 {
+        return Err("enable checkpoints before accumulating samples".into());
+    }
+    let shared = frame_data::storage(&t.device, "pathtracer-checkpoint-accum", t.width * t.height * 16)?;
+    let film = t.film.as_mut().expect("offline tracer film");
+    b::destroy_buffer(&film.accum).map_err(gpu_err)?;
+    film.accum = shared;
+    Ok(())
+}
+
+/// Read the ungraded RGBA accumulation after all pending work has completed.
+pub fn checkpoint(t: &mut PathTracer) -> Result<Vec<u8>, String> {
+    flush(t)?;
+    b::read_buffer(&live_film(t).accum, 0, t.width * t.height * 16).map_err(gpu_err)
+}
+
+/// Restore the film and resume at the next accumulation batch's random stream.
+pub fn restore_checkpoint(t: &mut PathTracer, camera: &Camera, samples: i64, data: &[u8]) -> Result<(), String> {
+    flush(t)?;
+    if samples <= 0 || samples % t.spp != 0 || data.len() as i64 != t.width * t.height * 16 {
+        return Err("checkpoint dimensions or sample batch do not match the render".into());
+    }
+    b::write_buffer(&live_film(t).accum, 0, data).map_err(gpu_err)?;
+    t.frame = samples / t.spp;
+    t.completed = t.frame;
+    t.camera = Some(camera.clone());
+    t.history_camera = t.camera.clone();
+    t.moving = false;
+    t.scene_edited = false;
+    t.from_accum = true;
+    Ok(())
+}
+
 pub fn size(t: &PathTracer) -> (i64, i64) {
     (t.width, t.height)
 }

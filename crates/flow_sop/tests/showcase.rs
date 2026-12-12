@@ -172,7 +172,7 @@ fn ink_drop_sinks_conserves_mass_and_matches_across_domains() {
 #[test]
 fn ink_hero_jet_feeds_the_sinking_drop() {
     let res = [10, 16, 10];
-    let (one, eight) = cook_volume_pair("ink_dark.rays", "ink", res, 2);
+    let (one, eight) = cook_volume_pair("ink_plume.rays", "ink", res, 2);
     assert_eq!(
         volume_bits(&one[1], &["density", "dye"]),
         volume_bits(&eight[1], &["density", "dye"]),
@@ -187,6 +187,33 @@ fn ink_hero_jet_feeds_the_sinking_drop() {
             .sum::<f64>()
     };
     assert!(below_jet(&one[1]) > below_jet(&one[0]), "dye did not advect below the drop");
+}
+
+#[test]
+fn ink_dark_injects_a_thin_ribbon() {
+    let res = [10, 16, 10];
+    let (one, eight) = cook_volume_pair("ink_dark.rays", "ink", res, 2);
+    assert_eq!(
+        volume_bits(&one[1], &["density", "dye"]),
+        volume_bits(&eight[1], &["density", "dye"]),
+    );
+    let dye_mass = |v| volume::find(v, "dye").unwrap().values.iter().sum::<f64>();
+    let m0 = dye_mass(&one[0]);
+    let m1 = dye_mass(&one[1]);
+    assert!(m0 > 0.0 && m1 > m0, "source mass {m0} -> {m1}");
+    let dye = &volume::find(&one[0], "dye").unwrap().values;
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for (i, color) in dye.chunks_exact(3).enumerate() {
+        if color[2] > 0.0 {
+            let p = volume::position(&one[0], i as i64);
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(p[axis]);
+                hi[axis] = hi[axis].max(p[axis]);
+            }
+        }
+    }
+    assert!(hi[0] - lo[0] > hi[2] - lo[2], "ribbon bounds {lo:?} to {hi:?}");
 }
 
 #[test]

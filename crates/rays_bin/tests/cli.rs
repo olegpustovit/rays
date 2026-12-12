@@ -279,6 +279,40 @@ fn gpu_cli_named_camera_uses_export_settings_and_locks_width_to_aspect() {
 }
 
 #[test]
+fn gpu_cli_scene_checkpoint_matches_uninterrupted_render() {
+    let dir = std::env::temp_dir().join(format!("rays-cli-checkpoint-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let source = dir.join("studio.rays");
+    std::fs::write(&source, r#"(workspace studio
+      (graph mesh :context sop (sop/box))
+      (graph scene :context scene
+        (let* [camera (scene/camera :name "main")
+               box (scene/geometry (ref mesh))
+               key (scene/light :name "key" :translate [2.0 3.0 2.0])]
+          (scene/root (scene/merge box camera key) :camera camera :renderer "Path traced" :bounces 1))))"#).unwrap();
+    let png = dir.join("out.png");
+    let render = |checkpoint| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rays"));
+        command.current_dir(root()).arg("render").arg(&source)
+            .args(["--camera", "main", "--size", "16x16", "--samples", "4", "-o"]).arg(&png)
+            .env("RAYS_RENDER_MAX_BATCH", "1");
+        if checkpoint { command.env("RAYS_RENDER_CHECKPOINT_EVERY", "2"); }
+        let out = command.output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        (std::fs::read(&png).unwrap(), log.into_owned())
+    };
+    let (baseline, _) = render(false);
+    let (checkpointed, log) = render(true);
+    assert!(log.contains("render checkpoint_samples=2"), "{log}");
+    let (resumed, log) = render(true);
+    assert!(log.contains("render resumed_samples=2"), "{log}");
+    assert_eq!(checkpointed, baseline);
+    assert_eq!(resumed, baseline);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn gpu_cli_render_scene_sequence_raster_and_traced() {
     // --frames writes numbered PNGs from one cook session; --raster uses the viewport renderer.
     let dir = std::env::temp_dir().join(format!("rays-cli-seq-{}", std::process::id()));
@@ -296,17 +330,19 @@ fn gpu_cli_render_scene_sequence_raster_and_traced() {
     for raster in [true, false] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rays"));
         command.current_dir(root()).arg("render").arg(&source).args(["--camera", "main", "--size", "32x24", "--frame", "3", "--frames", "2", "-o"]).arg(&png);
-        command.env("RAYS_RENDER_PROFILE", "summary");
+        command.env("RAYS_RENDER_PROFILE", "summary").env("RAYS_RENDER_MAX_BATCH", "1")
+            .args(["--samples", "2"]);
         if raster { command.arg("--raster"); }
         let out = command.output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         if !raster {
             let profile = String::from_utf8_lossy(&out.stderr);
+            assert!(profile.contains("render samples_per_batch=1"), "{profile}");
             for frame in 0..5 {
                 assert!(profile.contains(&format!("render frame={frame} cook_wall_ms=")), "{profile}");
             }
             for frame in 3..5 {
-                assert!(profile.contains(&format!("render frame={frame} samples=1 trace_wall_ms=")), "{profile}");
+                assert!(profile.contains(&format!("render frame={frame} samples=2 trace_wall_ms=")), "{profile}");
             }
         }
         let frames: Vec<Vec<u8>> = ["out_0003.png", "out_0004.png"].iter().map(|name| std::fs::read(dir.join(name)).unwrap()).collect();

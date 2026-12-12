@@ -248,6 +248,26 @@ fn look_transport() {
     }
 }
 
+fn density_cutoff_follows_trilinear_reconstruction() {
+    let n = 8192;
+    let program = template(
+        r#"
+        (let* [look {:remap true :floor 0.5 :gamma 0.5 :blackbody false :kelvin 0. :dual false :g2 0. :mix 0.}
+               tr (medium-track-look s density majorants [1.2 1.2 1.2] 0. false density [0. 0. 0.] 0. false look
+                    [-1. 0.5 0.5] [1. 0. 0.] 3. rng)]
+          [tr.tr.x tr.tr.y tr.tr.z 1.])
+        "#,
+        [2, 1, 1],
+        vec![0., 1.],
+        n,
+    );
+    let actual = cpu(&program).chunks_exact(4).map(|p| p[0]).sum::<f64>() / n as f64;
+    // Integrate sqrt(rho - 0.5) over the positive half of the unit ramp and the half-cell plateau.
+    let integral = (2. / 3.) * 0.5_f64.powf(1.5) + 0.5 * 0.5_f64.sqrt();
+    let expected = (-1.2 * integral).exp();
+    assert!((actual - expected).abs() < 0.015, "cutoff transmittance {actual} vs {expected}");
+}
+
 fn majorant_includes_halo() {
     let mut density = vec![0.; 17];
     density[8] = 2.;
@@ -995,6 +1015,7 @@ fn main() {
             ("volume_trace_shader", volume_trace_shader),
             ("volume_look_shader", volume_look_shader),
             ("look_transport", look_transport),
+            ("density_cutoff_follows_trilinear_reconstruction", density_cutoff_follows_trilinear_reconstruction),
             ("mixed_scene_strand_shaders", mixed_scene_strand_shaders),
             ("triangle_strand_shaders", triangle_strand_shaders),
             ("wavefront_surface_shaders", || wavefront_shaders(false, false)),

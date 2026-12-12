@@ -453,9 +453,9 @@ Vulkan ICB re-encoding rebinds its slot. Open:
 
 ## Ink hero studies, refined dye
 
-- Both hero scenes use 128×224×128 velocity and 256×448×256 dye on the RTX 2080 Ti.
+- Both hero scenes used 128×224×128 velocity and 256×448×256 dye in this pass on the RTX 2080 Ti.
   The refined limited solver preserves the coarse divergence in the fine cells and
-  conserves dye under closed-wall transport. The renderer still reads back the density
+  conserves dye under closed-wall transport. The renderer still read back the density
   for traced frames. The Vulkan full-grid smoke render exported two frames.
 - The dark scene uses a steeper density curve and a narrower side light with lower fill.
   The white scene uses a tighter frame and more saturation. On an eight-pixel sampling
@@ -648,3 +648,65 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   or host-side checkpoint for resident solvers would release about
   1 GB of device pressure at 512^3. The binary16 path still uses
   f32 transport scratch before narrowing.
+
+## Dark ink close-up, shear-driven ribbon
+
+- The dark scene now injects two thin ribbons into a 1.12×1.88×1.08 tank, with opposing
+  transverse acceleration across the slit and confinement reduced from 14 to 0.8.
+  The portrait and landscape cameras look into the lower folds. One large upper-left
+  key provides the illumination, and the density contrast and film saturation isolate
+  the steel-blue creases.
+- Merged `vol-ptdev` at `eb017fd37` with its published PXUI pin `f6009130`.
+  The resident tracer exported frame 0 at 384×672×384 dye. Windows memory pressure
+  still stopped the next solver cook. A smaller 352×616×352 trial passed 13 cooks,
+  then hit the memory guard later in the simulation. The renderer readback fix
+  alone is insufficient to qualify that grid on this machine.
+- The final dark scene uses 160×280×160 velocity and 320×560×320 dye. The smaller
+  tank brings the dye cell spacing to 3.35–3.50 mm. The high-coverage 1080p crops
+  use fused tracing with `RAYS_RENDER_MAX_BATCH=1`. The full-frame wavefront
+  scratch exceeded the memory headroom, and fused batches of eight lost the Vulkan
+  device. The native resident-volume and one-sample batch regressions passed.
+- At frame 122 and 1024 spp, the 1080×1920 portrait traced in 750 s and the
+  1920×1080 landscape traced in 687 s. The portrait fills the frame. The landscape
+  retains some background along the left edge, and the folds remain softer than
+  the reference photograph. The white plume scene stays unchanged.
+
+## Dark ink close-up, viscous rolled sheets
+
+- Two steady offset slit jets feed counter-rotating currents in the existing tank.
+  The refined limited solve uses 160×280×160 velocity, 320×560×320 dye,
+  kinematic viscosity 0.0015, and zero vorticity confinement. The projected
+  smoothstep maps display density from 0.095 to 0.195 on the device while preserving
+  the carried dye. The viscosity, graph projection, and scene source checks passed.
+- At frame 270, the long-lens portrait separates overlapping opaque sheets. A single
+  cool soft key and chromatic albedo give the folds their blue shadows. Widening the
+  density transition and reducing extinction suppressed the most visible stair
+  bands in the 540×960, 256 spp preview. Its blue foreground luma percentiles 15,
+  50 and 95 are `#223247`, `#33547C`, and `#5687B2`. The trace took 226 s.
+  The preview and comparison are under `D:/rays-vol-out/hero/round4`.
+- The first 1024 spp portrait still showed contour banding on the broad faces.
+  The 256 spp camera-shift and detail crops are in `banding-diagnostic.jpg`.
+  The transport already samples random free-flight distances and uses ratio
+  tracking for shadow transmittance. Applying the cutoff to interpolated dye
+  reduced the bands in the detail crop. The final scene uses the sample-time
+  density floor and gamma and frames farther from the left slab. The new
+  transport regression checks a nonuniform two-cell field against its analytic
+  transmittance to distinguish sample-time cutoff from a baked ramp.
+- After host memory pressure interrupted both long stills, the offline exporter
+  gained optional sample checkpoints. `RAYS_RENDER_CHECKPOINT_EVERY=256` saves
+  ungraded film accumulation between chunks of a single still. Rerunning the
+  render with the same output, scene, settings and executable resumes from the
+  latest completed chunk with the next random stream. The new CLI regression
+  compares resumed and uninterrupted output byte for byte.
+- Fine voxel checker texture remains on thin edges, particularly at the upper
+  right of the approved landscape. Replace trilinear density reconstruction
+  with tricubic or B-spline sampling and retain the sample-time remap.
+- The reference has more and smaller folds at the same framing. A larger dye
+  grid or flow-map detail using the new bake are candidates for the next pass.
+- At frame 270, the final 1920×1080 landscape and 1080×1920 portrait used
+  1024 spp and traced in 79.7 and 68.4 minutes respectively. Both saved the
+  three 256-sample checkpoints. The 640×360 sequence has 120 frames at 64 spp
+  (220–339), with median output-frame cook and trace times of 975 ms and
+  36.9 s. The verified JPEGs, comparisons and timing CSVs are under
+  `D:/rays-vol-out/hero/round4`. The approved white plume artifacts are under
+  `D:/rays-vol-out/hero/round2`.
