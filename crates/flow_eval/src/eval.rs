@@ -370,11 +370,13 @@ struct StateData {
     savepoints: Vec<StateSavepoint>,
     transaction_depth: usize,
     transaction_owner: Option<std::thread::ThreadId>,
+    /// Pending transactions whose savepoints live in their `PendingState`, not here.
+    pending: usize,
 }
 impl Default for StateData {
     fn default() -> Self {
         Self { source: Arc::from(""), frame: None, before: empty_state_map(), next: Vec::new(), host: None, epoch: 0,
-            savepoints: Vec::new(), transaction_depth: 0, transaction_owner: None }
+            savepoints: Vec::new(), transaction_depth: 0, transaction_owner: None, pending: 0 }
     }
 }
 
@@ -3285,6 +3287,7 @@ fn snapshot_state_data(state: &State) -> StateData {
         savepoints: Vec::new(),
         transaction_depth: 0,
         transaction_owner: None,
+        pending: 0,
     }
 }
 pub fn state_stamp(state:&State)->StateStamp{let s=state.inner.lock().unwrap();StateStamp(s.epoch,s.host.as_ref().map(|x|x.epoch))}
@@ -3313,6 +3316,32 @@ pub fn state_witness(state: &State) -> StateWitness {
         host: s.host.as_ref().map(|host| (host.epoch, host.frame)), pending: s.next.len(), entries,
     }
 }
+/// One step's state writes, captured after the step so a replay can install them in place.
+#[derive(Clone, Debug)]
+pub struct StepWrites {
+    source: Arc<str>,
+    entries: Vec<(StateKey, Value)>,
+}
+
+/// The writes of the step that just finished, when a replay may reproduce them. Refused while a host plane,
+/// an open transaction or a pending (unresolved) transaction exists.
+pub fn capture_writes(state: &State) -> Option<StepWrites> {
+    let data = state.inner.lock().unwrap();
+    (data.host.is_none() && data.transaction_depth == 0 && data.pending == 0 && data.frame.is_some())
+        .then(|| StepWrites { source: data.source.clone(), entries: data.next.clone() })
+}
+
+/// Install a replayed step's writes at `frame`, as the evaluator's writes would: the plane advances to
+/// `frame`, each written key is replaced in place, and the epoch moves.
+pub fn replay_writes(state: &State, writes: &StepWrites, frame: i64) {
+    let mut data = state.inner.lock().unwrap();
+    data.record_change(false);
+    begin_frame(&mut data, &writes.source, frame);
+    for (key, value) in &writes.entries {
+        next_insert(&mut data.next, key.clone(), value.clone());
+    }
+    data.epoch = STATE_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
 pub fn state_values(state:&State)->Vec<Value>{let state=state.inner.lock().unwrap();let mut values=state.before.values().cloned().chain(state.next.iter().map(|(_,v)| v.clone())).collect::<Vec<_>>();if let Some(host)=&state.host{values.extend(host.before.values().cloned().chain(host.next.iter().map(|(_,v)| v.clone())));}values}
 pub fn transaction<T>(state: &State, f: &mut dyn FnMut() -> Result<T, Diagnostic>) -> Result<T, Diagnostic> {
     let mut transaction = begin_transaction(state, false)?;
@@ -3330,7 +3359,8 @@ pub fn transaction_pending<T>(state: &State, f: &mut dyn FnMut() -> Result<T, Di
         data.savepoints.first_mut().map(std::mem::take).unwrap_or_default()
     };
     transaction.committed = true;
-    Ok((value, PendingState { state: state.clone(), saved: Some(saved) }))
+    state.inner.lock().unwrap().pending += 1;
+    Ok((value, PendingState { state: state.clone(), saved: Some(saved), counted: true }))
 }
 
 fn begin_transaction(state: &State, top_level: bool) -> Result<StateTransaction<'_>, Diagnostic> {
@@ -3352,10 +3382,19 @@ fn begin_transaction(state: &State, top_level: bool) -> Result<StateTransaction<
 pub struct PendingState {
     state: State,
     saved: Option<StateSavepoint>,
+    counted: bool,
 }
 
 impl PendingState {
+    /// Ends this transaction's pending count, once.
+    fn release(&mut self) {
+        if std::mem::take(&mut self.counted) {
+            self.state.inner.lock().unwrap_or_else(|error| error.into_inner()).pending -= 1;
+        }
+    }
+
     pub fn commit(mut self) {
+        self.release();
         let mut saved = self.saved.take().expect("pending state");
         saved.clear();
         // Keep the journal's allocation for a subsequent cook if the slot is idle.
@@ -3374,6 +3413,7 @@ impl PendingState {
 
 impl Drop for PendingState {
     fn drop(&mut self) {
+        self.release();
         if let Some(mut saved) = self.saved.take() {
             let mut data = self.state.inner.lock().unwrap_or_else(|error| error.into_inner());
             let StateData { source, frame, epoch, before, next, host, .. } = &mut *data;
@@ -3389,7 +3429,7 @@ impl Drop for StateTransaction<'_> {
     fn drop(&mut self) {
         let mut data = self.state.inner.lock().unwrap_or_else(|error| error.into_inner());
         data.transaction_depth -= 1;
-        let StateData { source, frame, epoch, before, next, host, savepoints, transaction_depth, transaction_owner } = &mut *data;
+        let StateData { source, frame, epoch, before, next, host, savepoints, transaction_depth, transaction_owner, .. } = &mut *data;
         if *transaction_depth == 0 {
             *transaction_owner = None;
         }
@@ -4545,6 +4585,35 @@ fn text_clones_and_parameter_reads_share_binary_payloads() {
         assert_eq!(witness.entries.len(), 1);
         assert_eq!(witness.entries[0].1, std::mem::discriminant(&Value::Float(0.0)));
         assert!(witness.host.is_none());
+    }
+
+    #[test]
+    fn replayed_writes_advance_the_plane_as_the_evaluator_would() {
+        let state = create_state();
+        let key = || StateKey { instance: 1, path: empty_path_arc(), iter: empty_iter() };
+        {
+            let mut data = state.inner.lock().unwrap();
+            data.source = "source".into();
+            data.frame = Some(4);
+            data.next.push((key(), Value::Float(1.0)));
+        }
+        let writes = capture_writes(&state).expect("a clean step can be replayed");
+        state.inner.lock().unwrap().next.clear();
+        let epoch = state_epoch(&state);
+        replay_writes(&state, &writes, 5);
+        let witness = state_witness(&state);
+        assert_eq!((witness.frame, witness.pending, witness.entries.len()), (Some(5), 1, 1));
+        assert!(witness.epoch > epoch, "a replay moves the epoch like a write");
+    }
+
+    #[test]
+    fn a_pending_transaction_refuses_capture() {
+        let state = create_state();
+        state.inner.lock().unwrap().frame = Some(4);
+        let (_, pending) = transaction_pending(&state, &mut || Ok(())).unwrap();
+        assert!(capture_writes(&state).is_none());
+        drop(pending);
+        assert!(capture_writes(&state).is_some());
     }
 
     #[test]
