@@ -250,6 +250,7 @@ struct SolverScratch {
     ready: bool,
     storage: Option<Buffer>,
     ranges: Vec<Option<Buffer>>,
+    placeholders: HashMap<i64, Rc<Placeholder>>,
     slots: PublicationSlots,
     retired_slots: Vec<PublicationSlots>,
     predecessor: Option<usize>,
@@ -301,6 +302,7 @@ impl SolverScratch {
     }
 
     fn release(&mut self) {
+        self.placeholders.clear();
         for range in self.ranges.drain(..).flatten() {
             let _ = b::destroy_buffer(&range);
         }
@@ -1298,6 +1300,25 @@ impl Scope {
     /// A placeholder is an identity and a type: one element of its width, never read. Its length is
     /// `length` (`capacity`), so it costs no host memory by its size.
     fn placeholder(&self, counted: bool, known: bool, clamped: i64, origin: Option<(Buffer, i64, i64)>, slot: &Rc<HSlot>, ty: &Ty, buffer: (Buffer, i64), cell: Option<(Buffer, i64)>, length: i64) -> Value {
+        let cache_key = (known && !counted && origin.is_none() && b::is_storage_range(&buffer.0))
+            .then(|| b::buffer_id(&buffer.0));
+        if let Some(key) = cache_key {
+            let saved = self.t.0.solver_scratch.borrow();
+            if let Some(existing) = saved.as_ref().and_then(|arena| arena.placeholders.get(&key)).filter(|entry| {
+                let same_cell = match (&entry.cell, &cell) {
+                    (Some((first, _)), Some((second, _))) => same_buffer(first, second),
+                    (None, None) => true,
+                    _ => false,
+                };
+                Rc::strong_count(entry) == 1 && entry.last_handle() && entry.length == length
+                    && entry.clamped == clamped && Rc::ptr_eq(&entry.slot, slot) && same_cell
+            }) {
+                existing.dead.set(false);
+                self.s.borrow_mut().table.push(existing.clone());
+                slot.held.borrow_mut().push(existing.clone());
+                return existing.hold.clone();
+            }
+        }
         let v = match ty {
             Ty::Array(inner) if **inner == Ty::Int => Value::IntArray(Arc::new(vec![0])),
             Ty::Array(inner) if **inner == Ty::Float => Value::Floats(1, Arc::new(vec![0.0])),
@@ -1330,6 +1351,11 @@ impl Scope {
             origin,
         });
         self.s.borrow_mut().table.push(p.clone());
+        if let Some(key) = cache_key {
+            if let Some(arena) = self.t.0.solver_scratch.borrow_mut().as_mut() {
+                arena.placeholders.insert(key, p.clone());
+            }
+        }
         if publication {
             if let Some(cell) = &p.cell { slot.spent.borrow_mut().push(cell.clone()); }
         }
