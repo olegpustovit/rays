@@ -12,7 +12,8 @@ fn printed_spirv_is_valid() {
         for entry in std::fs::read_dir(root.join(owner)).expect("printed shader directory") {
             let path = entry.expect("printed shader entry").path();
             if path.extension().is_some_and(|ext| ext == "spv") {
-                let status = Command::new("spirv-val").arg("--target-env").arg("vulkan1.1").arg(&path).status().expect("run spirv-val");
+                // The native backend requires Vulkan 1.3, including the SPIR-V 1.5 binary16 kernel.
+                let status = Command::new("spirv-val").arg("--target-env").arg("vulkan1.3").arg(&path).status().expect("run spirv-val");
                 assert!(status.success(), "spirv-val refused {}", path.display());
             }
         }
