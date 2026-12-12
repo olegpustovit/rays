@@ -1,50 +1,84 @@
 (workspace ink_dark
 
+  ; An oblique elliptical sheet, with its normal rotated about the vertical axis.
+  (defn sheet :context value [(p : vec3) (center : vec3) (radii : vec3) (angle : float) (bend : float)]
+    (let* [q (- p center)
+           along (+ (* (cos angle) q.x) (* (sin angle) q.z))
+           across (- (* (cos angle) q.z) (* (sin angle) q.x))
+           curved (- across (* bend (sin (+ (* 7.0 along) (* 6.0 q.y)))))
+           tilt (* 0.6 (sin (+ angle 0.2)))
+           upright (+ (* (cos tilt) q.y) (* (sin tilt) curved))
+           normal (- (* (cos tilt) curved) (* (sin tilt) q.y))
+           local [(/ along radii.x) (/ upright radii.y) (/ normal radii.z)]
+           weight (max 0.0 (- 1.0 (dot local local)))]
+      (* weight weight)))
+
   (defn still_water :context sop [(res : vec3) (origin : vec3) (size : vec3) (flow : bool)]
     (let* [s (volume_shape res origin size)
-           zero (array/vec3 (grid_count s) [0.0 0.0 0.0])]
-      (if flow (sop/volume_pack (assoc s :velocity zero))
-        (sop/volume_pack (assoc s :dye zero)))))
+           initial (fn [(p : vec3)]
+                     (let* [a (sheet p [-0.12 0.31 0.13] [0.066 0.127 0.016] 0.31 0.052)
+                            b (sheet p [0.13 0.11 -0.15] [0.062 0.118 0.016] -0.48 -0.044)
+                            c (sheet p [-0.03 -0.21 0.09] [0.068 0.114 0.016] 0.19 0.057)]
+                       (* (* 1.0 (+ (+ a b) c)) [0.15 0.55 0.95])))]
+      (if flow (sop/volume_pack (assoc s :velocity (exact (grid_map s (fn [(p : vec3)] (* p 0.0))))))
+        (sop/volume_pack (assoc s :dye (exact (grid_map s initial)))))))
 
-  (defn slit_field :context value [(p : vec3) (centre : vec3) (tilt : float)]
-    (let* [q (- p centre)
-           envelope (max 0.0 (- 1.0 (+ (* 24.0 (* q.x q.x)) (* 85.0 (* q.y q.y)))))
-           depth (- q.z (* tilt q.x))]
-      [envelope depth]))
+  (defn pulse :context value [(frame : float) (start : float) (span : float)]
+    (let* [age (- frame start)]
+      (max 0.0 (min 1.0 (min (/ age 8.0) (/ (- span age) 12.0))))))
 
-  ; Offset slit jets feed two steady counter-rotating currents below the inlet.
+  (defn release :context value
+    [(p : vec3) (frame : float) (center : vec3) (radii : vec3) (angle : float) (bend : float) (start : float) (span : float)]
+    (let* [amount (pulse frame start span)]
+      (if (> amount 0.0) (* amount (sheet p center radii angle bend)) 0.0)))
+
+  ; Twenty-one timed sheets span the front, middle and back of the tank.
   (defn ink_source :context sop [(res : vec3) (origin : vec3) (size : vec3) (flow : bool)]
     (let* [s (volume_shape res origin size)
-           left (fn [(p : vec3)] (slit_field p [-0.12 0.44 0.10] 0.32))
-           right (fn [(p : vec3)] (slit_field p [0.11 0.38 -0.085] -0.26))
-           acceleration (fn [(q : vec2) (side : float) (speed : float)]
-                           (let* [w (* q.x (max 0.0 (- 1.0 (/ (abs q.y) 0.105))))
-                                  shear (max -1.0 (min 1.0 (/ q.y 0.042)))]
-                             (* w [(+ (* 0.55 side) (* 0.65 shear))
-                                   (* speed (- 1.0 (* 0.48 (abs shear))))
-                                   (* -0.26 side)])))
-           rate (fn [(q : vec2)] (* q.x (max 0.0 (- 1.0 (/ (abs q.y) 0.03)))))
+           frame (float (frame/index))
+           front (fn [(p : vec3)]
+                    (+ (+ (+ (release p frame [-0.12 0.49 0.34] [0.067 0.079 0.014] 0.28 0.027 0.0 23.0)
+                        (release p frame [0.14 0.33 0.40] [0.071 0.078 0.015] -0.58 -0.022 19.0 25.0))
+                          (+ (release p frame [-0.08 0.15 0.39] [0.065 0.066 0.014] 0.56 0.024 33.0 28.0)
+                        (release p frame [0.18 -0.02 0.33] [0.066 0.076 0.016] -0.31 -0.023 51.0 26.0)))
+                       (+ (release p frame [-0.11 -0.20 0.41] [0.061 0.068 0.014] 0.72 0.025 69.0 26.0)
+                        (release p frame [0.15 -0.39 0.35] [0.069 0.084 0.013] -0.52 -0.022 87.0 24.0))))
+           middle (fn [(p : vec3)]
+                    (+ (+ (+ (release p frame [0.04 0.54 0.02] [0.078 0.080 0.016] -0.47 -0.019 8.0 27.0)
+                        (release p frame [-0.17 0.35 0.11] [0.064 0.080 0.016] 0.62 0.022 25.0 26.0))
+                          (+ (release p frame [0.14 0.17 -0.03] [0.067 0.092 0.014] -0.61 0.022 40.0 26.0)
+                        (release p frame [-0.05 -0.03 0.04] [0.071 0.080 0.016] 0.47 -0.021 58.0 24.0)))
+                       (+ (release p frame [0.12 -0.21 -0.11] [0.070 0.080 0.015] -0.53 -0.024 77.0 26.0)
+                        (release p frame [-0.15 -0.40 0.07] [0.068 0.068 0.015] 0.40 0.025 93.0 26.0))))
+           rear (fn [(p : vec3)]
+                    (+ (+ (+ (release p frame [-0.18 0.26 -0.38] [0.129 0.152 0.027] -0.39 0.023 13.0 60.0)
+                        (release p frame [0.11 0.22 -0.40] [0.127 0.148 0.023] 0.56 -0.025 26.0 52.0))
+                          (+ (release p frame [-0.22 -0.03 -0.39] [0.169 0.168 0.0255] -0.29 -0.022 83.0 42.0)
+                        (release p frame [0.04 -0.08 -0.44] [0.175 0.160 0.027] 0.23 0.026 87.0 40.0)))
+                       (+ (release p frame [-0.27 -0.30 -0.37] [0.150 0.145 0.024] 0.48 0.020 91.0 36.0)
+                        (release p frame [0.09 -0.34 -0.33] [0.164 0.150 0.0255] -0.45 -0.022 95.0 34.0))))
+           rear_gaps (fn [(p : vec3)]
+                        (+ (+ (release p frame [-0.08 -0.07 -0.43] [0.126 0.172 0.025] -0.10 0.032 85.0 38.0)
+                              (release p frame [-0.17 -0.23 -0.44] [0.115 0.132 0.025] 0.18 -0.026 89.0 34.0))
+                           (release p frame [0.02 -0.32 -0.40] [0.148 0.130 0.025] -0.25 0.029 91.0 35.0)))
            roll (fn [(p : vec3) (center : vec3) (strength : float)]
                    (let* [q (- p center)
-                          w (* strength (exp (- 0.0 (* 23.0 (dot q q)))))]
-                     (* w [(* 0.23 q.y) (- 0.0 q.z) (- q.y (* 0.23 q.x))])))
+                          w (* strength (exp (- 0.0 (* 32.0 (dot q q)))))]
+                     (* w [(* 0.21 q.y) (- 0.0 q.z) (- q.y (* 0.21 q.x))])))
            velocity (fn [(p : vec3)]
-                      (+ (+ (acceleration (left p) 1.0 -4.5)
-                            (acceleration (right p) -1.0 -3.2))
-                         (+ (roll p [-0.15 -0.14 -0.19] 15.0)
-                            (roll p [0.19 -0.49 0.15] -16.0))))
-           dye (fn [(p : vec3)]
-                  (* (+ (* 4.5 (rate (left p))) (* 4.1 (rate (right p))))
-                     [0.15 0.55 0.95]))]
+                      (+ (+ (* (front p) [0.81 -2.0 -0.23]) (* (middle p) [-0.85 -1.7 0.28]))
+                         (+ (+ (roll p [-0.14 0.11 -0.11] 9.0) (roll p [0.15 -0.09 0.13] -9.5))
+                            (+ (roll p [-0.17 -0.35 0.12] -9.0) (roll p [0.14 -0.58 -0.13] 8.0)))))
+           dye (fn [(p : vec3)] (* (+ (+ (* 8.6 (front p)) (* 8.2 (middle p))) (* 4.65 (+ (rear p) (rear_gaps p)))) [0.15 0.55 0.95]))]
       (if flow (sop/volume_pack (assoc s :velocity (exact (grid_map s velocity))))
         (sop/volume_pack (assoc s :dye (exact (grid_map s dye)))))))
 
   ; The fine dye grid has twice as many cells per axis as the velocity grid.
-  (graph ink :context sop [(nx : float 320.0) (ny : float 560.0) (nz : float 320.0) (weight : float 0.45) (sweeps : int 8) (dt : float 0.022) (viscosity : float 0.0015)]
+  (graph ink :context sop [(nx : float 336.0) (ny : float 588.0) (nz : float 336.0) (weight : float 0.72) (sweeps : int 8) (dt : float 0.022) (viscosity : float 0.0015)]
     (let* [res [nx ny nz]
            coarse (* 0.5 res)
-           origin [-0.56 -1.25 -0.54]
-           size [1.12 1.88 1.08]]
+           origin [-0.56 -1.64 -0.54]
+           size [1.12 2.27 1.08]]
       (sop/ink_solve_refined (still_water coarse origin size true)
                             (still_water res origin size false)
                             (ink_source coarse origin size true)
@@ -53,8 +87,12 @@
                             :weight weight
                             :viscosity viscosity
                             :sweeps sweeps
+                            :confinement 0.0
+                            :detail_strength 0.0
+                            :detail_scale 7.0
+                            :detail_seed 1
                             :tier_b true
-                            :dye_advection "limited")))
+                            :dye_advection "maccormack")))
 
   (graph scene :context scene
     (let* [extinction_gain 14.0
@@ -66,33 +104,38 @@
                               :density_scale 16.0
                               :density_floor 1.52
                               :density_gamma 0.5
+                              :interpolation "Cubic"
+                              :prefilter 1
                               :scatter_octaves 3
                               :light_resolution 128
                               :steps 160
                               :light_steps 96)
            camera (scene/camera :name "main"
-                                :eye [0.35 -0.31 2.45]
-                                :target [0.045 -0.40 0.0]
-                                :fov 0.18
+                                :eye [0.65 -0.35 2.32]
+                                :target [-0.04 -0.20 0.0]
+                                :fov 0.245
                                 :focus_distance 2.42
-                                :aperture 0.0015)
+                                :aperture 0.0)
            portrait (scene/camera :name "portrait"
-                                  :eye [0.35 -0.31 2.45]
-                                  :target [0.035 -0.41 0.0]
-                                  :fov 0.50
+                                  :eye [0.65 -0.35 2.32]
+                                  :target [-0.04 -0.20 0.0]
+                                  :fov 0.345
                                   :focus_distance 2.42
-                                  :aperture 0.0015)
+                                  :aperture 0.0)
            key (scene/light :name "key"
-                            :shape "Area"
-                            :translate [-0.83 0.46 1.15]
+                            :shape "Directional"
+                            :translate [-1.43 0.83 1.35]
                             :target [0.0 -0.66 0.0]
                             :color "#b3d5ff"
-                            :intensity 2.0
-                            :width 1.25
+                            :intensity 0.72
+                            :width 1.0
                             :height 1.65)
+           fill (scene/light :name "fill" :shape "Directional" :translate [2.25 -0.2 1.45]
+                            :target [0.0 -0.64 0.0] :color "#8eb6ed"
+                            :intensity 0.19 :width 1.8 :height 1.6)
            sky (scene/world (ref world) :name "studio"
                             :background "Color" :background_color [0.006 0.012 0.023])]
-      (scene/root (scene/merge tank camera portrait key sky)
+      (scene/root (scene/merge tank camera portrait key fill sky)
                   :camera camera
                   :film (ref grade)
                   :renderer "Path traced"
@@ -103,13 +146,13 @@
 
   (graph world :context world
     (world/gradient :name "studio"
-                    :zenith [0.001 0.002 0.004]
-                    :horizon [0.001 0.002 0.004]
-                    :nadir [0.001 0.002 0.004]
+                    :zenith [0.008 0.022 0.046]
+                    :horizon [0.008 0.022 0.046]
+                    :nadir [0.008 0.022 0.046]
                     :sharpness 1))
 
   (graph grade :context material
-    (material/film :saturation 1.08))
+    (material/film :saturation 0.87))
 
   (graph settings :context settings
     (settings/config :title "Ink dark" :width 1920 :height 1080)))

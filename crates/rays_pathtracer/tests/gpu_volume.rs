@@ -152,6 +152,44 @@ fn transmission() {
     assert_parity(&r, 0.01);
 }
 
+fn cubic_slab_transmission() {
+    if !common::gpu() {
+        return;
+    }
+    let absorption = [1., 2., 4.];
+    let mut v = uniform([17, 1, 1], [0., -0.5, -0.5], [2., 1., 1.], absorption, 0.);
+    v.density = Arc::new((0..17).map(|i| f64::from(i == 7 || i == 8)).collect());
+    v.look.cubic_density = true;
+    let s = scene(vec![hidden()], vec![], environment([1.; 3], [1.; 3]), vec![]);
+    let r = run("cubic slab", &s, Some(&v), &looking([-3., 0., 0.], [0.; 3], 0.05), (32, 32), 4, 2, 4);
+    for (c, sigma) in absorption.into_iter().enumerate() {
+        let (got, expected) = (mean(&r.accum, c), (-sigma * 4. / 17.).exp());
+        assert!((got - expected).abs() < 0.015, "channel {c}: {got} vs {expected}");
+    }
+    assert_parity(&r, 0.01);
+}
+
+fn prefilter_tilted_sheet() {
+    if !common::gpu() {
+        return;
+    }
+    let mut v = uniform([32, 24, 1], [0.; 3], [32., 24., 1.], [1.; 3], 0.);
+    v.density = Arc::new((0..24).flat_map(|y| (0..32).map(move |x| {
+        f64::from((2. ..4.).contains(&(y as f64 - 0.5 * x as f64)))
+    })).collect());
+    v.look.cubic_density = true;
+    v.look.density_floor = 0.2;
+    v.look.density_gamma = 0.5;
+    let s = scene(vec![hidden()], vec![], environment([1.; 3], [1.; 3]), vec![]);
+    let camera = looking([16., 9., 35.], [16., 9., 0.5], 0.6);
+    let raw = run("tilted sheet", &s, Some(&v), &camera, (32, 24), 4, 2, 2);
+    v.look.prefilter_density = true;
+    let filtered = run("prefiltered tilted sheet", &s, Some(&v), &camera, (32, 24), 4, 2, 2);
+    assert_ne!(raw.film, filtered.film);
+    assert_parity(&raw, 0.01);
+    assert_parity(&filtered, 0.01);
+}
+
 /// An albedo-one medium inside a uniform environment returns the environment on every path.
 fn furnace() {
     if !common::gpu() {
@@ -329,9 +367,10 @@ fn baked_flow_fused_wavefront() {
     p::destroy(&mut tracer);
 }
 
-fn wavefront_medium_determinism(spectral: bool) {
+fn wavefront_medium_determinism(spectral: bool, cubic: bool) {
     if !common::gpu() { return; }
     let (scene, mut volume, camera) = smoke_scene();
+    volume.look.cubic_density = cubic;
     if spectral {
         volume.spectral = true;
         volume.scattering = [0.8, 2.5, 4.];
@@ -346,6 +385,9 @@ fn wavefront_medium_determinism(spectral: bool) {
     let options = p::CreateOptions { spp: Some(2), bounces: Some(3), ..Default::default() };
     let mut tracer = get(p::create(&options, 24, 18, &scene));
     get(p::set_volume(&mut tracer, Some(&volume)));
+    if cubic && ogpu_core::impl_::backend().as_deref() == Ok("vulkan") {
+        assert!(p::private::volume_texture_active(&tracer));
+    }
     let capture = |tracer: &mut p::PathTracer| {
         p::reset(tracer);
         for _ in 0..2 { pt::frame(tracer, &camera); }
@@ -500,6 +542,8 @@ fn moving_camera_volume_preview() {
 pub const CASES: &[(&str, fn())] = &[
     ("moving_camera_volume_preview", moving_camera_volume_preview),
     ("medium_transmission", transmission),
+    ("cubic_slab_transmission", cubic_slab_transmission),
+    ("prefilter_tilted_sheet", prefilter_tilted_sheet),
     ("medium_furnace", furnace),
     ("spectral_grey_is_identical", spectral_grey_is_identical),
     ("baked_flow_fused_wavefront", baked_flow_fused_wavefront),
@@ -508,8 +552,9 @@ pub const CASES: &[(&str, fn())] = &[
     ("medium_smoke", smoke),
     ("medium_smoke_emission", smoke_emission),
     ("medium_determinism", determinism),
-    ("wavefront_medium_determinism", || wavefront_medium_determinism(false)),
-    ("wavefront_spectral_flow_determinism", || wavefront_medium_determinism(true)),
+    ("wavefront_medium_determinism", || wavefront_medium_determinism(false, false)),
+    ("wavefront_spectral_flow_determinism", || wavefront_medium_determinism(true, false)),
+    ("wavefront_cubic_spectral_flow_determinism", || wavefront_medium_determinism(true, true)),
     ("wavefront_selection_volume", || wavefront_selection(false)),
     ("wavefront_selection_strands_in_volume", || wavefront_selection(true)),
     ("strand_parity", strands),

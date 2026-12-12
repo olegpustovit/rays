@@ -292,15 +292,19 @@ fn resident_bytes(buffer: &Buffer) -> i64 {
     buffer_bytes(buffer)
 }
 
-fn destroy_resident(buffer: &Buffer) {
-    mem::release(&RESIDENT_OWNER, resident_bytes(buffer));
+fn destroy_resident(buffer: &Buffer) -> i64 {
+    let bytes = resident_bytes(buffer);
+    mem::release(&RESIDENT_OWNER, bytes);
     let _ = b::destroy_buffer(buffer);
+    bytes
 }
 
-fn purge(slot: &HSlot) {
+fn purge(slot: &HSlot) -> i64 {
+    let mut released = 0;
     for (_, bs) in slot.free.borrow_mut().drain() {
-        bs.iter().rev().for_each(destroy_resident);
+        released += bs.iter().rev().map(destroy_resident).sum::<i64>();
     }
+    released
 }
 
 fn retire(slot: &HSlot) {
@@ -3319,6 +3323,20 @@ pub fn validate_topology(t: &T, vertices: (&Buffer, i64), offsets: (&Buffer, i64
     let status = validation_status(t)?;
     let t2 = t.clone();
     run::validate_topology(&move |bytes| t2.0.validation_bytes.set(t2.0.validation_bytes.get() + bytes), &queue_of(t), &t.0.pipelines, vertices, offsets, kinds, &status, point_count, max_polygon_size)
+}
+
+/// Release reusable solver scratch after a cook has settled. Published
+/// outputs live in the held pool, separate from the idle slot buffers. The
+/// return value counts released buffer capacity because driver totals can lag.
+pub fn trim_resident_scratch(t: &T) -> i64 {
+    assert!(live(t), "Host.trim_resident_scratch: open creating domain required");
+    let mut released = 0;
+    for (_, site) in t.0.sites.borrow().iter() {
+        for slot in site.slots.borrow().iter() {
+            released += purge(slot);
+        }
+    }
+    released + run::trim_free(&t.0.shared, i64::MAX)
 }
 
 /// Close before releasing the caller's GPU lease.

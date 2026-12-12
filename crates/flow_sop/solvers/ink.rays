@@ -247,12 +247,48 @@
        (and (volume_finite s.size)
             (and (> s.size.x 0.0) (and (> s.size.y 0.0) (> s.size.z 0.0))))))
 
+; Sample a scalar potential at each cell's upper corner. The lower wall is
+; implicit zero, and every stored corner on an upper wall is also zero.
+(defn ink_detail_potential :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (d : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (spin : (array float)) (strength : float) (scale : float) (seed : int)]
+  (let* [h (fluid_spacing d)
+         wavelength (* scale (max h.x (max h.y h.z)))]
+    (fluid_map_cells d (fn [(c : int)]
+      (let* [x (int/add 1 (int/mod c d.nx))
+             y (int/add 1 (int/mod (int/div c d.nx) d.ny))
+             z (int/add 1 (int/div c (int/mul d.nx d.ny)))]
+        (if (or (int/eq x d.nx) (or (int/eq y d.ny) (int/eq z d.nz)))
+          0.0
+          (let* [offset (* h [(float x) (float y) (float z)])
+                 omega (fluid_sample_float v spin (+ d.origin offset))
+                 wave (- (noise3 (/ offset wavelength) :seed seed :octaves 1) 0.5)]
+            (* (* (* strength omega) (* wavelength wavelength)) wave))))))))
+
+; A potential along (1, 1, 1) gives a discrete curl on the dye faces.
+; Backward differences commute, so adding it preserves divergence.
+(defn ink_detail_flux :context value
+  [(d : {:nx int :ny int :nz int :origin vec3 :size vec3}) (potential : (array float)) (c : int)]
+  (let* [h (fluid_spacing d)
+         x (int/mod c d.nx)
+         y (int/mod (int/div c d.nx) d.ny)
+         z (int/div c (int/mul d.nx d.ny))
+         p (array/nth potential c)
+         dx (/ (- p (if (int/eq x 0) 0.0 (grid_neighbour d potential c -1 0 0))) h.x)
+         dy (/ (- p (if (int/eq y 0) 0.0 (grid_neighbour d potential c 0 -1 0))) h.y)
+         dz (/ (- p (if (int/eq z 0) 0.0 (grid_neighbour d potential c 0 0 -1))) h.z)]
+    [(- dy dz) (- dz dx) (- dx dy)]))
+
 ; Split the normal interval within each coarse cell. Every fine cell inherits the
 ; coarse divergence, and fine faces at coarse boundaries share the same flux.
-(defn ink_refine_flux :context value
+(defn ink_refine_flux_with_detail :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3})
-   (d : {:nx int :ny int :nz int :origin vec3 :size vec3}) (flux : (array vec3))]
-  (let* [rx (int/div d.nx v.nx) ry (int/div d.ny v.ny) rz (int/div d.nz v.nz)]
+   (d : {:nx int :ny int :nz int :origin vec3 :size vec3}) (flux : (array vec3))
+   (spin : (array float)) (detail : {:strength float :scale float :seed int})]
+  (let* [rx (int/div d.nx v.nx) ry (int/div d.ny v.ny) rz (int/div d.nz v.nz)
+         potential (if (= detail.strength 0.0) (array/float 0)
+                     (ink_detail_potential v d spin detail.strength detail.scale detail.seed))]
     (fluid_map_cells d (fn [(c : int)]
       (let* [x (int/mod c d.nx)
              y (int/mod (int/div c d.nx) d.ny)
@@ -263,7 +299,23 @@
              fraction [(/ (float (int/add 1 (int/mod x rx))) (float rx))
                 (/ (float (int/add 1 (int/mod y ry))) (float ry))
                 (/ (float (int/add 1 (int/mod z rz))) (float rz))]]
-        (+ (* (- [1 1 1] fraction) lo) (* fraction hi)))))))
+        (let* [base (+ (* (- [1 1 1] fraction) lo) (* fraction hi))]
+          (if (= detail.strength 0.0) base
+            (+ base (ink_detail_flux d potential c)))))))))
+
+(defn ink_refine_flux :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (d : {:nx int :ny int :nz int :origin vec3 :size vec3}) (flux : (array vec3))]
+  (ink_refine_flux_with_detail v d flux (array/float 0) {:strength 0.0 :scale 4.0 :seed 0}))
+
+(defn ink_refined_semi_lagrangian :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (d : {:nx int :ny int :nz int :origin vec3 :size vec3 :dye (array vec3)})
+   (velocity : (array vec3)) (dt : float) (conserve_mass : bool)]
+  (let* [fine_velocity (grid_map d (fn [(p : vec3)] (fluid_cubic_sampler vec3 v velocity p)))
+         advected (fluid_transport vec3 fluid_sample_vec3 [0.0 0.0 0.0] d d.dye
+                    fine_velocity (array/float 0) false dt true false)]
+    (if conserve_mass (ink_rebalance d.dye advected) advected)))
 
 ; Refined state is two aligned V0 records, returned as :flow and :volume for the next step.
 ; The fine volume holds dye and scalar density. The coarse flow holds centre velocity.
@@ -271,8 +323,9 @@
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)})
    (d : {:nx int :ny int :nz int :origin vec3 :size vec3 :dye (array vec3)})
    (source : {:velocity (array vec3) :dye (array vec3)})
-   (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (confinement : float) (limited : bool)
-   (viscosity : float) (density_threshold : float) (density_transition : float)]
+   (dt : float) (weight : float) (sweeps : int) (tier_b : bool) (confinement : float) (dye_advection : text)
+   (viscosity : float) (density_threshold : float) (density_transition : float)
+   (detail : {:strength float :scale float :seed int})]
   (let* [checked_dt (if (and (and (vol_finite dt) (>= dt 0.0))
                             (and (vol_finite weight)
                                  (and (and (int/ge sweeps 1) (and (vol_finite confinement) (>= confinement 0.0)))
@@ -296,12 +349,15 @@
              coarse_dye (ink_restrict_dye v d)
              flux (ink_project_flux_step v source.velocity coarse_dye coarse_solid checked_dt weight sweeps tier_b tier_b confinement viscosity)
              velocity (fluid_at_centres v flux)
-             conserved (if limited
-                         (ink_transport_limited d d.dye (ink_refine_flux v d flux) checked_dt)
-                         (let* [fine_velocity (grid_map d (fn [(p : vec3)] (fluid_cubic_sampler vec3 v velocity p)))
-                                advected (fluid_transport vec3 fluid_sample_vec3 [0.0 0.0 0.0] d d.dye
-                                           fine_velocity (array/float 0) false checked_dt true false)]
-                           (ink_rebalance d.dye advected)))
+             corrected (equal? dye_advection "maccormack")
+             conserved (if (or corrected (equal? dye_advection "linear"))
+                         (ink_refined_semi_lagrangian v d velocity checked_dt (not corrected))
+                         (let* [spin (if (= detail.strength 0.0) (array/float 0)
+                                        (fluid_map_cells v (fn [(c : int)] (length (fluid_curl_at v velocity c)))))
+                                fine_flux (ink_refine_flux_with_detail v d flux spin detail)]
+                           (if (equal? dye_advection "donor")
+                             (ink_transport d d.dye fine_flux checked_dt)
+                             (ink_transport_limited d d.dye fine_flux checked_dt))))
              dye (map (fn [(q : vec3) (rate : vec3)] (+ q (* checked_dt rate))) conserved source.dye)
              density (map (fn [(q : vec3)]
                             (let* [rho (dot q [1.0 1.0 1.0])]
@@ -320,7 +376,7 @@
    (d : {:nx int :ny int :nz int :origin vec3 :size vec3 :dye (array vec3)})
    (source : {:velocity (array vec3) :dye (array vec3)})
    (dt : float) (weight : float) (sweeps : int) (tier_b : bool)]
-  (ink_refined_step v d source dt weight sweeps tier_b 0.0 false 0.0 0.0 0.0))
+  (ink_refined_step v d source dt weight sweeps tier_b 0.0 "linear" 0.0 0.0 0.0 {:strength 0.0 :scale 4.0 :seed 0}))
 
 ; A closed-box particle step, with cubic velocity samples at the start and RK2 midpoint.
 (defn ink_advect_particles :context value

@@ -720,7 +720,8 @@ pub mod workspace {
             let checkpoints = checkpoint_every.map(|interval| {
                 let source = workspace_doc::to_text(doc)?;
                 let wavefront = std::env::var_os("RAYS_PT_WAVEFRONT");
-                let identity = (source, &doc.import_sources, camera, width, height, samples, first, batch, wavefront);
+                let density_texture = std::env::var_os("RAYS_PT_VOLUME_TEXTURE");
+                let identity = (source, &doc.import_sources, camera, width, height, samples, first, batch, wavefront, density_texture);
                 crate::render_checkpoint::Checkpoints::new(std::path::Path::new(path), interval, identity)
                     .map_err(|e| fail(format!("prepare render checkpoint: {e}")))
             }).transpose()?;
@@ -802,7 +803,13 @@ pub mod workspace {
                 }
                 continue;
             }
-            let (_, mesh, first, volume) = crate::editor_renderer::traced_scene(&crate::editor_renderer::empty_meshes(), scene).map_err(fail)?;
+            let (_, mesh, first_object, volume) = crate::editor_renderer::traced_scene(&crate::editor_renderer::empty_meshes(), scene).map_err(fail)?;
+            if volume.is_some() {
+                let released = workspace_gpu::trim_resident_scratch(&editor.host.borrow().gpu);
+                if profiling.is_some() {
+                    eprintln!("render frame={frame} released_solver_scratch_bytes={released}");
+                }
+            }
             let options = trace::CreateOptions {
                 spp: batch, bounces: Some(core.doc.root.bounces),
                 exposure: Some(2f64.powf(core.doc.root.film.exposure)),
@@ -811,7 +818,7 @@ pub mod workspace {
                 profile: Some(profile_passes), ..Default::default()
             };
             let scene_input = trace::Scene {
-                objects: vec![first], spheres: vec![], strands: vec![],
+                objects: vec![first_object], spheres: vec![], strands: vec![],
                 lights: walk::lights(scene).iter().map(trace::light_of).collect(),
                 environment: trace::Environment { sky: trace::Linear_color::rgb(0.51, 0.57, 0.67), ground: trace::Linear_color::rgb(0.31, 0.31, 0.31), panels: vec![] },
             };
@@ -884,7 +891,11 @@ pub mod workspace {
                     rays::canvas::render(Some(1), &canvas, &[film])?;
                     rays::canvas::save_png(&canvas, path)
                 })();
-                result
+                result?;
+                if volume.is_some() && frame + 1 < first + frames {
+                    trace::set_scene_volume(tracer, None)?;
+                }
+                Ok(())
             })();
             result.map_err(fail)?;
             }

@@ -740,8 +740,8 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   latest completed chunk with the next random stream. The new CLI regression
   compares resumed and uninterrupted output byte for byte.
 - Fine voxel checker texture remains on thin edges, particularly at the upper
-  right of the approved landscape. Replace trilinear density reconstruction
-  with tricubic or B-spline sampling and retain the sample-time remap.
+  right of the approved round 4 landscape. Round 5 uses cubic reconstruction
+  with the sample-time remap, as measured below.
 - The reference has more and smaller folds at the same framing. A larger dye
   grid or flow-map detail using the new bake are candidates for the next pass.
 - At frame 270, the final 1920×1080 landscape and 1080×1920 portrait used
@@ -751,6 +751,89 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   36.9 s. The verified JPEGs, comparisons and timing CSVs are under
   `D:/rays-vol-out/hero/round4`. The approved white plume artifacts are under
   `D:/rays-vol-out/hero/round2`.
+
+## Folded ink cubic reconstruction
+
+- The opt-in `:interpolation "Cubic"` reconstructs the density before the
+  cutoff and gamma, with a conservative two-cell majorant halo. On the
+  two-cell diagonal slab the cell-frequency edge energy falls from
+  0.00257062 to 0.00000975. The analytic transmission check passed at
+  extinction 1, 2 and 4.
+- The 270x480 portrait preview at frame 270, 96 spp, on the RTX 2080 Ti took
+  29.81 ms/spp with linear reconstruction and 83.08 ms/spp with Vulkan
+  hardware cubic (2.79x). Software cubic took 96.51 ms/spp on the same
+  shot. If cost becomes a priority, consider a per-frame GPU bake of
+  cubic-upsampled density into a filterable texture, with a majorant
+  that bounds the baked samples.
+
+- At 336x588x336 dye cells, the constant zero seed allocated 1,593,188,352
+  Rust heap bytes on each cook through the reference evaluator. Opening a
+  residency scope for stateless volume packs also lets procedural seeds and
+  sources stay on the device. Changing the hero zero seed to a procedural grid
+  removed those recurring allocations. At frame 3, Rust live bytes fell from
+  6,926,603,094 to 202,738,261 and private commit after tracer installation
+  fell from 15,621,906,432 to 9,137,545,216 bytes. Private commit includes
+  driver allocations. The resident buffer ledger reached 7.90 GB at frame 3.
+  Tracer creation added 44 MB of private commit. Volume installation added
+  534 MB, consistent with the scaled f32 density grid and its R32Float
+  texture at about 266 MB each plus the brick tables. The seeded full-grid
+  preview stayed above the 5 GiB free-memory floor on kyiv-win.
+- The GPU regression checks that a deferred procedural source and both
+  refined dye grids stay resident through a cubic path-traced frame, with no
+  payload readbacks or materializations. The fixture also bounds private
+  footprint growth and Rust heap growth.
+
+- Refined frame 127 exposed bands with a 10.4-11.7 px period on the
+  1080x1920 portrait (about 0.0052-0.0058 world units at the target plane).
+  Raw density planes contained one- or two-cell sheet boundaries. The
+  one-cell binomial prefilter before reconstruction and remap reduced the
+  9-13 px band's peak power by at least 87% on each of three matched
+  transects. Median width on five matched 10-90% fold transects at 270x480
+  was 2.20 px without the prefilter and 2.25 px with it. The hero uses
+  `:prefilter 1` with cubic reconstruction. At 540x960, 128 spp and the
+  same frame 127, trace cost was 193.61 ms/spp for linear, 378.52 ms/spp
+  for hardware cubic, and 412.57 ms/spp for cubic with the prefilter.
+  These timings exclude the solver cook and installation.
+- The selected frame 112 preview at 270x480 and 128 spp uses 21 staggered
+  releases and three initial sheets. It measured 71.60% coverage using
+  the blue-channel threshold, 11.32 blurred edge crossings and 2.60 px
+  median normal edge width. The reference measures 88.96%, 12.70 and
+  2.95 px by the same measures. The rear releases increased coverage
+  from 66.14% over the previous preview while keeping the fold edges
+  crisp. Coverage and edge count remain below the look targets.
+- The final 256 spp frame 112 portrait still has a faint stripe train on
+  the upper fold behind the hanging ribbon. On the native crop
+  `final-upper-fold-100pct.png` (portrait bounds x=635..886, y=294..566),
+  Hann-windowed luma transects after a 12 px Gaussian high-pass peak
+  near 16.4 and 17.8 px. Variance in the 14-20 px band is 1.19e-4 and
+  8.24e-5 for luma normalized to [0,1] (2.78 and 2.31 code values RMS),
+  versus 3.13e-6 (0.45 RMS) on a neighbouring unstriped patch. The
+  remaining pattern is wider than the 10-12 px bands reduced by the
+  prefilter. Its sampling or transport origin remains open.
+- In the final frame 112 portrait, the blue-channel coverage proxy is
+  71.27%, the blurred edge score is 10.89, and median normal edge width
+  is 2.51 px. At 256 spp, the 1920x1080 landscape traced in 214.65 s
+  (0.838 s/spp), and the 1080x1920 portrait in 283.83 s (1.109 s/spp).
+  Both completed all seven 32-spp checkpoints on the RTX 2080 Ti.
+  The 640x360 sequence covers frames 50-169 at 64 spp, encoded as a
+  verified 120-frame H.264 MP4 at 30 fps. Median output-frame cook and
+  trace times were 209.28 ms and 7.329 s. The stills, comparisons,
+  encoded sequence and timing CSVs are under
+  `D:/rays-vol-out/hero/round5`.
+- On kyiv-win, one full-grid fused 1080x1920 export at eight samples per
+  batch was stopped after free RAM fell from 11.72 GB to 2.85 GB in about
+  one second. Renderer working set stayed near 2.15 GB. The one-sample
+  retry traced with 6.48 GB dedicated and 1.68 GB shared GPU memory, and
+  stayed near 8.8 GB available RAM through startup. A matched 32-spp
+  repro at 1080x1920 completed with batch 1. Its tracing counters stayed
+  near 7.29 GB dedicated and 1.68 GB shared. Batch 8 completed its first
+  dispatch with 7.19 GB dedicated and 0.88 GB shared. Available memory
+  later fell from 13.55 GB to 6.72 GB in one poll while renderer private
+  commit (8.52 GB), GPU residency and WSL working set (8.34 GB) held
+  steady. A compiler was active, so the guard stopped at its 8 GiB
+  overlap floor. No new per-process GPU spill was observed during the
+  drop. The allocation responsible for the system-wide transient
+  remains unowned.
 
 ## Windows/Vulkan atlas fixtures
 

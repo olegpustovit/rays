@@ -102,6 +102,7 @@ Each row is a lookup target and an example from its registry entry.
 | `graph/` | `(graph/chains {:primitive_of_vertex (array/int 3 1) :next_vertex (array/int 3 1) :previous_vertex (array/int 3 1) :edge_of_vertex (array/int 3 1) :opposite_vertex (array/int 3 1) :edge_a (array/int 3 1) :edge_b (array/int 3 1) :point_edge_offsets (array/int 3 1) :point_edges (array/int 3 1) :point_vertex_offsets (array/int 3 1) :point_vertices (array/int 3 1)})` |
 | `host/` | `(host/dialog "open_file" false)` |
 | `image/` | `(image/load "example")` |
+| `ink/` | `(ink/transport_plan (array/float 3 1.0) (array/vec3 3 [1 1 0]) [1 1 0] 1.0 true)` |
 | `key/` | `(key/down "example")` |
 | `material/` | `(material/film :exposure 1.0 :tonemap "AgX" :contrast 1.1 :saturation 1.2 :vignette 0.3 :bloom 0.12)` |
 | `pointer/` | `(pointer/down)` |

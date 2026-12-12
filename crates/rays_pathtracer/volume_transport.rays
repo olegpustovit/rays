@@ -26,6 +26,63 @@
          y1 (mix (mix (at c.i c.j c.k1) (at c.i1 c.j c.k1) c.tx) (mix (at c.i c.j1 c.k1) (at c.i1 c.j1 c.k1) c.tx) c.ty)]
     (mix y0 y1 c.tz)))
 
+; Uniform cubic B-spline weights. They are nonnegative and sum to one, so a
+; brick majorant only needs to cover the four taps per axis.
+(defn medium-spline-weight :context value [(fraction : float) (i : int)]
+  (let* [distance (abs (- fraction (float (int/sub i 1))))
+         outer (max 0. (- 2. distance))
+         inner (max 0. (- 1. distance))
+         outer_cube (* outer (* outer outer))
+         inner_cube (* inner (* inner inner))]
+    (/ (- outer_cube (* 4. inner_cube)) 6.)))
+
+(defn medium-grid-cubic :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float)) (p : vec3)]
+  (let* [q (- (/ (* (- p s.origin) [(float s.nx) (float s.ny) (float s.nz)]) s.size) [0.5 0.5 0.5])
+         ix (floor q.x) iy (floor q.y) iz (floor q.z)
+         tx (- q.x (float ix)) ty (- q.y (float iy)) tz (- q.z (float iz))
+         wx [(medium-spline-weight tx 0) (medium-spline-weight tx 1)
+             (medium-spline-weight tx 2) (medium-spline-weight tx 3)]
+         clamp-x (fn [(x : int)] (min (max x 0) (int/sub s.nx 1)))
+         x0 (clamp-x (int/sub ix 1)) x1 (clamp-x ix)
+         x2 (clamp-x (int/add ix 1)) x3 (clamp-x (int/add ix 2))]
+    (fold [total 0.] [row (range 16)]
+      (let* [j (int/mod row 4) k (int/div row 4)
+             y (int/sub (int/add iy j) 1) z (int/sub (int/add iz k) 1)
+             base (grid_index s 0 y z)
+             a (array/nth density (int/add base x0)) b (array/nth density (int/add base x1))
+             c (array/nth density (int/add base x2)) d (array/nth density (int/add base x3))
+             wy (medium-spline-weight ty j) wz (medium-spline-weight tz k)
+             value (+ (+ (* wx.x a) (* wx.y b)) (+ (* wx.z c) (* wx.w d)))]
+        (+ total (* (* wy wz) value))))))
+
+; Pair adjacent positive taps into one hardware-linear fetch per pair.
+(defn medium-spline-pair :context value [(fraction : float)]
+  (let* [a (medium-spline-weight fraction 0) b (medium-spline-weight fraction 1)
+         c (medium-spline-weight fraction 2) d (medium-spline-weight fraction 3)
+         lo (+ a b) hi (+ c d)]
+    [(- (/ b lo) 0.5) (+ 1.5 (/ d hi)) hi]))
+
+(defn medium-grid-sampled :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (p : vec3)]
+  (let* [dims [(float s.nx) (float s.ny) (float s.nz)]
+         q (- p [0.5 0.5 0.5])
+         base [(float (floor q.x)) (float (floor q.y)) (float (floor q.z))]
+         f (- q base)
+         x (medium-spline-pair f.x) y (medium-spline-pair f.y) z (medium-spline-pair f.z)
+         lo (/ (+ base [x.x y.x z.x]) dims)
+         hi (/ (+ base [x.y y.y z.y]) dims)
+         margin (/ [0.5 0.5 0.5] dims)
+         upper (- [1.0 1.0 1.0] margin)]
+    (fold [total 0.] [tap (range 8)]
+      (let* [right (int/eq (int/and tap 1) 1)
+             up (int/eq (int/and tap 2) 2)
+             far (int/eq (int/and tap 4) 4)
+             uvw [(if right hi.x lo.x) (if up hi.y lo.y) (if far hi.z lo.z)]
+             sample (gpu/sample_3d 29 (min upper (max margin uvw)))
+             wx (if right x.z (- 1. x.z)) wy (if up y.z (- 1. y.z)) wz (if far z.z (- 1. z.z))]
+        (+ total (* (* wx (* wy wz)) sample.x))))))
+
 ; Walk the clipped brick intervals. A free flight that crosses a brick wall is discarded. The
 ; exponential's memorylessness allows a fresh draw in the next brick, where the rate can differ.
 ; Decomposition tracking: tentative events come at the bound of scatter + max sigma (a unit floor for
@@ -70,7 +127,7 @@
 ; The look of scene_core::volume::Look the tracer honours. The flags are kernel facts (literals), so
 ; a medium without a look compiles to the kernels it had before looks existed.
 (defn medium-plain-look :context value []
-  {:remap false :floor 0. :gamma 1. :blackbody false :kelvin 0. :dual false :g2 0. :mix 0.})
+  {:hardware false :cubic false :remap false :floor 0. :gamma 1. :blackbody false :kelvin 0. :dual false :g2 0. :mix 0.})
 
 ; scene_core::volume::blackbody: Planck at 630/532/465 nm white-balanced at 6500 K, times (K/1000)^4.
 (defn medium-blackbody :context value [(kelvin : float)]
@@ -86,14 +143,14 @@
 
 ; The density remap of a sample (majorants are remapped on the host: the remap is monotone).
 (defn medium-remap :context value
-  [(look : {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}) (rho : float)]
+  [(look : {:hardware bool :cubic bool :remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}) (rho : float)]
   (if look.remap (pow (max (- rho look.floor) 0.) look.gamma) rho))
 
 (defn medium-track-look :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float))
    (majorants : (array float)) (sigma : vec3) (scatter : float)
    (emits : bool) (temperature : (array float)) (emission : vec3) (threshold : float) (emit-direct : bool)
-   (look : {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float})
+   (look : {:hardware bool :cubic bool :remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float})
    (o : vec3) (d : vec3) (limit : float) (rng : int)]
   (medium-track-packet s density majorants sigma [scatter scatter scatter] false emits temperature emission
                        threshold emit-direct look (medium-plain-flow density) o d limit rng))
@@ -131,7 +188,7 @@
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float))
    (majorants : (array float)) (sigma : vec3) (scatter : vec3) (spectral : bool)
    (emits : bool) (temperature : (array float)) (emission : vec3) (threshold : float) (emit-direct : bool)
-   (look : {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float})
+   (look : {:hardware bool :cubic bool :remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float})
    (flow : {:active bool :offsets (array float) :size vec3 :frequency float :phase float :strength float})
    (o : vec3) (d : vec3) (limit : float) (rng : int)]
   (let* [n [(float s.nx) (float s.ny) (float s.nz)]
@@ -178,7 +235,10 @@
                         candidate (+ a.t flight) event (and active (< candidate end))]
                    (if event
                      (let* [pos (+ p (* v candidate))
-                            base-rho (medium-remap look (max 0. (medium-grid sample-shape density pos)))
+                            raw-density (if look.hardware (medium-grid-sampled sample-shape pos)
+                                          (if look.cubic (medium-grid-cubic sample-shape density pos)
+                                            (medium-grid sample-shape density pos)))
+                            base-rho (medium-remap look (max 0. raw-density))
                             rho (if (and flow.active (> base-rho 0.))
                                   (* base-rho (medium-flow-detail (* (* (/ pos n) flow.size) flow.frequency)
                                                 (* (medium-flow-offset sample-shape flow.offsets pos) flow.frequency)
@@ -243,7 +303,7 @@
   [(m : {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float)
          :majorants (array float)
          :flow {:active bool :offsets (array float) :size vec3 :frequency float :phase float :strength float}
-         :look {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}})
+         :look {:hardware bool :cubic bool :remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}})
    (sigma : vec3) (visible : bool) (o : vec3) (d : vec3) (limit : float) (rng : int)]
   (if visible
     (let* [trans (medium-track-packet m.shape m.density m.majorants sigma [0. 0. 0.] false false m.density [0. 0. 0.] 0. false m.look m.flow o d limit rng)]
@@ -253,7 +313,7 @@
 ; Dual-lobe HG (scene_core::volume::Look::phase): u picks the lobe and is rescaled, so a sample takes
 ; the same two draws as one lobe.
 (defn medium-look-sample :context value
-  [(d : vec3) (g : float) (look : {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float})
+  [(d : vec3) (g : float) (look : {:hardware bool :cubic bool :remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float})
    (u : float) (v : float)]
   (if look.dual
     (if (< u look.mix)
@@ -262,7 +322,7 @@
     (medium-phase-sample d g u v)))
 
 (defn medium-look-pdf :context value
-  [(g : float) (look : {:remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float})
+  [(g : float) (look : {:hardware bool :cubic bool :remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float})
    (cos-t : float)]
   (if look.dual
     (+ (* (- 1. look.mix) (medium-phase-pdf g cos-t)) (* look.mix (medium-phase-pdf look.g2 cos-t)))

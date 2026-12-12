@@ -170,6 +170,9 @@ conservative face-flux scheme on the fine grid. Each fine face interpolates betw
 two coarse faces along its normal, with constant values across the transverse directions
 inside each coarse face. This preserves the coarse divergence in every child cell and keeps
 the closed walls impermeable. `:confinement` acts on the coarse velocity grid.
+`:dye_advection "donor"` uses the same refined face fluxes with first-order
+upwind transport. It conserves each dye channel and is more diffusive than the
+limited scheme.
 The optional `:viscosity` is kinematic viscosity in squared world units per second.
 It diffuses the forced coarse velocity before confinement and pressure projection using
 eight Jacobi iterations of a backward Euler step with zero diffusive flux at the walls.
@@ -178,7 +181,19 @@ With a positive `:density_transition`, the refined solver maps display density t
 smoothstep between `:density_threshold` and `:density_threshold + :density_transition`.
 The remap runs in the output kernel and leaves the carried dye unchanged. A zero
 transition preserves the summed dye density.
-The default `:dye_advection "linear"` retains the semi-Lagrangian transport and mass correction.
+For `"limited"` and `"donor"`, a positive `:detail_strength` adds seeded
+curl noise to the fine dye face velocities. Its scalar potential is weighted
+by the interpolated magnitude of coarse vorticity. `:detail_scale` sets the
+noise lattice spacing in fine cells measured along the widest cell axis,
+and `:detail_seed` selects the field. This adds a discrete curl with zero
+normal velocity at the box walls. The solver includes the detail in its
+Courant limit and leaves the coarse pressure and velocity step untouched.
+The default strength is zero. The default `:dye_advection "linear"`
+retains the semi-Lagrangian transport and mass correction.
+`:dye_advection "maccormack"` uses a forward sample and a reverse correction,
+clamped to the original donor stencil. It adds no diffusion or post-filtering.
+Like other semi-Lagrangian schemes, its dye mass can drift. Use `"limited"`
+or `"donor"` when conservative dye mass is required.
 A positive `:flow_cycle` attaches displacements from the same coarse velocity step to the fine density output.
 
 Graph projection of these nodes (the volume port type and colour, the slice preview, function zones with a typed
@@ -197,6 +212,32 @@ maps densities below 0.1 to zero and those above 0.3 to one, with a cubic transi
 
 For appearance alone, `scene/volume` applies `density_scale`, then `density_floor` and
 `density_gamma` at sample time. This keeps the solver's carried dye and density intact.
+
+`scene/volume :interpolation "Cubic"` reconstructs path-traced density with a
+positive cubic B-spline before the density floor and gamma. It smooths cell-scale
+edges and can soften features narrower than two cells. The default `"Linear"`
+retains trilinear density sampling. Cubic uses a two-cell halo on the brick
+majorants to cover every spline tap. Flow detail still applies after density
+reconstruction and uses the per-sample flow path with cubic. The raster preview
+and temperature samples retain linear reconstruction.
+
+Set `:prefilter 1` to apply a positive one-cell binomial filter along each
+axis when the path tracer installs the density grid. The default `:prefilter 0`
+preserves the original cells. The filter suppresses near-cell-period bands
+where a steep remap sharpens a thin oblique sheet, at the cost of smoothing
+some fine detail. It leaves the simulation, raster preview and temperature
+untouched. The brick majorants include one additional cell around their
+linear or cubic support. Prefiltering precedes per-sample flow modulation.
+
+On Vulkan, cubic groups the positive spline weights into eight trilinear
+samples of an R32Float volume texture. The texture and majorants come from the
+same scaled density. The storage-buffer spline remains available when the
+texture path is unavailable or `RAYS_PT_VOLUME_TEXTURE=0` is set. On an RTX 2080 Ti,
+the 270x480 folded-ink preview at 96 spp took 29.81 ms/spp with linear
+reconstruction and 83.08 ms/spp with Vulkan cubic (2.79x). If cubic cost
+becomes a priority, consider baking cubic-upsampled density into a
+filterable texture on the GPU each frame and sampling that texture
+trilinearly. The majorants would also need to bound the baked texture.
 
 The path tracer's optional `:spectral true` treats absorption and scattering as smooth,
 nonnegative spectra across three 80 nm bands from 420 to 660 nm. One uniformly drawn

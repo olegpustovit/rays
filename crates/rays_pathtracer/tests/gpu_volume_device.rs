@@ -32,12 +32,14 @@ impl volume::DeviceVolume for Resident {
     }
 }
 
-fn medium(volume: volume::Volume, scale: f64) -> p::SceneVolume {
+fn medium(volume: volume::Volume, scale: f64, cubic: bool, prefilter: bool) -> p::SceneVolume {
     let light = volume::emission(vec3::create(0.9, 0.4, 0.2), 1.5, 0.25).unwrap();
     let mut look = volume::smoke(0.4, 0.3, 0.).unwrap();
     look.emission = light;
     look.density_scale = scale;
     look.look.density_floor = 0.125;
+    look.look.cubic_density = cubic;
+    look.look.prefilter_density = prefilter;
     let scene = scene3::create(None, None, None, None, vec![scene3::volume(Some(look), volume)]).unwrap();
     scene_volume(&scene).unwrap().unwrap()
 }
@@ -85,12 +87,18 @@ fn resident_volume_matches_host() {
             Ok::<_, String>(pt::pixels(&tracer))
         };
         let mut comparisons = Vec::new();
-        for scale in [1., 0.5] {
-            let device = render(medium(resident.clone(), scale))?;
-            let reference = render(medium(host.clone(), scale))?;
+        let mut cubic_without_prefilter = None;
+        for (scale, cubic, prefilter) in [(1., false, false), (0.5, true, false), (0.5, true, true)] {
+            let device = render(medium(resident.clone(), scale, cubic, prefilter))?;
+            let reference = render(medium(host.clone(), scale, cubic, prefilter))?;
             let worst = device.iter().zip(reference).map(|(a, b)| a.abs_diff(b)).max().unwrap_or(255);
             let glowing = device.chunks_exact(4).filter(|pixel| pixel[0] > 30).count();
             comparisons.push((worst, glowing));
+            if prefilter {
+                assert_ne!(Some(&device), cubic_without_prefilter.as_ref());
+            } else if cubic {
+                cubic_without_prefilter = Some(device);
+            }
         }
         Ok::<_, String>(comparisons)
     })();

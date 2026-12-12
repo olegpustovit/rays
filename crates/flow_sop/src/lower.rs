@@ -3422,7 +3422,9 @@ impl HostRun {
         if let Some(result) = borrowed {
             return Ok(result);
         }
-        let args = self.force_args(false, &args)?;
+        // The volume cook can generate packed data directly on the device.
+        let resident_pack = !catalog && name == "sop/volume_pack" && !self.reference && self.gpu.fast && self.gpu.backend.is_some();
+        let args = if resident_pack { args } else { self.force_args(false, &args)? };
         if !catalog && is_geometry_arrays(name) {
             return self.host_geometry_arrays(lowerer, ty, name, &args);
         }
@@ -3444,7 +3446,7 @@ impl HostRun {
                     Arc::new(move |_, _, _| run.upgrade().ok_or_else(|| data_source("A cooked handle outlived its execution."))?.snapshot(&actual_c, id_c).map(|o| node::Cooked { payload: o.payload, instances: o.instances })),
                 ));
             }
-            let n = crate::volume_kernel::node(name, &args, &sources, &inputs, None, None, None, self.reference, true, &self.checked.approx, &format!("host{}", HOST_SERIAL.fetch_add(1, Ordering::SeqCst)))?;
+            let n = crate::volume_kernel::node(name, &args, &sources, &inputs, None, None, &self.gpu, false, self.reference, true, &self.checked.approx, &format!("host{}", HOST_SERIAL.fetch_add(1, Ordering::SeqCst)))?;
             return Ok(self.register_node(ty, n));
         }
         let call_context = if ty == ty::image() { fctx::image() } else { fctx::sop() };
@@ -4256,7 +4258,7 @@ impl Lowerer {
                     edit::factory_args(crate::volume_kernel::op_key(&operation), crate::volume_kernel::op_label(&operation), &["Flow", "Volume"]),
                     sources.len(),
                     Arc::new(move |inputs: &[node::T]| {
-                        crate::volume_kernel::node(&op_c, &args_c, &sources_c, inputs, None, None, cooked_state.then_some(&this.o.gpu), this.o.reference, this.o.strict_body, &this.checked.approx, &(this.kernel_source)())
+                        crate::volume_kernel::node(&op_c, &args_c, &sources_c, inputs, None, None, &this.o.gpu, cooked_state, this.o.reference, this.o.strict_body, &this.checked.approx, &(this.kernel_source)())
                             .map_err(keep_diagnostic)
                     }),
                 );

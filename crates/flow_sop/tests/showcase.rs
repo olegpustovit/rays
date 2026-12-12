@@ -191,7 +191,8 @@ fn ink_hero_jet_feeds_the_sinking_drop() {
 
 #[test]
 fn ink_dark_injects_a_thin_ribbon() {
-    let res = [10, 16, 10];
+    // Sample both the initial sheets and the first timed release at cell centers.
+    let res = [12, 10, 14];
     let (one, eight) = cook_volume_pair("ink_dark.rays", "ink", res, 2);
     assert_eq!(
         volume_bits(&one[1], &["density", "dye"]),

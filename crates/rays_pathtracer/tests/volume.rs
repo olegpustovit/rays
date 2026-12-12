@@ -112,6 +112,78 @@ fn ratio_matches_beer_lambert() {
     }
 }
 
+fn cubic_slab_suppresses_cell_frequency() {
+    let n = 64;
+    let density = (0..144).map(|i| f64::from((0..=1).contains(&(i % 12 - i / 12)))).collect();
+    let program = template(r#"
+        (let* [shape (assoc s :size [12. 12. 1.])
+               along (+ 4.5 (/ (float pixel) 64.))
+               p [along along 0.5]]
+          [(medium-grid shape density p) (medium-grid-cubic shape density p) 0. 1.])"#,
+        [12, 12, 1], density, n);
+    let values = cpu(&program);
+    let energy = |channel| {
+        let (a, b) = values.chunks_exact(4).enumerate().fold((0., 0.), |(a, b), (i, p)| {
+            let phase = std::f64::consts::TAU * i as f64 / n as f64;
+            (a + p[channel] * phase.cos(), b + p[channel] * phase.sin())
+        });
+        (a * a + b * b) / (n * n) as f64
+    };
+    let (linear, cubic) = (energy(0), energy(1));
+    println!("slab edge cell-frequency energy: linear {linear:.8}, cubic {cubic:.8}");
+    assert!(linear > 0.002 && cubic < 0.00002, "linear {linear}, cubic {cubic}");
+}
+
+fn prefilter_suppresses_two_cell_power_on_tilted_sheet() {
+    let [nx, ny, nz] = [32, 24, 1];
+    let density = (0..ny).flat_map(|y| (0..nx).map(move |x| {
+        let from_sheet = y as f64 - 0.5 * x as f64;
+        f64::from((2. ..4.).contains(&from_sheet))
+    })).collect();
+    let mut volume = rays_pathtracer::volume::Volume {
+        resolution: [nx, ny, nz], origin: [0.; 3], size: [32., 24., 1.],
+        density: Arc::new(density), absorption: [1.; 3], scattering: [0.; 3],
+        spectral: false, flow: None, anisotropy: 0., temperature: None,
+        look: rays::volume::Look { density_floor: 0.2, density_gamma: 0.5, ..Default::default() },
+    };
+    let energy = |look: rays::volume::Look, samples: &[f64]| {
+        // Centre-to-centre transect follows the tilted edge. A half-cell slope
+        // puts the lattice error at one cycle every two x cells.
+        let amplitude = (4..28).map(|x| {
+            let y = x as f64 * 0.5 + 1.75;
+            let lo = y.floor() as usize;
+            let w = y.fract();
+            let rho = samples[x + nx * lo] * (1. - w) + samples[x + nx * (lo + 1)] * w;
+            let sign = if x % 2 == 0 { 1. } else { -1. };
+            sign * look.remap(rho)
+        }).sum::<f64>() / 24.;
+        amplitude * amplitude
+    };
+    let raw = energy(volume.look, &volume.density);
+    let unfiltered_threshold = 0.001;
+    assert!(raw > unfiltered_threshold, "unfiltered two-cell energy {raw}");
+    volume.look.prefilter_density = true;
+    let filtered = energy(volume.look, &rays_pathtracer::rays_pathtracer::private::prefiltered_density(&volume));
+    assert!(filtered < unfiltered_threshold && filtered < raw * 0.05, "{raw} -> {filtered}");
+}
+
+fn cubic_slab_transmittance() {
+    let n = 8192;
+    let density = (0..17).map(|i| if i == 7 || i == 8 { 1. } else { 0. }).collect();
+    let program = template(r#"
+        (let* [look (assoc (medium-plain-look) :cubic true)
+               tr (medium-track-look s density majorants [1. 2. 4.] 0. false density [0. 0. 0.] 0. false
+                    look [-1. 0.5 0.5] [1. 0. 0.] 3. rng)]
+          [tr.tr.x tr.tr.y tr.tr.z 1.])"#, [17, 1, 1], density, n);
+    let samples = cpu(&program);
+    for (channel, extinction) in [1_f64, 2., 4.].into_iter().enumerate() {
+        // The interior spline basis integrates to one cell width per nonzero cell.
+        let expected = (-extinction * 4. / 17.).exp();
+        let actual = samples.chunks_exact(4).map(|p| p[channel]).sum::<f64>() / n as f64;
+        assert!((actual - expected).abs() < 0.015, "channel {channel}: {actual} vs {expected}");
+    }
+}
+
 fn spectral_slab() {
     let n = 16384;
     let program = template(r#"
@@ -202,7 +274,7 @@ fn sparse_brick_crossing() {
 /// The look in the medium walk: a remapped density (1 -> (1 - 0.5)^2) attenuates by Beer-Lambert,
 /// blackbody emission integrates scene_core's ramp, and the dual lobe samples its mean cosine.
 const LOOK: &str = r#"
-        (let* [look {:remap true :floor 0.5 :gamma 2. :blackbody true :kelvin 3000. :dual true :g2 -0.4 :mix 0.3}
+        (let* [look {:hardware false :cubic false :remap true :floor 0.5 :gamma 2. :blackbody true :kelvin 3000. :dual true :g2 -0.4 :mix 0.3}
                tr (medium-track-look s density majorants [0.25 0.6 1.2] 0. false density [0. 0. 0.] 0. false look
                     [-1. 0.5 0.5] [1. 0. 0.] 3. rng)
                glow (medium-track-look s density majorants [0. 0. 0.] 0. true density [1. 1. 1.] 0.5 true look
@@ -252,7 +324,7 @@ fn density_cutoff_follows_trilinear_reconstruction() {
     let n = 8192;
     let program = template(
         r#"
-        (let* [look {:remap true :floor 0.5 :gamma 0.5 :blackbody false :kelvin 0. :dual false :g2 0. :mix 0.}
+        (let* [look {:hardware false :cubic false :remap true :floor 0.5 :gamma 0.5 :blackbody false :kelvin 0. :dual false :g2 0. :mix 0.}
                tr (medium-track-look s density majorants [1.2 1.2 1.2] 0. false density [0. 0. 0.] 0. false look
                     [-1. 0.5 0.5] [1. 0. 0.] 3. rng)]
           [tr.tr.x tr.tr.y tr.tr.z 1.])
@@ -277,6 +349,17 @@ fn majorant_includes_halo() {
     assert!(majorant_grid([17, 1, 2], &density).is_err());
     density[8] = f64::NAN;
     assert!(majorant_grid([17, 1, 1], &density).is_err());
+
+    density[8] = 0.;
+    density[9] = 2.;
+    let mut volume = rays_pathtracer::volume::Volume {
+        resolution: [17, 1, 1], origin: [0.; 3], size: [1.; 3], density: Arc::new(density),
+        absorption: [1.; 3], scattering: [0.; 3], anisotropy: 0., spectral: false,
+        temperature: None, flow: None, look: Default::default(),
+    };
+    assert_eq!(volume.majorants().unwrap()[0], 0.);
+    volume.look.cubic_density = true;
+    assert!(volume.majorants().unwrap()[0] >= 2.);
 }
 
 const FURNACE: &str = r#"
@@ -369,6 +452,8 @@ fn facts() -> lisp_kernel::Facts {
         volume_flow: false,
         volume_emission: false,
         volume_remap: false,
+        volume_cubic: false,
+        volume_hardware: false,
         volume_blackbody: false,
         volume_dual: false,
     }
@@ -908,6 +993,7 @@ fn strand_instance_frame() {
 fn volume_look_shader() {
     let mut scene = facts();
     scene.volume = true;
+    scene.volume_cubic = true;
     scene.volume_emission = true;
     scene.volume_remap = true;
     scene.volume_blackbody = true;
@@ -1000,6 +1086,9 @@ fn main() {
             ("majorant_includes_halo", majorant_includes_halo),
             ("ratio_matches_beer_lambert", ratio_matches_beer_lambert),
             ("spectral_slab", spectral_slab),
+            ("cubic_slab_suppresses_cell_frequency", cubic_slab_suppresses_cell_frequency),
+            ("cubic_slab_transmittance", cubic_slab_transmittance),
+            ("prefilter_suppresses_two_cell_power_on_tilted_sheet", prefilter_suppresses_two_cell_power_on_tilted_sheet),
             ("flow_detail_resets", flow_detail_resets),
             ("sparse_brick_crossing", sparse_brick_crossing),
             ("white_furnace", white_furnace),

@@ -143,6 +143,7 @@ pub struct Emitter {
     status_bits: i64,
     table: Option<i64>,
     scene: Option<Scene>,
+    compute_volumes: Option<ComputeVolumeTextures>,
     block: i64,
     trace_cache: Vec<(Vec<i64>, i64, Vec<i64>)>,
     /// the strand segments' storage variable
@@ -150,6 +151,15 @@ pub struct Emitter {
     strand_variant: Option<trace::Curves>,
     loop_depth: i64,
     failure: Option<Diagnostic>,
+}
+
+struct ComputeVolumeTextures {
+    image: i64,
+    sampler: i64,
+    sampled: i64,
+    vec3: i64,
+    vec4: i64,
+    resources: HashMap<i64, (i64, i64)>,
 }
 
 fn fail_d(message: &str) -> Diagnostic {
@@ -2265,6 +2275,21 @@ impl EP {
             let operands = self.stage_operands(stage, r);
             let st = self.raster.as_mut().expect("a raster placement");
             st.intrinsic(&mut self.e, stage, &operands)
+        } else if let Stage::Sample3d(binding, channel) = stage {
+            let operands = self.stage_operands(stage, r);
+            let Some(textures) = &self.e.compute_volumes else { return self.e.fail("No sampled volume is bound."); };
+            let (image, sampler) = textures.resources[binding];
+            let image_type = textures.image;
+            let sampler_type = textures.sampler;
+            let sampled_type = textures.sampled;
+            let (vec3, vec4) = (textures.vec3, textures.vec4);
+            let image = self.e.result(image_type, 61, &[image]);
+            let sampler = self.e.result(sampler_type, 61, &[sampler]);
+            let sampled = self.e.result(sampled_type, 86, &[image, sampler]);
+            let uvw = self.e.result(vec3, 80, &operands);
+            let lod = self.e.f(0.);
+            let texel = self.e.result(vec4, 88, &[sampled, uvw, 2, lod]);
+            self.e.result(self.e.float, 81, &[texel, *channel])
         } else {
             self.trace_stage(stage, r, wide)
         }
@@ -3318,6 +3343,31 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
         }
     };
     let strands = layout.scene_strands.map(|binding| m.bind(storage, 12, binding, BindingKind::StorageBuffer));
+    let sampled_volumes: std::collections::BTreeSet<_> = layout.view.code.iter().enumerate().filter_map(|(slot, word)| {
+        match Instruction::unguarded(word) {
+            Instruction::Stage(Stage::Sample3d(binding, _), _) if layout.used[slot] => Some(*binding),
+            _ => None,
+        }
+    }).collect();
+    let compute_volumes = if sampled_volumes.is_empty() { None } else {
+        let image = m.words.declare(25, &[float, 2, 0, 0, 0, 1, 0]);
+        let sampler = m.words.declare(26, &[]);
+        let sampled = m.words.declare(27, &[image]);
+        let vec3 = scene.as_ref().map_or_else(|| m.words.declare(23, &[float, 3]), |scene| scene.vec3);
+        let vec4 = m.words.declare(23, &[float, 4]);
+        let image_pointer = m.words.declare(32, &[0, image]);
+        let sampler_pointer = m.words.declare(32, &[0, sampler]);
+        let mut resources = HashMap::new();
+        for binding in sampled_volumes {
+            if m.interface.iter().any(|resource| resource.binding == binding || resource.binding == binding + 1) {
+                return Err(fail_d("Compute sampled volume binding overlaps an existing resource."));
+            }
+            let image = m.bind(image_pointer, 0, binding, BindingKind::SampledTexture);
+            let sampler = m.bind(sampler_pointer, 0, binding + 1, BindingKind::Sampler);
+            resources.insert(binding, (image, sampler));
+        }
+        Some(ComputeVolumeTextures { image, sampler, sampled, vec3, vec4, resources })
+    };
     let invocation = m.variable(invocation_pointer, 1);
     instruction(&mut m.words.annotations, 71, &[invocation, 11, 28]);
     let glsl = m.words.id();
@@ -3343,6 +3393,7 @@ pub fn kernel(options: &Options, program: &packed::T) -> Result<T, Diagnostic> {
         status_bits: 0,
         table,
         scene: scene.clone(),
+        compute_volumes,
         block: 0,
         trace_cache: vec![],
         strands,

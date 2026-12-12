@@ -389,6 +389,37 @@ fn volume_flow_map_and_spectral_controls_are_editable() {
 }
 
 #[test]
+fn refined_ink_controls_are_editable() {
+    let ws = ws_of_text(r#"(workspace refined_ink
+      (graph dye :context sop
+        (let* [flow (sop/volume_pack (assoc (volume_shape [2 2 2] [0 0 0] [1 1 1]) :velocity (array/vec3 8 [0.0 0.0 0.0])))
+               dye (sop/volume_pack (assoc (volume_shape [4 4 4] [0 0 0] [1 1 1]) :dye (array/vec3 64 [0.0 0.0 0.0])))
+               ink (sop/ink_solve_refined flow dye flow dye :dye_advection "limited")]
+          ink)))"#);
+    let cat = catalog();
+    let scope = flow_graph::projection::of_graph(&cat, &ws.checked, "dye").unwrap();
+    let card = scope.nodes.iter().find(|node| node.head == "sop/ink_solve_refined").unwrap();
+    for field in ["detail_strength", "detail_scale", "detail_seed", "dye_advection"] {
+        assert!(card.rows.iter().any(|row| row.key == ArgKey::Kw(field.into())), "{field}");
+    }
+    let mut doc = lower(None, &ws);
+    for fields in [
+        &[("detail_strength", "0.25"), ("detail_scale", "3.0"), ("detail_seed", "7"), ("dye_advection", r#""donor""#)][..],
+        &[("detail_strength", "0.0"), ("dye_advection", r#""maccormack""#)][..],
+    ] {
+        for &(key, value) in fields {
+            let op = Op::SetArg { node: names(&["dye", "ink"]), key: ArgKey::Kw(key.into()), sub: vec![], value: parse1(value) };
+            let ws = workspace_doc::edit(&cat, &doc.workspace.ws, &op).unwrap();
+            doc = lower(Some(&doc), &ws);
+        }
+        let text = source(&doc);
+        for &(key, value) in fields {
+            assert!(text.contains(&format!(":{key} {value}")), "{text}");
+        }
+    }
+}
+
+#[test]
 fn scene_volume_lowers_with_medium_and_matches_manifest() {
     let text = r#"(workspace volume_scene
   (graph smoke :context sop (sop/volume :resolution [4 4 4] :field (fn [p] 0.5)))
@@ -396,12 +427,13 @@ fn scene_volume_lowers_with_medium_and_matches_manifest() {
     (scene/merge
       (scene/volume (ref smoke) :name "plume" :translate [1 2 3]
         :absorption [0.1 0.2 0.3] :scattering [0.8 0.7 0.6]
-        :phase 0.35 :emission [1.0 0.5 0.1] :density_scale 2.5 :steps 48)
+        :phase 0.35 :emission [1.0 0.5 0.1] :density_scale 2.5 :steps 48 :interpolation "Cubic" :prefilter 1)
       (scene/camera :name "cam"))))"#;
     let ws = ws_of_text(text);
     let scope = flow_graph::projection::of_graph(&catalog(), &ws.checked, "scene").unwrap();
     let card = scope.nodes.iter().find(|node| node.head == "scene/volume").expect("volume card");
     assert!(card.rows.iter().any(|row| row.ty == Some(flow_syntax::ty::volume())), "volume input port");
+    assert!(card.rows.iter().any(|row| row.key == flow_graph::flow_edit::ArgKey::Kw("interpolation".into())));
     let doc = lower(None, &ws);
     assert!(document::validate(&doc).is_ok(), "lowered volume workspace must validate");
     let scene = document::scene_graph(&doc);
@@ -412,6 +444,9 @@ fn scene_volume_lowers_with_medium_and_matches_manifest() {
     assert!(document::object_network(&doc, vols[0]).is_some(), "volume owns its sop network");
     assert_eq!(document::object_graph(&doc, vols[0]).as_deref(), Some("smoke"));
     let m = crate::objects::volume::to_medium(node).expect("medium");
+    assert!(m.look.cubic_density);
+    assert!(m.look.prefilter_density);
+    assert!(card.rows.iter().any(|row| row.key == flow_graph::flow_edit::ArgKey::Kw("prefilter".into())));
     assert_eq!(m.absorption, rays_math::vec3::create(0.1, 0.2, 0.3));
     assert_eq!(m.scattering, rays_math::vec3::create(0.8, 0.7, 0.6));
     assert!((m.phase_g - 0.35).abs() < 1e-12);
@@ -420,6 +455,14 @@ fn scene_volume_lowers_with_medium_and_matches_manifest() {
     assert!((m.density_scale - 2.5).abs() < 1e-12);
     assert_eq!(m.steps, 48);
     assert_eq!(m.light_steps, scene_core::volume::DEFAULT_LIGHT_STEPS);
+    let (edited, _, _) = crate::scene_sync::set_fields(None, &doc, document::Level::Scene, vols[0],
+        &[("interpolation".into(), param::Value::Choice("Linear".into())),
+          ("prefilter".into(), param::Value::Int(0))]).unwrap().unwrap();
+    let edited_scene = document::scene_graph(&edited);
+    let edited_id = crate::objects::ids("volume", &edited_scene).next().unwrap();
+    let edited_look = crate::objects::volume::to_medium(kg::find(&edited_scene, edited_id).unwrap()).unwrap().look;
+    assert!(!edited_look.cubic_density);
+    assert!(!edited_look.prefilter_density);
     let world = crate::objects::world(&scene, vols[0]);
     let moved = rays_math::mat4::transform_point(&world, rays_math::vec3::zero());
     assert_eq!(moved, rays_math::vec3::create(1., 2., 3.));

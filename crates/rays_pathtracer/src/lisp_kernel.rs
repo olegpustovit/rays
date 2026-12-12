@@ -215,6 +215,8 @@ pub struct Facts {
     pub volume_emission: bool,
     /// the medium's look (`rays::volume::Look`): density remap, blackbody emission, dual-lobe phase
     pub volume_remap: bool,
+    pub volume_cubic: bool,
+    pub volume_hardware: bool,
     pub volume_blackbody: bool,
     pub volume_dual: bool,
 }
@@ -262,7 +264,7 @@ fn text_set(f: &Facts, preview_set: bool, wave: bool) -> Result<String, String> 
         let blackbody = f.volume_emission && f.volume_blackbody;
         let kelvin = if blackbody { "volkelvin" } else { "0." };
         let (gback, mix) = if f.volume_dual { ("volgback", "volmix") } else { ("0.", "0.") };
-        let look = format!("{{:remap {} :floor {floor} :gamma {gamma} :blackbody {blackbody} :kelvin {kelvin} :dual {} :g2 {gback} :mix {mix}}}", f.volume_remap, f.volume_dual);
+        let look = format!("{{:hardware {} :cubic {} :remap {} :floor {floor} :gamma {gamma} :blackbody {blackbody} :kelvin {kelvin} :dual {} :g2 {gback} :mix {mix}}}", f.volume_hardware, f.volume_cubic, f.volume_remap, f.volume_dual);
         let flow = if f.volume_flow { "{:active true :offsets volflow :size volflowsize :frequency volflowfreq :phase volflowphase :strength volflowstrength}" } else { "(medium-plain-flow voldensity)" };
         format!(" :medium {{:shape (volume_shape volres volorigin volsize) :density voldensity :majorants volmajorants :absorption volabsorption :scattering volscattering :spectral {} :g volg :emits {} :temperature {temperature} :emission {emission} :threshold {threshold} :emit-direct {direct} :flow {flow} :look {look}}}", f.volume_spectral, f.volume_emission)
     } else {
@@ -537,6 +539,8 @@ fn check_sketch_here() -> Result<(), String> {
         volume_flow: false,
         volume_emission: false,
         volume_remap: false,
+        volume_cubic: false,
+        volume_hardware: false,
         volume_blackbody: false,
         volume_dual: false,
     };
@@ -718,7 +722,7 @@ fn kernel_of(t: &T, lease: &renderer::renderer::Gpu, pipes: &pipelines::T, name:
 
 /// Encodes kernel `name` over the film's `count` pixels into `commands`, writing `into`: `words(n)` is
 /// uniform `n`'s current value and `table(n)` the buffer and element count bound for table `n`.
-pub fn dispatch(
+pub(crate) fn dispatch(
     t: &T,
     lease: &renderer::renderer::Gpu,
     pipes: &pipelines::T,
@@ -732,12 +736,13 @@ pub fn dispatch(
     extras: Option<run::Extras>,
     resident: Vec<Accel>,
     status: Option<Buffer>,
+    density: Option<&crate::volume_prepare::SampledDensity>,
     words: &dyn Fn(&str) -> Vec<f64>,
     table: &dyn Fn(&str) -> (Buffer, i64),
     name: &str,
 ) -> Result<(), String> {
     dispatch_pass(t, lease, pipes, commands, count, pixels, slots, cell, std::slice::from_ref(into),
-        scene, extras, resident, status, None, words, table, name)
+        scene, extras, resident, status, None, density, words, table, name)
 }
 
 pub(crate) fn dispatch_pass(
@@ -755,6 +760,7 @@ pub(crate) fn dispatch_pass(
     resident: Vec<Accel>,
     status: Option<Buffer>,
     active: Option<&Buffer>,
+    density: Option<&crate::volume_prepare::SampledDensity>,
     words: &dyn Fn(&str) -> Vec<f64>,
     table: &dyn Fn(&str) -> (Buffer, i64),
     name: &str,
@@ -774,7 +780,15 @@ pub(crate) fn dispatch_pass(
         })
         .collect();
     let inputs = phost::Inputs { arrays: k.base.arrays.iter().map(|_| Arc::new(vec![])).collect(), uniforms, tables: k.base.tables.clone(), frame: k.base.frame.clone(), count };
+    let binding = crate::volume_prepare::DENSITY_TEXTURE_BINDING;
+    let sampled_volumes = if k.msl.interface.iter().any(|resource| {
+        resource.binding == binding && resource.kind == ogpu_core::shader::BindingKind::SampledTexture
+    }) {
+        let density = density.ok_or("missing path tracer density texture")?;
+        vec![(binding, density.texture.clone(), density.sampler.clone())]
+    } else { Vec::new() };
     let options = run::Options {
+        sampled_volumes,
         uint32_cpu: true,
         commands: Some(commands.clone()),
         reset_status: Some(false),

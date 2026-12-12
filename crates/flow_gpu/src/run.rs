@@ -4,7 +4,7 @@ use crate::pipelines;
 use flow_ir::flow_ir::gpu;
 use flow_shader::emit::Kernel;
 use flow_syntax::value::{self, Value};
-use ogpu_core::backend::{self as b, Accel, Buffer, Commands, ComputeEncoder, Device, Queue};
+use ogpu_core::backend::{self as b, Accel, Buffer, Commands, ComputeEncoder, Device, Queue, Sampler, Texture};
 use ogpu_core::types::{BufferDescriptor, BufferUsage, Memory};
 use rays_diagnostic::Diagnostic;
 use std::cell::RefCell;
@@ -839,6 +839,7 @@ fn large_dispatch_uses_two_dimensions() {
 /// The optional arguments of [`dispatch`] (`bound`/`bound_table` are separate parameters).
 #[derive(Clone, Default)]
 pub struct Options {
+    pub sampled_volumes: Vec<(i64, Texture, Sampler)>,
     pub profile_tag: Option<u64>,
     /// default true; false leaves the dispatch in flight, without its status read
     pub wait: Option<bool>,
@@ -934,7 +935,8 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
     if kernel.scene.is_some() != o.scene.is_some()
         || match kernel.scene {
             None => false,
-            Some(base) => kernel.interface.iter().filter(|x| x.binding > base + 2).count() > scene_tail.len(),
+            Some(base) => kernel.interface.iter().filter(|x| x.binding > base + 2 && matches!(x.kind,
+                ogpu_core::shader::BindingKind::StorageBuffer | ogpu_core::shader::BindingKind::AccelerationStructure)).count() > scene_tail.len(),
         }
     {
         return error("GPU scene binding changed.");
@@ -1222,6 +1224,10 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
             }
             if let Some(tag) = o.profile_tag {
                 gpu(b::profile_next_dispatch(&encoder, tag))?;
+            }
+            for (index, texture, sampler) in &o.sampled_volumes {
+                gpu(b::set_texture(&encoder, *index, texture))?;
+                gpu(b::set_compute_sampler(&encoder, *index + 1, sampler))?;
             }
             if let Some((tiles, args)) = &o.sparse_tiles {
                 gpu(b::set_buffer(&encoder, flow_shader::emit::SPARSE_TILE_BINDING, tiles))?;
