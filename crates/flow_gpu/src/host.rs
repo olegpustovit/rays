@@ -2072,6 +2072,11 @@ impl Scope {
         if let Some((_, x)) = self.s.borrow().literal_extents.iter().rev().find(|(key, _)| *key == p.key) {
             return Ok(Some((*x, *x)));
         }
+        let Value::Floats(1, data) = v else { return Ok(None) };
+        let durable = self.s.borrow().durables.contains(&p.key);
+        if durable {
+            if let Some(extent) = run::retained_extent(data, p.length) { return Ok(Some(extent)); }
+        }
         let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Extent);
         let compiled = pipelines::get(&self.t.0.pipelines, kernels::extent())?;
         let out = {
@@ -2121,7 +2126,11 @@ impl Scope {
         self.t.0.count_bytes.set(self.t.0.count_bytes.get() + 12);
         let word = |i: usize| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()) as f64;
         let (lo, hi, bad) = (word(0), word(1), word(2));
-        Ok((bad == 0.0 && lo.is_finite() && hi.is_finite()).then_some((lo, hi)))
+        let extent = (bad == 0.0 && lo.is_finite() && hi.is_finite()).then_some((lo, hi));
+        if let (true, Some(extent)) = (durable, extent) {
+            run::remember_extent(data, p.length, extent);
+        }
+        Ok(extent)
     }
 
     fn read_count(&self, cell: &Buffer) -> Result<i64, Diagnostic> {
@@ -2643,7 +2652,13 @@ impl Scope {
             let buffer = self.alloc(&slot, (length * row.len() as i64 * 4).max(4))?;
             let result = self.commands().and_then(|(_, encoder)| run::encode_float_fill(&encoder, &self.t.0.pipelines, &buffer.0, length, row));
             return match result {
-                Ok(()) => Ok(Some(self.placeholder(false, true, i64::MAX, None, &slot, ty, buffer, None, length))),
+                Ok(()) => {
+                    let value = self.placeholder(false, true, i64::MAX, None, &slot, ty, buffer, None, length);
+                    if width == 1 && length > 0 {
+                        self.s.borrow_mut().literal_extents.push((raw(&value).expect("float fill placeholder"), row[0] as f32 as f64));
+                    }
+                    Ok(Some(value))
+                },
                 Err(e) => { slot.spent.borrow_mut().push(buffer); Err(e) }
             };
         }
@@ -2901,6 +2916,9 @@ impl Scope {
         let holder = if p.half.get() { run::adopt_half(&self.owner(), &p.buffer.0, count) }
             else { run::adopt_float(&self.owner(), &p.buffer.0, count, p.kind) }.ok()?;
         if let Some(Value::Floats(1..=4, a)) = &holder.resident {
+            if let Some((_, x)) = self.s.borrow().literal_extents.iter().rev().find(|(key, _)| *key == p.key) {
+                run::remember_extent(a, count, (*x, *x));
+            }
             if let Some((_, _, _, unpin)) = run::pin_half(a).or_else(|| run::pin(a)) {
                 self.s.borrow_mut().on_close.push(Box::new(move || unpin()));
             }

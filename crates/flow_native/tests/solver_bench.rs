@@ -835,6 +835,10 @@ fn step_keeps_state_resident_extra(solver: &str, n: i64, tier_b: bool, submissio
 }
 
 fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
+    workload_with_mask(solver, resolution, tier_b, false);
+}
+
+fn workload_with_mask(solver: &str, resolution: [i64; 3], tier_b: bool, explicit_mask: bool) {
     if !enabled() { return; }
     let [nx, ny, nz] = resolution;
     let (host, queue, config) = native();
@@ -844,12 +848,13 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     let resident = scope.executor();
     let cells = ok(volume::cell_count(resolution)) as i64;
     let grid = |ty, value| solver_fixture::constant_grid(resident.as_ref(), cells, ty, value);
-    // Neither benchmark models obstacles. Omitting the mask selects the
-    // solver's obstacle-free route without a device-to-host mask reduction.
     let fixture = |name, k: f64| {
         let mut grids = vec![
             ("velocity".into(), grid(Ty::Vec3, Value::Vec3(0.0, k * 0.1, 0.0))),
         ];
+        if explicit_mask && name == "bench_seed" {
+            grids.push(("solid".into(), grid(Ty::Float, Value::Float(0.0))));
+        }
         if solver == "smoke" {
             let scalar = grid(Ty::Float, Value::Float(k));
             grids.push(("density".into(), scalar.clone()));
@@ -926,7 +931,7 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
         if frame >= 4 && resolution == [128; 3] {
             let expected = if solver == "ink" { 2 } else { 1 };
             assert_eq!(timing_after.submitted_epoch - timing_before.submitted_epoch, expected,
-                "obstacle-free {solver} benchmark frame {frame}");
+                "{solver} benchmark frame {frame}, explicit mask {explicit_mask}");
         }
         if let Some(totals) = profile { report_cook_profile(frame, totals); }
         sample_line(&format!("host step {frame}: cook {cooked_ms:.3} ms; cook CPU {cpu_ms:?} ms; {allocations} thread allocations; {bytes} process bytes"));
@@ -1343,6 +1348,8 @@ fn main() {
         ("gpu_smoke_256_a", || workload("smoke", [256; 3], false)),
         ("gpu_smoke_256_b", || workload("smoke", [256; 3], true)),
         ("gpu_ink_128_a", || workload("ink", [128; 3], false)),
+        ("gpu_ink_128_explicit_mask", || workload_with_mask("ink", [128; 3], false, true)),
+        ("gpu_smoke_128_explicit_mask", || workload_with_mask("smoke", [128; 3], false, true)),
         ("gpu_ink_128_b", || workload("ink", [128; 3], true)),
         ("gpu_ink_256_a", || workload("ink", [256; 3], false)),
         ("gpu_ink_256_b", || workload("ink", [256; 3], true)),

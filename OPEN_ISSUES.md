@@ -232,8 +232,11 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   Borrowing uniform bytes and using stack storage for dispatch type checks and fill arguments
   cuts some allocations. The Lisp cook now retains its body across frame changes when the frame
   affects execution only. Explicit context specialization and observed shape projections still
-  revalidate. The 128³ benchmark also omits its unused, explicitly zero obstacle mask. The mask
-  triggered a separate device maximum reduction and accounted for the third ink submission.
+  revalidate. The 128³ benchmarks cover both an explicit zero device obstacle mask and an omitted
+  mask with identical submission counts. A constant device fill retains its known extent. For a
+  general immutable device mask the first reduction is still synchronous, and later steps reuse its
+  result for that grid. A newly produced nonconstant mask still needs device-side selection of the
+  masked solver path to avoid the extra submission.
 
   Obstacle-free 128³ Vulkan warm medians use `Instant` and exclude the instrumented device waits.
   The allocation counter covers Rust allocations on the cook thread.

@@ -7,7 +7,7 @@ use flow_syntax::value::{self, Value};
 use ogpu_core::backend::{self as b, Accel, Buffer, Commands, ComputeEncoder, Device, Queue};
 use ogpu_core::types::{BufferDescriptor, BufferUsage, Memory};
 use rays_diagnostic::Diagnostic;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -148,6 +148,7 @@ pub struct Kept {
     settled: Arc<AtomicBool>,
     /// its box once reduced: it never changes
     bounds_memo: RefCell<Option<Option<Vec<f64>>>>,
+    extent: Cell<Option<(f64, f64)>>,
     owner: T,
 }
 
@@ -1792,6 +1793,7 @@ fn hold(t: &T, uint32: bool, half: bool, buffer: &Buffer, capacity: i64, count: 
         epoch,
         settled: settled.clone(),
         bounds_memo: RefCell::new(None),
+        extent: Cell::new(None),
         owner: t.clone(),
     });
     let token = Arc::new(Token { id, owner: d.domain, fate: fate.clone(), shared: d.pool.0.shared.clone(), settled: settled.clone() });
@@ -2114,6 +2116,18 @@ fn kept_placeholder(placeholder: &Arc<Vec<f64>>) -> Option<Rc<Kept>> {
     bindable_live();
     let id = BINDABLE.with(|b| b.borrow().iter().rev().find(|(p, _, _, _)| p.upgrade().is_some_and(|p| Arc::ptr_eq(&p, placeholder))).map(|(_, _, id, _)| *id))?;
     kept_of(id)
+}
+
+pub(crate) fn retained_extent(placeholder: &Arc<Vec<f64>>, count: i64) -> Option<(f64, f64)> {
+    let kept = kept_placeholder(placeholder)?;
+    if kept.count != count || kept.width != 1 || kept.fate.destroyed() { return None; }
+    kept.extent.get()
+}
+
+pub(crate) fn remember_extent(placeholder: &Arc<Vec<f64>>, count: i64, extent: (f64, f64)) {
+    if let Some(kept) = kept_placeholder(placeholder).filter(|kept| kept.count == count && kept.width == 1) {
+        kept.extent.set(Some(extent));
+    }
 }
 
 /// `pin` of a float array, or (`uint32`) of an integer array's words, which a holder's `integers` stand for.
