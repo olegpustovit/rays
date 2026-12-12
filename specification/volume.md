@@ -212,7 +212,12 @@ and temperature samples retain linear reconstruction.
 On Vulkan, cubic groups the positive spline weights into eight trilinear
 samples of an R32Float volume texture. The texture and majorants come from the
 same scaled density. The storage-buffer spline remains available when the
-texture path is unavailable or `RAYS_PT_VOLUME_TEXTURE=0` is set.
+texture path is unavailable or `RAYS_PT_VOLUME_TEXTURE=0` is set. On an RTX 2080 Ti,
+the 270?480 folded-ink preview at 96 spp took 29.81 ms/spp with linear
+reconstruction and 83.08 ms/spp with Vulkan cubic (2.79?). If cubic cost
+becomes a priority, consider baking cubic-upsampled density into a
+filterable texture on the GPU each frame and sampling that texture
+trilinearly. The majorants would also need to bound the baked texture.
 
 The path tracer's optional `:spectral true` treats absorption and scattering as smooth,
 nonnegative spectra across three 80 nm bands from 420 to 660 nm. One uniformly drawn

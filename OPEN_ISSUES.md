@@ -711,6 +711,20 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   `D:/rays-vol-out/hero/round4`. The approved white plume artifacts are under
   `D:/rays-vol-out/hero/round2`.
 
+## Folded ink cubic reconstruction
+
+- The opt-in `:interpolation "Cubic"` reconstructs the density before the
+  cutoff and gamma, with a conservative two-cell majorant halo. On the
+  two-cell diagonal slab the cell-frequency edge energy falls from
+  0.00257062 to 0.00000975. The analytic transmission check passed at
+  extinction 1, 2 and 4.
+- The 270?480 portrait preview at frame 270, 96 spp, on the RTX 2080 Ti took
+  29.81 ms/spp with linear reconstruction and 83.08 ms/spp with Vulkan
+  hardware cubic (2.79?). Software cubic took 96.51 ms/spp on the same
+  shot. If cost becomes a priority, consider a per-frame GPU bake of
+  cubic-upsampled density into a filterable texture, with a majorant
+  that bounds the baked samples.
+
 ## Windows/Vulkan atlas fixtures
 
 These five failures reproduce on pre-volume `afe0b4b8c` with the atlas cases run separately.
