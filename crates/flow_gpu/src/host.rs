@@ -255,7 +255,12 @@ struct SolverScratch {
     predecessor: Option<usize>,
 }
 
-type PublicationSlots = SolverSlots<Vec<Option<Buffer>>, ()>;
+struct SlotRecording {
+    commands: Vec<b::ComputeCommand>,
+    native: b::RecordedCompute,
+}
+
+type PublicationSlots = SolverSlots<Vec<Option<Buffer>>, SlotRecording>;
 
 fn close_publications(slots: &mut PublicationSlots) {
     for buffer in slots.drain_storage().flatten().flatten() {
@@ -1153,6 +1158,11 @@ impl Scope {
                 Err(run::diagnostic(&e))
             }
             Ok(encoder) => {
+                let key = self.t.0.solver_scratch.borrow().as_ref().is_some_and(|arena| {
+                    arena.current.scope == Some(self.id) && arena.current.matching
+                        && arena.predecessor.is_some() && arena.current.destination.is_some()
+                });
+                if is_vulkan() && key { gpu_r(b::defer_compute(&encoder))?; }
                 self.s.borrow_mut().pending = Some((c.clone(), encoder.clone()));
                 Ok((c, encoder))
             }
@@ -1165,7 +1175,6 @@ impl Scope {
         let Some((c, encoder)) = self.s.borrow_mut().pending.take() else { return Ok(()) };
         let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Submission);
         let pending_adopted = std::mem::take(&mut self.s.borrow_mut().pending_adopted);
-        let _ = b::end_compute(&encoder);
         if let Err(d) = admit(&self.t) {
             // an index buffer filled in these commands was never written
             *self.t.0.iota_uint32.borrow_mut() = None;
@@ -1173,7 +1182,7 @@ impl Scope {
             self.s.borrow_mut().status_runs.retain(|(_, _, epoch)| *epoch != 0);
             return Err(d);
         }
-        let r = match gpu_r(b::commit(&c)) {
+        let r = match self.submit_solver_commands(&c, &encoder) {
             Ok(receipt) => receipt,
             Err(problem) => {
                 self.s.borrow_mut().status_runs.retain(|(_, _, epoch)| *epoch != 0);
@@ -1539,6 +1548,35 @@ impl Scope {
         let destination = arena.current.destination?;
         if arena.slot_for(b::buffer_id(buffer)) != Some(destination) { return None; }
         arena.current.lease.clone()
+    }
+
+    fn submit_solver_commands(&self, commands: &Commands, encoder: &ComputeEncoder) -> Result<b::Receipt, Diagnostic> {
+        if let Some(tape) = b::take_deferred_compute(encoder) {
+            let mut saved = self.t.0.solver_scratch.borrow_mut();
+            if let Some(arena) = saved.as_mut().filter(|arena| arena.current.scope == Some(self.id) && arena.current.matching) {
+                if let (Some(first), Some(next)) = (arena.predecessor, arena.current.destination) {
+                    if let Some(recording) = arena.slots.recording(first, next)
+                        .filter(|recording| b::same_compute_commands(&recording.commands, &tape))
+                    {
+                        let receipt = gpu_r(b::submit_recorded_compute(&recording.native))?;
+                        let _ = b::abandon(commands);
+                        if self.s.borrow().ledger { eprintln!("resident-replay\t{first}\t{next}"); }
+                        return Ok(receipt);
+                    }
+                    if let Ok(native) = b::record_compute(&self.queue, &tape) {
+                        let receipt = gpu_r(b::submit_recorded_compute(&native))?;
+                        let _ = b::abandon(commands);
+                        arena.slots.store_recording(first, next, SlotRecording { commands: tape, native });
+                        if self.s.borrow().ledger { eprintln!("resident-record\t{first}\t{next}"); }
+                        return Ok(receipt);
+                    }
+                }
+            }
+            drop(saved);
+            gpu_r(b::encode_compute_commands(encoder, &tape))?;
+        }
+        gpu_r(b::end_compute(encoder))?;
+        gpu_r(b::commit(commands))
     }
 
     fn scratch_submit(&self, epoch: i64) {
