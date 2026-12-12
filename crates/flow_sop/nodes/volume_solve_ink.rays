@@ -37,14 +37,14 @@
 (defnode sop/ink_solve_refined :label "Refined Ink Solve" :category ["Volume" "Solver"] :output volume
   :validate (and (and (and (vol_finite detail_strength) (>= detail_strength 0.0))
                       (and (and (vol_finite detail_scale) (>= detail_scale 2.0))
-                           (or (= detail_strength 0.0) (not (equal? dye_advection "linear")))))
+                           (or (= detail_strength 0.0) (or (equal? dye_advection "limited") (equal? dye_advection "donor")))))
                 (and (and (and (vol_finite density_threshold) (>= density_threshold 0.0))
                      (and (vol_finite density_transition) (>= density_transition 0.0)))
                 (and (and (vol_finite viscosity) (and (>= viscosity 0.0) (vol_finite (* dt viscosity))))
                 (and (and (vol_finite confinement) (>= confinement 0.0))
-                (and (or (equal? dye_advection "linear") (or (equal? dye_advection "limited") (equal? dye_advection "donor")))
+                (and (or (or (equal? dye_advection "linear") (equal? dye_advection "maccormack")) (or (equal? dye_advection "limited") (equal? dye_advection "donor")))
                      (and (int/ge sweeps 1) (and (vol_finite dt) (and (>= dt 0.0) (vol_finite weight)))))))))
-  :code "E_PARAM" :message "sop/ink_solve_refined: sweeps >= 1, dt, confinement, viscosity and density ramp inputs finite and nonnegative, weight finite, dye advection linear, limited or donor, finite detail scale >= 2 and finite nonnegative detail strength (donor or limited)"
+  :code "E_PARAM" :message "sop/ink_solve_refined: sweeps >= 1, dt, confinement, viscosity and density ramp inputs finite and nonnegative, weight finite, dye advection linear, maccormack, limited or donor, finite detail scale >= 2 and finite nonnegative detail strength (donor or limited)"
   :description "Advance coarse velocity and fine dye together once per frame. The two volumes must share bounds, with two to four fine cells per coarse cell on each axis. Source grids are rates per second. The output shows fine dye and density by default."
   [(flow : volume :label "Velocity")
    (dye : volume :label "Dye")
@@ -56,7 +56,7 @@
    (tier_b : bool false :label "Multigrid")
    (confinement : float 0.0 :label "Confinement" :min 0 :max 100 :hard_min 0)
    (viscosity : float 0.0 :label "Kinematic viscosity" :min 0 :max 0.05 :hard_min 0)
-   (dye_advection : text "linear" :label "Dye advection" :choices ["linear" "limited" "donor"])
+   (dye_advection : text "linear" :label "Dye advection" :choices ["linear" "limited" "donor" "maccormack"])
    (density_threshold : float 0.0 :label "Density ramp start" :min 0 :max 2 :hard_min 0)
    (density_transition : float 0.0 :label "Density ramp width" :min 0 :max 1 :hard_min 0)
    (show_velocity : bool false :label "Output velocity")
@@ -74,7 +74,7 @@
          seed {:flow (assoc v :velocity velocity)
                :volume (assoc (assoc d :dye color) :density
                               (exact (map (fn [(q : vec3)] (dot q [1.0 1.0 1.0])) color)))}
-         face_flux (not (equal? dye_advection "linear"))
+         direct_pack (not (equal? dye_advection "linear"))
          stepped (state [previous seed]
                    (ink_refined_step previous.flow previous.volume source dt weight sweeps tier_b confinement dye_advection viscosity
                      density_threshold density_transition {:strength detail_strength :scale detail_scale :seed detail_seed}))]
@@ -82,5 +82,5 @@
       (sop/volume_pack (exact stepped.flow))
       (if (> flow_cycle 0.0)
         (let* [mapped (assoc stepped.volume :flow_map (volume_flow_offsets d v stepped.flow.velocity flow_cycle))]
-          (if face_flux (sop/volume_pack mapped) (sop/volume_pack (exact mapped))))
-        (if face_flux (sop/volume_pack stepped.volume) (sop/volume_pack (exact stepped.volume)))))))
+          (if direct_pack (sop/volume_pack mapped) (sop/volume_pack (exact mapped))))
+        (if direct_pack (sop/volume_pack stepped.volume) (sop/volume_pack (exact stepped.volume)))))))

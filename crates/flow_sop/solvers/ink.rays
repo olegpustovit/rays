@@ -286,6 +286,15 @@
           (if (= detail.strength 0.0) base
             (+ base (ink_detail_flux d potential c)))))))))
 
+(defn ink_refined_semi_lagrangian :context value
+  [(v : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (d : {:nx int :ny int :nz int :origin vec3 :size vec3 :dye (array vec3)})
+   (velocity : (array vec3)) (dt : float) (correct : bool)]
+  (let* [fine_velocity (grid_map d (fn [(p : vec3)] (fluid_cubic_sampler vec3 v velocity p)))
+         advected (fluid_transport vec3 fluid_sample_vec3 [0.0 0.0 0.0] d d.dye
+                    fine_velocity (array/float 0) false dt correct false)]
+    (if correct advected (ink_rebalance d.dye advected))))
+
 ; Refined state is two aligned V0 records, returned as :flow and :volume for the next step.
 ; The fine volume holds dye and scalar density. The coarse flow holds centre velocity.
 (defn ink_refined_step :context value
@@ -316,11 +325,9 @@
              coarse_dye (ink_restrict_dye v d)
              flux (ink_project_flux_step v source.velocity coarse_dye coarse_solid checked_dt weight sweeps tier_b tier_b confinement viscosity)
              velocity (fluid_at_centres v flux)
-             conserved (if (equal? dye_advection "linear")
-                         (let* [fine_velocity (grid_map d (fn [(p : vec3)] (fluid_cubic_sampler vec3 v velocity p)))
-                                advected (fluid_transport vec3 fluid_sample_vec3 [0.0 0.0 0.0] d d.dye
-                                           fine_velocity (array/float 0) false checked_dt true false)]
-                           (ink_rebalance d.dye advected))
+             corrected (equal? dye_advection "maccormack")
+             conserved (if (or corrected (equal? dye_advection "linear"))
+                         (ink_refined_semi_lagrangian v d velocity checked_dt corrected)
                          (let* [spin (if (= detail.strength 0.0) (array/float 0)
                                         (fluid_map_cells v (fn [(c : int)] (length (fluid_curl_at v velocity c)))))
                                 fine_flux (ink_refine_flux v d flux spin detail)]

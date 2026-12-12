@@ -190,6 +190,10 @@ normal velocity at the box walls. The solver includes the detail in its
 Courant limit and leaves the coarse pressure and velocity step untouched.
 The default strength is zero. The default `:dye_advection "linear"`
 retains the semi-Lagrangian transport and mass correction.
+`:dye_advection "maccormack"` uses a forward sample and a reverse correction,
+clamped to the original donor stencil. It adds no diffusion or post-filtering.
+Like other semi-Lagrangian schemes, its dye mass can drift. Use `"limited"`
+or `"donor"` when conservative dye mass is required.
 A positive `:flow_cycle` attaches displacements from the same coarse velocity step to the fine density output.
 
 Graph projection of these nodes (the volume port type and colour, the slice preview, function zones with a typed
