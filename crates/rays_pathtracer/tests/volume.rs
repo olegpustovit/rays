@@ -241,7 +241,7 @@ fn sparse_brick_crossing() {
 /// The look in the medium walk: a remapped density (1 -> (1 - 0.5)^2) attenuates by Beer-Lambert,
 /// blackbody emission integrates scene_core's ramp, and the dual lobe samples its mean cosine.
 const LOOK: &str = r#"
-        (let* [look {:cubic false :remap true :floor 0.5 :gamma 2. :blackbody true :kelvin 3000. :dual true :g2 -0.4 :mix 0.3}
+        (let* [look {:hardware false :cubic false :remap true :floor 0.5 :gamma 2. :blackbody true :kelvin 3000. :dual true :g2 -0.4 :mix 0.3}
                tr (medium-track-look s density majorants [0.25 0.6 1.2] 0. false density [0. 0. 0.] 0. false look
                     [-1. 0.5 0.5] [1. 0. 0.] 3. rng)
                glow (medium-track-look s density majorants [0. 0. 0.] 0. true density [1. 1. 1.] 0.5 true look
@@ -291,7 +291,7 @@ fn density_cutoff_follows_trilinear_reconstruction() {
     let n = 8192;
     let program = template(
         r#"
-        (let* [look {:cubic false :remap true :floor 0.5 :gamma 0.5 :blackbody false :kelvin 0. :dual false :g2 0. :mix 0.}
+        (let* [look {:hardware false :cubic false :remap true :floor 0.5 :gamma 0.5 :blackbody false :kelvin 0. :dual false :g2 0. :mix 0.}
                tr (medium-track-look s density majorants [1.2 1.2 1.2] 0. false density [0. 0. 0.] 0. false look
                     [-1. 0.5 0.5] [1. 0. 0.] 3. rng)]
           [tr.tr.x tr.tr.y tr.tr.z 1.])
@@ -420,6 +420,7 @@ fn facts() -> lisp_kernel::Facts {
         volume_emission: false,
         volume_remap: false,
         volume_cubic: false,
+        volume_hardware: false,
         volume_blackbody: false,
         volume_dual: false,
     }

@@ -720,7 +720,8 @@ pub mod workspace {
             let checkpoints = checkpoint_every.map(|interval| {
                 let source = workspace_doc::to_text(doc)?;
                 let wavefront = std::env::var_os("RAYS_PT_WAVEFRONT");
-                let identity = (source, &doc.import_sources, camera, width, height, samples, first, batch, wavefront);
+                let density_texture = std::env::var_os("RAYS_PT_VOLUME_TEXTURE");
+                let identity = (source, &doc.import_sources, camera, width, height, samples, first, batch, wavefront, density_texture);
                 crate::render_checkpoint::Checkpoints::new(std::path::Path::new(path), interval, identity)
                     .map_err(|e| fail(format!("prepare render checkpoint: {e}")))
             }).transpose()?;

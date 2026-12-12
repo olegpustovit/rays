@@ -347,6 +347,9 @@ fn wavefront_medium_determinism(spectral: bool, cubic: bool) {
     let options = p::CreateOptions { spp: Some(2), bounces: Some(3), ..Default::default() };
     let mut tracer = get(p::create(&options, 24, 18, &scene));
     get(p::set_volume(&mut tracer, Some(&volume)));
+    if cubic && ogpu_core::impl_::backend().as_deref() == Ok("vulkan") {
+        assert!(p::private::volume_texture_active(&tracer));
+    }
     let capture = |tracer: &mut p::PathTracer| {
         p::reset(tracer);
         for _ in 0..2 { pt::frame(tracer, &camera); }

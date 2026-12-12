@@ -161,6 +161,7 @@ struct VolumeTables {
     majorants: Buffer,
     temperature: Option<Buffer>,
     flow: Option<Buffer>,
+    sampled_density: Option<crate::volume_prepare::SampledDensity>,
     // Keeps a borrowed solver temperature buffer alive through the last trace.
     source: Option<rays::volume::Volume>,
 }
@@ -1463,6 +1464,7 @@ fn lisp_facts(t: &PathTracer) -> lisp_kernel::Facts {
         volume_spectral: t.volume.as_ref().is_some_and(|v| v.description.tracks_spectrally()),
         volume_emission: t.volume.as_ref().is_some_and(|v| v.temperature.is_some()),
         volume_cubic: t.volume.as_ref().is_some_and(|v| v.description.look.cubic_density),
+        volume_hardware: t.volume.as_ref().is_some_and(|v| v.sampled_density.is_some()),
         volume_remap: t.volume.as_ref().is_some_and(|v| v.description.look.remaps()),
         volume_blackbody: t.volume.as_ref().is_some_and(|v| v.description.look.ramp == rays::volume::Ramp::Blackbody),
         volume_dual: t.volume.as_ref().is_some_and(|v| v.description.look.phase_mix > 0.),
@@ -1706,6 +1708,7 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
     let pgeo = f.history_geometry[previous].clone();
     let history = if t.from_accum { f.accum.clone() } else { f.history_color[previous].clone() };
     let words = |name: &str| word_lookup(&values, name);
+    let sampled_density = t.volume.as_ref().and_then(|volume| volume.sampled_density.as_ref());
     let run = |traced: bool, pcol: &Buffer, name: &str, into: &Buffer| {
         let table = |name: &str| lisp_table(t, tables, &geo, &pgeo, pcol, name);
         let mut resident: Vec<Accel> = t.gpu.primitive.iter().cloned().collect();
@@ -1725,6 +1728,7 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
             Some(extras.clone()),
             resident,
             stats.clone(),
+            sampled_density,
             &words,
             &table,
             name,
@@ -1756,7 +1760,8 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
             let table = |name: &str| lisp_table(t, tables, &geo, &pgeo, &history, name);
             crate::wavefront::encode(scratch, crate::wavefront::Frame {
                 queue: &t.queue, commands, kernels, lease: &t.lease, pipelines: &t.flow_pipelines, film: f, cell: &t.cell,
-                scene: scene_.clone(), extras: extras.clone(), resident: &resident, words: &words, tables: &table, profile: t.profile,
+                scene: scene_.clone(), extras: extras.clone(), resident: &resident, density: sampled_density,
+                words: &words, tables: &table, profile: t.profile,
             })?;
         } else {
             run(true, &history, "trace", &f.accum)?;
@@ -2003,11 +2008,14 @@ pub fn set_volume(t: &mut PathTracer, volume: Option<&Volume>) -> Result<(), Str
         let flow = match upload_volume_flow(&t.device, v) {
             Ok(buffer) => buffer,
             Err(error) => {
-                VolumeTables { description: v.clone(), density, majorants, temperature, flow: None, source: None }.destroy();
+                VolumeTables { description: v.clone(), density, majorants, temperature, flow: None, sampled_density: None, source: None }.destroy();
                 return Err(error);
             }
         };
-        Some(VolumeTables { description: v.clone(), density, majorants, temperature, flow, source: None })
+        let sampled_density = volume_texture_enabled(v).then(|| {
+            crate::volume_prepare::SampledDensity::from_host(&t.device, &t.queue, v.resolution, &v.density)
+        }).and_then(|result| volume_texture_result(t, result));
+        Some(VolumeTables { description: v.clone(), density, majorants, temperature, flow, sampled_density, source: None })
     } else if t.volume.is_some() {
         None
     } else {
@@ -2027,6 +2035,18 @@ fn upload_volume_values(device: &b::Device, label: &str, values: &[f64]) -> Resu
 fn upload_volume_flow(device: &b::Device, volume: &Volume) -> Result<Option<Buffer>, String> {
     volume.flow.as_ref().filter(|flow| flow.strength > 0. && flow.frequency > 0. && flow.offsets.iter().any(|&v| v != 0.))
         .map(|flow| upload_volume_values(device, "pathtracer-flow-map", &flow.offsets)).transpose()
+}
+
+fn volume_texture_enabled(volume: &Volume) -> bool {
+    volume.look.cubic_density && ogpu_core::impl_::backend().as_deref() == Ok("vulkan")
+        && std::env::var("RAYS_PT_VOLUME_TEXTURE").as_deref() != Ok("0")
+}
+
+fn volume_texture_result(t: &PathTracer, result: Result<crate::volume_prepare::SampledDensity, String>) -> Option<crate::volume_prepare::SampledDensity> {
+    if let Err(error) = &result && (t.profile || std::env::var_os("RAYS_RENDER_PROFILE").is_some()) {
+        eprintln!("path tracer cubic density texture unavailable: {error}");
+    }
+    result.ok()
 }
 
 fn install_volume(t: &mut PathTracer, next: Option<VolumeTables>) {
@@ -2054,7 +2074,7 @@ pub fn set_scene_volume(t: &mut PathTracer, volume: Option<&SceneVolume>) -> Res
         let (density, majorants) = t.volume_prepare.as_ref().unwrap().prepare(&t.device, &t.queue, &volume, &baked.density)?;
         let temperature = volume.description.temperature.as_ref().and_then(|_| baked.temperature.take());
         install_volume(t, Some(VolumeTables {
-            description: volume.description, density, majorants, temperature, flow: None, source: None,
+            description: volume.description, density, majorants, temperature, flow: None, sampled_density: None, source: None,
         }));
         return Ok(());
     }
@@ -2079,12 +2099,18 @@ pub fn set_scene_volume(t: &mut PathTracer, volume: Option<&SceneVolume>) -> Res
         majorants,
         temperature,
         flow: None,
+        sampled_density: None,
         source: Some(volume.source.clone()),
     };
     tables.flow = match upload_volume_flow(&t.device, &tables.description) {
         Ok(flow) => flow,
         Err(error) => { tables.destroy(); return Err(error); }
     };
+    if volume_texture_enabled(&tables.description) {
+        tables.sampled_density = volume_texture_result(t, crate::volume_prepare::SampledDensity::from_buffer(
+            &t.device, &t.queue, tables.description.resolution, &tables.density,
+        ));
+    }
     install_volume(t, Some(tables));
     Ok(())
 }
@@ -2231,7 +2257,8 @@ pub mod private {
     pub fn cpu_trace(t: &mut PathTracer, camera: &Camera, accum: &[f64]) -> Result<Vec<f64>, String> {
         let fov = camera_fov(camera)?;
         restore_film(t)?;
-        let facts = lisp_facts(t);
+        let mut facts = lisp_facts(t);
+        facts.volume_hardware = false;
         let kernels = lisp_kernels(t, &facts)?;
         let n = t.width * t.height;
         let values = lisp_words(t, camera, fov, 0, n);
@@ -2287,6 +2314,10 @@ pub mod private {
     }
 
     pub fn wavefront_active(t: &PathTracer) -> bool { t.wavefront.is_some() }
+
+    pub fn volume_texture_active(t: &PathTracer) -> bool {
+        t.volume.as_ref().is_some_and(|volume| volume.sampled_density.is_some())
+    }
 
     pub fn wavefront_shadows_split(t: &PathTracer) -> bool { t.wavefront.as_ref().is_some_and(crate::wavefront::Scratch::splits_shadows) }
 

@@ -892,6 +892,10 @@ impl Gen {
     fn scene_read(&mut self, stage: &Stage, r: &[i64]) -> String {
         let (instancing, stride) = (self.instancing, if self.moving { 32 } else { 16 });
         match stage {
+            Stage::Sample3d(..) => {
+                let operands: Vec<_> = r.iter().map(|&word| self.float_of(word)).collect();
+                stage_intrinsic(stage, &operands)
+            }
             Stage::SceneVertex(ending, c) => {
                 let base = if instancing {
                     let i0 = self.low(r[0]);
@@ -1656,6 +1660,12 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     };
     let output_name = |k: usize| if outputs == 1 { "output".to_owned() } else { format!("output{k}") };
     let mut arguments: Vec<String> = Vec::new();
+    let sampled_volumes: std::collections::BTreeSet<_> = view.code.iter().enumerate().filter_map(|(slot, word)| {
+        match Instruction::unguarded(word) {
+            Instruction::Stage(Stage::Sample3d(binding, _), _) if layout.used[slot] => Some(*binding),
+            _ => None,
+        }
+    }).collect();
     for index in 0..view.widths.len() {
         if index_inputs[index] { continue; }
         let storage = if input_uint32[index] { "uint" } else if g.input_half.contains(&(index as i64)) { "half" } else { "float" };
@@ -1680,6 +1690,10 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     }
     for (_, declaration, binding) in &scene_tables {
         arguments.push(format!("{declaration} [[buffer({binding})]]"));
+    }
+    for binding in &sampled_volumes {
+        arguments.push(format!("texture3d<float, access::sample> texture{binding} [[texture({binding})]]"));
+        arguments.push(format!("sampler sampler{} [[sampler({})]]", binding + 1, binding + 1));
     }
     if let Some(shape) = o.sparse_shape {
         if !o.tiled || !fast || o.unfold.is_some() || layout.scene_binding.is_some()
@@ -1773,6 +1787,14 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     if o.sparse_shape.is_some() {
         for binding in [SPARSE_TILE_BINDING, SPARSE_ARGUMENTS_BINDING] {
             interface.push(Binding { group: 0, binding, kind: BindingKind::StorageBuffer, visibility: vec![ShaderStage::Compute] });
+        }
+    }
+    for binding in sampled_volumes {
+        for (binding, kind) in [(binding, BindingKind::SampledTexture), (binding + 1, BindingKind::Sampler)] {
+            if interface.iter().any(|resource| resource.binding == binding) {
+                return Err(fail_d("Compute sampled volume binding overlaps an existing resource."));
+            }
+            interface.push(Binding { group: 0, binding, kind, visibility: vec![ShaderStage::Compute] });
         }
     }
     let uniform_layout = trace::frames(&back, &layout.uniform_layout);

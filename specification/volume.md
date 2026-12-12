@@ -209,6 +209,11 @@ majorants to cover every spline tap. Flow detail still applies after density
 reconstruction and uses the per-sample flow path with cubic. The raster preview
 and temperature samples retain linear reconstruction.
 
+On Vulkan, cubic groups the positive spline weights into eight trilinear
+samples of an R32Float volume texture. The texture and majorants come from the
+same scaled density. The storage-buffer spline remains available when the
+texture path is unavailable or `RAYS_PT_VOLUME_TEXTURE=0` is set.
+
 The path tracer's optional `:spectral true` treats absorption and scattering as smooth,
 nonnegative spectra across three 80 nm bands from 420 to 660 nm. One uniformly drawn
 hero wavelength sets the sample locations in all three bands for the whole path.
