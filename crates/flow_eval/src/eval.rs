@@ -2035,7 +2035,7 @@ fn eval_raw_body(a: &mut Arena, c: &ExecCtx, env: &Env, t: &Term) -> Result<Valu
                 let (state, _) = state_plane(a, c)?;
                 let key = state_key(c, &zone);
                 let existing = { let data = state.inner.lock().unwrap(); if c.host { data.host.as_ref().and_then(|p| next_get(&p.next, &key).cloned()) } else { next_get(&data.next, &key).cloned() } };
-                if let Some(v) = existing { return Ok(device::thaw(&v)); }
+                if let Some(v) = existing { return device::try_thaw(&v); }
                 let value = coerce(t.ty(), &eval_at(a, c, &local, &step)?)?;
                 state_write(a, c, &zone, value)
             }
@@ -2667,7 +2667,7 @@ fn state_previous(a: &mut Arena, c: &ExecCtx, env: &Env, zone: &Path, init: &Ter
     };
     let value = match previous { Some(value) => state_data(value), None => state_data(eval_at(a, c, env, init)?) }?;
     // The interpreter needs host data; compiled state reads keep device placeholders.
-    Ok(device::thaw(&value))
+    device::try_thaw(&value)
 }
 fn state_write(a: &mut Arena, c: &ExecCtx, zone: &Path, value: Value) -> Result<Value, Diagnostic> {
     let value = state_data(concrete(a, value)?)?;
@@ -3838,12 +3838,28 @@ pub fn interruptible(f: &mut dyn FnMut()) -> Result<(), Diagnostic> {
 
 struct HeldArray {
     data: Weak<dyn std::any::Any + Send + Sync>,
-    read: Arc<dyn Fn() -> Value + Send + Sync>,
+    read: HeldRead,
 }
+#[derive(Clone)]
+enum HeldRead {
+    Infallible(Arc<dyn Fn() -> Value + Send + Sync>),
+    Fallible(device::Reader),
+}
+
 static HELD_ARRAYS: LazyLock<Mutex<HashMap<usize, HeldArray>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 pub mod device {
     use super::*;
+    pub type Reader = Arc<dyn Fn() -> Result<Value, Diagnostic> + Send + Sync>;
+
     pub fn add(placeholder: &Value, read: Arc<dyn Fn() -> Value + Send + Sync>) -> Result<(), Diagnostic> {
+        add_read(placeholder, HeldRead::Infallible(read))
+    }
+
+    pub fn add_fallible(placeholder: &Value, read: Reader) -> Result<(), Diagnostic> {
+        add_read(placeholder, HeldRead::Fallible(read))
+    }
+
+    fn add_read(placeholder: &Value, read: HeldRead) -> Result<(), Diagnostic> {
         // an integer array's placeholder is its id (and its count, for a view): one or two words
         let (key, data): (usize, Weak<dyn std::any::Any + Send + Sync>) = match placeholder {
             Value::Floats(1..=4, data) => (Arc::as_ptr(data) as usize, Arc::downgrade(data) as _),
@@ -3857,7 +3873,7 @@ pub mod device {
     }
     /// the reader of a placeholder's allocation, while it lives (a dead entry's address cannot be
     /// reused: its weak keeps the allocation)
-    fn reader(key: usize) -> Option<Arc<dyn Fn() -> Value + Send + Sync>> {
+    fn reader(key: usize) -> Option<HeldRead> {
         let mut held = HELD_ARRAYS.lock().unwrap();
         let entry = held.get(&key)?;
         if entry.data.strong_count() != 0 { return Some(entry.read.clone()); }
@@ -3872,13 +3888,24 @@ pub mod device {
         }
     }
     pub fn thaw(value: &Value) -> Value {
-        match value {
-            Value::Floats(..) | Value::IntArray(_) => small(value).and_then(reader).map_or_else(|| value.clone(), |read| read()),
-            Value::List(values) => Value::List(Arc::new(values.iter().map(thaw).collect())),
-            Value::Record(fields) => Value::Record(fields.iter().map(|(name, value)| (name.clone(), thaw(value))).collect::<Vec<_>>().into()),
-            Value::Struct(g) => value::struct_value(g.name.clone(), g.ty.clone(), g.fields.iter().map(|(name, value)| (name.clone(), thaw(value))).collect::<Vec<_>>().into()),
+        try_thaw(value).expect("an infallible read of a validated device result")
+    }
+
+    pub fn try_thaw(value: &Value) -> Result<Value, Diagnostic> {
+        let fields = |fields: &value::Record| {
+            fields.iter().map(|(name, value)| Ok((*name, try_thaw(value)?))).collect::<Result<Vec<_>, Diagnostic>>()
+        };
+        Ok(match value {
+            Value::Floats(..) | Value::IntArray(_) => return match small(value).and_then(reader) {
+                Some(HeldRead::Infallible(read)) => Ok(read()),
+                Some(HeldRead::Fallible(read)) => read(),
+                None => Ok(value.clone()),
+            },
+            Value::List(values) => Value::List(Arc::new(values.iter().map(try_thaw).collect::<Result<_, _>>()?)),
+            Value::Record(record) => Value::Record(fields(record)?.into()),
+            Value::Struct(g) => value::struct_value(g.name.clone(), g.ty.clone(), fields(&g.fields)?.into()),
             _ => value.clone(),
-        }
+        })
     }
     pub fn held_by_device(value: &Value) -> bool {
         small(value).and_then(reader).is_some()

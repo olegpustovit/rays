@@ -228,7 +228,7 @@ fn pack_record(fields: &V::Record) -> Result<volume::T, Diagnostic> {
                 return err("E_VOLUME", &format!("Volume grid {name} must hold {components} values per cell."));
             }
             let held = val.clone();
-            let read: Arc<dyn Fn() -> Result<Arc<Vec<f64>>, Diagnostic> + Send + Sync> = Arc::new(move || match E::device::thaw(&held) {
+            let read: Arc<dyn Fn() -> Result<Arc<Vec<f64>>, Diagnostic> + Send + Sync> = Arc::new(move || match E::device::try_thaw(&held)? {
                 Value::Floats(_, xs) => Ok(xs),
                 _ => err("E_VOLUME", "A device volume grid did not read back as a float array."),
             });

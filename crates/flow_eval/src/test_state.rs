@@ -15,6 +15,17 @@ fn at(time: f64, frame: i64, tick: i64) -> input::Frame { let mut f = input::at_
 fn get(e: &Eval, n: &str) -> Value { e.results.iter().find(|(k, _)| k == n).unwrap().1.clone() }
 
 #[test]
+fn materialising_a_nested_resident_value_propagates_its_diagnostic() {
+    let placeholder = Value::Floats(1, Arc::new(vec![0.0]));
+    let diagnostic = value::fail("E_RANGE", "Integer division by zero.");
+    let expected = diagnostic.clone();
+    device::add_fallible(&placeholder, Arc::new(move || Err(diagnostic.clone()))).unwrap();
+    let nested = Value::Record(vec![("grid".into(), Value::List(Arc::new(vec![placeholder])))].into());
+    let actual = device::try_thaw(&nested).unwrap_err();
+    assert_eq!((actual.code, actual.message), (expected.code, expected.message));
+}
+
+#[test]
 fn pending_state_journal_rolls_back_speculative_frames() {
     let workspace = checked("(state [n 0] (+ n 1))");
     let evaluated = static_eval(&workspace).unwrap();

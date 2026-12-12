@@ -2111,7 +2111,7 @@ impl Ctx {
                         }
                         source = resident.finish(&source)?;
                     }
-                    st.values[n] = v::binary16_array(&e::device::thaw(&source))?;
+                    st.values[n] = v::binary16_array(&e::device::try_thaw(&source)?)?;
                     Ok(())
                 })
             }
@@ -2612,7 +2612,7 @@ impl Ctx {
                     drop(cell);
                     if let Some(d) = failed.into_inner() { return Err(d); }
                     let value = value?;
-                    st.values[result] = if st.resident_on { value } else { e::device::thaw(&value) };
+                    st.values[result] = if st.resident_on { value } else { e::device::try_thaw(&value)? };
                     Ok(())
                 })
             }
@@ -2625,7 +2625,7 @@ impl Ctx {
                     let pending = e::residual::state_peek(root, &site);
                     st.values[found] = Value::Bool(pending.is_some());
                     let pending = pending.unwrap_or(Value::NoGeo);
-                    st.values[value] = if st.resident_on { pending } else { e::device::thaw(&pending) };
+                    st.values[value] = if st.resident_on { pending } else { e::device::try_thaw(&pending)? };
                     Ok(())
                 })
             }
