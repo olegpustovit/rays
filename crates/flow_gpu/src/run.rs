@@ -879,6 +879,7 @@ enum SceneTail {
 }
 
 pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: BoundTable, values: &flow_ir::packed::host::Inputs) -> Result<Output, Diagnostic> {
+    let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::KernelInputs);
     let d = &*t.0;
     let kernel = &d.kernel;
     let sparse = kernel.sparse_shape;

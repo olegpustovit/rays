@@ -1926,6 +1926,10 @@ impl Scope {
     /// `invoke` of a region with an output for each of `tys` (siblings fused into one dispatch):
     /// a placeholder each, every one with its own copy of the count
     fn invoke_all(&self, steps: i64, source: Option<&Value>, packed: &Packed, tys: &[Ty], args: &[Value], locals: &[Value], live_: &Frame) -> Result<Option<Vec<Value>>, Diagnostic> {
+        let _site = flow_syntax::cook_profile::at_site(|| {
+            let (_, path, _) = flow_ir::packed::site(packed);
+            flow_syntax::symbol::join_path(&path, "/")
+        });
         let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Binding);
         if !self.live_ok() || tys.len() != packed.outputs.len() || (steps > 0 && tys.len() != 1) {
             return Ok(None);
@@ -2131,6 +2135,7 @@ impl Scope {
             return Err(value::fail("E_GPU", "Resident output exceeds native 32-bit GPU addressing."));
         }
         // an output and a count cell for each type, all or none
+        let buffers_phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::OutputBuffers);
         let mut made: Vec<((Buffer, i64), (Buffer, i64))> = vec![];
         for ty in tys {
             match (self.alloc_with_trim(&slot, 4.max(length * width(ty) * 4 * 1.max(steps)), true, false), self.alloc(&slot, 24)) {
@@ -2144,6 +2149,8 @@ impl Scope {
                 }
             }
         }
+        drop(buffers_phase);
+        let setup_phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::DispatchSetup);
         let (commands, encoder) = match self.commands() {
             Ok(pair) => pair,
             Err(_) => {
@@ -2193,6 +2200,7 @@ impl Scope {
                 None
             }
         };
+        drop(setup_phase);
         let r = match transport {
             Some(transport) => transport.encode(self, &run_, &opts, &Some(&bound), bound_tables, inputs),
             None => run::dispatch(&run_, &opts, Some(&bound), Some(&bound_table), inputs).map(|_| 1),
@@ -2210,6 +2218,7 @@ impl Scope {
             }
             Ok(o)
         });
+        let _placeholders = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Placeholders);
         match r {
             Err(d) => {
                 for (o, c) in made {

@@ -1121,7 +1121,8 @@ fn workload_with_mask(solver: &str, resolution: [i64; 3], tier_b: bool, explicit
     flow_ir::fallback::reset();
     let sample_path = std::env::var_os("RAYS_BENCH_SAMPLE").map(std::path::PathBuf::from);
     let mut sampler = None;
-    let capture_phases = std::env::var_os("RAYS_BENCH_HOST_PHASES").is_some();
+    let capture_sites = std::env::var_os("RAYS_BENCH_HOST_SITES").is_some();
+    let capture_phases = capture_sites || std::env::var_os("RAYS_BENCH_HOST_PHASES").is_some();
     for frame in 0..if probe { 1 } else if profile { 4 } else { 23 } {
         if frame == 3 {
             sampler = sample_path.clone().map(sampler::start);
@@ -1138,7 +1139,7 @@ fn workload_with_mask(solver: &str, resolution: [i64; 3], tier_b: bool, explicit
         let cache_before = session::stats(&session);
         let cpu_start = thread_cpu_ns();
         mem_sys::local_reset();
-        let capture = (capture_phases && frame >= 4).then(|| flow_syntax::cook_profile::Capture::start(mem_sys::local_alloc_count));
+        let capture = (capture_phases && frame >= 4).then(|| flow_syntax::cook_profile::Capture::start_with_sites(mem_sys::local_alloc_count, capture_sites && frame == 4));
         let alloc_count = mem_sys::local_alloc_count();
         let alloc_bytes = mem_sys::alloc_bytes_total();
         let started = Instant::now();
@@ -1147,7 +1148,7 @@ fn workload_with_mask(solver: &str, resolution: [i64; 3], tier_b: bool, explicit
         let allocations = mem_sys::local_alloc_count() - alloc_count;
         let bytes = mem_sys::alloc_bytes_total() - alloc_bytes;
         let cpu_ms = cpu_elapsed_ms(cpu_start);
-        let profile = capture.map(flow_syntax::cook_profile::Capture::finish);
+        let profile = capture.map(flow_syntax::cook_profile::Capture::finish_with_sites);
         let cache_after = session::stats(&session);
         let submitted = ogpu::gpu_timing(&queue).submitted_epoch;
         if submitted > ogpu::completed_epoch(&queue) {
@@ -1163,7 +1164,16 @@ fn workload_with_mask(solver: &str, resolution: [i64; 3], tier_b: bool, explicit
             assert_eq!(timing_after.submitted_epoch - timing_before.submitted_epoch, expected,
                 "{solver} benchmark frame {frame}, explicit mask {explicit_mask}");
         }
-        if let Some(totals) = profile { report_cook_profile(frame, totals); }
+        if let Some((totals, sites)) = profile {
+            report_cook_profile(frame, totals);
+            for site in sites {
+                let phases = flow_syntax::cook_profile::PHASES.into_iter().zip(site.phases)
+                    .filter(|(_, entry)| entry.allocations != 0)
+                    .map(|(phase, entry)| format!("{phase:?}={}", entry.allocations))
+                    .collect::<Vec<_>>().join(" ");
+                sample_line(&format!("cook site {frame} {} {phases}", site.name));
+            }
+        }
         sample_line(&format!("host step {frame}: cook {cooked_ms:.3} ms; cook CPU {cpu_ms:?} ms; {allocations} thread allocations; {bytes} process bytes"));
         assert_eq!(volume::resolution(&payload::volume(&cooked.payload).unwrap()), resolution);
         assert!(after.resident_dispatches > before.resident_dispatches && time > 0.0, "frame {frame} must execute on the device");

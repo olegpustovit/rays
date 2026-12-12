@@ -4406,6 +4406,10 @@ pub mod host {
                 if !scalar_source && !matches!(value, Value::Int(_) | Value::Float(_) | Value::Bool(_)
                     | Value::Vec2(..) | Value::Vec3(..) | Value::Vec4(..) | Value::Floats(1..=4, _) | Value::IntArray(_))
                 {
+                    if std::env::var_os("RAYS_BENCH_BINDING_REJECTION").is_some() {
+                        eprintln!("rejected uniform type: {:?}, source: {:?}", value::ty_of(value),
+                            match value { Value::Source(source) => Some(source.name.as_str()), _ => None });
+                    }
                     return Err("uniform is neither an argument nor a numeric literal");
                 }
             }
