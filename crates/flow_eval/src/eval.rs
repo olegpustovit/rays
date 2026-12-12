@@ -3871,6 +3871,11 @@ pub mod device {
         held.insert(key, HeldArray { data, read });
         Ok(())
     }
+    /// Drop weak-keyed readers before the native owner looks for reusable slots.
+    pub fn prune_readers() {
+        HELD_ARRAYS.lock().unwrap().retain(|_, entry| entry.data.strong_count() != 0);
+    }
+
     /// the reader of a placeholder's allocation, while it lives (a dead entry's address cannot be
     /// reused: its weak keeps the allocation)
     fn reader(key: usize) -> Option<HeldRead> {

@@ -60,12 +60,20 @@ impl<T, R> SolverSlots<T, R> {
                 return Ok(index);
             }
         }
-        let storage = create()?;
-        self.slots.push(Slot { storage, last_use: 0, lease: Arc::new(()) });
-        for row in &mut self.recordings { row.push(None); }
-        self.recordings.push((0..=count).map(|_| None).collect());
+        self.append(create()?);
         self.next = 0;
         Ok(count)
+    }
+
+    pub fn prime<E>(&mut self, count: usize, mut create: impl FnMut() -> Result<T, E>) -> Result<(), E> {
+        while self.slots.len() < count { self.append(create()?); }
+        Ok(())
+    }
+
+    fn append(&mut self, storage: T) {
+        self.slots.push(Slot { storage, last_use: 0, lease: Arc::new(()) });
+        for row in &mut self.recordings { row.push(None); }
+        self.recordings.push((0..self.slots.len()).map(|_| None).collect());
     }
 
     /// Mark both the source's read and the destination's write. The returned
@@ -78,6 +86,20 @@ impl<T, R> SolverSlots<T, R> {
         let slot = &mut self.slots[destination];
         slot.last_use = slot.last_use.max(epoch);
         SlotLease(Arc::clone(&slot.lease))
+    }
+
+    pub fn mark_used(&mut self, slot: usize, epoch: i64) {
+        self.slots[slot].last_use = self.slots[slot].last_use.max(epoch);
+    }
+
+    pub fn retired(&self, completed: i64) -> bool {
+        self.slots.iter().all(|slot| slot.last_use <= completed && Arc::strong_count(&slot.lease) == 1)
+    }
+
+    pub fn drain_storage(&mut self) -> impl Iterator<Item = T> + '_ {
+        self.recordings.clear();
+        self.next = 0;
+        self.slots.drain(..).map(|slot| slot.storage)
     }
 
     pub fn recording(&self, predecessor: usize, destination: usize) -> Option<&R> {

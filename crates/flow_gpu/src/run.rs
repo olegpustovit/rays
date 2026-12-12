@@ -89,6 +89,7 @@ pub struct Fate {
     half: bool,
     materialised: Arc<AtomicI64>,
     materialised_bytes: Arc<AtomicI64>,
+    slot_lease: Option<crate::solver_slots::SlotLease>,
 }
 
 impl Fate {
@@ -320,8 +321,9 @@ pub(crate) fn drain_pool(pool: &Pool) {
             pool.0.shared.released.lock().unwrap().push(id);
             continue;
         }
-        let (buffer, capacity, _) = s.held.remove(&id).unwrap();
+        let (buffer, capacity, fate) = s.held.remove(&id).unwrap();
         KEPT.with(|k| k.borrow_mut().remove(&id));
+        if fate.slot_lease.is_some() { continue; }
         mem::release(&HELD_OWNER, capacity);
         // the size class's own free bytes: another class's big buffers must not turn this one's away
         let fits = |free: i64, limit: i64| free + capacity <= limit.max(8 * capacity);
@@ -453,8 +455,10 @@ pub fn close_pool(pool: &Pool) {
             fate.destroy();
         }
         KEPT.with(|k| k.borrow_mut().remove(&id));
-        mem::release(&HELD_OWNER, capacity);
-        let _ = b::destroy_buffer(&buffer);
+        if fate.slot_lease.is_none() {
+            mem::release(&HELD_OWNER, capacity);
+            let _ = b::destroy_buffer(&buffer);
+        }
     }
     for (buffer, capacity) in s.free.drain(..).rev() {
         mem::release(&FREE_OWNER, capacity);
@@ -1865,16 +1869,16 @@ impl gpu::PlanesOps for Held {
     }
 }
 
-fn hold(t: &T, uint32: bool, half: bool, buffer: &Buffer, capacity: i64, count: i64, width: i64, epoch: i64, settled: bool) -> (gpu::Planes, Rc<Kept>) {
+fn hold(t: &T, uint32: bool, half: bool, buffer: &Buffer, capacity: i64, count: i64, width: i64, epoch: i64, settled: bool, slot_lease: Option<crate::solver_slots::SlotLease>) -> (gpu::Planes, Rc<Kept>) {
     let d = &*t.0;
-    mem::charge(&HELD_OWNER, capacity);
+    if slot_lease.is_none() { mem::charge(&HELD_OWNER, capacity); }
     let id = NEXT_KEPT.fetch_add(1, Ordering::SeqCst);
     let fate = Arc::new(Fate {
         lock: Mutex::new(()), planes: Mutex::new(None), interleaved: Mutex::new(None),
         destroyed: AtomicBool::new(false), retired: AtomicBool::new(false), readers: AtomicI64::new(0),
         readback: Mutex::new(Some(b::owned_readback(buffer).expect("kept output owns mapped storage"))),
         count, width, uint32, half,
-        materialised: d.materialised.clone(), materialised_bytes: d.materialised_bytes.clone(),
+        materialised: d.materialised.clone(), materialised_bytes: d.materialised_bytes.clone(), slot_lease,
     });
     let settled = Arc::new(AtomicBool::new(settled));
     let placeholder = Arc::new(vec![id as f64; width as usize]);
@@ -1943,7 +1947,7 @@ fn keep_storage(uint32: bool, index: Option<i64>, output: &Output) -> Result<(gp
     };
     match taken {
         Some((buffer, capacity)) => {
-            let (planes, kept) = hold(t, uint32, false, &buffer, capacity, output.count, width, output.epoch, false);
+            let (planes, kept) = hold(t, uint32, false, &buffer, capacity, output.count, width, output.epoch, false, None);
             Ok((planes, Some(kept)))
         }
         None => {
@@ -2144,7 +2148,7 @@ pub fn keep_uint32(output: &Output, index: Option<i64>) -> Result<Uint32Holder, 
     Ok(integer_holder(output.owner.0.domain, planes, kept))
 }
 
-fn adopt_storage(t: &T, uint32: bool, half: bool, buffer: &Buffer, count: i64, width: i64) -> Result<(gpu::Planes, Rc<Kept>), Diagnostic> {
+fn adopt_storage(t: &T, uint32: bool, half: bool, buffer: &Buffer, count: i64, width: i64, slot_lease: Option<crate::solver_slots::SlotLease>) -> Result<(gpu::Planes, Rc<Kept>), Diagnostic> {
     let d = &*t.0;
     if d.state.borrow().closed || me() != d.domain {
         return Err(e_gpu("GPU owner is closed or called from another domain."));
@@ -2156,21 +2160,26 @@ fn adopt_storage(t: &T, uint32: bool, half: bool, buffer: &Buffer, count: i64, w
         return Err(e_gpu("Adopted array requires mapped storage for worker reads."));
     }
     drain(d, &mut d.state.borrow_mut());
-    Ok(hold(t, uint32, half, buffer, b::buffer_size(buffer), count, width, b::completed_epoch(&d.queue), true))
+    Ok(hold(t, uint32, half, buffer, b::buffer_size(buffer), count, width, b::completed_epoch(&d.queue), true, slot_lease))
 }
 
 pub fn adopt_uint32(t: &T, buffer: &Buffer, count: i64) -> Result<Uint32Holder, Diagnostic> {
-    let (planes, kept) = adopt_storage(t, true, false, buffer, count, 1)?;
+    let (planes, kept) = adopt_storage(t, true, false, buffer, count, 1, None)?;
     Ok(integer_holder(t.0.domain, planes, Some(kept)))
 }
 
 /// Transfer a caller-owned, completed and status-validated buffer without copying or reading it.
 pub fn adopt_float(t: &T, buffer: &Buffer, count: i64, width: i64) -> Result<gpu::Planes, Diagnostic> {
-    adopt_storage(t, false, false, buffer, count, width).map(|(planes, _)| planes)
+    adopt_storage(t, false, false, buffer, count, width, None).map(|(planes, _)| planes)
+}
+
+/// Publish a mapped slot without giving it to the ordinary buffer pool.
+pub(crate) fn adopt_slot_float(t: &T, buffer: &Buffer, count: i64, width: i64, lease: crate::solver_slots::SlotLease) -> Result<gpu::Planes, Diagnostic> {
+    adopt_storage(t, false, false, buffer, count, width, Some(lease)).map(|(planes, _)| planes)
 }
 
 pub(crate) fn adopt_half(t: &T, buffer: &Buffer, count: i64) -> Result<gpu::Planes, Diagnostic> {
-    adopt_storage(t, false, true, buffer, count, 1).map(|(planes, _)| planes)
+    adopt_storage(t, false, true, buffer, count, 1, None).map(|(planes, _)| planes)
 }
 
 pub fn pin_half(placeholder: &Arc<Vec<f64>>) -> Option<Pin> {
@@ -2321,10 +2330,12 @@ pub fn close(t: &T, discard: bool) {
                 let _g = k.fate.lock.lock().unwrap();
                 k.fate.destroy();
             }
-            mem::release(&HELD_OWNER, capacity);
             d.pool.0.s.borrow_mut().held.remove(&id);
             KEPT.with(|m| m.borrow_mut().remove(&id));
-            let _ = b::destroy_buffer(&buffer);
+            if k.fate.slot_lease.is_none() {
+                mem::release(&HELD_OWNER, capacity);
+                let _ = b::destroy_buffer(&buffer);
+            }
         }
     }
     {
