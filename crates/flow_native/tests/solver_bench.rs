@@ -81,6 +81,64 @@ fn cook(session: &mut session::T, root: &node::T, frame: i64) -> session::Output
     ok(session::cook(session, None, &context, root))
 }
 
+fn smoke_scalar_storage_kernel_parity() {
+    use flow_ir::core_ir::region::{rebuild, Rebuild};
+    use flow_syntax::{ty::Ty, value::Value};
+
+    let (host, _, _) = native();
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    let cells = 8 * 8 * 8;
+    let ty = Ty::Array(Box::new(Ty::Float));
+    // The uniform smoke scalar update is advection plus dt times the source.
+    // The live range keeps the gather a device kernel instead of a static fold.
+    let kernel = flow_ir::test_support::compile(
+        "(let* [grid (map (fn [(i : int)] (float i)) (array/range 512 :type int))]
+           (map (fn [(i : int)] (+ (array/nth grid i) (* 0.04 0.5)))
+                (array/range (int/add 512 (frame/index)) :type int)))",
+    );
+    let live = input::at_time(0.0);
+    assert_eq!(kernel.uniforms.len(), 1);
+    let dispatches = host::stats(&host).resident_dispatches;
+    for (field, seed) in [("density", 1.0), ("temperature", 0.6)] {
+        let before = host::stats(&host);
+        let start = ok(resident.fill(&ty, cells, &Value::Float(seed))).expect("f32 seed");
+        let mut reference = start.clone();
+        let mut compact = ok(resident.half(&start)).expect("binary16 seed");
+        for _ in 0..2 {
+            let advance = |grid: &Value, other: &Value| {
+                let step = rebuild(&kernel, Rebuild { uniforms: Some(vec![grid.clone()]), ..Default::default() })
+                    .expect("scalar step");
+                let locals = [grid.clone(), other.clone()];
+                ok(resident.invoke(&step, &[], &locals, &live)).expect("resident scalar dispatch")
+            };
+            reference = advance(&reference, &compact);
+            let narrowed = ok(resident.half(&advance(&compact, &reference))).expect("binary16 output");
+            compact = ok(resident.keep(&narrowed)).expect("retained binary16 output");
+            let Value::Floats(1, handle) = &compact else { panic!("scalar output") };
+            let (buffer, len, _, unpin) = flow_gpu::run::pin_half(handle).expect("native binary16 buffer");
+            let bytes = ogpu::buffer_size(&buffer);
+            unpin();
+            assert_eq!(len, cells);
+            assert_eq!(bytes, cells * 2);
+        }
+        let after = host::stats(&host);
+        assert_eq!(after.payload_readback_bytes, before.payload_readback_bytes);
+        let Value::Floats(1, actual) = flow_eval::device::thaw(&compact) else { panic!("scalar output") };
+        let Value::Floats(1, expected) = ok(resident.finish(&reference)) else { panic!("f32 output") };
+        assert_eq!(actual.len(), cells as usize);
+        assert_eq!(expected.len(), cells as usize);
+        for (&a, &b) in actual.iter().zip(expected.iter()) {
+            assert!((b - (seed + 0.04)).abs() <= 1e-5, "{field}: invalid f32 reference {b}");
+            assert!((a - b).abs() <= 0.0025, "{field}: binary16 {a}, f32 {b}");
+        }
+    }
+    assert_eq!(host::stats(&host).resident_dispatches - dispatches, 8);
+    resident.close();
+    drop(scope);
+    host::close(&host);
+}
+
 // The reference and half cases share this uniform closed-box workload. The
 // fields stay uniform through transport and accumulate their source each step.
 fn smoke_storage_precision(half: bool) {
@@ -706,7 +764,7 @@ fn pressure_projection_native(resolution: u32) {
 }
 
 fn main() {
-    common::window::run(&[
+    let mut cases: Vec<(&str, fn())> = vec![
         ("gpu_pressure_128_divergence", || pressure_projection_native(128)),
         ("gpu_pressure_256_divergence", || pressure_projection_native(256)),
         ("gpu_open_pressure_64_divergence", || open_pressure_projection_native([64, 64, 64], [1.0, 1.0, 1.0])),
@@ -716,8 +774,6 @@ fn main() {
         ("gpu_open_pressure_192x464x192_divergence", || open_pressure_projection_native([192, 464, 192], [2.6, 6.2833, 2.6])),
         ("gpu_open_pressure_192x512x192_divergence", || open_pressure_projection_native([192, 512, 192], [2.6, 6.9333, 2.6])),
         ("gpu_smoke_strands_native", smoke_strands_native),
-        ("gpu_smoke_f32_storage_reference", || smoke_storage_precision(false)),
-        ("gpu_smoke_half_storage_parity", || smoke_storage_precision(true)),
         ("gpu_smoke_step_consumes_resident_volumes", smoke_step_consumes_resident_volumes),
         ("gpu_scene_workload", scene_workload),
         ("gpu_smoke_step_keeps_state_resident", || step_keeps_state_resident("smoke", 32, false, 1)),
@@ -742,5 +798,16 @@ fn main() {
         ("gpu_ink_128_b", || workload("ink", [128; 3], true)),
         ("gpu_ink_256_a", || workload("ink", [256; 3], false)),
         ("gpu_ink_256_b", || workload("ink", [256; 3], true)),
-    ]);
+    ];
+    let vulkan = cfg!(any(windows, target_os = "linux"));
+    if vulkan {
+        cases.push(("gpu_smoke_scalar_storage_kernel_parity", smoke_scalar_storage_kernel_parity));
+    }
+    if std::env::var("RAYS_SLOW").as_deref() == Ok("1") {
+        cases.push(("gpu_smoke_f32_storage_reference", || smoke_storage_precision(false)));
+        if vulkan {
+            cases.push(("gpu_smoke_half_storage_parity", || smoke_storage_precision(true)));
+        }
+    }
+    common::window::run(&cases);
 }

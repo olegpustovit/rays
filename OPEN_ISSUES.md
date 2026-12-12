@@ -516,3 +516,18 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   workload requires a 12 GB or larger device class for further
   qualification. Exact loss-of-admission logs and GPU clock samples
   are in D:/rays-vol-out/vol-rtx9-grid512-final.
+
+### Binary16 smoke parity gate
+
+- The edit-loop case bypasses workspace lowering. It runs the
+  resident scalar update on an 8^3 grid for two steps in f32 and
+  binary16, checks the native two-byte output layout, and compares
+  every cell at 0.0025 absolute tolerance. The full workspace
+  parity pair is registered only with RAYS_SLOW=1. The RTX case
+  passed in 0.362 s under the default cap. The opt-in f32 and
+  binary16 workspace cases passed in 6.018 s and 6.393 s.
+- The volume transaction's rollback checkpoint retains a second
+  full state on the device while advancing the frame. A lazy
+  or host-side checkpoint for resident solvers would release about
+  1 GB of device pressure at 512^3. The binary16 path still uses
+  f32 transport scratch before narrowing.
