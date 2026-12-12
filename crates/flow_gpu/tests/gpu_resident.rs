@@ -154,6 +154,33 @@ fn resident_submissions_keep_independent_verdicts() {
     assert_eq!((error.code.as_str(), error.message.as_str()), ("E_RANGE", "Integer division by zero."));
 }
 
+fn resident_close_retires_at_completion_without_waiting() {
+    let Some(lease) = start() else { return };
+    let host = host::create(&|| 0.0, &lease);
+    let queue = renderer::renderer::gpu_queue(&lease);
+    let code = tp::compile("(map (fn [(x : int)] (+ (float x) t)) (array/range 65536 :type int))");
+    let backend = host::backend(&host);
+    let scope = || backend.residency_with_resolver(true, Some(Arc::new(|v| Ok(v.clone())))).unwrap();
+    let before = b::gpu_timing(&queue);
+    let abandoned = scope();
+    let resident = abandoned.executor();
+    tp::ok(resident.invoke(&code, &[], &[], &input::at_time(10.0))).expect("first device dispatch");
+    resident.close();
+    let after = b::gpu_timing(&queue);
+    assert_eq!(after.submitted_epoch, before.submitted_epoch + 1);
+    assert_eq!(after.host_waits, before.host_waits, "scope close must not wait for outstanding work");
+
+    b::complete_through(&queue, after.submitted_epoch).unwrap();
+    let buffers = host::stats(&host).buffer_creations;
+    let following = scope();
+    let resident = following.executor();
+    let result = tp::ok(resident.invoke(&code, &[], &[], &input::at_time(2.0))).expect("next device dispatch");
+    assert_eq!(tp::ok(resident.nth(&result, 1000)), Some(Value::Float(1002.0)));
+    resident.close();
+    assert_eq!(host::stats(&host).buffer_creations, buffers, "completed scratch must be recycled");
+    host::close(&host);
+}
+
 fn resident_fold() {
     let Some(gpu) = start() else { return };
     let keep = "(>= (int/mod (int i) 3) 1)";
@@ -643,4 +670,4 @@ fn resident_scenarios() {
     common::release_keepalive();
     assert_eq!(ogpu_core::impl_::live_handles().expect("native handles"), baseline);
 }
-pub const CASES: &[(&str, fn())] = &[("resident_submissions_keep_independent_verdicts", resident_submissions_keep_independent_verdicts), ("resident_state", resident_state), ("resident_state_stencil", resident_state_stencil), ("resident_range_past_float32_limit", resident_range_past_float32_limit), ("volume_state_snapshot_keeps_its_gpu_buffer", volume_state_snapshot_keeps_its_gpu_buffer), ("warm_volume_state_reuses_device_buffers", warm_volume_state_reuses_device_buffers), ("resident_unfold", resident_unfold), ("resident_scenarios", resident_scenarios)];
+pub const CASES: &[(&str, fn())] = &[("resident_close_retires_at_completion_without_waiting", resident_close_retires_at_completion_without_waiting), ("resident_submissions_keep_independent_verdicts", resident_submissions_keep_independent_verdicts), ("resident_state", resident_state), ("resident_state_stencil", resident_state_stencil), ("resident_range_past_float32_limit", resident_range_past_float32_limit), ("volume_state_snapshot_keeps_its_gpu_buffer", volume_state_snapshot_keeps_its_gpu_buffer), ("warm_volume_state_reuses_device_buffers", warm_volume_state_reuses_device_buffers), ("resident_unfold", resident_unfold), ("resident_scenarios", resident_scenarios)];

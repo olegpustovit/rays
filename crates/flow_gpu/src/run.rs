@@ -1328,7 +1328,17 @@ pub(crate) fn reserve_resident_status(t: &T) -> Result<Rc<ResidentStatus>, Diagn
         }
     };
     gpu(b::write_buffer(&status.buffer, 0, &[0; 4]))?;
+    status.epoch.set(0);
     Ok(status)
+}
+
+pub(crate) fn resident_busy(t: &T) -> bool {
+    let d = &*t.0;
+    let complete = b::completed_epoch(&d.queue);
+    d.state.borrow().resident_status.iter().any(|status| {
+        let epoch = status.epoch.get();
+        Rc::strong_count(status) > 1 || epoch > complete
+    })
 }
 
 pub(crate) fn read_resident_status(t: &T, status: &ResidentStatus, epoch: i64) -> Result<(), Diagnostic> {

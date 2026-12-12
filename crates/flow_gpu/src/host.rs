@@ -228,6 +228,8 @@ pub(crate) struct Data {
     /// outgrown index buffers, each with the newest epoch that can read it: named at the next
     /// scope, when the scope that outgrew it has committed; destroyed once that epoch completes
     retired_buffers: RefCell<Vec<(Buffer, Option<i64>)>>,
+    retired_scopes: RefCell<Vec<ScopeRetirement>>,
+    retired_runs: Rc<RefCell<Vec<run::T>>>,
     /// display normals' buffers by byte size
     buffers: RefCell<HashMap<i64, Vec<Buffer>>>,
     closed: Cell<bool>,
@@ -308,26 +310,49 @@ fn e_gpu(message: &str) -> Diagnostic {
     value::fail("E_GPU", message)
 }
 
+fn retire_run(retired: &RefCell<Stats>, queue: &RefCell<Vec<run::T>>, runner: &run::T, discard: bool) {
+    if !discard && run::resident_busy(runner) {
+        queue.borrow_mut().push(runner.clone());
+    } else {
+        run::close(runner, discard);
+        let totals = add_run(&retired.borrow(), runner);
+        *retired.borrow_mut() = totals;
+    }
+}
+
+fn drain_resident_runs(t: &T) {
+    let mut runs = t.0.retired_runs.borrow_mut();
+    let mut index = 0;
+    while index < runs.len() {
+        if run::resident_busy(&runs[index]) {
+            index += 1;
+        } else {
+            let runner = runs.remove(index);
+            run::close(&runner, false);
+            let totals = add_run(&t.0.retired.borrow(), &runner);
+            *t.0.retired.borrow_mut() = totals;
+        }
+    }
+}
+
 pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
     let created = Cell::new(0);
     let retired = Rc::new(RefCell::new(zero()));
     let discarding = Rc::new(Cell::new(false));
-    let (r1, d1) = (retired.clone(), discarding.clone());
+    let retired_runs = Rc::new(RefCell::new(Vec::new()));
+    let (r1, d1, runs) = (retired.clone(), discarding.clone(), retired_runs.clone());
     let sites_release = Box::new(move |_: &(Arc<Vec<Instruction>>, u8), site: Rc<Site>| {
         if let Some(r) = &site.run {
-            run::close(r, d1.get());
-            let s = add_run(&r1.borrow(), r);
-            *r1.borrow_mut() = s;
+            retire_run(&r1, &runs, r, d1.get());
         }
         if let Some((_, Some(r))) = site.sparse_run.borrow().as_ref() {
-            run::close(r, d1.get());
-            let s = add_run(&r1.borrow(), r);
-            *r1.borrow_mut() = s;
+            retire_run(&r1, &runs, r, d1.get());
         }
         for (_, _, _, r) in site.half_runs.borrow().iter() {
-            run::close(r, d1.get());
-            let s = add_run(&r1.borrow(), r);
-            *r1.borrow_mut() = s;
+            retire_run(&r1, &runs, r, d1.get());
+        }
+        for (_, runner) in site.unfolds.borrow().iter() {
+            if let Some(runner) = runner { retire_run(&r1, &runs, runner, d1.get()); }
         }
         if let Some(runner) = site.shown.borrow().as_ref() {
             *runner.output.borrow_mut() = None;
@@ -368,6 +393,8 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
         iota_uint32: RefCell::new(None),
         iota_uint32_hint: Cell::new(0),
         retired_buffers: RefCell::new(vec![]),
+        retired_scopes: RefCell::new(Vec::new()),
+        retired_runs,
         buffers: RefCell::new(HashMap::new()),
         closed: Cell::new(false),
         resident_buffers: Cell::new(0),
@@ -704,16 +731,67 @@ fn scope_of(g: &Guard) -> Option<Rc<Scope>> {
     SCOPES.with(|s| s.borrow().get(&g.0).cloned())
 }
 
+type StatusRun = (run::T, Rc<run::ResidentStatus>, i64);
+
+struct ScopeRetirement {
+    epoch: i64,
+    finishers: Vec<Box<dyn FnOnce()>>,
+    counts: Vec<(Rc<HSlot>, Buffer)>,
+    buffers: Vec<(Rc<HSlot>, (Buffer, i64))>,
+    statuses: Vec<StatusRun>,
+}
+
+impl ScopeRetirement {
+    fn release(self, t: &T, queue: &Queue) {
+        for finish in self.finishers { finish(); }
+        for (slot, cell) in self.counts {
+            if let Ok(n) = run::read_count(queue, &cell, self.epoch) {
+                t.0.count_bytes.set(t.0.count_bytes.get() + 4);
+                slot.capacity.set(slot.capacity.get().max(above(n)));
+            }
+        }
+        let mut purged = HashSet::new();
+        for (slot, _) in self.buffers.iter().rev() {
+            if slot.kept.get() && purged.insert(Rc::as_ptr(slot)) {
+                purge(slot);
+            }
+        }
+        for (slot, (buffer, bytes)) in self.buffers.into_iter().rev() {
+            if slot.kept.get() {
+                slot.free.borrow_mut().entry(bytes).or_default().push(buffer);
+            } else {
+                destroy_resident(&buffer);
+            }
+        }
+        drop(self.statuses);
+    }
+}
+
+fn drain_scope_retirements(t: &T, queue: &Queue) {
+    if t.0.retired_scopes.borrow().is_empty() { return; }
+    let mut complete = b::completed_epoch(queue);
+    let mut retired = t.0.retired_scopes.borrow_mut();
+    retired.sort_by_key(|scope| scope.epoch);
+    while let Some(epoch) = retired.first().map(|scope| scope.epoch) {
+        if epoch > complete {
+            if !b::poll_through(queue, epoch).unwrap_or(false) { break; }
+            complete = epoch.max(b::completed_epoch(queue));
+        }
+        retired.remove(0).release(t, queue);
+    }
+}
+
 struct SState {
     table: Vec<Rc<Placeholder>>,
     literal_extents: Vec<(usize, f64)>,
     ledger: bool,
     reuse_scratch: bool,
     epoch: i64,
-    status_runs: Vec<(run::T, Rc<run::ResidentStatus>, i64)>,
+    status_runs: Vec<StatusRun>,
     integers: Vec<(usize, Uint32Holder)>,
     floats: Vec<(usize, Arc<SharedPlanes>)>,
     on_close: Vec<Box<dyn FnOnce()>>,
+    detached_cells: Vec<(Rc<HSlot>, (Buffer, i64))>,
     touched: Vec<Rc<Site>>,
     invoked: i64,
     exact: i64,
@@ -1882,7 +1960,9 @@ impl Scope {
         } else if let Some((shape, ids, arguments)) = sparse {
             let mut variant = site.sparse_run.borrow_mut();
             if variant.as_ref().is_none_or(|(old, _)| *old != shape) {
-                if let Some((_, Some(old))) = variant.take() { run::close(&old, false); }
+                if let Some((_, Some(old))) = variant.take() {
+                    retire_run(&self.t.0.retired, &self.t.0.retired_runs, &old, false);
+                }
                 let sparse = self.emit(None, Some(shape), packed).ok()
                     .map(|kernel| run::create(None, &self.t.0.gpu, &self.t.0.pipelines, &kernel))
                     .filter(|runner| is_vulkan() || run::max_total_threads(runner).is_ok_and(|threads| threads >= run::METAL_SPARSE_THREADS));
@@ -2390,6 +2470,12 @@ impl Scope {
             s.status_runs.clear();
             return Err(core_exec::resident_overflow());
         }
+        // A scope can end with fills or copies that have no status runner. Retained
+        // outputs are still synchronously settled before their host readers can see them.
+        let epoch = self.s.borrow().epoch;
+        if epoch > b::completed_epoch(&self.queue) {
+            gpu_r(b::complete_through(&self.queue, epoch))?;
+        }
         let runners = std::mem::take(&mut self.s.borrow_mut().status_runs);
         for (runner, status, epoch) in runners.iter().rev() {
             if let Err(error) = run::read_resident_status(runner, status, *epoch) {
@@ -2460,36 +2546,11 @@ impl Scope {
     fn close(&self) {
         let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Retire);
         let _ = self.flush();
-        let (epoch, finishers) = {
-            let mut s = self.s.borrow_mut();
-            (s.epoch, std::mem::take(&mut s.on_close))
-        };
-        if epoch > b::completed_epoch(&self.queue) {
-            let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::DeviceWait);
-            let _ = b::complete_through(&self.queue, epoch);
-        }
-        for f in finishers {
-            f();
-        }
-        // the device is done, so reading a counted slot's count waits for nothing: it is the slot's
-        // history (a cut count is its capacity, so the slot doubles; the run that follows records
-        // the rest)
-        let table: Vec<Rc<Placeholder>> = self.s.borrow().table.clone();
-        for p in table.iter() {
-            if let Some((cell, _)) = &p.cell {
-                if p.counted {
-                    if let Ok(n) = self.read_count(cell) {
-                        p.slot.capacity.set(p.slot.capacity.get().max(above(n)));
-                    }
-                }
-            }
-        }
         self.t.0.showing.set(None);
-        let (touched_slots, table) = {
+        let (retirement, touched_slots, mut table, detached_cells) = {
             let mut s = self.s.borrow_mut();
             s.post = false;
             s.settled = false;
-            s.status_runs.clear();
             s.status_error = None;
             let mut slots: Vec<Rc<HSlot>> = s.touched.iter().rev().flat_map(|site| site.slots.borrow().clone()).collect();
             slots.extend(std::mem::take(&mut s.extra_slots));
@@ -2498,61 +2559,66 @@ impl Scope {
             s.invoked = 0;
             s.exact = s.cut;
             s.cut = i64::MAX;
-            (slots, s.table.clone())
+            let retirement = ScopeRetirement {
+                epoch: s.epoch,
+                finishers: std::mem::take(&mut s.on_close),
+                counts: Vec::new(),
+                buffers: Vec::new(),
+                statuses: std::mem::take(&mut s.status_runs),
+            };
+            (retirement, slots, std::mem::take(&mut s.table), std::mem::take(&mut s.detached_cells))
         };
-        // back to their slots (a retyped placeholder shares its buffers), after what a slot kept
-        // and this run did not take, a size it outgrew, is destroyed; a slot its site no longer
-        // keeps destroys them
-        let mut buffers: Vec<(Rc<HSlot>, (Buffer, i64))> = vec![];
+        let mut retirement = retirement;
         let mut seen = HashSet::new();
-        let mut add = |slot: &Rc<HSlot>, x: (Buffer, i64)| {
-            if seen.insert(b::buffer_id(&x.0)) {
-                buffers.push((slot.clone(), x));
+        let mut add = |slot: &Rc<HSlot>, entry: (Buffer, i64)| {
+            if seen.insert(b::buffer_id(&entry.0)) {
+                retirement.buffers.push((slot.clone(), entry));
             }
         };
-        for s in touched_slots.iter() {
-            for x in s.spent.borrow().iter().rev().chain(s.spare.borrow().iter().rev()) {
-                add(s, x.clone());
+        for (slot, entry) in detached_cells.into_iter().rev() {
+            add(&slot, entry);
+        }
+        for slot in &touched_slots {
+            for entry in slot.spent.borrow().iter().rev().chain(slot.spare.borrow().iter().rev()) {
+                add(slot, entry.clone());
             }
         }
         for p in table.iter().rev() {
-            if !p.owned.get() {
-                continue;
-            }
-            if p.dead.get() {
-                if let Some(c) = &p.cell {
-                    add(&p.slot, c.clone());
+            if p.owned.get() {
+                if !p.dead.get() {
+                    add(&p.slot, p.buffer.clone());
                 }
-            } else {
-                add(&p.slot, p.buffer.clone());
-                if let Some(c) = &p.cell {
-                    add(&p.slot, c.clone());
+                if let Some(cell) = &p.cell {
+                    add(&p.slot, cell.clone());
                 }
             }
         }
-        let mut purged = HashSet::new();
-        for (s, _) in buffers.iter().rev() {
-            if s.kept.get() && purged.insert(Rc::as_ptr(s)) {
-                purge(s);
+        for p in &table {
+            if p.counted {
+                if let Some((cell, _)) = &p.cell {
+                    retirement.counts.push((p.slot.clone(), cell.clone()));
+                }
             }
         }
-        for (slot, b_) in buffers.into_iter().rev() {
-            if slot.kept.get() {
-                self.give_back(&slot, b_);
-            } else {
-                destroy_resident(&b_.0);
-            }
+        for slot in &touched_slots {
+            slot.held.borrow_mut().clear();
+            slot.spent.borrow_mut().clear();
+            slot.spare.borrow_mut().clear();
         }
-        for s in touched_slots.iter() {
-            s.held.borrow_mut().clear();
-            s.spent.borrow_mut().clear();
-            s.spare.borrow_mut().clear();
+        {
+            let mut s = self.s.borrow_mut();
+            table.clear();
+            s.table = table;
+            s.durables.clear();
+            s.integers.clear();
+            s.floats.clear();
         }
-        let mut s = self.s.borrow_mut();
-        s.durables.clear();
-        s.table.clear();
-        s.integers.clear();
-        s.floats.clear();
+        drain_scope_retirements(&self.t, &self.queue);
+        if retirement.epoch <= b::completed_epoch(&self.queue) {
+            retirement.release(&self.t, &self.queue);
+        } else {
+            self.t.0.retired_scopes.borrow_mut().push(retirement);
+        }
     }
 
     /// after the loop: `array/range` of a kept array's count over `div` is the index buffer,
@@ -2880,8 +2946,7 @@ impl Scope {
             if same_buffer(&alias.buffer.0, buffer) {
                 if alias.owned.get() {
                     if let Some(cell) = alias.cell.clone() {
-                        let a2 = alias.clone();
-                        self.s.borrow_mut().on_close.push(Box::new(move || a2.slot.spent.borrow_mut().push(cell)));
+                        self.s.borrow_mut().detached_cells.push((alias.slot.clone(), cell));
                     }
                 }
                 alias.owned.set(false);
@@ -3125,6 +3190,8 @@ fn scope_by(id: i64) -> Option<Rc<Scope>> {
 
 fn new_scope(t: &T, uint32: bool, signed: bool, resolve: Option<core_exec::ResolveFn>) -> (Rc<Scope>, Arc<Guard>) {
     let queue = queue_of(t);
+    drain_scope_retirements(t, &queue);
+    drain_resident_runs(t);
     if !t.0.retired_buffers.borrow().is_empty() {
         drain_retired(t, &queue);
     }
@@ -3152,6 +3219,7 @@ fn new_scope(t: &T, uint32: bool, signed: bool, resolve: Option<core_exec::Resol
             integers: vec![],
             floats: vec![],
             on_close: vec![],
+            detached_cells: Vec::new(),
             touched: vec![],
             invoked: 0,
             exact: i64::MAX,
@@ -3368,9 +3436,18 @@ pub fn close(t: &T) {
         return;
     }
     d.discarding.set(true);
+    let queue = queue_of(t);
+    let last = d.flight.borrow().last().copied().unwrap_or(0);
+    let _ = complete(t, last);
+    drain_scope_retirements(t, &queue);
     d.shown_unsettled.borrow_mut().clear();
     d.runners.borrow_mut().clear();
     d.sites.borrow_mut().clear();
+    for runner in d.retired_runs.borrow_mut().drain(..) {
+        run::close(&runner, true);
+        let totals = add_run(&d.retired.borrow(), &runner);
+        *d.retired.borrow_mut() = totals;
+    }
     if let Some(r) = d.ownership.borrow_mut().take() {
         run::close(&r, true);
         let mut s = add_run(&d.retired.borrow(), &r);
@@ -3597,6 +3674,7 @@ pub fn stats(t: &T) -> Stats {
     let d = &*t.0;
     assert!(me() == d.domain, "Host.stats: creating domain required");
     let mut totals = d.retired.borrow().clone();
+    for runner in d.retired_runs.borrow().iter() { totals = add_run(&totals, runner); }
     for (_, r) in d.runners.borrow().iter() {
         totals = add_run(&totals, &r.run);
     }
