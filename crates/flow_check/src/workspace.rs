@@ -1768,7 +1768,11 @@ impl Checker {
          let name = form.name(name);
          if !cx.env.contains_key(name) && !name.contains('.') && !SPECIAL.contains(&name) {
              if self.defs_get(name).is_some() {
-                 if self.call_sites {
+                 // A function value can escape the current call site, so it needs a standalone body.
+                 let from_call_site_prelude = self.base.as_ref().is_some_and(|base| {
+                     base.defs_get(name).is_some() && !base.checked_defs_contains(name)
+                 });
+                 if self.call_sites || from_call_site_prelude {
                      self.check_def_body(name, true);
                  }
                  let mut value = Info::leaf(Ty::Fn(None));
@@ -4103,6 +4107,20 @@ mod memory_tests {
             assert!(workspace.is_none(), "{source}");
             assert!(diagnostics.iter().any(|d| d.code == "E_WORKSPACE"), "{source}: {diagnostics:?}");
         }
+    }
+
+    #[test]
+    fn call_site_prelude_checks_standalone_bodies_for_function_values() {
+        let catalog = catalog::Catalog { version: 0, kinds: Vec::new() };
+        let forms = syntax::parse("(defn identity :context value [(x : float)] x)").unwrap();
+        let prelude = prelude(&[], false, true, &catalog, &forms);
+        assert!(matches!(prelude.checker.def_terms["identity"].body.node, PackedNode::Nil));
+
+        let forms = syntax::parse("(workspace w (graph g :context host (map identity (array/float 8 2.0))))").unwrap();
+        let (workspace, diagnostics) = check(&[], false, false, Some(&prelude), &catalog, &forms);
+        let workspace = workspace.unwrap_or_else(|| panic!("{diagnostics:?}"));
+        let identity = workspace.defs.iter().find(|def| def.name == "identity").unwrap();
+        assert!(matches!(identity.body.node, PackedNode::RefBinding(_)));
     }
 
     #[test]
