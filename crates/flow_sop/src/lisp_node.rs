@@ -18,6 +18,8 @@ use crate::port::{self, Literal};
 
 thread_local! {
     static COOKED_INPUTS: RefCell<Vec<(usize, payload::T)>> = const { RefCell::new(Vec::new()) };
+    /// The input list a finished cook released, kept for the next cook's snapshot (its capacity is reused).
+    static SPARE_INPUTS: RefCell<Vec<(usize, payload::T)>> = const { RefCell::new(Vec::new()) };
     static INITIAL: RefCell<Option<(String, Vec<(String, ParamValue)>, Vec<String>)>> = const { RefCell::new(None) };
     static ARGUMENTS: RefCell<ArgumentBindings> = RefCell::new(Arc::new(Vec::new()));
     static BODY_CACHE: RefCell<Option<BodyCache>> = const { RefCell::new(None) };
@@ -180,7 +182,9 @@ struct InputsScope {
 impl Drop for InputsScope {
     fn drop(&mut self) {
         if let Some(previous) = self.previous.take() {
-            COOKED_INPUTS.with(|inputs| *inputs.borrow_mut() = previous);
+            let mut released = COOKED_INPUTS.with(|inputs| std::mem::replace(&mut *inputs.borrow_mut(), previous));
+            released.clear();
+            SPARE_INPUTS.with(|spare| *spare.borrow_mut() = released);
         }
         if let Some(previous) = self.arguments.take() {
             ARGUMENTS.with(|arguments| *arguments.borrow_mut() = previous);
@@ -197,12 +201,19 @@ impl Drop for InputsScope {
 fn argument_scope(kind: Arc<str>, slots: Arc<Vec<(Symbol, Value)>>, arguments: Arc<Vec<(Symbol, Value)>>, cache: BodyCache) -> InputsScope {
     let previous = ARGUMENTS.with(|active| {
         let mut active = active.borrow_mut();
-        let mut next = (**active).clone();
+        // A node whose slots take no value in this call keeps the same binding list (no copy).
+        let mut pushed = Vec::new();
         for (name, slot) in slots.iter() {
             if let Some((_, value)) = arguments.iter().find(|(field, _)| field == name) {
-                next.push((slot.clone(), value.clone()));
+                pushed.push((slot.clone(), value.clone()));
             }
         }
+        if pushed.is_empty() {
+            let same = Arc::clone(&active);
+            return std::mem::replace(&mut *active, same);
+        }
+        let mut next = (**active).clone();
+        next.extend(pushed);
         std::mem::replace(&mut *active, Arc::new(next))
     });
     let cache = BODY_CACHE.with(|active| active.borrow_mut().replace(cache));
@@ -320,18 +331,65 @@ pub(crate) fn cached_body(key: Vec<u8>, context: &context::T, build: &mut dyn Fn
     Ok(result)
 }
 
+/// The body graph a node built on an earlier cook, with what it was built for.
+struct Reused {
+    body: Body,
+    seed: i64,
+    time: u64,
+    inputs: Vec<i64>,
+    graph: node::T,
+}
+
+/// Where a node keeps its built graph, and which context facts its body reads (from its construction).
+struct GraphReuse<'a> {
+    slot: &'a Mutex<Option<Reused>>,
+    seeded: bool,
+    framed: bool,
+    timed: bool,
+}
+
 fn cook_body(
     body: &Body,
+    reuse: GraphReuse<'_>,
     node_id: i64,
     context: &context::T,
     payloads: &[payload::T],
     evaluator: &Mutex<Option<session::T>>,
 ) -> Result<Cooked, Diagnostic> {
     let previous = COOKED_INPUTS.with(|inputs| {
-        std::mem::replace(&mut *inputs.borrow_mut(), payloads.iter().cloned().enumerate().collect())
+        let mut next = SPARE_INPUTS.with(|spare| std::mem::take(&mut *spare.borrow_mut()));
+        next.extend(payloads.iter().cloned().enumerate());
+        std::mem::replace(&mut *inputs.borrow_mut(), next)
     });
     let _scope = InputsScope { previous: Some(previous), arguments: None, cache: None, invocation: None };
-    let body = body(context)?;
+    // `body(context)` makes a new graph with new node ids every call, so a cook that keeps the body, the
+    // inputs and the facts the body reads reuses the graph it built earlier (a framed body rebuilds every cook).
+    let (seed, time) = (context::seed(context), context::time(context).to_bits());
+    let graph = {
+        let mut slot = reuse.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fits = !reuse.framed
+            && slot.as_ref().is_some_and(|built| {
+                Arc::ptr_eq(&built.body, body)
+                    && (!reuse.seeded || built.seed == seed)
+                    && (!reuse.timed || built.time == time)
+                    && built.inputs.iter().copied().eq(payloads.iter().map(payload::data_id))
+            });
+        if fits {
+            slot.as_ref().map(|built| built.graph.clone()).expect("fits")
+        } else {
+            let graph = body(context)?;
+            if !reuse.framed {
+                *slot = Some(Reused {
+                    body: Arc::clone(body),
+                    seed,
+                    time,
+                    inputs: payloads.iter().map(payload::data_id).collect(),
+                    graph: graph.clone(),
+                });
+            }
+            graph
+        }
+    };
     // The public node owns the cache entry. The body uses Session's payload/instance rules with
     // only per-cook sharing retained.
     // One evaluator per node, kept across cooks: its consumer plan and memo pools are reused while the body is.
@@ -343,7 +401,7 @@ fn cook_body(
     });
     // The body's kernel nodes (labelled flow.xxx or lisp_xxx) are implementation: the enclosing
     // session traces the failure to this node, not through a card the author never wrote.
-    let output = session::cook(evaluator, context::cpu_consumers(context, node_id), context, &body);
+    let output = session::cook(evaluator, context::cpu_consumers(context, node_id), context, &graph);
     match output {
         Ok(output) => Ok(Cooked { payload: output.payload, instances: output.instances }),
         Err(mut error) => {
@@ -448,6 +506,7 @@ pub fn node(options: &NodeOptions, build_body: BuildFn, inputs: &[node::T]) -> R
         let timed = dependencies::mem(dependencies::Fact::Time, construction);
         let (label_owned, inputs_owned, arguments_owned) = (label.to_owned(), inputs.to_vec(), arguments);
         let evaluator_slot = Arc::new(Mutex::new(None::<session::T>));
+        let graph_slot = Arc::new(Mutex::new(None::<Reused>));
         let (build_body, geometry_inputs, cache, slots, kind) = (build_body.clone(), geometry_inputs.clone(), cache.clone(), slots.clone(), kind.clone());
         let made = build::make(
             build::Args {
@@ -462,6 +521,7 @@ pub fn node(options: &NodeOptions, build_body: BuildFn, inputs: &[node::T]) -> R
             None,
             Arc::new(move |node_id, context, payloads| {
                 let evaluator = Arc::clone(&evaluator_slot);
+                let graph = GraphReuse { slot: &graph_slot, seeded: context_seeded, framed, timed };
                 let _scope = argument_scope(kind.clone(), slots.clone(), arguments_owned.clone(), cache.clone());
                 let wrong = geometry_inputs
                     .iter()
@@ -491,7 +551,7 @@ pub fn node(options: &NodeOptions, build_body: BuildFn, inputs: &[node::T]) -> R
                         Err(message) => return Err(port::error("E_PARAM", &message)),
                     }
                 };
-                cook_body(&body, node_id, context, payloads, &evaluator)
+                cook_body(&body, graph, node_id, context, payloads, &evaluator)
             }),
         );
         Ok(build::with_facts(facts, &made))

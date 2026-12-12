@@ -213,6 +213,10 @@ pub struct T {
     /// the cache key's buffer, kept after a hit
     key_pool: Vec<u8>,
     memo_pool: (HashMap<i64, Vec<(node::T, Result<Output, Box<Diagnostic>>)>>, Vec<i64>),
+    /// This session's prediction table, kept across cooks (cleared, not reallocated).
+    predictions: RefCell<Predictions>,
+    /// Payloads of a node's inputs in the current cook, kept across cooks (cleared, not reallocated).
+    payload_pool: Vec<payload::T>,
     clock: Arc<dyn Fn() -> f64 + Send + Sync>,
     max_entries: i64,
     max_payload_bytes: i64,
@@ -323,6 +327,8 @@ pub fn create(max_entries: i64, max_payload_bytes: i64) -> Result<T, String> {
         hits: 0,
         misses: 0,
         memo_pool: Default::default(),
+        predictions: Default::default(),
+        payload_pool: Default::default(),
         key_pool: Vec::new(),
         volatile: Arc::new(|_| false),
         slots: HashMap::new(),
@@ -450,6 +456,8 @@ fn store_slot(session: &mut T, id: i64, key: &[u8], entry: Entry) {
     let fresh_ids: Vec<i64> = fresh.iter().map(|(i, _)| *i).collect();
     // bounded: one slot per node id, dropped wholesale past max_entries
     let mut gone: Vec<(i64, Option<Vec<i64>>, Vec<i64>)> = Vec::new();
+    // The one entry a volatile node replaces each cook is handled without a list.
+    let mut replaced: Option<(i64, Option<Vec<i64>>, Vec<i64>)> = None;
     let collect = |slot_id: i64, old: &Entry, residents: Option<&Vec<i64>>| -> (i64, Option<Vec<i64>>, Vec<i64>) {
         (slot_id, residents.cloned(), releasers(&old.output).iter().map(|(i, _)| *i).collect())
     };
@@ -460,9 +468,9 @@ fn store_slot(session: &mut T, id: i64, key: &[u8], entry: Entry) {
         session.slots.clear();
         // slot_residents/slot_bytes are reset after their bytes are released below
     } else if let Some((_, old)) = session.slots.get(&id) {
-        gone.push(collect(id, old, session.slot_residents.get(&id)));
+        replaced = Some(collect(id, old, session.slot_residents.get(&id)));
     }
-    for (slot_id, residents, current) in &gone {
+    for (slot_id, residents, current) in gone.iter().chain(replaced.iter()) {
         release_slot_bytes(session, *slot_id);
         let ids = residents.clone().unwrap_or_else(|| current.clone());
         let mut pool = session.payload.lock().unwrap();
@@ -490,7 +498,23 @@ fn store_slot(session: &mut T, id: i64, key: &[u8], entry: Entry) {
     session.written.push(Written::Slot(id));
     session.slot_residents.insert(id, fresh_ids);
     session.slot_bytes.insert(id, components.iter().map(|(c, _)| *c).collect());
-    session.slots.insert(id, (key.to_vec(), Arc::new(Entry { components, ..entry })));
+    let entry = Entry { components, ..entry };
+    // Overwrite the previous entry in place when nothing else holds it: its key buffer and allocation are reused.
+    let unplaced = match session.slots.get_mut(&id) {
+        Some((stored_key, slot)) => match Arc::get_mut(slot) {
+            Some(slot) => {
+                stored_key.clear();
+                stored_key.extend_from_slice(key);
+                *slot = entry;
+                None
+            }
+            None => Some(entry),
+        },
+        None => Some(entry),
+    };
+    if let Some(entry) = unplaced {
+        session.slots.insert(id, (key.to_vec(), Arc::new(entry)));
+    }
 }
 
 /// Marks nodes whose cache key changes every cook (time-driven nodes and what is downstream of
@@ -838,10 +862,15 @@ struct Memo {
 /// Empties the per-cook memo but keeps each node's Vec, so the next cook pushes without allocating. A
 /// graph that keeps growing its node ids drops the map once it is large.
 fn clear_results(results: &mut Results) {
-    if results.len() > 4096 {
-        results.clear();
+    clear_keep_capacity(results);
+}
+
+/// Clears a per-node table, keeping each node's Vec (a large table is dropped instead).
+fn clear_keep_capacity<V>(table: &mut HashMap<i64, Vec<V>>) {
+    if table.len() > 4096 {
+        table.clear();
     } else {
-        for entries in results.values_mut() {
+        for entries in table.values_mut() {
             entries.clear();
         }
     }
@@ -854,9 +883,7 @@ fn memo_find(memo: &Memo, n: &node::T) -> Option<Result<Output, Diagnostic>> {
 fn memo_remove(memo: &mut Memo, n: &node::T) {
     if let Some(list) = memo.results.get_mut(&node::id(n)) {
         list.retain(|(seen, _)| !node::ptr_eq(seen, n));
-        if list.is_empty() {
-            memo.results.remove(&node::id(n));
-        }
+        // An emptied list stays in the table: its capacity serves the next cook.
     }
 }
 
@@ -1087,7 +1114,7 @@ fn predict(predictions: &mut Predictions, results: &Results, session: &T, contex
                 _ => None,
             }
         } else {
-            session.cache.peek(&key_of(&key)).map(|v| entry_of(&v))
+            session.cache.peek_by(key_hash(&key), &key).map(|v| entry_of(&v))
         };
         give_key_scratch(key);
         match found {
@@ -1166,6 +1193,8 @@ fn snapshot(session: &T) -> T {
         slot_residents: session.slot_residents.clone(),
         slot_bytes: session.slot_bytes.clone(),
         memo_pool: Default::default(),
+        predictions: Default::default(),
+        payload_pool: Default::default(),
         key_pool: Vec::new(),
         volatile_hits: 0,
         volatile_misses: 0,
@@ -1410,15 +1439,18 @@ fn evaluate_branch(memo: &mut Memo, session: &mut T, context: &context::T, root:
 fn evaluate_many(memo: &mut Memo, session: &mut T, context: &context::T, roots: &[node::T]) -> Result<Vec<(Output, payload::T)>, Diagnostic> {
     let count = roots.len();
     let candidates = |memo: &Memo, session: &T| -> Vec<usize> {
-        let mut predictions: Predictions = HashMap::new();
-        (0..count)
+        let mut predictions = session.predictions.take();
+        let found: Vec<usize> = (0..count)
             .filter(|i| {
                 let n = &roots[*i];
                 !results_has(&memo.results, n)
                     && costly(&mut predictions, &memo.results, session, context, n)
                     && matches!(cached_output(&mut predictions, &memo.results, session, context, n), Prediction::Missing)
             })
-            .collect()
+            .collect();
+        clear_keep_capacity(&mut predictions);
+        session.predictions.replace(predictions);
+        found
     };
     let sequential = |memo: &mut Memo, session: &mut T| -> Result<Vec<(Output, payload::T)>, Diagnostic> {
         roots.iter().map(|root| evaluate_branch(memo, session, context, root)).collect()
@@ -1553,8 +1585,19 @@ fn evaluate_uncached(memo: &mut Memo, session: &mut T, context: &context::T, n: 
     if context::cancelled(context) {
         return Err(cancellation_error(n));
     }
-    let outputs = evaluate_many(memo, session, context, &selected_inputs(n)).map_err(|e| traced(n, e))?;
-    let geometries: Vec<payload::T> = outputs.into_iter().map(|(_, p)| p).collect();
+    // Without a fan-out the branches run in input order: each payload goes straight into the pooled list.
+    let inputs = selected_inputs(n);
+    let mut geometries = std::mem::take(&mut session.payload_pool);
+    geometries.clear();
+    if inputs.len() < 2 || context::domains(context) < 2 || session.parallel_override == Some(false) {
+        for root in inputs.iter() {
+            let (_, payload) = evaluate_branch(memo, session, context, root).map_err(|e| traced(n, e))?;
+            geometries.push(payload);
+        }
+    } else {
+        let outputs = evaluate_many(memo, session, context, &inputs).map_err(|e| traced(n, e))?;
+        geometries.extend(outputs.into_iter().map(|(_, p)| p));
+    }
     // Zero-entry sessions need only the per-cook memo. Speculative worker journals still need semantic
     // keys for ordered parent replay.
     let cache_active = session.max_entries > 0 || session.journal.is_some();
@@ -1581,6 +1624,7 @@ fn evaluate_uncached(memo: &mut Memo, session: &mut T, context: &context::T, n: 
         }
         session.last_node = Some(LastNode { node: n.clone(), input_points: geometries.iter().map(payload::element_count).sum(), points: payload::element_count(&output.payload), seconds: 0.0, cache_hit: true });
         session.key_pool = key;
+        session.payload_pool = geometries;
         return Ok(output);
     }
     session.misses += 1;
@@ -1638,6 +1682,7 @@ fn evaluate_uncached(memo: &mut Memo, session: &mut T, context: &context::T, n: 
                 }
             }
             session.key_pool = key;
+            session.payload_pool = geometries;
             Ok(output)
         }
     }
