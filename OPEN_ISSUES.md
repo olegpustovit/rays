@@ -238,14 +238,15 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   masked solver path to avoid the extra submission.
 
   Obstacle-free 128³ Vulkan warm medians use `Instant` and exclude the instrumented device waits.
-  The allocation counter covers Rust allocations on the cook thread.
+  The allocation counter covers Rust allocations on the cook thread. The limited ink profile hit
+  the 5 s cap after frame 21. Its after column uses the 18 completed warm samples.
 
   | Fixture | Host prep ms before → after | Rust allocations before → after | Submissions / waits |
   |---|---:|---:|---:|
   | Smoke A | 8.48 → 2.76 | 46,424 → 3,382 | 1 / 1 |
-  | Smoke B | 17.46 → 12.74 | 68,447 → 33,792 | 1 / 1 |
-  | Donor ink | 8.28 → 5.74 | 33,413 → 13,423 | 2 / 2 |
-  | Limited ink | 9.22 → 6.31 | 35,381 → 15,388 | 2 / 2 |
+  | Smoke B | 17.46 → 7.32 | 68,447 → 9,440 | 1 / 1 |
+  | Donor ink | 8.28 → 3.30 | 33,413 → 3,570 | 1 / 1 |
+  | Limited ink | 9.22 → 3.49 | 35,381 → 3,731 | 1 / 1 |
 
   Enable `RAYS_BENCH_HOST_PHASES=1` with `RAYS_BENCH=1` for exclusive per-phase samples. Remaining
   allocations are concentrated in binding. The generated range plan uses zero allocations for 45 of
@@ -255,7 +256,9 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   is gated by queue completion. Nonblocking verdict polling and a detached lazy state journal are
   tested together. The solver still validates before publishing its device grids. Connecting that
   path to deferred verdicts, removing warm allocations, and bringing preparation under 1 ms remain
-  open.
+  open. An experimental deferred publication path reached zero smoke waits in some runs, but it
+  overran the solver rollback case cap and allocated GPU buffers on some warm frames. The branch
+  retains synchronous solver publication.
 - **Warm ink submissions fixed on Metal (`f3dea2a9d`).** The GPU selects the dye substep count from the
   projected-flux extent and enables the passes with indirect arguments. Shared-grid ink went from two
   warm submissions to one, with zero new device buffers from frame 4. Output retention still waits once
