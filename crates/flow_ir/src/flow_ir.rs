@@ -1207,11 +1207,25 @@ pub mod executor {
     }
 
     type CountSource = c::region::CountSource;
+    type CandidateKey = ((i64, i64), ForceMode);
+    type RootCore = [Option<(bool, Arc<core_exec::Prepared>)>; 2];
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct ForceMode {
+        strict: bool,
+        resident: bool,
+    }
+
+    impl ForceMode {
+        fn of(options: &ForceOptions) -> Self {
+            Self { strict: options.strict, resident: options.resident.is_some() }
+        }
+    }
 
     pub struct ProgramData {
         pub value: Value,
-        candidates: Mutex<HashMap<((i64, i64), bool), Candidate>>,
-        root_core: Mutex<Option<(bool, Arc<core_exec::Prepared>)>>,
+        candidates: Mutex<HashMap<CandidateKey, Candidate>>,
+        root_core: Mutex<RootCore>,
         run_pool: Mutex<Option<Arc<Run>>>,
         packed_region: Option<Packed>,
         packed_root: Option<(Packed, bool)>,
@@ -1530,7 +1544,7 @@ pub mod executor {
         Ok(Arc::new(ProgramData {
             value: v.clone(),
             candidates: Mutex::new(HashMap::new()),
-            root_core: Mutex::new(None),
+            root_core: Mutex::new([None, None]),
             run_pool: Mutex::new(None),
             packed_region,
             packed_root,
@@ -1626,7 +1640,7 @@ pub mod executor {
         measure: Option<packed::Measure>,
         packed_ran: Option<Arc<std::sync::atomic::AtomicBool>>,
         forced: Mutex<HashMap<(i64, i64), Value>>,
-        operation: Mutex<HashMap<((i64, i64), bool), Candidate>>,
+        operation: Mutex<HashMap<CandidateKey, Candidate>>,
         fell_back: std::sync::atomic::AtomicBool,
     }
 
@@ -1638,7 +1652,8 @@ pub mod executor {
     impl Run {
         fn candidate(&self, r: ResidualId) -> Candidate {
             let program = self.p.upgrade().expect("the force owns its program");
-            let key = ((r.1, r.0), self.o.strict);
+            let mode = ForceMode::of(&self.o);
+            let key = ((r.1, r.0), mode);
             if let Some(found) = self.operation.lock().unwrap().get(&key) { return found.clone(); }
             let result = {
                 let mut candidates = program.candidates.lock().unwrap();
@@ -1663,7 +1678,7 @@ pub mod executor {
                                 // Placement declines before execution, while state is untouched.
                                 let declined = !self.o.strict
                                     && core.regions.iter().any(|region| region.count.map(|count| cost::packed(count) != Tier::CpuKernel).unwrap_or(false));
-                                if declined { template(r) } else { Candidate::Core(Arc::new(core_exec::prepare(&core, false, false, &Paths::new(), false))) }
+                                if declined { template(r) } else { Candidate::Core(Arc::new(core_exec::prepare_value(&core, mode.resident))) }
                             }
                             Err(_) => template(r),
                         };
@@ -1674,7 +1689,9 @@ pub mod executor {
                 }
             };
             if let (Candidate::Core(prepared), Value::Residual(root)) = (&result, &program.value) {
-                if (root.1, root.0) == (r.1, r.0) && prepared.direct() { *program.root_core.lock().unwrap() = Some((self.o.strict, prepared.clone())); }
+                if (root.1, root.0) == (r.1, r.0) && prepared.direct() {
+                    program.root_core.lock().unwrap()[usize::from(mode.resident)] = Some((mode.strict, prepared.clone()));
+                }
             }
             self.operation.lock().unwrap().insert(key, result.clone());
             result
@@ -1809,12 +1826,14 @@ pub mod executor {
     }
 
     fn force_mode(program: &Program, o: &ForceOptions, into: Option<&Into>, counters: &Counters, live: &Frame, discard_list: bool) -> Result<Value, Diagnostic> {
+        let mode = ForceMode::of(o);
+        let root_slot = usize::from(mode.resident);
         let fast = if into.is_some() || o.state.is_some() || o.elems.is_some() || o.resolve.is_some() || o.reference || program.profile.is_some() {
             None
         } else {
-            match &*program.root_core.lock().unwrap() {
+            match &program.root_core.lock().unwrap()[root_slot] {
                 // Region programs use the per-force dispatcher/resolver below, even when cached.
-                Some((cached_strict, prepared)) if *cached_strict == o.strict && prepared.direct() => Some(prepared.clone()),
+                Some((cached_strict, prepared)) if *cached_strict == mode.strict && prepared.direct() => Some(prepared.clone()),
                 _ => None,
             }
         };
@@ -1891,8 +1910,8 @@ pub mod executor {
                                     _ => None,
                                 });
                                 root.and_then(|root| {
-                                    let cached = match &*program.root_core.lock().unwrap() {
-                                        Some((cached_strict, prepared)) if *cached_strict == o.strict => Some(prepared.clone()),
+                                    let cached = match &program.root_core.lock().unwrap()[root_slot] {
+                                        Some((cached_strict, prepared)) if *cached_strict == mode.strict => Some(prepared.clone()),
                                         _ => None,
                                     };
                                     let prepared = match cached {
@@ -1904,8 +1923,8 @@ pub mod executor {
                                                 None
                                             }
                                             Ok(core) => {
-                                                let prepared = Arc::new(core_exec::prepare(&core, false, false, &Paths::new(), false));
-                                                *program.root_core.lock().unwrap() = Some((o.strict, prepared.clone()));
+                                                let prepared = Arc::new(core_exec::prepare_value(&core, mode.resident));
+                                                program.root_core.lock().unwrap()[root_slot] = Some((mode.strict, prepared.clone()));
                                                 Some(prepared)
                                             }
                                         },
