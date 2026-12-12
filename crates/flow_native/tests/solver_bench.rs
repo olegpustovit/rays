@@ -905,8 +905,7 @@ fn ink_transport_schedule_parity(limited: bool) {
     let grid = |value| solver_fixture::constant_grid(resident.as_ref(), 256, Ty::Vec3, value);
     let dye = grid(Value::Vec3(1.0, 0.5, 0.25));
     factories.push(solver_fixture::volume_factory("schedule_seed", size, [1.0; 3], vec![("dye".into(), dye)]));
-    // Both paths start with counts 1, 3, 6. Exceed the adaptive bound in both modes
-    // and the absolute device bound in donor mode.
+    // Both paths start with counts 1, 3, 6. Exceed the substep slots in both modes (the device clamps them).
     let overflow_speed = if limited { 26.0 } else { 100.0 };
     let sources = [0.3, 6.0, 14.0, overflow_speed].map(|speed| {
         let flux = grid(Value::Vec3(speed, 0.0, 0.0));
@@ -971,7 +970,8 @@ fn ink_transport_schedule_parity(limited: bool) {
         assert!(expected.iter().any(|&value| value != 0), "the reference must transport dye");
         assert_ne!(expected, previous, "dye must change on frame {frame}");
         if frame == 3 {
-            assert!(submissions > host_submissions, "the large Courant number should replay on the host");
+            // the overflowing step is clamped on the device: no host retry, so it submits once like the others
+            assert_eq!(submissions, 1, "limited={limited}: the clamped Courant step stays on the device");
         } else if frame > 0 {
             assert_eq!((submissions, host_submissions), (1, 2), "limited={limited}, frame={frame}");
         }
@@ -1087,7 +1087,7 @@ fn ink_refined_keeps_state_resident() {
     }
     assert_ne!(reference[4].3[0], reference[5].3[0], "the changing source must affect dye");
     assert_ne!(reference[4].2, reference[5].2, "the host loop must take a different number of transport passes");
-    assert!(device[6].0 > reference[6].0, "the Courant spike must replay on the host");
+    assert_eq!(device[6].0, 1, "the Courant spike is clamped on the device, not retried on the host");
 }
 
 fn ink_limited_transport_native_parity() {
