@@ -256,7 +256,7 @@ struct SolverScratch {
 }
 
 struct SlotRecording {
-    commands: Vec<b::ComputeCommand>,
+    commands: Rc<[b::ComputeCommand]>,
     native: b::RecordedCompute,
 }
 
@@ -1158,11 +1158,14 @@ impl Scope {
                 Err(run::diagnostic(&e))
             }
             Ok(encoder) => {
-                let key = self.t.0.solver_scratch.borrow().as_ref().is_some_and(|arena| {
-                    arena.current.scope == Some(self.id) && arena.current.matching
-                        && arena.predecessor.is_some() && arena.current.destination.is_some()
+                let pair = self.t.0.solver_scratch.borrow().as_ref().and_then(|arena| {
+                    if arena.current.scope != Some(self.id) || !arena.current.matching { return None; }
+                    let (first, next) = (arena.predecessor?, arena.current.destination?);
+                    Some(arena.slots.recording(first, next).map(|recording| recording.commands.clone()))
                 });
-                if is_vulkan() && key { gpu_r(b::defer_compute(&encoder))?; }
+                if is_vulkan() {
+                    if let Some(expected) = pair { gpu_r(b::defer_compute(&encoder, expected))?; }
+                }
                 self.s.borrow_mut().pending = Some((c.clone(), encoder.clone()));
                 Ok((c, encoder))
             }
@@ -1560,7 +1563,7 @@ impl Scope {
                     .flat_map(|(old, new)| arena.slots.storage(old).iter().zip(arena.slots.storage(new)))
                     .filter_map(|(old, new)| Some((b::buffer_id(old.as_ref()?), new.as_ref()?)))
                     .collect::<HashMap<_, _>>();
-                let mut commands = recording.commands.clone();
+                let mut commands = recording.commands.to_vec();
                 for command in &mut commands {
                     match command {
                         b::ComputeCommand::Buffer(_, buffer) | b::ComputeCommand::Indirect(buffer, _, _) => {
@@ -1570,7 +1573,7 @@ impl Scope {
                     }
                 }
                 if let Ok(native) = b::record_compute(&self.queue, &commands) {
-                    built.push((src, dst, SlotRecording { commands, native }));
+                    built.push((src, dst, SlotRecording { commands: commands.into(), native }));
                 }
             }
         }
@@ -1587,7 +1590,7 @@ impl Scope {
             if let Some(arena) = saved.as_mut().filter(|arena| arena.current.scope == Some(self.id) && arena.current.matching) {
                 if let (Some(first), Some(next)) = (arena.predecessor, arena.current.destination) {
                     if let Some(recording) = arena.slots.recording(first, next)
-                        .filter(|recording| b::same_compute_commands(&recording.commands, &tape))
+                        .filter(|recording| Rc::ptr_eq(&recording.commands, &tape) || b::same_compute_commands(&recording.commands, &tape))
                     {
                         let receipt = gpu_r(b::submit_recorded_compute(&recording.native))?;
                         let _ = b::abandon(commands);
