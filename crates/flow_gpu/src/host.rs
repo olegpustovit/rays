@@ -357,7 +357,7 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
     let data = Rc::new(Data {
         id,
         gpu: gpu_.clone(),
-        binary16_storage: ogpu_core::impl_::backend().is_ok_and(|name| matches!(name, "metal" | "vulkan")),
+        binary16_storage: ogpu_core::impl_::backend().is_ok_and(|name| matches!(name.as_str(), "metal" | "vulkan")),
         pipelines: pipelines::create(_clock, &renderer::renderer::gpu_device(gpu_)),
         runners: RefCell::new(List::new(64, runners_release)),
         created,
