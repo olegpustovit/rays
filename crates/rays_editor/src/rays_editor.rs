@@ -704,6 +704,7 @@ pub mod workspace {
             let first = frame;
             let profiling = std::env::var_os("RAYS_RENDER_PROFILE");
             let profile_passes = profiling.as_deref() == Some(std::ffi::OsStr::new("passes"));
+            let profile_volumes = !raster && profiling.as_deref() == Some(std::ffi::OsStr::new("volumes"));
             let max_batch = match std::env::var("RAYS_RENDER_MAX_BATCH") {
                 Ok(value) => value.parse::<i64>().ok().filter(|n| (1..=8).contains(n))
                     .ok_or_else(|| fail("RAYS_RENDER_MAX_BATCH must be an integer from 1 to 8.".into()))?,
@@ -728,6 +729,10 @@ pub mod workspace {
             let mut tracer_slot: Option<trace::PathTracer> = None;
             let rendered = (|| -> Result<(), Diagnostic> {
             for frame in 0..first + frames {
+            let volume_before = profile_volumes.then(|| {
+                (workspace_gpu::image_stats(&editor.host.borrow().gpu).0.payload_readback_bytes,
+                 sop::volume::materialisations())
+            });
             if frame != crate::timeline::frame(&editor.core.timeline) {
                 let core = Rc::make_mut(&mut editor.core);
                 core.timeline = crate::timeline::Timeline { frame, time: frame as f64 / 60., ..core.timeline };
@@ -887,6 +892,17 @@ pub mod workspace {
                 result
             })();
             result.map_err(fail)?;
+            if let Some((bytes, materialised)) = volume_before {
+                let mut device = 0;
+                let mut host = 0;
+                walk::iter_volumes(&mut |drawing| {
+                    if rays::volume::device(&drawing.volume).is_some() { device += 1; }
+                    else { host += 1; }
+                }, scene);
+                let read = workspace_gpu::image_stats(&editor.host.borrow().gpu).0.payload_readback_bytes - bytes;
+                eprintln!("render frame={frame} device_volumes={device} host_volumes={host} payload_readback_bytes={read} volume_materialisations={}",
+                    sop::volume::materialisations() - materialised);
+            }
             }
             Ok(())
             })();
