@@ -290,7 +290,9 @@
       (if (and (ink_refined_bounds_valid v)
                (and (and (equal? v.origin d.origin) (equal? v.size d.size))
                     (and (aligned v.nx d.nx) (and (aligned v.ny d.ny) (aligned v.nz d.nz)))))
-      (let* [coarse_solid (array/float nv 0.0)
+      ; The refined solver is a closed tank without internal solids. An empty mask
+      ; keeps the face bounds and avoids reducing a zero-filled device grid on the host.
+      (let* [coarse_solid (array/float 0)
              coarse_dye (ink_restrict_dye v d)
              flux (ink_project_flux_step v source.velocity coarse_dye coarse_solid checked_dt weight sweeps tier_b tier_b confinement viscosity)
              velocity (fluid_at_centres v flux)
