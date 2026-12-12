@@ -160,6 +160,9 @@ pub mod gpu {
         /// finished it. A cook worker asks this before a call that reads counts, so the owner thread
         /// (which draws frames) never blocks on the device for it.
         fn ready(&self) -> bool;
+        /// Report a verdict only after the submitted queue serial completes.
+        /// Backends that support polling return None while the serial is still in flight.
+        fn poll_verdict(&self) -> Result<Option<i64>, Diagnostic> { Ok(None) }
     }
 
     pub trait Backend: Send + Sync {

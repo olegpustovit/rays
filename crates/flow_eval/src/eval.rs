@@ -420,6 +420,24 @@ struct StateSavepoint {
     host_created: bool,
 }
 
+impl StateSavepoint {
+    fn restore(&mut self, source: &mut Arc<str>, frame: &mut Option<i64>, epoch: &mut i64, before: &mut Shared<BTreeMap<StateKey, Value>>, next: &mut Vec<(StateKey, Value)>, host: &mut Option<StatePlane>) {
+        self.primary.restore(source, frame, epoch, before, next);
+        if self.host_created {
+            *host = None;
+        } else if self.host.metadata.is_some() {
+            let plane = host.get_or_insert_with(StatePlane::default);
+            self.host.restore(&mut plane.source, &mut plane.frame, &mut plane.epoch, &mut plane.before, &mut plane.next);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.primary.clear();
+        self.host.clear();
+        self.host_created = false;
+    }
+}
+
 impl StateData {
     fn record_change(&mut self, host: bool) {
         if self.savepoints.len() < self.transaction_depth {
@@ -3274,22 +3292,72 @@ pub fn state_stamp(state:&State)->StateStamp{let s=state.inner.lock().unwrap();S
 pub fn state_epoch(state: &State) -> i64 { state.inner.lock().unwrap().epoch }
 pub fn state_values(state:&State)->Vec<Value>{let state=state.inner.lock().unwrap();let mut values=state.before.values().cloned().chain(state.next.iter().map(|(_,v)| v.clone())).collect::<Vec<_>>();if let Some(host)=&state.host{values.extend(host.before.values().cloned().chain(host.next.iter().map(|(_,v)| v.clone())));}values}
 pub fn transaction<T>(state: &State, f: &mut dyn FnMut() -> Result<T, Diagnostic>) -> Result<T, Diagnostic> {
-    {
-        let mut data = state.inner.lock().unwrap();
-        let owner = std::thread::current().id();
-        if data.transaction_owner.is_some_and(|active| active != owner) {
-            return Err(error("E_STATE", "This state is already being evaluated on another thread."));
-        }
-        data.transaction_depth += 1;
-        data.transaction_owner = Some(owner);
-    }
-    let mut transaction = StateTransaction { state, committed: false };
+    let mut transaction = begin_transaction(state, false)?;
     let result = f();
     transaction.committed = result.is_ok();
     result
 }
 
-struct StateTransaction<'a> {
+/// Execute a top-level transaction and keep its lazy savepoint until an external verdict.
+pub fn transaction_pending<T>(state: &State, f: &mut dyn FnMut() -> Result<T, Diagnostic>) -> Result<(T, PendingState), Diagnostic> {
+    let mut transaction = begin_transaction(state, true)?;
+    let value = f()?;
+    let saved = {
+        let mut data = state.inner.lock().unwrap();
+        data.savepoints.first_mut().map(std::mem::take).unwrap_or_default()
+    };
+    transaction.committed = true;
+    Ok((value, PendingState { state: state.clone(), saved: Some(saved) }))
+}
+
+fn begin_transaction(state: &State, top_level: bool) -> Result<StateTransaction<'_>, Diagnostic> {
+    let mut data = state.inner.lock().unwrap();
+    let owner = std::thread::current().id();
+    if data.transaction_owner.is_some_and(|active| active != owner) {
+        return Err(error("E_STATE", "This state is already being evaluated on another thread."));
+    }
+    if top_level && data.transaction_depth != 0 {
+        return Err(error("E_STATE", "A pending state transaction must be top level."));
+    }
+    data.transaction_depth += 1;
+    data.transaction_owner = Some(owner);
+    Ok(StateTransaction { state, committed: false })
+}
+
+/// The owner must resolve speculative transactions newest first when rolling back.
+/// Dropping a pending transaction rolls it back.
+pub struct PendingState {
+    state: State,
+    saved: Option<StateSavepoint>,
+}
+
+impl PendingState {
+    pub fn commit(mut self) {
+        let mut saved = self.saved.take().expect("pending state");
+        saved.clear();
+        // Keep the journal's allocation for a subsequent cook if the slot is idle.
+        let mut data = self.state.inner.lock().unwrap();
+        if data.transaction_depth == 0 {
+            if let Some(slot) = data.savepoints.first_mut() {
+                if slot.primary.before.capacity() < saved.primary.before.capacity()
+                    || slot.primary.next.capacity() < saved.primary.next.capacity()
+                {
+                    *slot = saved;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PendingState {
+    fn drop(&mut self) {
+        if let Some(mut saved) = self.saved.take() {
+            let mut data = self.state.inner.lock().unwrap_or_else(|error| error.into_inner());
+            let StateData { source, frame, epoch, before, next, host, .. } = &mut *data;
+            saved.restore(source, frame, epoch, before, next, host);
+        }
+    }
+}struct StateTransaction<'a> {
     state: &'a State,
     committed: bool,
 }
@@ -3304,17 +3372,9 @@ impl Drop for StateTransaction<'_> {
         }
         let Some(saved) = savepoints.get_mut(*transaction_depth) else { return };
         if !self.committed {
-            saved.primary.restore(source, frame, epoch, before, next);
-            if saved.host_created {
-                *host = None;
-            } else if saved.host.metadata.is_some() {
-                let plane = host.get_or_insert_with(StatePlane::default);
-                saved.host.restore(&mut plane.source, &mut plane.frame, &mut plane.epoch, &mut plane.before, &mut plane.next);
-            }
+            saved.restore(source, frame, epoch, before, next, host);
         }
-        saved.primary.clear();
-        saved.host.clear();
-        saved.host_created = false;
+        saved.clear();
     }
 }
 

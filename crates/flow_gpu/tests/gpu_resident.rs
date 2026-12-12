@@ -110,17 +110,37 @@ fn resident_submissions_keep_independent_verdicts() {
     let code = tp::compile("(map (fn [(x : int)] (if (> t 0.) (float (int/div x (int/sub (frame/index) (frame/index)))) (float x))) (array/range 1024 :type int))");
     let backend = host::backend(&host);
     let scope = || backend.residency_with_resolver(true, Some(Arc::new(|v| Ok(v.clone())))).unwrap();
+    let workspace = tp::check_workspace("(workspace w (graph g :context value (state [n 0] (+ n 1))))");
+    let evaluated = tp::ok(flow_eval::r#static(&workspace, false, None));
+    let state_value = &evaluated.results.iter().find(|(name, _)| name == "g").unwrap().1;
+    let state = flow_eval::create_state();
+    let advance = |frame| {
+        let mut live = input::at_time(0.0);
+        live.frame = frame;
+        live.tick = frame;
+        flow_eval::force(state_value, &live, Some(&state))
+    };
+    assert_eq!(advance(0).unwrap(), Value::Int(1));
+
     let first = scope();
     let bad = first.executor();
-    let grid = tp::ok(bad.invoke(&code, &[], &[], &input::at_time(1.0))).expect("first device dispatch");
-    // A scalar extent submits the first commands without consuming their kernel verdict.
-    let _ = tp::ok(bad.extent(&grid));
+    let (_, journal) = tp::ok(flow_eval::transaction_pending(&state, &mut || {
+        assert_eq!(advance(1)?, Value::Int(2));
+        let grid = bad.invoke(&code, &[], &[], &input::at_time(1.0))?.expect("first device dispatch");
+        // A scalar extent submits the first commands without consuming their kernel verdict.
+        bad.extent(&grid)?;
+        Ok(())
+    }));
 
     let second = scope();
     let good = second.executor();
     tp::ok(good.invoke(&code, &[], &[], &input::at_time(0.0))).expect("second device dispatch");
     let good_verdict = good.settle();
-    let bad_verdict = bad.settle();
+    let queue = renderer::renderer::gpu_queue(&lease);
+    let waits = b::gpu_timing(&queue).host_waits;
+    let bad_verdict = first.poll_verdict();
+    assert_eq!(b::gpu_timing(&queue).host_waits, waits);
+    assert_eq!(bad.settle().unwrap_err().code, "E_RANGE");
     good.close();
     bad.close();
     let runner_count = host::stats(&host).site_creations;
@@ -129,6 +149,8 @@ fn resident_submissions_keep_independent_verdicts() {
     assert_eq!(runner_count, 1, "both scopes must use the same runner");
     assert!(good_verdict.is_ok());
     let error = bad_verdict.expect_err("the second submission overwrote the first verdict");
+    drop(journal);
+    assert_eq!(advance(2).unwrap(), Value::Int(2));
     assert_eq!((error.code.as_str(), error.message.as_str()), ("E_RANGE", "Integer division by zero."));
 }
 

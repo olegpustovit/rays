@@ -721,6 +721,7 @@ struct SState {
     extra_slots: Vec<Rc<HSlot>>,
     pending: Option<(Commands, ComputeEncoder)>,
     settled: bool,
+    status_error: Option<Diagnostic>,
     post: bool,
     /// the words written into a buffer an array/concat appends to, by buffer id
     appended: Vec<(i64, i64)>,
@@ -2336,6 +2337,19 @@ impl Scope {
         epoch <= b::completed_epoch(&self.queue) || b::poll_through(&self.queue, epoch).unwrap_or(true)
     }
 
+    fn poll_verdict(&self) -> Result<Option<i64>, Diagnostic> {
+        let epoch = {
+            let state = self.s.borrow();
+            if state.pending.is_some() { return Ok(None); }
+            state.epoch
+        };
+        if epoch > b::completed_epoch(&self.queue) && !gpu_r(b::poll_through(&self.queue, epoch))? {
+            return Ok(None);
+        }
+        self.settle_inner()?;
+        Ok(Some(epoch))
+    }
+
     fn count_of(&self, p: &Placeholder) -> Result<i64, Diagnostic> {
         if p.known && self.resolve.is_some() {
             return Ok(p.length);
@@ -2349,8 +2363,10 @@ impl Scope {
     /// the encoded work completed, no count cut and no status raised: what the host reads rests on
     /// every count before it, so a cut is checked before the statuses a cut array may raise
     fn settle_inner(&self) -> Result<(), Diagnostic> {
-        if self.s.borrow().settled {
-            return Ok(());
+        {
+            let state = self.s.borrow();
+            if let Some(error) = &state.status_error { return Err(error.clone()); }
+            if state.settled { return Ok(()); }
         }
         self.flush()?;
         let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::DeviceWait);
@@ -2369,7 +2385,10 @@ impl Scope {
         }
         let runners = std::mem::take(&mut self.s.borrow_mut().status_runs);
         for (runner, status, epoch) in runners.iter().rev() {
-            run::read_resident_status(runner, status, *epoch)?;
+            if let Err(error) = run::read_resident_status(runner, status, *epoch) {
+                self.s.borrow_mut().status_error = Some(error.clone());
+                return Err(error);
+            }
         }
         self.s.borrow_mut().settled = true;
         Ok(())
@@ -2464,6 +2483,7 @@ impl Scope {
             s.post = false;
             s.settled = false;
             s.status_runs.clear();
+            s.status_error = None;
             let mut slots: Vec<Rc<HSlot>> = s.touched.iter().rev().flat_map(|site| site.slots.borrow().clone()).collect();
             slots.extend(std::mem::take(&mut s.extra_slots));
             s.touched.clear();
@@ -3132,6 +3152,7 @@ fn new_scope(t: &T, uint32: bool, signed: bool, resolve: Option<core_exec::Resol
             extra_slots: vec![],
             pending: None,
             settled: false,
+            status_error: None,
             post: false,
             appended: vec![],
             durables: vec![],
@@ -3292,6 +3313,9 @@ impl G::Residency for HostResidency {
         }
     }
     fn ready(&self) -> bool { scope_of(&self.guard).is_none_or(|s| s.ready()) }
+    fn poll_verdict(&self) -> Result<Option<i64>, Diagnostic> {
+        scope_of(&self.guard).map_or(Ok(None), |scope| scope.poll_verdict())
+    }
 }
 
 pub fn resident(uint32: bool, fast: bool, t: &T) -> Arc<dyn core_exec::Resident> {

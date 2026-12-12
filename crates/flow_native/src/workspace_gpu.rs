@@ -678,6 +678,9 @@ impl G::Residency for ProxyResidency {
     fn ready(&self) -> bool {
         scope_ready(&self.shared, self.guard.0)
     }
+    fn poll_verdict(&self) -> Result<Option<i64>, Diagnostic> {
+        in_scope(&self.shared, &self.guard, |scope| scope.poll_verdict())
+    }
 }
 
 /// The cook worker's planes over an owner's: `settle` and `bounds` run on the owner, which

@@ -15,6 +15,28 @@ fn at(time: f64, frame: i64, tick: i64) -> input::Frame { let mut f = input::at_
 fn get(e: &Eval, n: &str) -> Value { e.results.iter().find(|(k, _)| k == n).unwrap().1.clone() }
 
 #[test]
+fn pending_state_journal_rolls_back_speculative_frames() {
+    let workspace = checked("(state [n 0] (+ n 1))");
+    let evaluated = static_eval(&workspace).unwrap();
+    let value = get(&evaluated, "g");
+    let state = create_state();
+    let cook = |frame| force(&value, &at(0., frame, frame), Some(&state));
+
+    let (first, verified) = transaction_pending(&state, &mut || cook(1)).unwrap();
+    assert_eq!(first, Value::Int(1));
+    let (second, failed) = transaction_pending(&state, &mut || cook(2)).unwrap();
+    assert_eq!(second, Value::Int(2));
+    let (third, dependent) = transaction_pending(&state, &mut || cook(3)).unwrap();
+    assert_eq!(third, Value::Int(3));
+    verified.commit();
+    drop(dependent);
+    drop(failed);
+
+    assert_eq!(cook(4).unwrap(), Value::Int(2));
+    assert_eq!(cook(5).unwrap(), Value::Int(3));
+}
+
+#[test]
 fn state_source_identity_survives_rechecking_and_resets_on_change() {
     for context in ["value", "host"] {
         let source = |step| format!("(workspace w (graph g :context {context} (state [n 0] (+ n {step}))))");
