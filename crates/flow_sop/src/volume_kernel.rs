@@ -370,6 +370,48 @@ fn solver_revision() -> u64 {
     NEXT_SOLVER_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// What a warm replay of one evaluated step must reproduce: the state plane after the step and the
+/// published grids' component counts and lengths.
+struct ReplayFrame {
+    state: E::StateWitness,
+    published: Vec<(String, usize, usize)>,
+}
+
+/// Opt-in parity check: `RAYS_SOLVER_REPLAY_CHECK=1` captures each evaluated step and compares it with the previous one.
+fn replay_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAYS_SOLVER_REPLAY_CHECK").is_some())
+}
+
+fn replay_frame(state: &E::State, payload: &payload::T) -> ReplayFrame {
+    let published = match payload {
+        payload::T::Volume(volume) => volume::device(volume).iter()
+            .map(|(name, grid)| (name.clone(), grid.components, grid.handle.len())).collect(),
+        _ => Vec::new(),
+    };
+    ReplayFrame { state: E::state_witness(state), published }
+}
+
+/// The first field where two consecutive evaluated steps disagree. A new source or a frame gap starts
+/// a new sequence, so it is not compared.
+fn replay_drift(previous: &ReplayFrame, next: &ReplayFrame) -> Option<String> {
+    let (a, b) = (&previous.state, &next.state);
+    if a.frame.map(|frame| frame + 1) != b.frame || a.source != b.source { return None; }
+    if a.entries.len() != b.entries.len() {
+        return Some(format!("entry count {} -> {}", a.entries.len(), b.entries.len()));
+    }
+    if a.pending != b.pending { return Some(format!("pending writes {} -> {}", a.pending, b.pending)); }
+    for (index, ((key_a, kind_a), (key_b, kind_b))) in a.entries.iter().zip(&b.entries).enumerate() {
+        if key_a != key_b { return Some(format!("entry {index} key {key_a} became {key_b}")); }
+        if kind_a != kind_b { return Some(format!("entry {index} {key_a} changed value kind")); }
+    }
+    if a.host.is_some() != b.host.is_some() { return Some("host plane appeared or vanished".to_owned()); }
+    if previous.published != next.published {
+        return Some(format!("published grids {:?} -> {:?}", previous.published, next.published));
+    }
+    None
+}
+
 struct CookState {
     state: E::State,
     revision: u64,
@@ -377,6 +419,7 @@ struct CookState {
     epoch: i64,
     ink_substeps: flow_ir::core_exec::InkSubsteps,
     last: Option<(i64, payload::T)>,
+    replay: Option<ReplayFrame>,
 }
 
 #[cfg(test)]
@@ -421,7 +464,7 @@ pub fn node(
     let sources_owned = sources.to_vec();
     let state_owned = state.cloned();
     let cooked = cooked_state_gpu.cloned().map(|gpu| (
-        Mutex::new(CookState { state: E::create_state(), revision: solver_revision(), inputs: Vec::with_capacity(inputs.len()), epoch: 0, ink_substeps: Default::default(), last: None }), gpu,
+        Mutex::new(CookState { state: E::create_state(), revision: solver_revision(), inputs: Vec::with_capacity(inputs.len()), epoch: 0, ink_substeps: Default::default(), last: None, replay: None }), gpu,
     ));
     let elems_owned = elems.map(|e| e.to_vec());
     let mut deps = ak::dependencies(&data_val);
@@ -594,6 +637,15 @@ pub fn node(
             if let Some(scope) = scope { scope.executor().close(); }
             let result = result?;
             cooked.last = Some((frame, result.payload.clone()));
+            if replay_check() {
+                let next = replay_frame(&cooked.state, &result.payload);
+                if let Some(previous) = cooked.replay.as_ref() {
+                    if let Some(drift) = replay_drift(previous, &next) {
+                        panic!("solver replay drift at frame {frame}: {drift}");
+                    }
+                }
+                cooked.replay = Some(next);
+            }
             Ok(result)
         }),
     ))

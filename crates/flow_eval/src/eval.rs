@@ -3290,6 +3290,27 @@ fn snapshot_state_data(state: &State) -> StateData {
 pub fn state_stamp(state:&State)->StateStamp{let s=state.inner.lock().unwrap();StateStamp(s.epoch,s.host.as_ref().map(|x|x.epoch))}
 /// Process-local epoch of the state's plane (bumps on source reset); for warm canvas stamps.
 pub fn state_epoch(state: &State) -> i64 { state.inner.lock().unwrap().epoch }
+/// A state plane's replay witness: its identity and, per entry, the rendered key and the value's kind.
+/// A warm replay must reproduce these exactly; the values themselves are shared and not compared here.
+#[derive(Clone, Debug)]
+pub struct StateWitness {
+    pub epoch: i64,
+    pub frame: Option<i64>,
+    pub source: Arc<str>,
+    pub host: Option<(i64, Option<i64>)>,
+    pub pending: usize,
+    pub entries: Vec<(String, std::mem::Discriminant<Value>)>,
+}
+pub fn state_witness(state: &State) -> StateWitness {
+    let s = state.inner.lock().unwrap();
+    let mut entries = Vec::with_capacity(s.before.len() + s.next.len());
+    for (key, value) in s.before.iter() { entries.push((format!("{key:?}"), std::mem::discriminant(value))); }
+    for (key, value) in &s.next { entries.push((format!("{key:?}"), std::mem::discriminant(value))); }
+    StateWitness {
+        epoch: s.epoch, frame: s.frame, source: s.source.clone(),
+        host: s.host.as_ref().map(|host| (host.epoch, host.frame)), pending: s.next.len(), entries,
+    }
+}
 pub fn state_values(state:&State)->Vec<Value>{let state=state.inner.lock().unwrap();let mut values=state.before.values().cloned().chain(state.next.iter().map(|(_,v)| v.clone())).collect::<Vec<_>>();if let Some(host)=&state.host{values.extend(host.before.values().cloned().chain(host.next.iter().map(|(_,v)| v.clone())));}values}
 pub fn transaction<T>(state: &State, f: &mut dyn FnMut() -> Result<T, Diagnostic>) -> Result<T, Diagnostic> {
     let mut transaction = begin_transaction(state, false)?;
@@ -4506,6 +4527,23 @@ fn text_clones_and_parameter_reads_share_binary_payloads() {
 }
 
     use super::*;
+
+    #[test]
+    fn state_witness_reports_plane_identity_and_entry_kinds() {
+        let state = create_state();
+        {
+            let mut data = state.inner.lock().unwrap();
+            data.source = "source".into();
+            data.frame = Some(4);
+            data.epoch = 7;
+            data.next.push((StateKey { instance: 1, path: empty_path_arc(), iter: empty_iter() }, Value::Float(1.0)));
+        }
+        let witness = state_witness(&state);
+        assert_eq!((witness.epoch, witness.frame, &*witness.source, witness.pending), (7, Some(4), "source", 1));
+        assert_eq!(witness.entries.len(), 1);
+        assert_eq!(witness.entries[0].1, std::mem::discriminant(&Value::Float(0.0)));
+        assert!(witness.host.is_none());
+    }
 
     #[test]
     fn state_fork_deep_copies_so_live_maps_stay_unique() {
