@@ -3303,9 +3303,11 @@ pub struct StateWitness {
 }
 pub fn state_witness(state: &State) -> StateWitness {
     let s = state.inner.lock().unwrap();
-    let mut entries = Vec::with_capacity(s.before.len() + s.next.len());
-    for (key, value) in s.before.iter() { entries.push((format!("{key:?}"), std::mem::discriminant(value))); }
-    for (key, value) in &s.next { entries.push((format!("{key:?}"), std::mem::discriminant(value))); }
+    // The logical plane: `next` overrides `before` for the same key, so a key written each step counts once.
+    let mut kinds = std::collections::BTreeMap::new();
+    for (key, value) in s.before.iter() { kinds.insert(format!("{key:?}"), std::mem::discriminant(value)); }
+    for (key, value) in &s.next { kinds.insert(format!("{key:?}"), std::mem::discriminant(value)); }
+    let entries = kinds.into_iter().collect();
     StateWitness {
         epoch: s.epoch, frame: s.frame, source: s.source.clone(),
         host: s.host.as_ref().map(|host| (host.epoch, host.frame)), pending: s.next.len(), entries,

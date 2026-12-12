@@ -378,7 +378,22 @@ struct ReplayFrame {
 }
 
 /// Opt-in parity check: `RAYS_SOLVER_REPLAY_CHECK=1` captures each evaluated step and compares it with the previous one.
+static REPLAY_CHECK_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns the drift check on for this process (the solver benchmark's tracer case).
+static REPLAY_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Steps compared by the drift check so far (a tracer run must compare at least one pair).
+pub fn replay_checks() -> usize {
+    REPLAY_CHECKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn enable_replay_check() {
+    REPLAY_CHECK_FORCED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn replay_check() -> bool {
+    if REPLAY_CHECK_FORCED.load(std::sync::atomic::Ordering::Relaxed) { return true; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAYS_SOLVER_REPLAY_CHECK").is_some())
 }
@@ -640,6 +655,7 @@ pub fn node(
             if replay_check() {
                 let next = replay_frame(&cooked.state, &result.payload);
                 if let Some(previous) = cooked.replay.as_ref() {
+                    REPLAY_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if let Some(drift) = replay_drift(previous, &next) {
                         panic!("solver replay drift at frame {frame}: {drift}");
                     }

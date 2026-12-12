@@ -1112,6 +1112,13 @@ fn workload_with_mask(solver: &str, resolution: [i64; 3], tier_b: bool, explicit
     solver_workload(solver, resolution, tier_b, explicit_mask, false);
 }
 
+/// Tracer: every evaluated 8^3 smoke step must match the one before it (`volume_kernel::replay_drift`).
+fn gpu_smoke_8_replay_drift_free() {
+    flow_sop::volume_kernel::enable_replay_check();
+    step_keeps_state_resident("smoke", 8, false, 1);
+    assert!(flow_sop::volume_kernel::replay_checks() > 0, "the drift check compared no consecutive steps");
+}
+
 fn solver_workload(solver: &str, resolution: [i64; 3], tier_b: bool, explicit_mask: bool, warm_budget: bool) {
     if !warm_budget && !enabled() { return; }
     let [nx, ny, nz] = resolution;
@@ -1619,6 +1626,7 @@ fn main() {
         ("gpu_lowering_shader_hash_smoke", || lowering_shader_hash("smoke", [32; 3], 0xdafab733b103b4be)),
         ("gpu_lowering_shader_hash_ink", || lowering_shader_hash("ink", [16; 3], 0x23e241c3ff159e79)),
         ("gpu_smoke_step_keeps_state_resident", || step_keeps_state_resident("smoke", 32, false, 1)),
+        ("gpu_smoke_8_replay_drift_free", gpu_smoke_8_replay_drift_free),
         ("gpu_smoke_128_step_keeps_state_resident", || solver_workload("smoke", [128; 3], false, false, true)),
         ("gpu_smoke_b_step_keeps_state_resident", || step_keeps_state_resident("smoke", 64, true, 1)),
         ("gpu_open_smoke_b_step_keeps_state_resident", || step_keeps_state_resident_extra("smoke", 64, true, 1, " :open_top true")),
