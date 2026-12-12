@@ -836,6 +836,13 @@ These five failures reproduce on pre-volume `afe0b4b8c` with the atlas cases run
 ## Resident solver validation
 
 - On macOS, `cargo t -p flow_sop` timed out after four minutes. A separate `--list` run was still compiling `rdk_geom` and `flow_ir` under the runner's build subprocess. No test case had started.
+## Solver scratch ownership (open before merge)
+
+- The solver scratch (`host::release_scratch`: arena, rings, spares, 104 MiB at 128^3) is still released only by an explicit call or at `host::close`. Nothing ties it to the session or node that owns it.
+- Attempted: release when the host's last scope ends (`Guard` drop). It fires between frames of an open session (`gpu_smoke_replay_held_payload_bit_exact` loses its replay state), so it is wrong.
+- Held outputs after the device session closes: 15 buffers (about 370 KB) stay charged until `host::close`. Their acquisition stacks come from `run::hold` (retain from `flow_ir` `kept_value` in the last cook's state). Ruled out: the solver arena and rings, the slot caches, the node root drop, `flow_eval` thread arenas (`RECENT_ARENAS`, `HELD`, `SPARE`), the scope retirements, `resident_values`. Not yet found: the holder that keeps the last cook's state values alive.
+- Needed: an owner hook that a session or node drop reaches (for example a close hook in `sop::session`, registered by the solver's `gpu::Config`), then a regression that held is 0 and the budget returns to the post-fixture baseline after the session closes.
+
 ## Inherited test failures
 
 - `flow_native` `source_atlas_fixture_strata`, `source_atlas_fixture_overview`, `source_atlas_fixture_zoom`, `source_netwerk_fixture_overview` and `source_netwerk_fixture_zoom` fail under `RAYS_SLOW=1 RAYS_BENCH=1` (payload readback, warm resident dispatch or golden pixels at `source_atlas.rs:53/57/62`). They fail the same way at the merge base `19da8c305`, so they predate the branch; not investigated on this branch.
