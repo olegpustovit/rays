@@ -328,3 +328,11 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   bands in the 540×960, 256 spp preview. Its blue foreground luma percentiles 15,
   50 and 95 are `#223247`, `#33547C`, and `#5687B2`. The trace took 226 s.
   The preview and comparison are under `D:/rays-vol-out/hero/round4`.
+- The first 1024 spp portrait still showed contour banding on the broad faces.
+  The 256 spp camera-shift and detail crops are in `banding-diagnostic.jpg`.
+  The transport already samples random free-flight distances and uses ratio
+  tracking for shadow transmittance. Applying the cutoff to interpolated dye
+  reduced the bands in the detail crop. The final scene uses the sample-time
+  density floor and gamma and frames farther from the left slab. The new
+  transport regression checks a nonuniform two-cell field against its analytic
+  transmittance to distinguish sample-time cutoff from a baked ramp.

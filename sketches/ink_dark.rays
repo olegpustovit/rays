@@ -52,33 +52,34 @@
                             :dt dt
                             :weight weight
                             :viscosity viscosity
-                            :density_threshold 0.095
-                            :density_transition 0.10
                             :sweeps sweeps
                             :tier_b true
                             :dye_advection "limited")))
 
   (graph scene :context scene
-    (let* [tank (scene/volume (ref ink)
+    (let* [extinction_gain 14.0
+           tank (scene/volume (ref ink)
                               :name "ink"
-                              :absorption [3.13 1.28 0.095]
-                              :scattering [9.4 9.4 9.4]
+                              :absorption (* extinction_gain [3.13 1.28 0.095])
+                              :scattering (* extinction_gain [9.4 9.4 9.4])
                               :phase 0.23
                               :density_scale 16.0
+                              :density_floor 1.52
+                              :density_gamma 0.5
                               :scatter_octaves 3
                               :light_resolution 128
                               :steps 160
                               :light_steps 96)
            camera (scene/camera :name "main"
                                 :eye [0.35 -0.31 2.45]
-                                :target [-0.03 -0.40 0.0]
-                                :fov 0.205
+                                :target [0.045 -0.40 0.0]
+                                :fov 0.18
                                 :focus_distance 2.42
                                 :aperture 0.0015)
            portrait (scene/camera :name "portrait"
                                   :eye [0.35 -0.31 2.45]
-                                  :target [-0.03 -0.40 0.0]
-                                  :fov 0.52
+                                  :target [0.035 -0.41 0.0]
+                                  :fov 0.50
                                   :focus_distance 2.42
                                   :aperture 0.0015)
            key (scene/light :name "key"
