@@ -757,6 +757,76 @@ fn ink_limited_parity() {
     solver_parity_source("ink_limited", true, &source);
 }
 
+/// Replay must not change what a frame computes. The source speed ramps, so the adaptive substep count rises
+/// frame by frame; a replayed frame would keep the count it recorded. Replayed and evaluated runs must agree on
+/// dispatches and dye in every frame.
+fn ink_replay_courant_ramp() {
+    const FRAMES: i64 = 16;
+    let (host, _, config) = native();
+    use context::dependencies::{self as deps, Fact};
+    let mut factories = lisp_sop::factories();
+    let size = [8, 8, 4];
+    use flow_syntax::{ty::Ty, value::Value};
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    let grid = |value| solver_fixture::constant_grid(resident.as_ref(), 256, Ty::Vec3, value);
+    let dye = grid(Value::Vec3(1.0, 0.5, 0.25));
+    factories.push(solver_fixture::volume_factory("ramp_seed", size, [1.0; 3], vec![("dye".into(), dye)]));
+    let sources: Vec<_> = (0..FRAMES).map(|frame| {
+        let flux = grid(Value::Vec3(1.0 + 1.5 * frame as f64, 0.0, 0.0));
+        ok(volume::create_device(size, [0.0; 3], [1.0; 3], vec![("velocity".into(), flux)]))
+    }).collect();
+    resident.close();
+    drop(scope);
+    let name = "ramp_source";
+    let args = node::build::Args { dependencies: deps::one(Fact::Frame), ..node::build::args(name) };
+    let source_node = node::build::make(args, None, Arc::new(move |_, ctx, _| {
+        let volume = sources[context::frame(ctx).clamp(0, FRAMES - 1) as usize].clone();
+        Ok(node::Cooked { payload: payload::T::Volume(volume), instances: None })
+    }));
+    let factory = sop::edit_graph::factory(sop::edit_graph::factory_args(name, name, &["Benchmark"]), 0,
+        Arc::new(move |_| Ok(source_node.clone())));
+    factories.push(sop::edit_graph::with_output(factory, "volume"));
+    let source = r#"(workspace ramp_transport
+      (defnode sop/transport_probe :output volume [(seed : volume) (flow : volume)]
+        (let* [s (volume_shape [8 8 4] [0 0 0] [1 1 1])
+               dye (sop/volume_grid seed "dye" :type "vec3")
+               velocity (sop/volume_grid flow "velocity" :type "vec3")
+               faces (fluid_faces s (array/float 256 0.0))
+               flux (exact (fluid_at_faces s velocity faces))]
+          (sop/volume_pack (state [previous (assoc s :dye dye)]
+            (assoc s :dye (ink_transport s previous.dye flux 0.05))))))
+      (graph simulation :context sop (sop/transport_probe (sop/ramp_seed) (sop/ramp_source))))"#;
+    let checked = check_solver(source, &factories);
+    let root = lower_solver(&checked, factories, config);
+    let run = |epoch, replay: bool| {
+        if replay { flow_sop::volume_kernel::enable_replay() } else { flow_sop::volume_kernel::disable_replay() }
+        let mut session = session::create(8, 24 << 20).unwrap();
+        let mut frames = Vec::new();
+        for frame in 0..FRAMES {
+            let ctx = context::create(context::Options { frame: Some(frame), state_epoch: Some(epoch), ..Default::default() }).unwrap();
+            let before = host::stats(&host).resident_dispatches;
+            let output = ok(session::cook(&mut session, None, &ctx, &root));
+            let dispatches = host::stats(&host).resident_dispatches - before;
+            let volume = payload::volume(&output.payload).unwrap();
+            ok(volume::materialise(&volume));
+            let bits = volume::find(&volume, "dye").unwrap().values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+            frames.push((dispatches, bits));
+        }
+        session::close(&mut session);
+        frames
+    };
+    let replayed = run(1, true);
+    let evaluated = run(2, false);
+    host::close(&host);
+    for (frame, ((replay_dispatches, replay_bits), (eval_dispatches, eval_bits))) in replayed.iter().zip(&evaluated).enumerate() {
+        assert_eq!(replay_dispatches, eval_dispatches, "frame {frame}: replayed and evaluated dispatch counts");
+        assert!(replay_bits == eval_bits, "frame {frame}: a replayed frame changed dye");
+    }
+    let first = evaluated.first().map_or(0, |frame| frame.0);
+    assert!(evaluated.iter().any(|frame| frame.0 > first), "the substep count must rise in this ramp");
+}
+
 fn ink_transport_schedule_parity(limited: bool) {
     let (host, queue, config) = native();
     use context::dependencies::{self as deps, Fact};
@@ -1768,6 +1838,7 @@ fn main() {
         ("gpu_ink_256_a", || workload("ink", [256; 3], false)),
         // Regression: evaluated, frame 14 retries its Courant schedule on the host and frame 15 binds what it published.
         ("gpu_ink_256_a_evaluated", || { flow_sop::volume_kernel::disable_replay(); workload("ink", [256; 3], false) }),
+        ("ink_replay_courant_ramp", ink_replay_courant_ramp),
         ("gpu_ink_256_b", || workload("ink", [256; 3], true)),
     ];
     cases.push(("gpu_smoke_scalar_storage_kernel_parity", smoke_scalar_storage_kernel_parity));
