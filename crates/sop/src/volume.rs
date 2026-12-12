@@ -197,6 +197,11 @@ pub fn ptr_eq(a: &T, b: &T) -> bool {
 
 /// One host accounting component per materialised grid. The GPU allocator
 /// already charges resident grids to the device ledger.
+/// Strong references to the volume: one for each clone a reader or a cache holds. One means it is idle.
+pub fn holders(v: &T) -> usize {
+    Arc::strong_count(&v.0)
+}
+
 pub fn payload_components(v: &T) -> Vec<(i64, i64)> {
     match v.0.grids.get() {
         Some(grids) => grids.iter().map(|(_, g)| (g.data_id, g.values.len() as i64 * 8)).collect(),

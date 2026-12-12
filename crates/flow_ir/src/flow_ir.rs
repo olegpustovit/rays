@@ -140,6 +140,13 @@ pub mod gpu {
         pub size: [f32; 3],
     }
 
+    /// A solver step a backend may keep and replay into its slot later. Its slot is free to reuse only when
+    /// nothing outside the backend holds the step's contents: `idle` says so.
+    pub trait Replay: Send + Sync {
+        fn idle(&self) -> bool;
+        fn as_any(&self) -> &dyn std::any::Any;
+    }
+
     pub trait Residency {
         fn executor(&self) -> &Arc<dyn core_exec::Resident>;
         /// Identifies a solver's compiled graph and resolved non-state inputs.
@@ -165,6 +172,9 @@ pub mod gpu {
         /// Report a verdict only after the submitted queue serial completes.
         /// Backends that support polling return None while the serial is still in flight.
         fn poll_verdict(&self) -> Result<Option<i64>, Diagnostic> { Ok(None) }
+        /// The scope's step is replayable: the backend may keep `entry` for the slot the step wrote, to be replayed
+        /// later without evaluation. Called before the scope closes; ignored by backends without a ring.
+        fn solver_publish(&self, _entry: Arc<dyn Replay>) {}
     }
 
     pub trait Backend: Send + Sync {
@@ -177,6 +187,8 @@ pub mod gpu {
         /// With prepared inputs, measure their actual layout, uniforms and frame values. Without
         /// them the backend may offer a shape estimate; callers recheck after preparation.
         fn cost(&self, _inputs: Option<&packed::Inputs>, _fast: bool, _packed: &Packed, _count: i64) -> Option<f64> { None }
+        /// The cached step after the solver's last one, when one passes `accept` and its slot is free.
+        fn solver_replay(&self, _accept: &dyn Fn(&dyn Replay) -> bool) -> Option<Arc<dyn Replay>> { None }
         fn prepare(&self, fast: bool, packed: &Packed) -> Result<Arc<dyn Kernel>, Diagnostic>;
     }
 

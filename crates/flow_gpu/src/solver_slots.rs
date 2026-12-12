@@ -1,24 +1,28 @@
 //! Queue-local slots for solver state and published grids.
-use std::any::Any;
 use std::sync::Arc;
 
-/// A published payload the ring keeps for replay. It must hold exactly one `SlotLease` of its slot
-/// (a volume's device grids do): then the slot is free to replay when the ring and the cache are its only
-/// holders, which is `lease == 2` and `cache == 1`. Any other holder, a reader clone of the payload or of the
-/// lease, makes the counts higher, so the slot is busy and the step takes the miss path.
-pub type Cached = Arc<dyn Any + Send + Sync>;
+use flow_ir::flow_ir::gpu::Replay;
+
+/// A published step the ring keeps for replay. It holds `holders` clones of its slot's lease (a volume's device
+/// grids each hold one), counted when it is cached. The slot is free to replay when the ring, the cache, those
+/// clones and nothing else hold it: `cache == 1`, `lease == 1 + holders`, and `idle()`. A reader clone of the payload
+/// or of the lease makes a count higher or the step not idle, so the slot is busy and the step takes the miss path.
+pub type Cached = Arc<dyn Replay>;
 
 struct Slot<T> {
     storage: T,
     last_use: i64,
     lease: Arc<()>,
     cache: Option<Cached>,
+    holders: usize,
 }
 
 impl<T> Slot<T> {
     /// The cache is the only holder of the slot's contents besides the ring.
     fn cache_only(&self) -> bool {
-        self.cache.as_ref().is_some_and(|cache| Arc::strong_count(cache) == 1 && Arc::strong_count(&self.lease) == 2)
+        self.cache.as_ref().is_some_and(|cache| {
+            Arc::strong_count(cache) == 1 && Arc::strong_count(&self.lease) == 1 + self.holders && cache.idle()
+        })
     }
 
     /// No holder outside the ring, or only its own cache (which a writer may then drop).
@@ -77,6 +81,7 @@ impl<T, R> SolverSlots<T, R> {
             let index = (self.next + distance) % count;
             if Some(index) != predecessor && self.slots[index].last_use <= completed && self.slots[index].lease_free() {
                 self.slots[index].cache = None;
+                self.slots[index].holders = 0;
                 self.next = (index + 1) % count;
                 return Ok(index);
             }
@@ -93,13 +98,19 @@ impl<T, R> SolverSlots<T, R> {
             && self.slots[index].last_use <= completed && self.slots[index].cache_only()
     }
 
-    /// Keep `payload` as the published contents of `index` for replay.
-    pub fn cache(&mut self, index: usize, payload: Cached) {
+    /// Keep `payload` as the published contents of `index` for replay; `holders` is how many lease clones it holds.
+    pub fn cache(&mut self, index: usize, payload: Cached, holders: usize) {
         self.slots[index].cache = Some(payload);
+        self.slots[index].holders = holders;
     }
 
     pub fn cached(&self, index: usize) -> Option<&Cached> {
         self.slots[index].cache.as_ref()
+    }
+
+    /// The slot's lease count, its ring holder included.
+    pub fn lease_count(&self, index: usize) -> usize {
+        Arc::strong_count(&self.slots[index].lease)
     }
 
     pub fn prime<E>(&mut self, count: usize, mut create: impl FnMut() -> Result<T, E>) -> Result<(), E> {
@@ -108,7 +119,7 @@ impl<T, R> SolverSlots<T, R> {
     }
 
     fn append(&mut self, storage: T) {
-        self.slots.push(Slot { storage, last_use: 0, lease: Arc::new(()), cache: None });
+        self.slots.push(Slot { storage, last_use: 0, lease: Arc::new(()), cache: None, holders: 0 });
         for row in &mut self.recordings { row.push(None); }
         self.recordings.push((0..self.slots.len()).map(|_| None).collect());
     }
@@ -161,18 +172,31 @@ impl<T, R> SolverSlots<T, R> {
     pub fn clear_caches(&mut self) {
         for slot in &mut self.slots {
             slot.cache = None;
+            slot.holders = 0;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Cached, SlotLease, SolverSlots};
+    use super::{Cached, Replay, SlotLease, SolverSlots};
+    use std::any::Any;
     use std::sync::Arc;
 
     /// A published payload that holds one lease of its slot, as a volume's device grids do.
+    struct Held(#[allow(dead_code)] SlotLease);
+
+    impl Replay for Held {
+        fn idle(&self) -> bool {
+            true
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
     fn payload(lease: SlotLease) -> Cached {
-        Arc::new(lease)
+        Arc::new(Held(lease))
     }
 
     #[test]
@@ -212,7 +236,7 @@ mod tests {
         let create = || Ok::<_, ()>(10);
         let index = slots.reserve(None, 0, create).unwrap();
         let lease = slots.submit(None, index, 1);
-        slots.cache(index, payload(lease));
+        slots.cache(index, payload(lease), 1);
         assert!(slots.replay_free(index, None, 1), "the ring's cache alone may be replayed");
 
         let reader = Arc::clone(slots.cached(index).unwrap());
@@ -228,7 +252,7 @@ mod tests {
         let create = || Ok::<_, ()>(10);
         let index = slots.reserve(None, 0, create).unwrap();
         let lease = slots.submit(None, index, 1);
-        slots.cache(index, payload(lease));
+        slots.cache(index, payload(lease), 1);
         assert_eq!(slots.reserve(None, 1, || Err(())).unwrap(), index);
         assert!(slots.cached(index).is_none());
         // With the cache gone the lease is the ring's alone again, so the old rule applies.
@@ -244,11 +268,31 @@ mod tests {
         let index = slots.reserve(None, 0, create).unwrap();
         let cached = slots.submit(None, index, 1);
         let extra = cached.clone();
-        slots.cache(index, payload(cached));
+        slots.cache(index, payload(cached), 1);
         assert!(!slots.replay_free(index, None, 1));
         assert_eq!(slots.reserve(None, 1, create).unwrap(), 1, "a miss grows the ring past a busy slot");
         drop(extra);
         slots.clear_caches();
         assert!(slots.cached(index).is_none());
+    }
+
+    #[test]
+    fn a_step_that_is_not_idle_blocks_replay_and_miss() {
+        struct Busy(#[allow(dead_code)] SlotLease);
+        impl Replay for Busy {
+            fn idle(&self) -> bool {
+                false
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+        let mut slots = SolverSlots::<_, i32>::default();
+        let create = || Ok::<_, ()>(10);
+        let index = slots.reserve(None, 0, create).unwrap();
+        let lease = slots.submit(None, index, 1);
+        slots.cache(index, Arc::new(Busy(lease)), 1);
+        assert!(!slots.replay_free(index, None, 1), "a payload still in use is never replayed into");
+        assert_ne!(slots.reserve(None, 1, create).unwrap(), index, "nor reused by a miss");
     }
 }

@@ -957,6 +957,12 @@ struct SState {
     adopted: Vec<usize>,
     pending_adopted: Vec<Rc<Placeholder>>,
     range_slot: Option<Rc<HSlot>>,
+    /// The step's published entry for replay, taken at close (see `scratch_close`).
+    publish: Option<Arc<dyn flow_ir::flow_ir::gpu::Replay>>,
+    /// Dispatches this scope submitted, carried by its published entry for the replays that stand in for it.
+    dispatched: i64,
+    /// A plan read a frame fact, so the step's uniforms change per frame and it is not replayed.
+    frame_dependent: bool,
 }
 
 pub(crate) struct Scope {
@@ -1679,7 +1685,7 @@ impl Scope {
         }
     }
 
-    fn scratch_close(&self, submitted: bool) {
+    fn scratch_close(&self, submitted: bool, publish: Option<Arc<dyn flow_ir::flow_ir::gpu::Replay>>) {
         let mut saved = self.t.0.solver_scratch.borrow_mut();
         let Some(arena) = saved.as_mut().filter(|arena| arena.current.scope == Some(self.id)) else { return; };
         let same = submitted && arena.current.matching
@@ -1688,6 +1694,17 @@ impl Scope {
             && arena.current.outputs.iter().zip(&arena.previous.outputs).all(|(a, b)| a.bytes == b.bytes && a.published == b.published);
         arena.ready = same;
         if same {
+            if let (Some(entry), Some(destination)) = (publish, arena.current.destination) {
+                // A replay of any pair into this slot reads only its own predecessor, so cache a step that read nothing else
+                // (a step with no predecessor read no ring slot at all).
+                if arena.current.reads.iter().all(|&slot| Some(slot) == arena.predecessor) {
+                    let reads = arena.current.reads.clone();
+                    // The payload's grids hold the lease clones; the ring's own holder and the step's `current.lease` are not its.
+                    let holders = arena.slots.lease_count(destination).saturating_sub(1 + arena.current.lease.is_some() as usize);
+                    let dispatches = self.s.borrow().dispatched;
+                    arena.slots.cache(destination, Arc::new(Published { reads, entry, dispatches }), holders);
+                }
+            }
             for (current, previous) in arena.current.outputs.iter_mut().zip(&arena.previous.outputs) {
                 current.external |= previous.external;
             }
@@ -2170,6 +2187,7 @@ impl Scope {
     /// A region's inputs, through its site's plan (from the arguments, nothing bound or
     /// evaluated).
     fn planned<'a>(&self, site: &'a Site, plan: &phost::Plan, args: &[Value], live_: &Frame, index_inputs: &[bool]) -> Result<Level<'a>, String> {
+        if !plan.plan_frames.is_empty() { self.s.borrow_mut().frame_dependent = true; }
         let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::CachedBinding);
         let mut device: Option<(Buffer, i64, i64)> = None;
         let mut agree = true;
@@ -2673,6 +2691,7 @@ impl Scope {
         };
         if let Ok(dispatches) = r {
             self.t.0.dispatches.set(self.t.0.dispatches.get() + dispatches);
+            self.s.borrow_mut().dispatched += dispatches;
             if opts.sparse_tiles.is_some() {
                 self.t.0.sparse_volume_dispatches.set(self.t.0.sparse_volume_dispatches.get() + dispatches);
             }
@@ -3125,7 +3144,13 @@ impl Scope {
     fn close(&self) {
         let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Retire);
         let submitted = self.flush().is_ok() && self.s.borrow().epoch > 0;
-        self.scratch_close(submitted);
+        let publish = {
+            let mut s = self.s.borrow_mut();
+            let frame_free = !std::mem::take(&mut s.frame_dependent);
+            let entry = s.publish.take();
+            (frame_free && s.status_runs.is_empty() && s.pending_adopted.is_empty()).then_some(entry).flatten()
+        };
+        self.scratch_close(submitted, publish);
         self.t.0.showing.set(None);
         let (retirement, touched_slots, mut table, detached_cells) = {
             let mut s = self.s.borrow_mut();
@@ -3806,6 +3831,7 @@ fn new_scope(t: &T, uint32: bool, signed: bool, resolve: Option<core_exec::Resol
         solver_revision: Cell::new(None),
         volume_tiles: RefCell::new(None),
         s: RefCell::new(SState {
+            publish: None, frame_dependent: false, dispatched: 0,
             ink_transport: None,
             ink_schedule_result: None,
             literal_extents: Vec::new(),
@@ -3963,6 +3989,9 @@ impl HostResidency {
 
 impl G::Residency for HostResidency {
     fn executor(&self) -> &Arc<dyn core_exec::Resident> { &self.executor }
+    fn solver_publish(&self, entry: Arc<dyn flow_ir::flow_ir::gpu::Replay>) {
+        if let Some(scope) = scope_of(&self.guard) { scope.s.borrow_mut().publish = Some(entry); }
+    }
     fn solver_revision(&self, revision: u64) {
         if let Some(scope) = scope_of(&self.guard) {
             scope.solver_revision.set(Some(revision));
@@ -4398,6 +4427,11 @@ struct HostBackend(i64, bool);
 impl G::Backend for HostBackend {
     fn binary16_storage(&self) -> bool { self.1 }
 
+    fn solver_replay(&self, accept: &dyn Fn(&dyn flow_ir::flow_ir::gpu::Replay) -> bool) -> Option<Arc<dyn flow_ir::flow_ir::gpu::Replay>> {
+        let t = host_of(self.0).filter(live)?;
+        replay(&t, accept)
+    }
+
     fn residency(&self, fast: bool) -> Option<Box<dyn G::Residency>> {
         self.residency_with_resolver(fast, None)
     }
@@ -4423,6 +4457,74 @@ impl G::Backend for HostBackend {
         let _ = kernel.runner(&t, None)?;
         Ok(Arc::new(kernel))
     }
+}
+
+/// A step the ring can replay into its slot: the slots it read (only its predecessor's) and the caller's entry.
+/// The slot keeps it as its cache, so the cache is the only holder of the step's contents besides the ring.
+struct Published {
+    reads: Vec<usize>,
+    entry: Arc<dyn flow_ir::flow_ir::gpu::Replay>,
+    dispatches: i64,
+}
+
+impl flow_ir::flow_ir::gpu::Replay for Published {
+    /// Idle when the caller's entry is the only holder of the step and the entry itself reports its payload idle.
+    fn idle(&self) -> bool {
+        Arc::strong_count(&self.entry) == 1 && self.entry.idle()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Replays the cached step that follows the solver's last step, if one passes `accept` and its slot is free:
+/// no evaluation and no scope. Submits the pair's recorded commands, marks the predecessor, the reads and the
+/// destination used at the submit's serial, and returns the entry for the caller to install. Anything else
+/// returns None and the caller takes the miss path.
+fn replay(t: &T, accept: &dyn Fn(&dyn flow_ir::flow_ir::gpu::Replay) -> bool) -> Option<Arc<dyn flow_ir::flow_ir::gpu::Replay>> {
+    let _lookup = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::CachedBinding);
+    if !t.0.direct_binding.get() { return None; }
+    admit(t).ok()?;
+    let queue = queue_of(t);
+    let completed = b::completed_epoch(&queue);
+    let mut saved = t.0.solver_scratch.borrow_mut();
+    let arena = saved.as_mut()?;
+    if !arena.ready || arena.current.scope.is_some() { return None; }
+    let predecessor = arena.predecessor?;
+    let mut chosen = None;
+    for destination in 0..arena.slots.len() {
+        if !arena.slots.replay_free(destination, Some(predecessor), completed) || arena.slots.recording(predecessor, destination).is_none() {
+            continue;
+        }
+        let Some(cached) = arena.slots.cached(destination).cloned() else { continue };
+        let fits = cached.as_any().downcast_ref::<Published>()
+            .is_some_and(|published| accept(published.entry.as_ref()));
+        if fits { chosen = Some((destination, cached)); break; }
+    }
+    let (destination, cached) = chosen?;
+    let published = cached.as_any().downcast_ref::<Published>()?;
+    let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Submission);
+    let receipt = {
+        let recording = arena.slots.recording(predecessor, destination)?;
+        gpu_r(b::submit_recorded_compute(&recording.native)).ok()?
+    };
+    drop(_phase);
+    let _marks = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Retire);
+    let epoch = receipt.epoch;
+    arena.slots.mark_used(predecessor, epoch);
+    for &slot in &published.reads { arena.slots.mark_used(slot, epoch); }
+    arena.slots.mark_used(destination, epoch);
+    for retired in &mut arena.retired_slots {
+        for slot in 0..retired.len() { retired.mark_used(slot, epoch); }
+    }
+    arena.predecessor = Some(destination);
+    let entry = published.entry.clone();
+    let published_dispatches = published.dispatches;
+    drop(saved);
+    record(t, epoch);
+    t.0.solver_replays.set(t.0.solver_replays.get() + 1);
+    t.0.dispatches.set(t.0.dispatches.get() + published_dispatches);
+    Some(entry)
 }
 
 pub fn backend(t: &T) -> Box<dyn G::Backend> {

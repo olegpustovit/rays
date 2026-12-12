@@ -1119,6 +1119,38 @@ fn gpu_smoke_8_replay_drift_free() {
     assert!(flow_sop::volume_kernel::replay_checks() > 0, "the drift check compared no consecutive steps");
 }
 
+/// Regression: a reader holding a published frame keeps its slot, so replays never write it, and the held
+/// grids stay bit-exact while later frames replay into the other slots.
+fn solver_replay_leaves_a_held_payload_bit_exact() {
+    flow_sop::volume_kernel::enable_replay();
+    let (host, _, config) = native();
+    let source = solver_source("smoke", [8, 12, 8], 3, true)
+        .replace(" :solid (array/float n 0.0)", "")
+        .replace(":dt 0.04", ":dt 0.04 :turbulence 0.2");
+    let root = root(&source, "simulation", config);
+    let bits = |volume: &volume::T| {
+        volume::materialise(volume).unwrap();
+        volume::grids(volume).iter()
+            .map(|(name, grid)| (name.clone(), grid.values.iter().map(|value| value.to_bits()).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+    };
+    let mut session = session::create(8, 8 << 20).unwrap();
+    let mut held = None;
+    for frame in 0..10 {
+        let cooked = cook(&mut session, &root, frame);
+        let volume = payload::volume(&cooked.payload).unwrap().clone();
+        if frame == 2 {
+            let expected = bits(&volume);
+            held = Some((volume, expected));
+        }
+    }
+    let (volume, expected) = held.expect("frame 2 is held");
+    assert_eq!(bits(&volume), expected, "a reader's frame changed while later frames replayed");
+    assert!(host::solver_recording_counts(&host).1 > 0, "later frames must replay into the free slots");
+    session::close(&mut session);
+    host::close(&host);
+}
+
 fn solver_workload(solver: &str, resolution: [i64; 3], tier_b: bool, explicit_mask: bool, warm_budget: bool) {
     if !warm_budget && !enabled() { return; }
     let [nx, ny, nz] = resolution;
@@ -1237,7 +1269,7 @@ fn solver_workload(solver: &str, resolution: [i64; 3], tier_b: bool, explicit_ma
                 );
             }
         }
-        sample_line(&format!("host step {frame}: cook {cooked_ms:.3} ms; cook CPU {cpu_ms:?} ms; {allocations} thread allocations; {bytes} process bytes"));
+        sample_line(&format!("host step {frame}: cook {cooked_ms:.3} ms; cook CPU {cpu_ms:?} ms; {allocations} thread allocations; {bytes} process bytes; (recordings, replays) {:?}", host::solver_recording_counts(&host)));
         assert_eq!(volume::resolution(&payload::volume(&cooked.payload).unwrap()), resolution);
         assert!(after.resident_dispatches > before.resident_dispatches && time > 0.0, "frame {frame} must execute on the device");
         sample_line(&format!("frame {frame}: wall {wall:.3} ms, GPU {time:.3} ms, {} resident dispatches, {} payload bytes, {} status reads, {} submissions, {} host waits",
@@ -1363,7 +1395,7 @@ fn scene_workload() {
         }
         let wall = started.elapsed().as_secs_f64() * 1e3;
         let after = ogpu::gpu_timing(&queue);
-        sample_line(&format!("host step {frame}: cook {cooked_ms:.3} ms; cook CPU {cpu_ms:?} ms; {allocations} thread allocations; {bytes} process bytes"));
+        sample_line(&format!("host step {frame}: cook {cooked_ms:.3} ms; cook CPU {cpu_ms:?} ms; {allocations} thread allocations; {bytes} process bytes; (recordings, replays) {:?}", host::solver_recording_counts(&host)));
         sample_line(&format!("scene step {frame}: wall {wall:.3} ms, GPU {:.3} ms, {} submissions, {} host waits, {} payload bytes",
             (after.gpu_seconds - timing.gpu_seconds) * 1e3,
             after.submitted_epoch - timing.submitted_epoch, after.host_waits - timing.host_waits,
@@ -1627,6 +1659,7 @@ fn main() {
         ("gpu_lowering_shader_hash_ink", || lowering_shader_hash("ink", [16; 3], 0x23e241c3ff159e79)),
         ("gpu_smoke_step_keeps_state_resident", || step_keeps_state_resident("smoke", 32, false, 1)),
         ("gpu_smoke_8_replay_drift_free", gpu_smoke_8_replay_drift_free),
+        ("gpu_smoke_replay_held_payload_bit_exact", solver_replay_leaves_a_held_payload_bit_exact),
         ("gpu_smoke_128_step_keeps_state_resident", || solver_workload("smoke", [128; 3], false, false, true)),
         ("gpu_smoke_b_step_keeps_state_resident", || step_keeps_state_resident("smoke", 64, true, 1)),
         ("gpu_open_smoke_b_step_keeps_state_resident", || step_keeps_state_resident_extra("smoke", 64, true, 1, " :open_top true")),

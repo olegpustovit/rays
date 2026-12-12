@@ -370,6 +370,77 @@ fn solver_revision() -> u64 {
     NEXT_SOLVER_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// What the ring keeps for a step it may replay: the payload the step published and the state writes it made.
+/// `owner` and `revision` name the solver node and its graph and input version, so only that solver replays it.
+struct ReplayEntry {
+    payload: payload::T,
+    writes: E::StepWrites,
+    owner: u64,
+    revision: u64,
+}
+
+impl flow_ir::flow_ir::gpu::Replay for ReplayEntry {
+    /// Idle when no reader holds the published volume: its payload is the only strong reference to it.
+    fn idle(&self) -> bool {
+        matches!(&self.payload, payload::T::Volume(volume) if volume::holders(volume) == 1)
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Replay is opt-in (`RAYS_SOLVER_REPLAY=1`) until the gate passes bit-exact.
+static REPLAY_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns replay on for this process (the solver benchmark's replay cases).
+pub fn enable_replay() {
+    REPLAY_FORCED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn replay_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    REPLAY_FORCED.load(std::sync::atomic::Ordering::Relaxed)
+        || *ON.get_or_init(|| std::env::var_os("RAYS_SOLVER_REPLAY").is_some_and(|value| value == "1"))
+}
+
+/// Replays the solver's last step from the ring when this node's cached entry for the next slot pair fits: the
+/// frame after the last one, the same revision and a clean state. Installs the entry's writes in place and
+/// returns its payload, with no evaluation and no scope.
+fn replay_step(cooked: &mut CookState, gpu: &gpu::Config, frame: i64) -> Result<Option<Cooked>, Diagnostic> {
+    if cooked.last.as_ref().map(|(previous, _)| previous + 1) != Some(frame) || !E::replay_clean(&cooked.state) {
+        return Ok(None);
+    }
+    let Some(backend) = gpu.backend.as_ref() else { return Ok(None) };
+    let (owner, revision) = (cooked.owner, cooked.revision);
+    let accept = |found: &dyn flow_ir::flow_ir::gpu::Replay| {
+        found.as_any().downcast_ref::<ReplayEntry>().is_some_and(|entry| entry.owner == owner && entry.revision == revision)
+    };
+    let Some(found) = backend.solver_replay(&accept) else { return Ok(None) };
+    let Some(entry) = found.as_any().downcast_ref::<ReplayEntry>() else { return Ok(None) };
+    let _install = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Publish);
+    E::transaction(&cooked.state, &mut || {
+        E::replay_writes(&cooked.state, &entry.writes, frame);
+        Ok(())
+    })?;
+    let payload = entry.payload.clone();
+    check_replay(cooked, frame, &payload);
+    cooked.last = Some((frame, payload.clone()));
+    Ok(Some(Cooked { payload, instances: None }))
+}
+
+/// The drift check: compares this evaluated or replayed step with the previous one (`RAYS_SOLVER_REPLAY_CHECK`).
+fn check_replay(cooked: &mut CookState, frame: i64, payload: &payload::T) {
+    if !replay_check() { return; }
+    let next = replay_frame(&cooked.state, payload);
+    if let Some(previous) = cooked.replay.as_ref() {
+        REPLAY_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(drift) = replay_drift(previous, &next) {
+            panic!("solver replay drift at frame {frame}: {drift}");
+        }
+    }
+    cooked.replay = Some(next);
+}
+
 /// What a warm replay of one evaluated step must reproduce: the state plane after the step and the
 /// published grids' component counts and lengths.
 struct ReplayFrame {
@@ -435,6 +506,8 @@ struct CookState {
     ink_substeps: flow_ir::core_exec::InkSubsteps,
     last: Option<(i64, payload::T)>,
     replay: Option<ReplayFrame>,
+    /// Names this solver node in the ring's cached entries.
+    owner: u64,
 }
 
 #[cfg(test)]
@@ -479,7 +552,7 @@ pub fn node(
     let sources_owned = sources.to_vec();
     let state_owned = state.cloned();
     let cooked = cooked_state_gpu.cloned().map(|gpu| (
-        Mutex::new(CookState { state: E::create_state(), revision: solver_revision(), inputs: Vec::with_capacity(inputs.len()), epoch: 0, ink_substeps: Default::default(), last: None, replay: None }), gpu,
+        Mutex::new(CookState { state: E::create_state(), revision: solver_revision(), inputs: Vec::with_capacity(inputs.len()), epoch: 0, ink_substeps: Default::default(), last: None, replay: None, owner: solver_revision() }), gpu,
     ));
     let elems_owned = elems.map(|e| e.to_vec());
     let mut deps = ak::dependencies(&data_val);
@@ -527,6 +600,12 @@ pub fn node(
                         return Ok(Cooked { payload: payload.clone(), instances: None });
                     }
                     state.last = None;
+                }
+            }
+            if let Some((cooked, gpu)) = active.as_mut().filter(|_| !op_owned.contains("ink")) {
+                // ponytail: ink transport keeps its substep history outside the state, so it always evaluates.
+                if let Some(hit) = replay_step(cooked, *gpu, frame)? {
+                    return Ok(hit);
                 }
             }
             let vols = lookup(payloads, &sources_owned);
@@ -649,19 +728,17 @@ pub fn node(
                 options.resident = scope.as_ref().map(|s| s.executor().clone());
                 result = step(&options, None);
             }
+            if let (Some(scope), Ok(step)) = (&scope, &result) {
+                if replay_enabled() && !op_owned.contains("ink") {
+                    if let Some(writes) = E::capture_writes(&cooked.state) {
+                        scope.solver_publish(Arc::new(ReplayEntry { payload: step.payload.clone(), writes, owner: cooked.owner, revision: cooked.revision }));
+                    }
+                }
+            }
             if let Some(scope) = scope { scope.executor().close(); }
             let result = result?;
             cooked.last = Some((frame, result.payload.clone()));
-            if replay_check() {
-                let next = replay_frame(&cooked.state, &result.payload);
-                if let Some(previous) = cooked.replay.as_ref() {
-                    REPLAY_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if let Some(drift) = replay_drift(previous, &next) {
-                        panic!("solver replay drift at frame {frame}: {drift}");
-                    }
-                }
-                cooked.replay = Some(next);
-            }
+            check_replay(&mut cooked, frame, &result.payload);
             Ok(result)
         }),
     ))
