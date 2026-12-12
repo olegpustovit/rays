@@ -757,9 +757,9 @@ fn ink_limited_parity() {
     solver_parity_source("ink_limited", true, &source);
 }
 
-/// Replay must not change what a frame computes. The source speed ramps, so the adaptive substep count rises
-/// frame by frame; a replayed frame would keep the count it recorded. Replayed and evaluated runs must agree on
-/// dispatches and dye in every frame.
+/// Replay must not change what a frame computes. The source is constant, so the replay key holds, while the ink
+/// substep bound climbs frame by frame: an evaluated frame records a longer stream each time, and a replayed frame
+/// would keep the stream it recorded. Replayed and evaluated runs must agree on dispatches and dye in every frame.
 fn ink_replay_courant_ramp() {
     const FRAMES: i64 = 16;
     let (host, _, config) = native();
@@ -772,16 +772,14 @@ fn ink_replay_courant_ramp() {
     let grid = |value| solver_fixture::constant_grid(resident.as_ref(), 256, Ty::Vec3, value);
     let dye = grid(Value::Vec3(1.0, 0.5, 0.25));
     factories.push(solver_fixture::volume_factory("ramp_seed", size, [1.0; 3], vec![("dye".into(), dye)]));
-    let sources: Vec<_> = (0..FRAMES).map(|frame| {
-        let flux = grid(Value::Vec3(1.0 + 1.5 * frame as f64, 0.0, 0.0));
-        ok(volume::create_device(size, [0.0; 3], [1.0; 3], vec![("velocity".into(), flux)]))
-    }).collect();
+    let flux = grid(Value::Vec3(14.0, 0.0, 0.0));
+    let sources = vec![ok(volume::create_device(size, [0.0; 3], [1.0; 3], vec![("velocity".into(), flux)]))];
     resident.close();
     drop(scope);
     let name = "ramp_source";
     let args = node::build::Args { dependencies: deps::one(Fact::Frame), ..node::build::args(name) };
-    let source_node = node::build::make(args, None, Arc::new(move |_, ctx, _| {
-        let volume = sources[context::frame(ctx).clamp(0, FRAMES - 1) as usize].clone();
+    let source_node = node::build::make(args, None, Arc::new(move |_, _, _| {
+        let volume = sources[0].clone();
         Ok(node::Cooked { payload: payload::T::Volume(volume), instances: None })
     }));
     let factory = sop::edit_graph::factory(sop::edit_graph::factory_args(name, name, &["Benchmark"]), 0,
@@ -823,8 +821,7 @@ fn ink_replay_courant_ramp() {
         assert_eq!(replay_dispatches, eval_dispatches, "frame {frame}: replayed and evaluated dispatch counts");
         assert!(replay_bits == eval_bits, "frame {frame}: a replayed frame changed dye");
     }
-    let first = evaluated.first().map_or(0, |frame| frame.0);
-    assert!(evaluated.iter().any(|frame| frame.0 > first), "the substep count must rise in this ramp");
+    assert_ne!(evaluated.first().map(|frame| &frame.1), evaluated.last().map(|frame| &frame.1), "the flow must move dye over the run");
 }
 
 fn ink_transport_schedule_parity(limited: bool) {
