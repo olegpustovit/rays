@@ -832,3 +832,7 @@ These five failures reproduce on pre-volume `afe0b4b8c` with the atlas cases run
   14,165 pixels. The fixture allows less than 0.5% of pixels to differ by that amount.
 - `source_netwerk_fixture_overview` and `source_netwerk_fixture_zoom` each
   dispatch four extra regions across the still-camera frames. The expected count is zero.
+
+## Resident solver validation
+
+- On macOS, `cargo t -p flow_sop` timed out after four minutes. A separate `--list` run was still compiling `rdk_geom` and `flow_ir` under the runner's build subprocess. No test case had started.

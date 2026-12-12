@@ -45,21 +45,31 @@ fn cook(session: &mut session::T, root: &node::T, frame: i64) -> session::Output
 }
 
 fn solver_range_plan_matches_general_binding() {
-    solver_plan_parity(false);
+    solver_plan_parity(None);
 }
 
 fn solver_plan_rerecords_after_dt_edit() {
-    solver_plan_parity(true);
+    solver_plan_parity(Some((":dt 0.04", ":dt 0.09")));
 }
 
-fn solver_plan_parity(edit: bool) {
+fn solver_plan_rerecords_after_graph_edit() {
+    solver_plan_parity(Some((
+        "(sop/volume_pack (box 0.5))",
+        r#"(sop/volume_with_grid (sop/volume_pack (box 0.5)) "density" (array/float 768 0.75))"#,
+    )));
+}
+
+fn solver_plan_parity(edit: Option<(&str, &str)>) {
     use flow_syntax::cook_profile::{Capture, Phase};
 
     let (host, _, config) = native();
     let source = solver_source("smoke", [8, 12, 8], 3, true)
         .replace(" :solid (array/float n 0.0)", "")
         .replace(":dt 0.04", ":dt 0.04 :turbulence 0.2");
-    let edited = edit.then(|| root(&source.replace(":dt 0.04", ":dt 0.09"), "simulation", config.clone()));
+    let edited = edit.map(|(old, new)| {
+        assert_eq!(source.matches(old).count(), 1);
+        root(&source.replacen(old, new, 1), "simulation", config.clone())
+    });
     let root = root(&source, "simulation", config);
     let snapshot = |volume| {
         volume::materialise(&volume).unwrap();
@@ -75,12 +85,12 @@ fn solver_plan_parity(edit: bool) {
         let mut retained = Vec::new();
         let original_counts = host::solver_recording_counts(&host);
         let mut edit_counts = original_counts;
-        for frame in 0..if edit { 8 } else { 6 } {
+        for frame in 0..if edited.is_some() { 8 } else { 6 } {
             let active = edited.as_ref().filter(|_| frame >= 4).unwrap_or(&root);
-            if edit && frame == 4 { edit_counts = host::solver_recording_counts(&host); }
+            if edited.is_some() && frame == 4 { edit_counts = host::solver_recording_counts(&host); }
             let capture = Capture::start(mem_sys::local_alloc_count);
             let cooked = cook(&mut session, active, frame);
-            if edit && enabled && frame == 4 {
+            if edited.is_some() && enabled && frame == 4 {
                 assert_eq!(host::solver_recording_counts(&host), edit_counts, "an edited solver starts with a cold recording");
             }
             if frame >= 4 {
@@ -94,7 +104,7 @@ fn solver_plan_parity(edit: bool) {
                 frames.push(snapshot(volume));
             }
         }
-        if edit && enabled && cfg!(any(windows, target_os = "linux")) {
+        if edited.is_some() && enabled && cfg!(any(windows, target_os = "linux")) {
             assert!(edit_counts.0 > original_counts.0, "original graph must record before the edit");
             assert!(host::solver_recording_counts(&host).0 > edit_counts.0, "edited graph must record again");
         }
@@ -1603,6 +1613,7 @@ fn main() {
         ("resident_volume_uses_device_budget", resident_volume_uses_device_budget),
         ("solver_range_plan_matches_general_binding", solver_range_plan_matches_general_binding),
         ("solver_plan_rerecords_after_dt_edit", solver_plan_rerecords_after_dt_edit),
+        ("solver_plan_rerecords_after_graph_edit", solver_plan_rerecords_after_graph_edit),
         ("gpu_lowering_profile_smoke", || lowering_profile("smoke", [32; 3])),
         ("gpu_lowering_profile_ink", || lowering_profile("ink", [16; 3])),
         ("gpu_lowering_shader_hash_smoke", || lowering_shader_hash("smoke", [32; 3], 0xdafab733b103b4be)),
