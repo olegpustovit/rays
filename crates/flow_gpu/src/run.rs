@@ -502,6 +502,23 @@ struct State {
     verdicts: Vec<(i64, Diagnostic)>,
 }
 
+#[derive(Default)]
+struct DispatchBuffers {
+    inputs: Vec<(usize, Buffer)>,
+    outputs: Vec<Buffer>,
+    gathers: Vec<Buffer>,
+}
+
+struct DispatchScratch<'a>(std::cell::RefMut<'a, DispatchBuffers>);
+
+impl Drop for DispatchScratch<'_> {
+    fn drop(&mut self) {
+        self.0.inputs.clear();
+        self.0.outputs.clear();
+        self.0.gathers.clear();
+    }
+}
+
 struct Data {
     device: Device,
     queue: Queue,
@@ -516,6 +533,7 @@ struct Data {
     materialised: Arc<AtomicI64>,
     materialised_bytes: Arc<AtomicI64>,
     state: RefCell<State>,
+    dispatch_buffers: RefCell<DispatchBuffers>,
 }
 
 #[derive(Clone)]
@@ -697,6 +715,7 @@ pub fn create_owned(pool_: Option<&Pool>, device: &Device, queue: &Queue, pipeli
         own_pool,
         materialised: Arc::new(AtomicI64::new(0)),
         materialised_bytes: Arc::new(AtomicI64::new(0)),
+        dispatch_buffers: RefCell::new(DispatchBuffers::default()),
         state: RefCell::new(State {
             inputs: kernel.input_widths.iter().map(|_| slot()).collect(),
             outputs: kernel.output_widths.iter().map(|_| slot()).collect(),
@@ -1036,7 +1055,8 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
     if o.commands.is_none() && st.last_epoch > b::completed_epoch(&d.queue) {
         gpu(b::complete_through(&d.queue, st.last_epoch))?;
     }
-    let mut buffers = Vec::with_capacity(n_inputs);
+    let mut scratch = DispatchScratch(d.dispatch_buffers.borrow_mut());
+    let DispatchBuffers { inputs: buffers, outputs, gathers } = &mut *scratch.0;
     for index in 0..n_inputs {
         if index_input(index) { continue; }
         match bound(index as i64) {
@@ -1066,16 +1086,17 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
             }
         }
     }
-    let outputs: Vec<Buffer> = match &o.into {
-        Some((output, _)) if st.outputs.len() == 1 + o.into_more.len() => std::iter::once(output.clone()).chain(o.into_more.iter().cloned()).collect(),
-        _ => {
-            let mut v = Vec::new();
-            for k in 0..st.outputs.len() {
-                v.push(ensure(d, &mut st.outputs[k], &mut st.creations, true, values.count * kernel.output_widths[k] * 4)?);
-            }
-            v
+    match &o.into {
+        Some((output, _)) if st.outputs.len() == 1 + o.into_more.len() => {
+            outputs.push(output.clone());
+            outputs.extend(o.into_more.iter().cloned());
         }
-    };
+        _ => {
+            for k in 0..st.outputs.len() {
+                outputs.push(ensure(d, &mut st.outputs[k], &mut st.creations, true, values.count * kernel.output_widths[k] * 4)?);
+            }
+        }
+    }
     let status = match &o.status {
         Some(buffer) if o.commands.is_some() && !reset_status => buffer.clone(),
         Some(_) => return error("External GPU status requires caller-owned commands and status reset."),
@@ -1137,7 +1158,6 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
         Some(buffer)
     };
     // the tables gathers read, uploaded when their array changed
-    let mut gathers: Vec<Buffer> = Vec::new();
     for k in 0..st.gathers.len() {
         let u = kernel.gathers[k].0;
         match bound_table(u) {
@@ -1192,7 +1212,7 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
                 _ => None,
             };
             gpu(b::set_pipeline(&encoder, &compiled.pipeline))?;
-            for (index, buffer) in &buffers {
+            for (index, buffer) in buffers.iter() {
                 gpu(b::set_buffer(&encoder, *index as i64, buffer))?;
             }
             let index = n_inputs as i64;

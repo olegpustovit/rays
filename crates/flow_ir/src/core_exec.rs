@@ -371,6 +371,7 @@ struct State {
     id: u64,
     arena: Option<Arena>,
     values: Vec<Value>,
+    resident_args: Vec<Value>,
     /// allocated by the first builder, so a call that builds nothing pays nothing
     builders: Vec<Option<Arc<AtomicBool>>>,
     /// by region: a fused sibling's result, made by its group's first member in this pass
@@ -418,6 +419,7 @@ pub struct Prepared {
     body: Run,
     /// the locals of a large or all-scalar program, reused across calls
     pool: Mutex<Option<Vec<Value>>>,
+    resident_args_pool: Mutex<Vec<Value>>,
     pooled: bool,
     /// no state slot and no region: a failure leaves the evaluation state untouched
     stateless: bool,
@@ -1451,18 +1453,22 @@ fn prepare_invoke(packed_region: Packed, args: Vec<i64>, result: i64, on_device:
         // attribute through `device`, any other region there, its array kept
         let held = !st.kept.is_empty() && args.iter().any(|n| st.kept.contains(n));
         let argv = |st: &State| -> Vec<Value> { args.iter().map(|n| st.values[ix(*n)].clone()).collect() };
+        if st.resident.is_some() && (st.resident_on || (held && !on_device)) {
+            st.resident_args.extend(args.iter().map(|n| st.values[ix(*n)].clone()));
+        }
         let resident = match st.resident.clone() {
-            Some(r) if st.resident_on => match r.invoke(region, &argv(st), &st.values, &st.live)? {
+            Some(r) if st.resident_on => match r.invoke(region, &st.resident_args, &st.values, &st.live)? {
                 Some(value) => {
                     st.values[ix(result)] = value;
                     true
                 }
-                None => match device_fold(&*r, region, &argv(st), &st.live)? {
+                None => match device_fold(&*r, region, &st.resident_args, &st.live)? {
                     Some(value) => {
                         st.values[ix(result)] = value;
                         true
                     }
                     None => {
+                        st.resident_args.clear();
                         for n in &args {
                             let value = host_value(&*r, &st.values[ix(*n)])?;
                             st.values[ix(*n)] = value;
@@ -1471,18 +1477,20 @@ fn prepare_invoke(packed_region: Packed, args: Vec<i64>, result: i64, on_device:
                     }
                 },
             },
-            Some(r) if held && !on_device => match r.invoke(region, &argv(st), &st.values, &st.live)? {
+            Some(r) if held && !on_device => match r.invoke(region, &st.resident_args, &st.values, &st.live)? {
                 Some(value) => {
                     st.values[ix(result)] = value;
                     true
                 }
                 None => {
+                    st.resident_args.clear();
                     release_kept(&*r, st)?;
                     false
                 }
             },
             _ => false,
         };
+        st.resident_args.clear();
         if resident { return Ok(()); }
         // A resident step reruns its host regions every cook. One over unchanged host arrays (a
         // constant source grid, such as a solid mask) reuses its last value instead of rescanning
@@ -2900,6 +2908,7 @@ fn prepare_impl(program: &Program, clobber: bool, remember_loops: bool, approx: 
         program,
         body,
         pool: Mutex::new(None),
+        resident_args_pool: Mutex::new(Vec::new()),
         pooled,
         stateless,
         scalar,
@@ -2976,6 +2985,7 @@ fn new_state(prepared: &Prepared, values: Vec<Value>, arena: Option<Arena>, live
         id: STATE_IDS.fetch_add(1, Ordering::Relaxed),
         arena,
         values,
+        resident_args: Vec::new(),
         builders: Vec::new(),
         fused_done: Vec::new(),
         calls: call_counters(&prepared.program),
@@ -3017,6 +3027,9 @@ fn general_values(prepared: &Prepared, live: &Frame, o: &Options) -> Result<Valu
     };
     let arena = arena_for(prepared, o.resident.is_some());
     let mut st = new_state(prepared, values, arena, live, o);
+    if o.resident.is_some() {
+        st.resident_args = std::mem::take(&mut *prepared.resident_args_pool.lock().unwrap());
+    }
     let before = o.resident.as_ref().and_then(|r| r.work_stamp());
     let result = (|| -> Result<Value, Diagnostic> {
         (prepared.body)(&mut st)?;
@@ -3028,6 +3041,10 @@ fn general_values(prepared: &Prepared, live: &Frame, o: &Options) -> Result<Valu
         if program.results.len() != 1 { return Err(v::fail("E_CORE", "Expected one core result.")); }
         Ok(st.values[ix(program.results[0])].clone())
     })();
+    if o.resident.is_some() {
+        st.resident_args.clear();
+        *prepared.resident_args_pool.lock().unwrap() = std::mem::take(&mut st.resident_args);
+    }
     if prepared.pooled {
         if o.resident.is_some() {
             // Returned values and committed state own their handles. Keeping
