@@ -157,7 +157,7 @@ pub use crate::volume::{SceneVolume, Temperature, Volume};
 
 struct VolumeTables {
     description: Volume,
-    density: Buffer,
+    density: Option<Buffer>,
     majorants: Buffer,
     temperature: Option<Buffer>,
     flow: Option<Buffer>,
@@ -168,7 +168,7 @@ struct VolumeTables {
 
 impl VolumeTables {
     fn destroy(&self) {
-        let _ = b::destroy_buffer(&self.density);
+        if let Some(density) = &self.density { let _ = b::destroy_buffer(density); }
         let _ = b::destroy_buffer(&self.majorants);
         if self.source.is_none() && let Some(t) = &self.temperature { let _ = b::destroy_buffer(t); }
         if let Some(flow) = &self.flow { let _ = b::destroy_buffer(flow); }
@@ -1641,7 +1641,7 @@ fn lisp_table(t: &PathTracer, tables: &crate::mesh_build::Tables, geo: &Buffer, 
         "voldensity" | "volmajorants" | "voltemperature" | "volflow" => {
             let v = t.volume.as_ref().expect("volume table");
             let table = match name {
-                "voldensity" => &v.density,
+                "voldensity" => v.density.as_ref().unwrap_or(&v.majorants),
                 "volmajorants" => &v.majorants,
                 "volflow" => v.flow.as_ref().expect("flow map table"),
                 _ => v.temperature.as_ref().expect("temperature table"),
@@ -2008,13 +2008,19 @@ pub fn set_volume(t: &mut PathTracer, volume: Option<&Volume>) -> Result<(), Str
         let flow = match upload_volume_flow(&t.device, v) {
             Ok(buffer) => buffer,
             Err(error) => {
-                VolumeTables { description: v.clone(), density, majorants, temperature, flow: None, sampled_density: None, source: None }.destroy();
+                VolumeTables { description: v.clone(), density: Some(density), majorants, temperature, flow: None, sampled_density: None, source: None }.destroy();
                 return Err(error);
             }
         };
         let sampled_density = volume_texture_enabled(v).then(|| {
             crate::volume_prepare::SampledDensity::from_host(&t.device, &t.queue, v.resolution, &v.density)
         }).and_then(|result| volume_texture_result(t, result));
+        let density = if sampled_density.is_some() {
+            let _ = b::destroy_buffer(&density);
+            None
+        } else {
+            Some(density)
+        };
         Some(VolumeTables { description: v.clone(), density, majorants, temperature, flow, sampled_density, source: None })
     } else if t.volume.is_some() {
         None
@@ -2074,7 +2080,7 @@ pub fn set_scene_volume(t: &mut PathTracer, volume: Option<&SceneVolume>) -> Res
         let (density, majorants) = t.volume_prepare.as_ref().unwrap().prepare(&t.device, &t.queue, &volume, &baked.density)?;
         let temperature = volume.description.temperature.as_ref().and_then(|_| baked.temperature.take());
         install_volume(t, Some(VolumeTables {
-            description: volume.description, density, majorants, temperature, flow: None, sampled_density: None, source: None,
+            description: volume.description, density: Some(density), majorants, temperature, flow: None, sampled_density: None, source: None,
         }));
         return Ok(());
     }
@@ -2092,10 +2098,11 @@ pub fn set_scene_volume(t: &mut PathTracer, volume: Option<&SceneVolume>) -> Res
     }
     prepare_scene_volume(t)?;
     let (density, majorants) = t.volume_prepare.as_ref().unwrap().prepare(&t.device, &t.queue, volume, &source_density)?;
+    let temperature_uses_density = volume.description.temperature.is_some() && source_temperature.is_none();
     let temperature = volume.description.temperature.as_ref().map(|_| source_temperature.unwrap_or_else(|| density.clone()));
     let mut tables = VolumeTables {
         description: volume.description.clone(),
-        density,
+        density: Some(density),
         majorants,
         temperature,
         flow: None,
@@ -2108,8 +2115,13 @@ pub fn set_scene_volume(t: &mut PathTracer, volume: Option<&SceneVolume>) -> Res
     };
     if volume_texture_enabled(&tables.description) {
         tables.sampled_density = volume_texture_result(t, crate::volume_prepare::SampledDensity::from_buffer(
-            &t.device, &t.queue, tables.description.resolution, &tables.density,
+            &t.device, &t.queue, tables.description.resolution, tables.density.as_ref().expect("prepared density"),
         ));
+        if tables.sampled_density.is_some() && !temperature_uses_density
+            && let Some(density) = tables.density.take()
+        {
+            let _ = b::destroy_buffer(&density);
+        }
     }
     install_volume(t, Some(tables));
     Ok(())

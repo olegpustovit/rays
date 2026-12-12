@@ -1088,6 +1088,14 @@ pub fn device_limits(t_: &WorkspaceGpu) -> Option<(i64, i64, bool)> {
     }
 }
 
+/// Release idle solver scratch while leaving the published frame and solver
+/// state resident. Call at a completed cook boundary on the initial domain.
+pub fn trim_resident_scratch(t_: &WorkspaceGpu) -> i64 {
+    let d = &*t_.0;
+    assert!(on_owner(d), "Workspace_gpu.trim_resident_scratch: initial domain required");
+    d.owner.borrow().as_ref().map_or(0, |(_, host)| h::trim_resident_scratch(host))
+}
+
 /// The frame boundary's read: an owner with no host yet holds nothing, and a lease per frame is
 /// not free.
 pub fn device_bytes(t_: &WorkspaceGpu) -> i64 {

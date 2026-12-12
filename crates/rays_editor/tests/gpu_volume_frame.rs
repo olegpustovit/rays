@@ -95,6 +95,7 @@ fn gpu_refined_ink_trace_host_footprint() {
     let readback = host::stats(&rig.host).payload_readback_bytes;
     let cooked = cook(&mut rig, 0);
     let output_is_resident = !volume::device(&cooked).is_empty() && !volume::on_host(&cooked);
+    let scratch_released = host::trim_resident_scratch(&rig.host);
     let vol = rays_editor::cook::volume_of_sop(&cooked).unwrap();
     let medium = rays::volume::Medium {
         look: rays::volume::Look { cubic_density: true, ..Default::default() },
@@ -117,11 +118,16 @@ fn gpu_refined_ink_trace_host_footprint() {
     let rust_peak = mem_sys::peak_allocated_bytes() - rust_baseline;
     let reads = host::stats(&rig.host).payload_readback_bytes - readback;
     let materialisations = volume::materialisations() - materialised;
-    trace::destroy(&mut tracer);
+    trace::set_scene_volume(&mut tracer, None).unwrap();
     drop((cooked, scene, volume));
+    let warm = cook(&mut rig, 1);
+    let warm_is_resident = !volume::device(&warm).is_empty() && !volume::on_host(&warm);
+    drop(warm);
+    trace::destroy(&mut tracer);
     close(rig);
 
-    assert!(output_is_resident);
+    assert!(output_is_resident && warm_is_resident);
+    assert!(scratch_released > 0, "offline tracing should release idle solver buffers");
     assert_eq!(materialisations, 0);
     assert_eq!(reads, 0);
     println!("refined ink cook plus trace: private footprint delta {footprint:?}, Rust peak increase {rust_peak}");

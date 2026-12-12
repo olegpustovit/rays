@@ -3284,6 +3284,21 @@ pub fn validate_topology(t: &T, vertices: (&Buffer, i64), offsets: (&Buffer, i64
     run::validate_topology(&move |bytes| t2.0.validation_bytes.set(t2.0.validation_bytes.get() + bytes), &queue_of(t), &t.0.pipelines, vertices, offsets, kinds, &status, point_count, max_polygon_size)
 }
 
+/// Release reusable solver scratch after a cook has settled. Published
+/// outputs live in the held pool, separate from the idle slot buffers.
+pub fn trim_resident_scratch(t: &T) -> i64 {
+    assert!(live(t), "Host.trim_resident_scratch: open creating domain required");
+    let device = device_of(t);
+    let before = b::allocated_size(&device);
+    for (_, site) in t.0.sites.borrow().iter() {
+        for slot in site.slots.borrow().iter() {
+            purge(slot);
+        }
+    }
+    run::trim_free(&t.0.shared, i64::MAX);
+    before - b::allocated_size(&device)
+}
+
 /// Close before releasing the caller's GPU lease.
 pub fn close(t: &T) {
     let d = &*t.0;
