@@ -836,3 +836,6 @@ These five failures reproduce on pre-volume `afe0b4b8c` with the atlas cases run
 ## Resident solver validation
 
 - On macOS, `cargo t -p flow_sop` timed out after four minutes. A separate `--list` run was still compiling `rdk_geom` and `flow_ir` under the runner's build subprocess. No test case had started.
+## Inherited test failures
+
+- `flow_eval` `test_op::every_operator_shape_and_arithmetic` asserts `op::all().len() == 204`, but the table has 205. The extra entry is `ink/transport_plan`, added by `f3dea2a9d` ("Schedule warm ink transport in one GPU submission") without updating the count. Not edited here: the count should change only with a review that the operator is intended for the sweep. Reproduces alone with `cargo t -p flow_eval every_operator_shape_and_arithmetic`.
