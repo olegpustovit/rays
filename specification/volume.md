@@ -181,7 +181,15 @@ With a positive `:density_transition`, the refined solver maps display density t
 smoothstep between `:density_threshold` and `:density_threshold + :density_transition`.
 The remap runs in the output kernel and leaves the carried dye unchanged. A zero
 transition preserves the summed dye density.
-The default `:dye_advection "linear"` retains the semi-Lagrangian transport and mass correction.
+For `"limited"` and `"donor"`, a positive `:detail_strength` adds seeded
+curl noise to the fine dye face velocities. Its scalar potential is weighted
+by the interpolated magnitude of coarse vorticity. `:detail_scale` sets the
+noise lattice spacing in fine cells measured along the widest cell axis,
+and `:detail_seed` selects the field. This adds a discrete curl with zero
+normal velocity at the box walls. The solver includes the detail in its
+Courant limit and leaves the coarse pressure and velocity step untouched.
+The default strength is zero. The default `:dye_advection "linear"`
+retains the semi-Lagrangian transport and mass correction.
 A positive `:flow_cycle` attaches displacements from the same coarse velocity step to the fine density output.
 
 Graph projection of these nodes (the volume port type and colour, the slice preview, function zones with a typed

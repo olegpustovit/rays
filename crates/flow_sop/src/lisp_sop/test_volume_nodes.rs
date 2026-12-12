@@ -686,7 +686,8 @@ fn refined_ink_node_projects_and_cooks_both_output_grids() {
         (sop/ink_solve_refined (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 2.0))
           (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 4.0))
           :dt 0.25 :sweeps 2 :dye_advection "limited" :confinement 1.0 :viscosity 0.005
-          :density_threshold 2.5 :density_transition 2.0 :flow_cycle 0.25))
+          :density_threshold 2.5 :density_transition 2.0 :flow_cycle 0.25
+          :detail_strength 0.35 :detail_scale 3.0 :detail_seed 7))
       (graph flow :context sop
         (sop/ink_solve_refined (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 2.0))
           (sop/volume_pack (seed_flow)) (sop/volume_pack (seed_dye 4.0))
@@ -715,6 +716,40 @@ fn refined_ink_node_projects_and_cooks_both_output_grids() {
                 }
             }
             sop::session::close(&mut session);
+        }
+    }
+}
+
+#[test]
+fn refined_ink_detail_keeps_closed_faces_and_zero_divergence() {
+    let source = r#"(workspace detail_flux
+      (graph detail :context sop
+        (let* [v (volume_shape [4 4 4] [0 0 0] [1 2 3])
+               d (volume_shape [8 8 8] [0 0 0] [1 2 3])
+               base (array/vec3 64 [0.0 0.0 0.0])
+               spin (exact (grid_map v (fn [(p : vec3)] (+ 0.2 (* p.x p.y)))))
+               flux (fn [(strength : float) (seed : int)]
+                      (ink_refine_flux v d base spin {:strength strength :scale 4.0 :seed seed}))
+               a (flux 0.5 31)
+               b (flux 0.5 32)
+               off (flux 0.0 31)]
+          (sop/volume_pack (exact (assoc (assoc (assoc (assoc d :a a) :b b) :off off)
+                                  :divergence (fluid_divergence d a)))))))"#;
+    let node = lisp_sop::workspace_node(&[], source);
+    let output = cook_volume(1, &node);
+    let parallel = cook_volume(8, &node);
+    let values = |output: &volume::T, key| volume::find(output, key).unwrap().values.clone();
+    let a = values(&output, "a");
+    assert_eq!(a, values(&parallel, "a"));
+    assert_ne!(a, values(&output, "b"));
+    assert!(a.iter().any(|&v| v.abs() > 1e-3));
+    assert!(values(&output, "off").iter().all(|&v| v == 0.0));
+    assert!(values(&output, "divergence").iter().all(|&v| v.abs() < 1e-12));
+    for (i, face) in a.chunks_exact(3).enumerate() {
+        for (axis, coordinate) in [i % 8, i / 8 % 8, i / 64].into_iter().enumerate() {
+            if coordinate == 7 {
+                assert_eq!(face[axis], 0.0);
+            }
         }
     }
 }

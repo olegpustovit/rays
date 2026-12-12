@@ -318,14 +318,17 @@
                    (if (int/eq (fluid_neighbour s c (int/sub 0 i) (int/sub 0 j) (int/sub 0 k)) c) 0.0 1.0)))]
     (* h [(max (taps 1 0 0) 1.0) (max (taps 0 1 0) 1.0) (max (taps 0 0 1) 1.0)])))
 
+(defn fluid_curl_at :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (velocity : (array vec3)) (c : int)]
+  (let* [h (fluid_central_span s c)
+         diff (fn [(i : int) (j : int) (k : int)]
+                (- (array/nth velocity (fluid_neighbour s c i j k))
+                   (array/nth velocity (fluid_neighbour s c (int/sub 0 i) (int/sub 0 j) (int/sub 0 k)))))
+         x (/ (diff 1 0 0) h.x) y (/ (diff 0 1 0) h.y) z (/ (diff 0 0 1) h.z)]
+    [(- y.z z.y) (- z.x x.z) (- x.y y.x)]))
+
 (defn fluid_curl :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (velocity : (array vec3))]
-  (fluid_map_sparse_cells s (fn [(c : int)]
-    (let* [h (fluid_central_span s c)
-           diff (fn [(i : int) (j : int) (k : int)]
-                  (- (array/nth velocity (fluid_neighbour s c i j k))
-                     (array/nth velocity (fluid_neighbour s c (int/sub 0 i) (int/sub 0 j) (int/sub 0 k)))))
-           x (/ (diff 1 0 0) h.x) y (/ (diff 0 1 0) h.y) z (/ (diff 0 0 1) h.z)]
-      [(- y.z z.y) (- z.x x.z) (- x.y y.x)]))))
+  (fluid_map_sparse_cells s (fn [(c : int)] (fluid_curl_at s velocity c))))
 
 ; Vorticity confinement f = confinement * dx * (N x omega), N = grad|omega| / |grad|omega||
 ; (Fedkiw, Stam and Jensen 2001). The dx factor keeps the force resolution consistent: grid-scale

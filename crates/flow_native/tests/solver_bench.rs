@@ -631,6 +631,21 @@ fn refined_ink_donor_native_parity() {
     solver_parity_source("refined_ink_donor", false, source);
 }
 
+fn refined_ink_detail_native_parity() {
+    let source = r#"(workspace refined_detail
+      (defn flow :context sop [(speed : float)]
+        (let* [s (volume_shape [3 3 3] [0 0 0] [1 1 1])]
+          (sop/volume_pack (assoc s :velocity (exact (grid_map s (fn [(p : vec3)] (* speed [(- p.y 0.5) (- 0.5 p.x) 0.0]))))))))
+      (defn dye :context sop [(amount : float)]
+        (let* [s (volume_shape [6 6 6] [0 0 0] [1 1 1])
+               color (exact (grid_map s (fn [(p : vec3)] (if (< p.y 0.5) [amount 0.0 (* 0.2 amount)] [0 0 0]))))]
+          (sop/volume_pack (assoc s :dye color))))
+      (graph simulation :context sop
+        (sop/ink_solve_refined (flow -0.5) (dye 0.4) (flow -0.3) (dye 0.6)
+          :dt 0.05 :weight 0.45 :sweeps 2  :dye_advection "limited" :detail_strength 0.4 :detail_scale 4.0 :detail_seed 31)))"#;
+    solver_parity_source("refined_ink_detail", false, source);
+}
+
 /// Test-only probe. Set RAYS_TEST_FORCE_PARITY_FAIL=1 to panic after GPU close in
 /// solver_parity_source, verifying a mismatch cannot hang cargo-t on device Drop.
 fn force_parity_armed_from(value: Option<&str>) -> bool {
@@ -1243,6 +1258,7 @@ fn main() {
         ("volume_from_resident_points_weighted", || volume_from_resident_points(true)),
         ("gpu_ink_limited_transport_native_parity", ink_limited_transport_native_parity),
         ("gpu_refined_ink_donor_native_parity", refined_ink_donor_native_parity),
+        ("gpu_refined_ink_detail_native_parity", refined_ink_detail_native_parity),
         ("force_parity_probe_contract", force_parity_probe_contract),
         ("gpu_ink_a_step_native_parity", || solver_parity("ink", false)),
         ("gpu_ink_b_step_native_parity", || solver_parity("ink", true)),

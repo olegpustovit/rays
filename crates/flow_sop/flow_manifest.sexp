@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "f851136bb218677ce6fd4cfd56ea3c4c")
+  (digest "c00250b9529d8eafe438808bcbbfb824")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -3934,7 +3934,10 @@
         (field "density_threshold" "Density ramp start" (folder) (float (soft 0 2) (hard 0 nil)) (float 0) (primary false) (vec3))
         (field "density_transition" "Density ramp width" (folder) (float (soft 0 1) (hard 0 nil)) (float 0) (primary false) (vec3))
         (field "show_velocity" "Output velocity" (folder) (bool) (bool false) (primary false) (vec3))
-        (field "flow_cycle" "Flow-map advection per cycle" (folder) (float (soft 0 1) (hard 0 nil)) (float 0) (primary false) (vec3) (unit "s")))
+        (field "flow_cycle" "Flow-map advection per cycle" (folder) (float (soft 0 1) (hard 0 nil)) (float 0) (primary false) (vec3) (unit "s"))
+        (field "detail_strength" "Dye detail strength" (folder) (float (soft 0 2) (hard 0 nil)) (float 0) (primary false) (vec3))
+        (field "detail_scale" "Dye detail scale" (folder) (float (soft 2 16) (hard 2 nil)) (float 4) (primary false) (vec3) (unit "cells"))
+        (field "detail_seed" "Dye detail seed" (folder) (int (soft 0 1) (hard nil nil)) (int 0) (primary false) (vec3)))
       (outputs (output "vol" volume))
       (body lisp)
       (calls))
