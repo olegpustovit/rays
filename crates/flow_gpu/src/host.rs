@@ -1550,6 +1550,37 @@ impl Scope {
         arena.current.lease.clone()
     }
 
+    fn prime_slot_recordings(&self, arena: &mut SolverScratch, first: usize, next: usize) {
+        let Some(recording) = arena.slots.recording(first, next) else { return; };
+        let mut built = Vec::new();
+        for src in 0..arena.slots.len() {
+            for dst in 0..arena.slots.len() {
+                if src == dst || arena.slots.recording(src, dst).is_some() { continue; }
+                let replacement = [first, next].into_iter().zip([src, dst])
+                    .flat_map(|(old, new)| arena.slots.storage(old).iter().zip(arena.slots.storage(new)))
+                    .filter_map(|(old, new)| Some((b::buffer_id(old.as_ref()?), new.as_ref()?)))
+                    .collect::<HashMap<_, _>>();
+                let mut commands = recording.commands.clone();
+                for command in &mut commands {
+                    match command {
+                        b::ComputeCommand::Buffer(_, buffer) | b::ComputeCommand::Indirect(buffer, _, _) => {
+                            if let Some(new) = replacement.get(&b::buffer_id(buffer)) { *buffer = (*new).clone(); }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Ok(native) = b::record_compute(&self.queue, &commands) {
+                    built.push((src, dst, SlotRecording { commands, native }));
+                }
+            }
+        }
+        let ledger = self.s.borrow().ledger;
+        for (src, dst, recording) in built {
+            arena.slots.store_recording(src, dst, recording);
+            if ledger { eprintln!("resident-prime\t{src}\t{dst}"); }
+        }
+    }
+
     fn submit_solver_commands(&self, commands: &Commands, encoder: &ComputeEncoder) -> Result<b::Receipt, Diagnostic> {
         if let Some(tape) = b::take_deferred_compute(encoder) {
             let mut saved = self.t.0.solver_scratch.borrow_mut();
@@ -1568,6 +1599,7 @@ impl Scope {
                         let _ = b::abandon(commands);
                         arena.slots.store_recording(first, next, SlotRecording { commands: tape, native });
                         if self.s.borrow().ledger { eprintln!("resident-record\t{first}\t{next}"); }
+                        self.prime_slot_recordings(arena, first, next);
                         return Ok(receipt);
                     }
                 }
