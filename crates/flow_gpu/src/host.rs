@@ -254,6 +254,8 @@ struct SolverScratch {
     placeholders: HashMap<i64, Rc<Placeholder>>,
     slots: PublicationSlots,
     retired_slots: Vec<PublicationSlots>,
+    /// buffers of retired publication rings, still charged, reused by size by the next ring (capped)
+    spare: Vec<Buffer>,
     predecessor: Option<usize>,
 }
 
@@ -264,9 +266,10 @@ struct SlotRecording {
 
 type PublicationSlots = SolverSlots<Vec<Option<Buffer>>, SlotRecording>;
 
-fn close_publications(slots: &mut PublicationSlots) {
+/// Retired publication buffers go to `spare` (up to `keep`); the rest are destroyed.
+fn close_publications(slots: &mut PublicationSlots, spare: &mut Vec<Buffer>, keep: usize) {
     for buffer in slots.drain_storage().flatten().flatten() {
-        destroy_resident(&buffer);
+        if spare.len() < keep { spare.push(buffer); } else { destroy_resident(&buffer); }
     }
 }
 
@@ -277,13 +280,27 @@ impl SolverScratch {
         })
     }
 
-    fn create_publication(device: &b::Device, trace: &ScratchTrace) -> Result<Vec<Option<Buffer>>, Diagnostic> {
+    fn create_publication(device: &b::Device, trace: &ScratchTrace, spare: &mut Vec<Buffer>) -> Result<Vec<Option<Buffer>>, Diagnostic> {
+        // retired rings' buffers of the same size are reused (still charged): a source change that
+        // retires the ring must not destroy and recreate the same publication set
+        let mut reused: Vec<Option<Buffer>> = trace.outputs.iter().map(|value| {
+            if !value.published { return None; }
+            let at = spare.iter().rposition(|buffer| b::buffer_size(buffer) == value.bytes)?;
+            Some(spare.swap_remove(at))
+        }).collect();
         let mut buffers = Vec::with_capacity(trace.outputs.len());
-        let total = trace.outputs.iter().filter(|value| value.published).map(|value| value.bytes).sum();
-        run::admit(total)?;
-        for value in &trace.outputs {
+        let total: i64 = trace.outputs.iter().zip(&reused).filter(|(value, found)| value.published && found.is_none()).map(|(value, _)| value.bytes).sum();
+        if let Err(error) = run::admit(total) {
+            for buffer in reused.into_iter().flatten() { destroy_resident(&buffer); }
+            return Err(error);
+        }
+        for (index, value) in trace.outputs.iter().enumerate() {
             if !value.published {
                 buffers.push(None);
+                continue;
+            }
+            if let Some(buffer) = reused[index].take() {
+                buffers.push(Some(buffer));
                 continue;
             }
             let buffer = match b::create_mapped_buffer(device, BufferDescriptor {
@@ -292,7 +309,7 @@ impl SolverScratch {
             }) {
                 Ok(buffer) => buffer,
                 Err(error) => {
-                    for buffer in buffers.into_iter().flatten() { destroy_resident(&buffer); }
+                    for buffer in buffers.into_iter().flatten().chain(reused.into_iter().flatten()) { destroy_resident(&buffer); }
                     return Err(run::diagnostic(&error));
                 }
             };
@@ -1468,7 +1485,8 @@ impl Scope {
             let completed = b::completed_epoch(&self.queue);
             arena.retired_slots.retain_mut(|slots| {
                 if !slots.retired(completed) { return true; }
-                close_publications(slots);
+                let keep = 3 * arena.previous.outputs.iter().filter(|value| value.published).count();
+                close_publications(slots, &mut arena.spare, keep);
                 false
             });
             let revision = self.solver_revision.get();
@@ -1487,7 +1505,7 @@ impl Scope {
             if eligible && arena.previous.outputs.iter().any(|value| value.published) {
                 let previous_len = arena.slots.len();
                 let device = device_of(&self.t);
-                let mut create = || SolverScratch::create_publication(&device, &arena.previous);
+                let mut create = || SolverScratch::create_publication(&device, &arena.previous, &mut arena.spare);
                 // The solver and the session can each still own an earlier frame.
                 // Prime the three ordinary slots while the plan is cold.
                 if arena.slots.prime(3, &mut create).is_ok() {
@@ -1788,7 +1806,9 @@ impl Scope {
     }
 
     fn alloc_with_trim(&self, slot: &HSlot, bytes: i64, trim: bool, narrow: bool) -> Result<(Buffer, i64), Diagnostic> {
-        let max_capacity = if narrow { run::size_class(bytes) } else { 2 * bytes };
+        // a small request may take a nearby pooled size class: a 2x bound alone leaves a 3 KiB request
+        // unable to reuse an 8 KiB buffer that the pool holds, so it creates one every frame
+        let max_capacity = if narrow { run::size_class(bytes) } else { (2 * bytes).max(bytes + (16 << 10)) };
         let permitted = |buffer: &Buffer| !narrow || b::buffer_size(buffer) <= max_capacity;
         {
             let mut spare = slot.spare.borrow_mut();
@@ -4122,8 +4142,9 @@ pub fn close(t: &T) {
     run::close_pool(&d.shared);
     if let Some(mut arena) = solver_scratch {
         arena.release();
-        close_publications(&mut arena.slots);
-        for mut slots in arena.retired_slots { close_publications(&mut slots); }
+        close_publications(&mut arena.slots, &mut arena.spare, 0);
+        for mut slots in arena.retired_slots { close_publications(&mut slots, &mut arena.spare, 0); }
+        for buffer in arena.spare.drain(..) { destroy_resident(&buffer); }
     }
     let mut doomed: Vec<Buffer> = vec![];
     doomed.extend(d.iota.borrow_mut().take().map(|x| x.0));
