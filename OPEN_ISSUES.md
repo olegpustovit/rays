@@ -753,6 +753,13 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   same frame 127, trace cost was 193.61 ms/spp for linear, 378.52 ms/spp
   for hardware cubic, and 412.57 ms/spp for cubic with the prefilter.
   These timings exclude the solver cook and installation.
+- The selected frame 112 preview at 270x480 and 128 spp uses 21 staggered
+  releases and three initial sheets. It measured 71.60% coverage using
+  the blue-channel threshold, 11.32 blurred edge crossings and 2.60 px
+  median normal edge width. The reference measures 88.96%, 12.70 and
+  2.95 px by the same measures. The rear releases increased coverage
+  from 66.14% over the previous preview while keeping the fold edges
+  crisp. Coverage and edge count remain below the look targets.
 - On kyiv-win, one full-grid fused 1080x1920 export at eight samples per
   batch was stopped after free RAM fell from 11.72 GB to 2.85 GB in about
   one second. Renderer working set stayed near 2.15 GB. The one-sample

@@ -6,16 +6,19 @@
            along (+ (* (cos angle) q.x) (* (sin angle) q.z))
            across (- (* (cos angle) q.z) (* (sin angle) q.x))
            curved (- across (* bend (sin (+ (* 7.0 along) (* 6.0 q.y)))))
-           local [(/ along radii.x) (/ q.y radii.y) (/ curved radii.z)]
+           tilt (* 0.6 (sin (+ angle 0.2)))
+           upright (+ (* (cos tilt) q.y) (* (sin tilt) curved))
+           normal (- (* (cos tilt) curved) (* (sin tilt) q.y))
+           local [(/ along radii.x) (/ upright radii.y) (/ normal radii.z)]
            weight (max 0.0 (- 1.0 (dot local local)))]
       (* weight weight)))
 
   (defn still_water :context sop [(res : vec3) (origin : vec3) (size : vec3) (flow : bool)]
     (let* [s (volume_shape res origin size)
            initial (fn [(p : vec3)]
-                     (let* [a (sheet p [-0.12 0.31 0.13] [0.1295 0.1440 0.0331] 0.31 0.052)
-                            b (sheet p [0.13 0.11 -0.15] [0.1221 0.1296 0.0339] -0.48 -0.044)
-                            c (sheet p [-0.03 -0.21 0.09] [0.1332 0.1224 0.0323] 0.19 0.057)]
+                     (let* [a (sheet p [-0.12 0.31 0.13] [0.066 0.127 0.016] 0.31 0.052)
+                            b (sheet p [0.13 0.11 -0.15] [0.062 0.118 0.016] -0.48 -0.044)
+                            c (sheet p [-0.03 -0.21 0.09] [0.068 0.114 0.016] 0.19 0.057)]
                        (* (* 1.0 (+ (+ a b) c)) [0.15 0.55 0.95])))]
       (if flow (sop/volume_pack (assoc s :velocity (exact (grid_map s (fn [(p : vec3)] (* p 0.0))))))
         (sop/volume_pack (assoc s :dye (exact (grid_map s initial)))))))
@@ -24,41 +27,49 @@
     (let* [age (- frame start)]
       (max 0.0 (min 1.0 (min (/ age 8.0) (/ (- span age) 12.0))))))
 
-  ; Nine timed releases layer with the three initial sheets. The steady
-  ; counter-currents stretch their boundaries without injecting turbulent noise.
+  (defn release :context value
+    [(p : vec3) (frame : float) (center : vec3) (radii : vec3) (angle : float) (bend : float) (start : float) (span : float)]
+    (let* [amount (pulse frame start span)]
+      (if (> amount 0.0) (* amount (sheet p center radii angle bend)) 0.0)))
+
+  ; Twenty-one timed sheets span the front, middle and back of the tank.
   (defn ink_source :context sop [(res : vec3) (origin : vec3) (size : vec3) (flow : bool)]
     (let* [s (volume_shape res origin size)
            frame (float (frame/index))
-           a (pulse frame 0.0 52.0)
-           b (pulse frame 13.0 50.0)
-           c (pulse frame 25.0 56.0)
-           d (pulse frame 37.0 58.0)
-           e (pulse frame 48.0 54.0)
-           f (pulse frame 61.0 49.0)
-           g (pulse frame 70.0 47.0)
-           h (pulse frame 42.0 72.0)
-           i (pulse frame 54.0 63.0)
+           front (fn [(p : vec3)]
+                    (+ (+ (+ (release p frame [-0.12 0.49 0.34] [0.067 0.079 0.014] 0.28 0.027 0.0 23.0)
+                        (release p frame [0.14 0.33 0.40] [0.071 0.078 0.015] -0.58 -0.022 19.0 25.0))
+                          (+ (release p frame [-0.08 0.15 0.39] [0.065 0.066 0.014] 0.56 0.024 33.0 28.0)
+                        (release p frame [0.18 -0.02 0.33] [0.066 0.076 0.016] -0.31 -0.023 51.0 26.0)))
+                       (+ (release p frame [-0.11 -0.20 0.41] [0.061 0.068 0.014] 0.72 0.025 69.0 26.0)
+                        (release p frame [0.15 -0.39 0.35] [0.069 0.084 0.013] -0.52 -0.022 87.0 24.0))))
+           middle (fn [(p : vec3)]
+                    (+ (+ (+ (release p frame [0.04 0.54 0.02] [0.078 0.080 0.016] -0.47 -0.019 8.0 27.0)
+                        (release p frame [-0.17 0.35 0.11] [0.064 0.080 0.016] 0.62 0.022 25.0 26.0))
+                          (+ (release p frame [0.14 0.17 -0.03] [0.067 0.092 0.014] -0.61 0.022 40.0 26.0)
+                        (release p frame [-0.05 -0.03 0.04] [0.071 0.080 0.016] 0.47 -0.021 58.0 24.0)))
+                       (+ (release p frame [0.12 -0.21 -0.11] [0.070 0.080 0.015] -0.53 -0.024 77.0 26.0)
+                        (release p frame [-0.15 -0.40 0.07] [0.068 0.068 0.015] 0.40 0.025 93.0 26.0))))
            rear (fn [(p : vec3)]
-                  (+ (* h (sheet p [0.21 0.01 -0.38] [0.36 0.15 0.062] 0.25 0.045))
-                     (* i (sheet p [0.07 -0.43 -0.32] [0.36 0.15 0.059] -0.29 -0.041))))
-           left (fn [(p : vec3)]
-                   (+ (+ (* a (sheet p [-0.20 0.47 0.18] [0.1147 0.0439 0.0270] 0.35 0.042))
-                         (* c (sheet p [-0.20 0.17 -0.26] [0.1073 0.0418 0.0270] -0.38 -0.028)))
-                      (+ (* e (sheet p [-0.08 -0.07 0.24] [0.1036 0.0389 0.0246] 0.49 0.037))
-                         (* g (sheet p [-0.10 -0.28 0.08] [0.0962 0.0374 0.0239] -0.30 0.025)))))
-           right (fn [(p : vec3)]
-                    (+ (+ (* b (sheet p [0.10 0.40 -0.24] [0.1258 0.0446 0.0285] -0.35 0.044))
-                          (* d (sheet p [0.20 0.32 0.28] [0.1110 0.0418 0.0254] 0.47 -0.038)))
-                       (* f (sheet p [0.17 -0.10 -0.18] [0.1110 0.0389 0.0246] -0.56 0.031))))
+                    (+ (+ (+ (release p frame [-0.18 0.26 -0.38] [0.129 0.152 0.027] -0.39 0.023 13.0 60.0)
+                        (release p frame [0.11 0.22 -0.40] [0.127 0.148 0.023] 0.56 -0.025 26.0 52.0))
+                          (+ (release p frame [-0.22 -0.03 -0.39] [0.169 0.168 0.0255] -0.29 -0.022 83.0 42.0)
+                        (release p frame [0.04 -0.08 -0.44] [0.175 0.160 0.027] 0.23 0.026 87.0 40.0)))
+                       (+ (release p frame [-0.27 -0.30 -0.37] [0.150 0.145 0.024] 0.48 0.020 91.0 36.0)
+                        (release p frame [0.09 -0.34 -0.33] [0.164 0.150 0.0255] -0.45 -0.022 95.0 34.0))))
+           rear_gaps (fn [(p : vec3)]
+                        (+ (+ (release p frame [-0.08 -0.07 -0.43] [0.126 0.172 0.025] -0.10 0.032 85.0 38.0)
+                              (release p frame [-0.17 -0.23 -0.44] [0.115 0.132 0.025] 0.18 -0.026 89.0 34.0))
+                           (release p frame [0.02 -0.32 -0.40] [0.148 0.130 0.025] -0.25 0.029 91.0 35.0)))
            roll (fn [(p : vec3) (center : vec3) (strength : float)]
                    (let* [q (- p center)
                           w (* strength (exp (- 0.0 (* 32.0 (dot q q)))))]
                      (* w [(* 0.21 q.y) (- 0.0 q.z) (- q.y (* 0.21 q.x))])))
            velocity (fn [(p : vec3)]
-                      (+ (+ (* (left p) [0.81 -2.0 -0.23]) (* (right p) [-0.85 -1.7 0.28]))
+                      (+ (+ (* (front p) [0.81 -2.0 -0.23]) (* (middle p) [-0.85 -1.7 0.28]))
                          (+ (+ (roll p [-0.14 0.11 -0.11] 9.0) (roll p [0.15 -0.09 0.13] -9.5))
                             (+ (roll p [-0.17 -0.35 0.12] -9.0) (roll p [0.14 -0.58 -0.13] 8.0)))))
-           dye (fn [(p : vec3)] (* (+ (+ (* 8.6 (left p)) (* 8.2 (right p))) (* 4.65 (rear p))) [0.15 0.55 0.95]))]
+           dye (fn [(p : vec3)] (* (+ (+ (* 8.6 (front p)) (* 8.2 (middle p))) (* 4.65 (+ (rear p) (rear_gaps p)))) [0.15 0.55 0.95]))]
       (if flow (sop/volume_pack (assoc s :velocity (exact (grid_map s velocity))))
         (sop/volume_pack (assoc s :dye (exact (grid_map s dye)))))))
 
@@ -101,14 +112,14 @@
                               :light_steps 96)
            camera (scene/camera :name "main"
                                 :eye [0.65 -0.35 2.32]
-                                :target [-0.04 -0.27 0.0]
+                                :target [-0.04 -0.20 0.0]
                                 :fov 0.245
                                 :focus_distance 2.42
                                 :aperture 0.0)
            portrait (scene/camera :name "portrait"
                                   :eye [0.65 -0.35 2.32]
-                                  :target [-0.04 -0.27 0.0]
-                                  :fov 0.39
+                                  :target [-0.04 -0.20 0.0]
+                                  :fov 0.345
                                   :focus_distance 2.42
                                   :aperture 0.0)
            key (scene/light :name "key"
