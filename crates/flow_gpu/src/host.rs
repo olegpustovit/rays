@@ -65,6 +65,8 @@ pub struct Stats {
     pub materialisations: i64,
     /// buffers kept outputs hold now
     pub held_buffers: i64,
+    /// bytes of the solver's scratch arena (grow-only high-water mark; freed at close)
+    pub scratch_arena_bytes: i64,
     /// kept outputs whose owner freed them unread, never handed out
     pub freed: i64,
     /// resident regions dispatched (a drawing's marks over their arrays are not counted)
@@ -224,7 +226,6 @@ struct ScratchTrace {
 }
 
 struct ScratchOutput {
-    buffer_id: i64,
     first: i64,
     last: i64,
     bytes: i64,
@@ -249,11 +250,16 @@ struct SolverScratch {
     current: ScratchTrace,
     previous: ScratchTrace,
     ready: bool,
+    /// grow-only: the largest layout so far, kept across revisions and carved again for each
     storage: Option<Buffer>,
+    /// whether `ranges` carve the current layout out of `storage`
+    carved: bool,
     ranges: Vec<Option<Buffer>>,
     placeholders: HashMap<i64, Rc<Placeholder>>,
     slots: PublicationSlots,
     retired_slots: Vec<PublicationSlots>,
+    /// the ring of the previous revision, kept while its buffers may serve the next revision's ring of the same sizes
+    parked: PublicationSlots,
     /// buffers of retired publication rings, still charged, reused by size by the next ring (capped)
     spare: Vec<Buffer>,
     predecessor: Option<usize>,
@@ -319,24 +325,39 @@ impl SolverScratch {
         Ok(buffers)
     }
 
-    fn release(&mut self) {
+    /// The layout is no longer current (a revision changed): its views go, its storage stays.
+    fn drop_ranges(&mut self) {
         self.placeholders.clear();
         for range in self.ranges.drain(..).flatten() {
             let _ = b::destroy_buffer(&range);
         }
+        self.carved = false;
+    }
+
+    fn release(&mut self) {
+        self.drop_ranges();
         if let Some(storage) = self.storage.take() { destroy_resident(&storage); }
     }
 
+    /// Carves the previous step's layout out of the storage, creating storage only when the layout
+    /// outgrows it (a new high-water mark). Returns whether storage was created.
     fn prepare(&mut self, device: &b::Device) -> Result<bool, Diagnostic> {
         let first = self.previous.outputs.iter().map(|value| value.first).collect::<Vec<_>>();
         let last = self.previous.outputs.iter().map(|value| value.last).collect::<Vec<_>>();
         let sizes = self.previous.outputs.iter().map(|value| if value.external { -1 } else { value.bytes }).collect::<Vec<_>>();
         let Some(layout) = core_exec::arena_buffer_layout(&first, &last, &sizes, 256) else { return Ok(false); };
         if layout.bytes == 0 { return Ok(false); }
-        run::admit(layout.bytes)?;
-        let storage = gpu_r(b::create_buffer(device, BufferDescriptor {
-            label: Some("Flow solver scratch arena".to_owned()), size: layout.bytes, usage: vec![BufferUsage::Storage],
-        }, None))?;
+        let mut created = false;
+        if self.storage.as_ref().is_none_or(|storage| b::buffer_size(storage) < layout.bytes) {
+            run::admit(layout.bytes)?;
+            let storage = gpu_r(b::create_buffer(device, BufferDescriptor {
+                label: Some("Flow solver scratch arena".to_owned()), size: layout.bytes, usage: vec![BufferUsage::Storage],
+            }, None))?;
+            mem::charge(&RESIDENT_OWNER, resident_bytes(&storage));
+            if let Some(old) = self.storage.replace(storage) { destroy_resident(&old); }
+            created = true;
+        }
+        let storage = self.storage.clone().expect("storage was just ensured");
         let mut ranges = Vec::with_capacity(layout.offsets.len());
         for (offset, size) in layout.offsets.into_iter().zip(sizes) {
             let view = offset.map(|offset| b::storage_range(&storage, offset, size)).transpose();
@@ -344,15 +365,13 @@ impl SolverScratch {
                 Ok(view) => ranges.push(view),
                 Err(error) => {
                     for range in ranges.into_iter().flatten() { let _ = b::destroy_buffer(&range); }
-                    let _ = b::destroy_buffer(&storage);
                     return Err(run::diagnostic(&error));
                 }
             }
         }
-        mem::charge(&RESIDENT_OWNER, resident_bytes(&storage));
-        self.storage = Some(storage);
         self.ranges = ranges;
-        Ok(true)
+        self.carved = true;
+        Ok(created)
     }
 }
 
@@ -913,12 +932,6 @@ impl ScopeRetirement {
             if let Ok(n) = run::read_count(queue, &cell, self.epoch) {
                 t.0.count_bytes.set(t.0.count_bytes.get() + 4);
                 slot.capacity.set(slot.capacity.get().max(above(n)));
-            }
-        }
-        let mut purged = HashSet::new();
-        for (slot, _) in self.buffers.iter().rev() {
-            if slot.kept.get() && purged.insert(Rc::as_ptr(slot)) {
-                purge(slot);
             }
         }
         for (slot, (buffer, bytes)) in self.buffers.into_iter().rev() {
@@ -1485,16 +1498,18 @@ impl Scope {
             let completed = b::completed_epoch(&self.queue);
             arena.retired_slots.retain_mut(|slots| {
                 if !slots.retired(completed) { return true; }
-                let keep = 3 * arena.previous.outputs.iter().filter(|value| value.published).count();
+                let keep = 6 * arena.previous.outputs.iter().filter(|value| value.published).count();
                 close_publications(slots, &mut arena.spare, keep);
                 false
             });
             let revision = self.solver_revision.get();
             let same_revision = revision == arena.previous.revision;
             if !same_revision {
-                arena.release();
+                arena.drop_ranges();
+                // an empty ring leaves the parked one where it is
                 if !arena.slots.is_empty() {
-                    arena.retired_slots.push(std::mem::take(&mut arena.slots));
+                    if !arena.parked.is_empty() { arena.retired_slots.push(std::mem::take(&mut arena.parked)); }
+                    arena.parked = std::mem::take(&mut arena.slots);
                 }
                 arena.predecessor = None;
                 arena.ready = false;
@@ -1502,6 +1517,24 @@ impl Scope {
             arena.current.revision = revision;
             let eligible = same_revision && arena.ready
                 && arena.previous.sites.first().is_some_and(|code| Arc::ptr_eq(code, &packed.code));
+            if eligible && !arena.parked.is_empty() {
+                let shape = |slot: usize| arena.parked.storage(slot).len() == arena.previous.outputs.len()
+                    && arena.parked.storage(slot).iter().zip(&arena.previous.outputs).all(|(buffer, value)| match buffer {
+                        Some(buffer) => value.published && b::buffer_size(buffer) == value.bytes,
+                        None => !value.published,
+                    });
+                let fits = (0..arena.parked.len()).all(shape);
+                let parked = std::mem::take(&mut arena.parked);
+                if fits && arena.slots.is_empty() {
+                    // same buffers, a new plan: its recordings and caches belong to the old one
+                    let mut reused = parked;
+                    reused.clear_recordings();
+                    reused.clear_caches();
+                    arena.slots = reused;
+                } else {
+                    arena.retired_slots.push(parked);
+                }
+            }
             if eligible && arena.previous.outputs.iter().any(|value| value.published) {
                 let previous_len = arena.slots.len();
                 let device = device_of(&self.t);
@@ -1517,25 +1550,7 @@ impl Scope {
                     self.t.0.resident_buffers.set(self.t.0.resident_buffers.get() + created);
                 }
             }
-            if eligible && arena.storage.is_none() {
-                let replacements = arena.previous.outputs.iter().filter(|value| !value.external)
-                    .map(|value| value.buffer_id).collect::<HashSet<_>>();
-                let sites = self.t.0.sites.borrow();
-                for (_, site) in sites.iter() {
-                    for slot in site.slots.borrow().iter() {
-                        slot.free.borrow_mut().retain(|_, buffers| {
-                            buffers.retain(|buffer| {
-                                if replacements.contains(&b::buffer_id(buffer)) {
-                                    destroy_resident(buffer);
-                                    false
-                                } else {
-                                    true
-                                }
-                            });
-                            !buffers.is_empty()
-                        });
-                    }
-                }
+            if eligible && !arena.carved {
                 if arena.prepare(&device_of(&self.t)).unwrap_or(false) {
                     self.t.0.resident_buffers.set(self.t.0.resident_buffers.get() + 1);
                     if self.s.borrow().ledger {
@@ -1602,7 +1617,7 @@ impl Scope {
         for ((buffer, bytes), _) in made {
             let buffer_id = b::buffer_id(buffer);
             current.latest.insert(buffer_id, current.outputs.len());
-            current.outputs.push(ScratchOutput { buffer_id, first: ordinal, last: ordinal, bytes: *bytes, external: !exact, published: false });
+            current.outputs.push(ScratchOutput { first: ordinal, last: ordinal, bytes: *bytes, external: !exact, published: false });
         }
     }
 
@@ -1728,8 +1743,11 @@ impl Scope {
             }
             arena.predecessor = arena.current.destination;
         } else {
-            arena.release();
-            if !arena.slots.is_empty() { arena.retired_slots.push(std::mem::take(&mut arena.slots)); }
+            arena.drop_ranges();
+            if !arena.slots.is_empty() {
+                if !arena.parked.is_empty() { arena.retired_slots.push(std::mem::take(&mut arena.parked)); }
+                arena.parked = std::mem::take(&mut arena.slots);
+            }
             arena.predecessor = None;
         }
         arena.current.lease = None;
@@ -4112,6 +4130,31 @@ pub fn validate_topology(t: &T, vertices: (&Buffer, i64), offsets: (&Buffer, i64
     run::validate_topology(&move |bytes| t2.0.validation_bytes.set(t2.0.validation_bytes.get() + bytes), &queue_of(t), &t.0.pipelines, vertices, offsets, kinds, &status, point_count, max_polygon_size)
 }
 
+/// The solver's scratch: its storage, rings and spares, all charged to the device budget. Freed by the
+/// host's close, and by `release_scratch` at a solver's teardown; a later cook starts it cold.
+pub fn release_scratch(t: &T) {
+    // scope retirements still pending hold the last cooks' outputs: finish them (the device has them all)
+    let queue = queue_of(t);
+    let pending: Vec<ScopeRetirement> = std::mem::take(&mut *t.0.retired_scopes.borrow_mut());
+    if let Some(last) = pending.iter().map(|scope| scope.epoch).max() {
+        if b::complete_through(&queue, last).is_ok() {
+            for scope in pending { scope.release(t, &queue); }
+        } else {
+            t.0.retired_scopes.borrow_mut().extend(pending);
+        }
+    }
+    // the cooks' value scratch holds the last outputs' holders
+    t.0.resident_values.borrow_mut().clear();
+    let Some(mut arena) = t.0.solver_scratch.borrow_mut().take() else { return; };
+    arena.release();
+    close_publications(&mut arena.slots, &mut arena.spare, 0);
+    close_publications(&mut arena.parked, &mut arena.spare, 0);
+    for mut slots in arena.retired_slots { close_publications(&mut slots, &mut arena.spare, 0); }
+    for buffer in arena.spare.drain(..) { destroy_resident(&buffer); }
+    // the pooled buffers the solver's outputs gave back: no cook still needs them once the solver is torn down
+    run::trim_free(&t.0.shared, i64::MAX);
+}
+
 /// Close before releasing the caller's GPU lease.
 pub fn close(t: &T) {
     let d = &*t.0;
@@ -4127,7 +4170,6 @@ pub fn close(t: &T) {
     d.shown_unsettled.borrow_mut().clear();
     d.runners.borrow_mut().clear();
     d.sites.borrow_mut().clear();
-    let solver_scratch = d.solver_scratch.borrow_mut().take();
     for runner in d.retired_runs.borrow_mut().drain(..) {
         run::close(&runner, true);
         let totals = add_run(&d.retired.borrow(), &runner);
@@ -4140,12 +4182,7 @@ pub fn close(t: &T) {
         *d.retired.borrow_mut() = s;
     }
     run::close_pool(&d.shared);
-    if let Some(mut arena) = solver_scratch {
-        arena.release();
-        close_publications(&mut arena.slots, &mut arena.spare, 0);
-        for mut slots in arena.retired_slots { close_publications(&mut slots, &mut arena.spare, 0); }
-        for buffer in arena.spare.drain(..) { destroy_resident(&buffer); }
-    }
+    release_scratch(t);
     let mut doomed: Vec<Buffer> = vec![];
     doomed.extend(d.iota.borrow_mut().take().map(|x| x.0));
     doomed.extend(d.iota_uint32.borrow_mut().take().map(|x| x.0));
@@ -4408,6 +4445,7 @@ pub fn stats(t: &T) -> Stats {
         pipeline_compilations: pipelines::private::compilations(&d.pipelines),
         pipeline_releases: pipelines::private::releases(&d.pipelines),
         held_buffers: if d.closed.get() { 0 } else { run::private::pool_held(&d.shared) },
+        scratch_arena_bytes: d.solver_scratch.try_borrow().ok().and_then(|s| s.as_ref().and_then(|a| a.storage.as_ref().map(|b_| b::buffer_size(b_)))).unwrap_or(0),
         freed: run::private::pool_freed(&d.shared),
         resident_dispatches: d.dispatches.get(),
         site_creations: d.site_creations.get(),

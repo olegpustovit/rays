@@ -847,6 +847,7 @@ fn ink_refined_keeps_state_resident() {
     use flow_syntax::{ty::Ty, value::Value};
 
     let (host, queue, config) = native();
+    let budget_at_creation = mem::attributed_device();
     let mut factories = lisp_sop::factories();
     let coarse = [8, 8, 4];
     let fine = [16, 16, 8];
@@ -869,10 +870,14 @@ fn ink_refined_keeps_state_resident() {
     });
     resident.close();
     drop(scope);
+    // Warm-up (frames 0..WARM) holds the maximum source speed until the ink substep bound saturates and makes
+    // every source transition the checked window makes, so the window adds no variant.
+    const WARM: usize = 50;
+    const SOURCE_AT: [usize; 70] = [0, 0, 0, 0, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 0, 0, 2, 2, 0, 0, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 0, 0, 2, 2, 1, 1, 2, 2, 0, 0, 2, 2, 1, 1, 2, 2, 0, 0];
     let name = "refined_force";
     let args = node::build::Args { dependencies: deps::one(Fact::Frame), ..node::build::args(name) };
     let source_node = node::build::make(args, None, Arc::new(move |_, ctx, _| {
-        let index = match context::frame(ctx) { 0..=4 => 0, 5 => 1, _ => 2 };
+        let index = SOURCE_AT[context::frame(ctx) as usize];
         let volume = sources[index].clone();
         Ok(node::Cooked { payload: payload::T::Volume(volume), instances: None })
     }));
@@ -885,9 +890,9 @@ fn ink_refined_keeps_state_resident() {
           :dt 0.05 :weight 0.0 :sweeps 2 :dye_advection "limited" :density_threshold 0.1 :density_transition 2.0)))"#;
     let checked = check_solver(source, &factories);
     let root = lower_solver(&checked, factories, config);
-    let run = |epoch, reference| {
+    let run = |epoch, reference, frame_count: i64| {
         let mut session = session::create(8, 24 << 20).unwrap();
-        let frames: Vec<_> = (0..7).map(|frame| {
+        let frames: Vec<_> = (0..frame_count).map(|frame| {
             let ctx = context::create(context::Options { frame: Some(frame), state_epoch: Some(epoch), ..Default::default() }).unwrap();
             let stats = host::stats(&host);
             let timing = ogpu::gpu_timing(&queue);
@@ -900,7 +905,7 @@ fn ink_refined_keeps_state_resident() {
             let allocations = after.buffer_creations - stats.buffer_creations;
             let dispatches = after.resident_dispatches - stats.resident_dispatches;
             assert_eq!(after.payload_readback_bytes, stats.payload_readback_bytes, "frame {frame}");
-            sample_line(&format!("refined ink frame {frame}: {submissions} submissions, {waits} waits, {allocations} allocations, {dispatches} dispatches, reference={reference}"));
+            sample_line(&format!("refined ink frame {frame}: {submissions} submissions, {waits} waits, {allocations} allocations, {dispatches} dispatches, {} held, {} arena bytes, reference={reference}", after.held_buffers, after.scratch_arena_bytes));
             let volume = payload::volume(&output.payload).unwrap();
             assert_eq!(volume::resolution(&volume), fine);
             assert_eq!(volume::device(&volume).len(), 2);
@@ -909,20 +914,34 @@ fn ink_refined_keeps_state_resident() {
                 grids.iter().find(|(name, _)| name == field).unwrap().1.values.iter()
                     .map(|&v| { assert!(v.is_finite(), "{field}, frame {frame}"); v.to_bits() }).collect::<Vec<_>>()
             });
-            (submissions, allocations, dispatches, bits)
+            (submissions, allocations, dispatches, bits, after.held_buffers, after.scratch_arena_bytes)
         }).collect();
         session::close(&mut session);
         frames
     };
-    let reference = run(1, true);
-    let device = run(2, false);
+    let reference = run(1, true, 7);
+    let device = run(2, false, 70);
+    // the solver's teardown frees its scratch (arena, rings, spares), charged to the device budget
+    let cooked = mem::attributed_device();
+    host::release_scratch(&host);
+    assert!(mem::attributed_device() < cooked, "the solver teardown frees its scratch");
     host::close(&host);
-    for (frame, ((submissions, allocations, _, actual), (_, _, _, expected))) in device.iter().zip(&reference).enumerate() {
-        for (field, (actual, expected)) in ["dye", "density"].into_iter().zip(actual.iter().zip(expected)) {
-            assert_eq!(actual.len(), expected.len());
-            assert_eq!(actual.iter().zip(expected).position(|(a, b)| a != b), None, "{field}, frame {frame}");
+    assert_eq!(mem::attributed_device(), budget_at_creation, "device budget returns to its baseline after teardown");
+    // the warm window is a steady state: the scratch arena and the held outputs stop growing
+    let warm_held = device[..WARM].iter().map(|frame| frame.4).max().unwrap_or(0);
+    let window_arena = device[WARM].5;
+    for (frame, (submissions, allocations, _, actual, held, arena)) in device.iter().enumerate() {
+        if frame >= WARM {
+            assert_eq!(*arena, window_arena, "scratch arena grows in warm frame {frame}");
+            assert!(*held <= warm_held, "held outputs grow in warm frame {frame}: {held} > {warm_held}");
         }
-        if frame >= 4 {
+        if let Some((_, _, _, expected, ..)) = reference.get(frame) {
+            for (field, (actual, expected)) in ["dye", "density"].into_iter().zip(actual.iter().zip(expected)) {
+                assert_eq!(actual.len(), expected.len());
+                assert_eq!(actual.iter().zip(expected).position(|(a, b)| a != b), None, "{field}, frame {frame}");
+            }
+        }
+        if frame >= WARM {
             assert_eq!(*allocations, 0, "warm frame {frame}");
         }
         if (1..6).contains(&frame) {
@@ -1277,6 +1296,7 @@ fn solver_workload(solver: &str, resolution: [i64; 3], tier_b: bool, explicit_ma
             }
         }
         sample_line(&format!("host step {frame}: cook {cooked_ms:.3} ms; cook CPU {cpu_ms:?} ms; {allocations} thread allocations; {bytes} process bytes; (recordings, replays) {:?}", host::solver_recording_counts(&host)));
+        sample_line(&format!("frame {frame}: {} scratch arena bytes", after.scratch_arena_bytes));
         assert_eq!(volume::resolution(&payload::volume(&cooked.payload).unwrap()), resolution);
         assert!(after.resident_dispatches > before.resident_dispatches && time > 0.0, "frame {frame} must execute on the device");
         sample_line(&format!("frame {frame}: wall {wall:.3} ms, GPU {time:.3} ms, {} resident dispatches, {} payload bytes, {} status reads, {} submissions, {} host waits",
