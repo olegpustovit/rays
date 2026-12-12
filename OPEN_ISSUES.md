@@ -230,8 +230,27 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   | Animated limited ink 192×336×192 | 23.4 → 27.3 | 65,228 → 64,071 | 12.87 → 12.81 | 2 / 2 |
 
   Borrowing uniform bytes and using stack storage for dispatch type checks and fill arguments
-  cuts some allocations. The zero-allocation and submillisecond targets are open. Driving ink
-  from the device count still needs indirect scheduling for the full dependent transport chain.
+  cuts some allocations. The Lisp cook now retains its body across frame changes when the frame
+  affects execution only. Explicit context specialization and observed shape projections still
+  revalidate. The 128³ benchmark also omits its unused, explicitly zero obstacle mask. The mask
+  triggered a separate device maximum reduction and accounted for the third ink submission.
+
+  Obstacle-free 128³ Vulkan warm medians use `Instant` and exclude the instrumented device waits.
+  The allocation counter covers Rust allocations on the cook thread.
+
+  | Fixture | Host prep ms before → after | Rust allocations before → after | Submissions / waits |
+  |---|---:|---:|---:|
+  | Smoke A | 8.48 → 5.56 | 46,424 → 11,581 | 1 / 1 |
+  | Smoke B | 17.46 → 16.00 | 68,447 → 33,796 | 1 / 1 |
+  | Donor ink | 8.28 → 6.26 | 33,413 → 13,430 | 2 / 2 |
+  | Limited ink | 9.22 → 8.93 | 35,381 → 15,395 | 2 / 2 |
+
+  Enable `RAYS_BENCH_HOST_PHASES=1` with `RAYS_BENCH=1` for exclusive per-phase samples. Remaining
+  allocations are concentrated in evaluator and binding paths, including fallback binding for
+  generated ranges. The zero-allocation and submillisecond targets are open. Asynchronous retention
+  also needs per-submission status storage and state rollback after a deferred error. Currently
+  reusing a runner can wait to preserve the preceding status before resetting its buffer. Driving
+  ink from the device count still needs indirect scheduling for the full dependent transport chain.
 - **Resident path-tracer volumes.** `eb017fd37` prepares supported device grids and builds
   their majorants on the GPU. The CLI regression checks the resident route and zero volume readback
   for each of three written solver frames. A separate three-frame case covers host-backed scenes,

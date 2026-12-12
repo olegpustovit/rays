@@ -1154,6 +1154,7 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
     let groups_buffer = if counted.is_some() && o.count.is_some() { Some(ensure(d, &mut st.groups, &mut st.creations, false, 12)?) } else { None };
     let uniforms = &st.uniforms;
     let encode = |commands: &Commands| -> Result<(), Diagnostic> {
+        let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Encoding);
         let shared = o.encoder.clone();
         let encoder = match &shared {
             Some(encoder) => encoder.clone(),

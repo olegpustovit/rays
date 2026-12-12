@@ -454,9 +454,11 @@ pub fn node(
                 let cancel = context::cancel_token(ctx).clone();
                 let mut forced = Err(V::fail("E_CANCELLED", "Volume kernel cancelled."));
                 E::with_interrupt(Arc::new(move || rdk_core::cancel::is_cancelled(&cancel)), &mut || {
+                    let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Evaluation);
                     forced = executor::force(&program, options, context::input(ctx));
                 });
                 let value = forced?;
+                let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Publish);
                 // A packed volume keeps its grids where the step left them (read to the host only when a
                 // CPU consumer asks); anything else is packed from its host copy while the state keeps
                 // its executor-owned grids.

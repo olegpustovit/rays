@@ -377,6 +377,13 @@ fn cpu_elapsed_ms(start: Option<u64>) -> Option<f64> {
     Some(end.checked_sub(start?)? as f64 / 1e6)
 }
 
+fn report_cook_profile(frame: i64, totals: [flow_syntax::cook_profile::Totals; flow_syntax::cook_profile::PHASES.len()]) {
+    for (phase, total) in flow_syntax::cook_profile::PHASES.into_iter().zip(totals) {
+        sample_line(&format!("cook phase {frame} {phase:?}: {:.3} ms; {} allocations; {} entries",
+            total.nanos as f64 / 1e6, total.allocations, total.entries));
+    }
+}
+
 #[cfg(windows)]
 fn thread_cpu_ns() -> Option<u64> {
     #[link(name = "kernel32")]
@@ -837,11 +844,11 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     let resident = scope.executor();
     let cells = ok(volume::cell_count(resolution)) as i64;
     let grid = |ty, value| solver_fixture::constant_grid(resident.as_ref(), cells, ty, value);
-    let solid = grid(Ty::Float, Value::Float(0.0));
+    // Neither benchmark models obstacles. Omitting the mask selects the
+    // solver's obstacle-free route without a device-to-host mask reduction.
     let fixture = |name, k: f64| {
         let mut grids = vec![
             ("velocity".into(), grid(Ty::Vec3, Value::Vec3(0.0, k * 0.1, 0.0))),
-            ("solid".into(), solid.clone()),
         ];
         if solver == "smoke" {
             let scalar = grid(Ty::Float, Value::Float(k));
@@ -880,6 +887,7 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     flow_ir::fallback::reset();
     let sample_path = std::env::var_os("RAYS_BENCH_SAMPLE").map(std::path::PathBuf::from);
     let mut sampler = None;
+    let capture_phases = std::env::var_os("RAYS_BENCH_HOST_PHASES").is_some();
     for frame in 0..if probe { 1 } else if profile { 4 } else { 23 } {
         if frame == 3 {
             sampler = sample_path.clone().map(sampler::start);
@@ -896,6 +904,7 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
         let cache_before = session::stats(&session);
         let cpu_start = thread_cpu_ns();
         mem_sys::local_reset();
+        let capture = (capture_phases && frame >= 4).then(|| flow_syntax::cook_profile::Capture::start(mem_sys::local_alloc_count));
         let alloc_count = mem_sys::local_alloc_count();
         let alloc_bytes = mem_sys::alloc_bytes_total();
         let started = Instant::now();
@@ -904,6 +913,7 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
         let allocations = mem_sys::local_alloc_count() - alloc_count;
         let bytes = mem_sys::alloc_bytes_total() - alloc_bytes;
         let cpu_ms = cpu_elapsed_ms(cpu_start);
+        let profile = capture.map(flow_syntax::cook_profile::Capture::finish);
         let cache_after = session::stats(&session);
         let submitted = ogpu::gpu_timing(&queue).submitted_epoch;
         if submitted > ogpu::completed_epoch(&queue) {
@@ -913,6 +923,12 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
         let timing_after = ogpu::gpu_timing(&queue);
         let time = (timing_after.gpu_seconds - timing_before.gpu_seconds) * 1_000.0;
         let after = host::stats(&host);
+        if frame >= 4 && resolution == [128; 3] {
+            let expected = if solver == "ink" { 2 } else { 1 };
+            assert_eq!(timing_after.submitted_epoch - timing_before.submitted_epoch, expected,
+                "obstacle-free {solver} benchmark frame {frame}");
+        }
+        if let Some(totals) = profile { report_cook_profile(frame, totals); }
         sample_line(&format!("host step {frame}: cook {cooked_ms:.3} ms; cook CPU {cpu_ms:?} ms; {allocations} thread allocations; {bytes} process bytes"));
         assert_eq!(volume::resolution(&payload::volume(&cooked.payload).unwrap()), resolution);
         assert!(after.resident_dispatches > before.resident_dispatches && time > 0.0, "frame {frame} must execute on the device");

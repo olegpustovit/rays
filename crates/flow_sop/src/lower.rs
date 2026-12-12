@@ -1600,7 +1600,7 @@ fn group_node_in(env: &KernelEnv, o: &NodeOpts, args: &flow_syntax::value::Recor
     Ok(build::with_facts(facts, &n))
 }
 
-type BodyResult = (Arc<dyn Fn(&sctx::T) -> R<node::T> + Send + Sync>, deps_mod::T, Facts);
+type BodyResult = ln::Built;
 
 /// An evaluated body error belongs to cooking: the node keeps its inputs and declared facts.
 fn lisp_body_failed(checked: &Workspace, definition: &NodeDefinition, inputs: &[node::T], parameters: &[(Symbol, Value)], diagnostic: Diagnostic) -> BodyResult {
@@ -1613,7 +1613,7 @@ fn lisp_body_failed(checked: &Workspace, definition: &NodeDefinition, inputs: &[
     let cook_mode = if inputs.is_empty() { CookMode::Generator } else { CookMode::Generic };
     let exact = definition.kind.facts.as_ref().is_none_or(|f| f.exact);
     let facts = Facts { cook_mode, elementwise: Elementwise::None, reads: vec!["*".into()], writes: vec!["*".into()], topology: Topology::Changed, exact };
-    (Arc::new(move |_| Err(diagnostic.clone())), dependencies, facts)
+    (Arc::new(move |_| Err(diagnostic.clone())), dependencies, dependencies, facts)
 }
 
 fn function_elements(value: &Value) -> Vec<FnId> {
@@ -2012,12 +2012,14 @@ pub fn build_call(
         let compiled = edit_r(edit::compile_node(&graph.network.geometry, root))?;
         let mut dependencies = node::graph_dependencies(&compiled);
         let driven = !graph.network.states.is_empty() || !graph.network.drives.is_empty() || !graph.network.frame_nodes.is_empty();
+        let mut construction = deps_mod::STATIC;
         dependencies = dep_union(dependencies, vl::dependencies(&graph.network));
         for (op, fact) in [("sop/context_seed", deps_mod::Fact::Seed), ("sop/context_frame", deps_mod::Fact::Frame), ("sop/context_time", deps_mod::Fact::Time)] {
             if reached_ops.iter().any(|o| o == op) {
-                dependencies = dep_union(dependencies, deps_mod::one(fact));
+                construction = dep_union(construction, deps_mod::one(fact));
             }
         }
+        dependencies = dep_union(dependencies, construction);
         let owned: Vec<node::Info> = node::inspect(&compiled).into_iter().filter(|n| !n.operation.starts_with("lisp_capture_")).collect();
         let declared = definition.kind.facts.clone();
         // A driven or context-shaped body can select different topology and read/write sets.
@@ -2101,7 +2103,7 @@ pub fn build_call(
                 edit_r(edit::compile_node(&resolved.geometry, root))
             }
         });
-        Ok((body_fn, dependencies, facts))
+        Ok((body_fn, dependencies, construction, facts))
     })();
     Ok(match outcome {
         Ok(r) => r,

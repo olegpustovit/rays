@@ -145,7 +145,9 @@ pub fn with_driven_initial_changes(
 pub type Body = Arc<dyn Fn(&context::T) -> Result<node::T, Diagnostic> + Send + Sync>;
 
 /// A built body with its dependencies and facts.
-pub type Built = (Body, dependencies::T, Facts);
+// Cook dependencies include the compiled graph; construction dependencies only cover
+// context used to specialize the body itself.
+pub type Built = (Body, dependencies::T, dependencies::T, Facts);
 
 /// `build ~label ~context inputs arguments`: the body of the node for these arguments.
 pub type BuildFn = Arc<dyn Fn(&str, &context::T, &[node::T], &[(Symbol, Value)]) -> Result<Built, String> + Send + Sync>;
@@ -304,8 +306,13 @@ pub(crate) fn cached_body(key: Vec<u8>, context: &context::T, build: &mut dyn Fn
     };
     let mut result = Err("A Lisp body was not built".to_owned());
     E::residual::with_shape(shape, &mut || result = build());
-    let result = result?;
+    let mut result = result?;
     let observations = observations.lock().unwrap();
+    if !observations.is_empty() {
+        // A forced construction projection can depend on live values indirectly. Keep the
+        // previous context invalidation so the next cook rechecks those projections.
+        result.2 = result.1;
+    }
     let values: Vec<Value> = observations.iter().map(|(id, _)| Value::Residual(*id)).collect();
     let roots = E::roots(values.iter());
     let projections = observations.iter().map(|(_, (program, value))| (program.clone(), value::key_of(&|r| r.0, value))).collect();
@@ -428,12 +435,12 @@ pub fn node(options: &NodeOptions, build_body: BuildFn, inputs: &[node::T]) -> R
         };
         let _scope = argument_scope(kind.clone(), slots.clone(), arguments.clone(), cache.clone());
         let context = context::create(context::Options::default()).expect("the default context");
-        let (body, dependencies, facts) = build_body(label, &context, inputs, &arguments)?;
+        let (body, dependencies, construction, facts) = build_body(label, &context, inputs, &arguments)?;
         let prepared =
             Arc::new(Mutex::new(((context::seed(&context), context::frame(&context), context::time(&context).to_bits()), body)));
-        let context_seeded = dependencies::mem(dependencies::Fact::Seed, dependencies);
-        let framed = dependencies::mem(dependencies::Fact::Frame, dependencies);
-        let timed = dependencies::mem(dependencies::Fact::Time, dependencies);
+        let context_seeded = dependencies::mem(dependencies::Fact::Seed, construction);
+        let framed = dependencies::mem(dependencies::Fact::Frame, construction);
+        let timed = dependencies::mem(dependencies::Fact::Time, construction);
         let (label_owned, inputs_owned, arguments_owned) = (label.to_owned(), inputs.to_vec(), arguments);
         let (build_body, geometry_inputs, cache, slots, kind) = (build_body.clone(), geometry_inputs.clone(), cache.clone(), slots.clone(), kind.clone());
         let made = build::make(
@@ -468,8 +475,9 @@ pub fn node(options: &NodeOptions, build_body: BuildFn, inputs: &[node::T]) -> R
                 {
                     previous_body
                 } else {
+                    let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Planning);
                     match build_body(&label_owned, context, &inputs_owned, &arguments_owned) {
-                        Ok((body, _, _)) => {
+                        Ok((body, _, _, _)) => {
                             *prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (current, body.clone());
                             body
                         }
@@ -545,7 +553,7 @@ mod tests {
                     }),
                 ))
             });
-            Ok((body, dependencies::STATIC, conservative(CookMode::Generator)))
+            Ok((body, dependencies::STATIC, dependencies::STATIC, conservative(CookMode::Generator)))
         })
     }
 
@@ -586,6 +594,38 @@ mod tests {
         assert!(effects.cook && node::id(&edited) == node::id(&made));
         assert_eq!(rdk_core::geometry::point_count(&cook(&edited).expect("cooks")), 5);
         assert!(node::apply_parameters(&made, &[("count".into(), ParamValue::Text(b"x".as_slice().into()))]).is_err());
+    }
+
+    #[test]
+    fn cook_only_frame_dependency_reuses_the_constructed_body() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let run = |construction| {
+            let builds = Arc::new(AtomicUsize::new(0));
+            let counter = builds.clone();
+            let frame = dependencies::one(dependencies::Fact::Frame);
+            let make: BuildFn = Arc::new(move |_, initial, _, _| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                let initial_frame = context::frame(initial);
+                let body: Body = Arc::new(move |current| {
+                    let frame = if construction { initial_frame } else { context::frame(current) };
+                    Ok(snapshot_points(frame as usize + 1))
+                });
+                Ok((body, frame, if construction { frame } else { dependencies::STATIC }, conservative(CookMode::Generator)))
+            });
+            let made = node(&options(false, Vec::new()), make, &[]).expect("node");
+            let mut session = session::create(8, 1_000_000).expect("session");
+            let counts = (4..8).map(|frame| {
+                let current = context::create(context::Options { domains: Some(1), frame: Some(frame), ..Default::default() }).expect("context");
+                let output = session::cook(&mut session, None, &current, &made).expect("cooks");
+                rdk_core::geometry::point_count(&payload::geometry(&output.payload).expect("geometry"))
+            }).collect::<Vec<_>>();
+            session::close(&mut session);
+            (counts, builds.load(Ordering::Relaxed))
+        };
+
+        assert_eq!(run(true), (vec![5, 6, 7, 8], 5));
+        assert_eq!(run(false), (vec![5, 6, 7, 8], 1));
     }
 
     #[test]

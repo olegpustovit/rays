@@ -919,6 +919,7 @@ impl Scope {
     // next; at most two in flight (the queue admits three)
     fn flush(&self) -> Result<(), Diagnostic> {
         let Some((c, encoder)) = self.s.borrow_mut().pending.take() else { return Ok(()) };
+        let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Submission);
         let pending_adopted = std::mem::take(&mut self.s.borrow_mut().pending_adopted);
         let _ = b::end_compute(&encoder);
         if let Err(d) = admit(&self.t) {
@@ -1431,6 +1432,7 @@ impl Scope {
     }
 
     fn site(&self, packed: &Packed) -> Rc<Site> {
+        let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Planning);
         let code = packed.code.clone();
         let mode = self.uint32 as u8 + self.signed as u8;
         // A hit becomes the newest: a step that cycles through more regions than a FIFO holds would
@@ -1601,6 +1603,7 @@ impl Scope {
     /// A region's inputs, through its site's plan (from the arguments, nothing bound or
     /// evaluated).
     fn planned(&self, site: &Site, plan: &phost::Plan, args: &[Value], live_: &Frame, index_inputs: &[bool]) -> Result<Level, String> {
+        let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::CachedBinding);
         let mut device: Option<(Buffer, i64, i64)> = None;
         let mut agree = true;
         let mut n = i64::MAX;
@@ -1700,6 +1703,7 @@ impl Scope {
     /// Bound and prepared: a region's device count, its count, whether it reads a placeholder, and
     /// its device inputs with the buffers bound in place of placeholders and ranges.
     fn prepared(&self, packed: &Packed, live_: &Frame, index_inputs: &[bool]) -> Result<Level, String> {
+        let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::FallbackBinding);
         let count = self.device_count(packed)?;
         let shapes = phost::source_shapes(packed);
         let indices = phost::index_sources(packed);
@@ -1768,6 +1772,7 @@ impl Scope {
     /// `invoke` of a region with an output for each of `tys` (siblings fused into one dispatch):
     /// a placeholder each, every one with its own copy of the count
     fn invoke_all(&self, steps: i64, source: Option<&Value>, packed: &Packed, tys: &[Ty], args: &[Value], locals: &[Value], live_: &Frame) -> Result<Option<Vec<Value>>, Diagnostic> {
+        let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Binding);
         if !self.live_ok() || tys.len() != packed.outputs.len() || (steps > 0 && tys.len() != 1) {
             return Ok(None);
         }
@@ -2067,6 +2072,7 @@ impl Scope {
         if let Some((_, x)) = self.s.borrow().literal_extents.iter().rev().find(|(key, _)| *key == p.key) {
             return Ok(Some((*x, *x)));
         }
+        let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Extent);
         let compiled = pipelines::get(&self.t.0.pipelines, kernels::extent())?;
         let out = {
             let mut cached = self.t.0.extent_out.borrow_mut();
@@ -2106,6 +2112,7 @@ impl Scope {
             pass += 1;
         }
         self.flush()?;
+        let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::DeviceWait);
         let epoch = self.s.borrow().epoch;
         if epoch > b::completed_epoch(&self.queue) {
             gpu_r(b::complete_through(&self.queue, epoch))?;
@@ -2320,6 +2327,7 @@ impl Scope {
             return Ok(());
         }
         self.flush()?;
+        let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::DeviceWait);
         let table: Vec<Rc<Placeholder>> = self.s.borrow().table.clone();
         let mut first = i64::MAX;
         for p in table.iter().rev() {
@@ -2401,12 +2409,14 @@ impl Scope {
     }
 
     fn close(&self) {
+        let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Retire);
         let _ = self.flush();
         let (epoch, finishers) = {
             let mut s = self.s.borrow_mut();
             (s.epoch, std::mem::take(&mut s.on_close))
         };
         if epoch > b::completed_epoch(&self.queue) {
+            let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::DeviceWait);
             let _ = b::complete_through(&self.queue, epoch);
         }
         for f in finishers {
