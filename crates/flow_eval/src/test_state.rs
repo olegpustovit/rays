@@ -15,6 +15,39 @@ fn at(time: f64, frame: i64, tick: i64) -> input::Frame { let mut f = input::at_
 fn get(e: &Eval, n: &str) -> Value { e.results.iter().find(|(k, _)| k == n).unwrap().1.clone() }
 
 #[test]
+fn materialising_a_nested_resident_value_propagates_its_diagnostic() {
+    let placeholder = Value::Floats(1, Arc::new(vec![0.0]));
+    let diagnostic = value::fail("E_RANGE", "Integer division by zero.");
+    let expected = diagnostic.clone();
+    device::add_fallible(&placeholder, Arc::new(move || Err(diagnostic.clone()))).unwrap();
+    let nested = Value::Record(vec![("grid".into(), Value::List(Arc::new(vec![placeholder])))].into());
+    let actual = device::try_thaw(&nested).unwrap_err();
+    assert_eq!((actual.code, actual.message), (expected.code, expected.message));
+}
+
+#[test]
+fn pending_state_journal_rolls_back_speculative_frames() {
+    let workspace = checked("(state [n 0] (+ n 1))");
+    let evaluated = static_eval(&workspace).unwrap();
+    let value = get(&evaluated, "g");
+    let state = create_state();
+    let cook = |frame| force(&value, &at(0., frame, frame), Some(&state));
+
+    let (first, verified) = transaction_pending(&state, &mut || cook(1)).unwrap();
+    assert_eq!(first, Value::Int(1));
+    let (second, failed) = transaction_pending(&state, &mut || cook(2)).unwrap();
+    assert_eq!(second, Value::Int(2));
+    let (third, dependent) = transaction_pending(&state, &mut || cook(3)).unwrap();
+    assert_eq!(third, Value::Int(3));
+    verified.commit();
+    drop(dependent);
+    drop(failed);
+
+    assert_eq!(cook(4).unwrap(), Value::Int(2));
+    assert_eq!(cook(5).unwrap(), Value::Int(3));
+}
+
+#[test]
 fn state_source_identity_survives_rechecking_and_resets_on_change() {
     for context in ["value", "host"] {
         let source = |step| format!("(workspace w (graph g :context {context} (state [n 0] (+ n {step}))))");

@@ -228,7 +228,7 @@ fn pack_record(fields: &V::Record) -> Result<volume::T, Diagnostic> {
                 return err("E_VOLUME", &format!("Volume grid {name} must hold {components} values per cell."));
             }
             let held = val.clone();
-            let read: Arc<dyn Fn() -> Result<Arc<Vec<f64>>, Diagnostic> + Send + Sync> = Arc::new(move || match E::device::thaw(&held) {
+            let read: Arc<dyn Fn() -> Result<Arc<Vec<f64>>, Diagnostic> + Send + Sync> = Arc::new(move || match E::device::try_thaw(&held)? {
                 Value::Floats(_, xs) => Ok(xs),
                 _ => err("E_VOLUME", "A device volume grid did not read back as a float array."),
             });
@@ -364,11 +364,151 @@ fn resident_record(resident: &dyn flow_ir::core_exec::Resident, value: &Value) -
     })
 }
 
+static NEXT_SOLVER_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn solver_revision() -> u64 {
+    NEXT_SOLVER_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What the ring keeps for a step it may replay: the payload the step published and the state writes it made.
+/// `owner` and `revision` name the solver node and its graph and input version, so only that solver replays it.
+struct ReplayEntry {
+    payload: payload::T,
+    writes: E::StepWrites,
+    owner: u64,
+    revision: u64,
+}
+
+impl flow_ir::flow_ir::gpu::Replay for ReplayEntry {
+    /// Idle when no reader holds the published volume: its payload is the only strong reference to it.
+    fn idle(&self) -> bool {
+        matches!(&self.payload, payload::T::Volume(volume) if volume::holders(volume) == 1)
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Replay is on by default; `RAYS_SOLVER_REPLAY=0` is the off switch. The integer cases in `source_atlas` fail with it
+/// on or off (they fail on the base too, see OPEN_ISSUES.md).
+static REPLAY_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns replay on for this process (the solver benchmark's replay cases).
+pub fn enable_replay() {
+    REPLAY_FORCED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn replay_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    REPLAY_FORCED.load(std::sync::atomic::Ordering::Relaxed)
+        || *ON.get_or_init(|| !std::env::var_os("RAYS_SOLVER_REPLAY").is_some_and(|value| value == "0"))
+}
+
+/// Replays the solver's last step from the ring when this node's cached entry for the next slot pair fits: the
+/// frame after the last one, the same revision and a clean state. Installs the entry's writes in place and
+/// returns its payload, with no evaluation and no scope.
+fn replay_step(cooked: &mut CookState, gpu: &gpu::Config, frame: i64) -> Result<Option<Cooked>, Diagnostic> {
+    if cooked.last.as_ref().map(|(previous, _)| previous + 1) != Some(frame) || !E::replay_clean(&cooked.state) {
+        return Ok(None);
+    }
+    let Some(backend) = gpu.backend.as_ref() else { return Ok(None) };
+    let (owner, revision) = (cooked.owner, cooked.revision);
+    let accept = |found: &dyn flow_ir::flow_ir::gpu::Replay| {
+        found.as_any().downcast_ref::<ReplayEntry>().is_some_and(|entry| entry.owner == owner && entry.revision == revision)
+    };
+    let Some(found) = backend.solver_replay(&accept) else { return Ok(None) };
+    let Some(entry) = found.as_any().downcast_ref::<ReplayEntry>() else { return Ok(None) };
+    let _install = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Publish);
+    E::transaction(&cooked.state, &mut || {
+        E::replay_writes(&cooked.state, &entry.writes, frame);
+        Ok(())
+    })?;
+    let payload = entry.payload.clone();
+    check_replay(cooked, frame, &payload);
+    cooked.last = Some((frame, payload.clone()));
+    Ok(Some(Cooked { payload, instances: None }))
+}
+
+/// The drift check: compares this evaluated or replayed step with the previous one (`RAYS_SOLVER_REPLAY_CHECK`).
+fn check_replay(cooked: &mut CookState, frame: i64, payload: &payload::T) {
+    if !replay_check() { return; }
+    let next = replay_frame(&cooked.state, payload);
+    if let Some(previous) = cooked.replay.as_ref() {
+        REPLAY_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(drift) = replay_drift(previous, &next) {
+            panic!("solver replay drift at frame {frame}: {drift}");
+        }
+    }
+    cooked.replay = Some(next);
+}
+
+/// What a warm replay of one evaluated step must reproduce: the state plane after the step and the
+/// published grids' component counts and lengths.
+struct ReplayFrame {
+    state: E::StateWitness,
+    published: Vec<(String, usize, usize)>,
+}
+
+/// Opt-in parity check: `RAYS_SOLVER_REPLAY_CHECK=1` captures each evaluated step and compares it with the previous one.
+static REPLAY_CHECK_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns the drift check on for this process (the solver benchmark's tracer case).
+static REPLAY_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Steps compared by the drift check so far (a tracer run must compare at least one pair).
+pub fn replay_checks() -> usize {
+    REPLAY_CHECKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn enable_replay_check() {
+    REPLAY_CHECK_FORCED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn replay_check() -> bool {
+    if REPLAY_CHECK_FORCED.load(std::sync::atomic::Ordering::Relaxed) { return true; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAYS_SOLVER_REPLAY_CHECK").is_some())
+}
+
+fn replay_frame(state: &E::State, payload: &payload::T) -> ReplayFrame {
+    let published = match payload {
+        payload::T::Volume(volume) => volume::device(volume).iter()
+            .map(|(name, grid)| (name.clone(), grid.components, grid.handle.len())).collect(),
+        _ => Vec::new(),
+    };
+    ReplayFrame { state: E::state_witness(state), published }
+}
+
+/// The first field where two consecutive evaluated steps disagree. A new source or a frame gap starts
+/// a new sequence, so it is not compared.
+fn replay_drift(previous: &ReplayFrame, next: &ReplayFrame) -> Option<String> {
+    let (a, b) = (&previous.state, &next.state);
+    if a.frame.map(|frame| frame + 1) != b.frame || a.source != b.source { return None; }
+    if a.entries.len() != b.entries.len() {
+        return Some(format!("entry count {} -> {}", a.entries.len(), b.entries.len()));
+    }
+    if a.pending != b.pending { return Some(format!("pending writes {} -> {}", a.pending, b.pending)); }
+    for (index, ((key_a, kind_a), (key_b, kind_b))) in a.entries.iter().zip(&b.entries).enumerate() {
+        if key_a != key_b { return Some(format!("entry {index} key {key_a} became {key_b}")); }
+        if kind_a != kind_b { return Some(format!("entry {index} {key_a} changed value kind")); }
+    }
+    if a.host.is_some() != b.host.is_some() { return Some("host plane appeared or vanished".to_owned()); }
+    if previous.published != next.published {
+        return Some(format!("published grids {:?} -> {:?}", previous.published, next.published));
+    }
+    None
+}
+
 struct CookState {
     state: E::State,
+    revision: u64,
+    inputs: Vec<i64>,
     epoch: i64,
     ink_substeps: flow_ir::core_exec::InkSubsteps,
     last: Option<(i64, payload::T)>,
+    replay: Option<ReplayFrame>,
+    /// Names this solver node in the ring's cached entries.
+    owner: u64,
 }
 
 #[cfg(test)]
@@ -414,7 +554,8 @@ pub fn node(
     let sources_owned = sources.to_vec();
     let state_owned = state.cloned();
     let cooked = cooked_state.then(|| Mutex::new(CookState {
-        state: E::create_state(), epoch: 0, ink_substeps: Default::default(), last: None,
+        state: E::create_state(), revision: solver_revision(), inputs: Vec::with_capacity(inputs.len()),
+        epoch: 0, ink_substeps: Default::default(), last: None, replay: None, owner: solver_revision(),
     }));
     let gpu = gpu.clone();
     let elems_owned = elems.map(|e| e.to_vec());
@@ -437,6 +578,38 @@ pub fn node(
             if context::cancelled(ctx) {
                 return err("E_CANCELLED", "Volume kernel cancelled.");
             }
+            let mut active = cooked.as_ref().map(|state| state.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let epoch = context::state_epoch(ctx);
+            let frame = context::frame(ctx);
+            if let Some(state) = &mut active {
+                let input_ids = payloads.iter().map(payload::data_id);
+                let changed = !state.inputs.iter().copied().eq(input_ids.clone());
+                let reset = epoch != state.epoch || state.last.as_ref().is_some_and(|(previous, _)| frame < *previous);
+                let discontinuity = state.last.as_ref().is_some_and(|(previous, _)| frame > previous.saturating_add(1));
+                if reset {
+                    E::reset_state(&state.state, true);
+                    state.epoch = epoch;
+                    state.ink_substeps = Default::default();
+                    state.last = None;
+                }
+                if reset || discontinuity || changed {
+                    state.revision = solver_revision();
+                    state.inputs.clear();
+                    state.inputs.extend(input_ids);
+                }
+                if let Some((_, payload)) = state.last.as_ref().filter(|(previous, _)| frame == *previous) {
+                    if !changed {
+                        return Ok(Cooked { payload: payload.clone(), instances: None });
+                    }
+                    state.last = None;
+                }
+            }
+            if let Some(cooked) = active.as_mut().filter(|_| !op_owned.contains("ink")) {
+                // ponytail: ink transport keeps its substep history outside the state, so it always evaluates.
+                if let Some(hit) = replay_step(cooked, &gpu, frame)? {
+                    return Ok(hit);
+                }
+            }
             let vols = lookup(payloads, &sources_owned);
             let geos = geometry_lookup(payloads, &sources_owned);
             let resolve: flow_ir::core_exec::ResolveFn = {
@@ -457,9 +630,11 @@ pub fn node(
                 let cancel = context::cancel_token(ctx).clone();
                 let mut forced = Err(V::fail("E_CANCELLED", "Volume kernel cancelled."));
                 E::with_interrupt(Arc::new(move || rdk_core::cancel::is_cancelled(&cancel)), &mut || {
+                    let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Evaluation);
                     forced = executor::force(&program, options, context::input(ctx));
                 });
                 let value = forced?;
+                let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Publish);
                 // A packed volume keeps its grids where the step left them (read to the host only when a
                 // CPU consumer asks); anything else is packed from its host copy while the state keeps
                 // its executor-owned grids.
@@ -473,6 +648,7 @@ pub fn node(
                     _ => err("E_VOLUME", "Volume kernel data must be a record."),
                 }
             };
+            let revision = active.as_ref().map(|state| state.revision);
             let base_resolve = options.resolve.clone().expect("volume resolver");
             let new_scope = |options: &mut executor::ForceOptions| {
                 options.resolve = Some(base_resolve.clone());
@@ -487,28 +663,17 @@ pub fn node(
                     }
                 });
                 let scope = gpu.backend.as_ref()?.residency_with_resolver(true, Some(resolve.clone()))?;
+                if let Some(revision) = revision { scope.solver_revision(revision); }
                 options.resolve = Some(resolve);
                 Some(scope)
             };
-            let Some(cooked) = &cooked else {
+            let Some(mut cooked) = active else {
                 let scope = new_scope(&mut options);
                 options.resident = scope.as_ref().map(|s| s.executor().clone());
                 let result = force(&options);
                 if let Some(scope) = scope { scope.executor().close(); }
                 return result;
             };
-            let mut cooked = cooked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let epoch = context::state_epoch(ctx);
-            let frame = context::frame(ctx);
-            if epoch != cooked.epoch || cooked.last.as_ref().is_some_and(|(previous, _)| frame < *previous) {
-                E::reset_state(&cooked.state, true);
-                cooked.epoch = epoch;
-                cooked.ink_substeps = Default::default();
-                cooked.last = None;
-            }
-            if let Some((_, payload)) = cooked.last.as_ref().filter(|(previous, _)| frame == *previous) {
-                return Ok(Cooked { payload: payload.clone(), instances: None });
-            }
             let mut scope = new_scope(&mut options);
             // Keep the previous post-step grids available to classify again on a retry.
             let mut sparse_tiles = None;
@@ -571,9 +736,17 @@ pub fn node(
                 options.resident = scope.as_ref().map(|s| s.executor().clone());
                 result = step(&options, None);
             }
+            if let (Some(scope), Ok(step)) = (&scope, &result) {
+                if replay_enabled() && !op_owned.contains("ink") {
+                    if let Some(writes) = E::capture_writes(&cooked.state) {
+                        scope.solver_publish(Arc::new(ReplayEntry { payload: step.payload.clone(), writes, owner: cooked.owner, revision: cooked.revision }));
+                    }
+                }
+            }
             if let Some(scope) = scope { scope.executor().close(); }
             let result = result?;
             cooked.last = Some((frame, result.payload.clone()));
+            check_replay(&mut cooked, frame, &result.payload);
             Ok(result)
         }),
     ))

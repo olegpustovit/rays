@@ -44,6 +44,133 @@ fn cook(session: &mut session::T, root: &node::T, frame: i64) -> session::Output
     ok(session::cook(session, None, &context, root))
 }
 
+fn solver_range_plan_matches_general_binding() {
+    solver_plan_parity(None);
+}
+
+fn solver_plan_rerecords_after_dt_edit() {
+    solver_plan_parity(Some((":dt 0.04", ":dt 0.09")));
+}
+
+fn solver_plan_rerecords_after_graph_edit() {
+    solver_plan_parity(Some((
+        "(sop/volume_pack (box 0.5))",
+        r#"(sop/volume_with_grid (sop/volume_pack (box 0.5)) "density" (array/float 768 0.75))"#,
+    )));
+}
+
+fn solver_plan_parity(edit: Option<(&str, &str)>) {
+    use flow_syntax::cook_profile::{Capture, Phase};
+
+    let (host, _, config) = native();
+    let source = solver_source("smoke", [8, 12, 8], 3, true)
+        .replace(" :solid (array/float n 0.0)", "")
+        .replace(":dt 0.04", ":dt 0.04 :turbulence 0.2");
+    let edited = edit.map(|(old, new)| {
+        assert_eq!(source.matches(old).count(), 1);
+        root(&source.replacen(old, new, 1), "simulation", config.clone())
+    });
+    let root = root(&source, "simulation", config);
+    let snapshot = |volume| {
+        volume::materialise(&volume).unwrap();
+        volume::grids(&volume).iter()
+            .map(|(name, grid)| (name.clone(), grid.values.iter().map(|value| value.to_bits()).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+    };
+    let run = |enabled| {
+        host::use_direct_binding(&host, enabled);
+        let mut session = session::create(8, 8 << 20).unwrap();
+        let mut fallback = 0;
+        let mut frames = Vec::new();
+        let mut retained = Vec::new();
+        let original_counts = host::solver_recording_counts(&host);
+        let mut edit_counts = original_counts;
+        for frame in 0..if edited.is_some() { 8 } else { 6 } {
+            let active = edited.as_ref().filter(|_| frame >= 4).unwrap_or(&root);
+            if edited.is_some() && frame == 4 { edit_counts = host::solver_recording_counts(&host); }
+            let capture = Capture::start(mem_sys::local_alloc_count);
+            let cooked = cook(&mut session, active, frame);
+            if edited.is_some() && enabled && frame == 4 {
+                assert_eq!(host::solver_recording_counts(&host), edit_counts, "an edited solver starts with a cold recording");
+            }
+            if frame >= 4 {
+                fallback += capture.finish()[Phase::FallbackBinding as usize].entries;
+            }
+            let volume = payload::volume(&cooked.payload).unwrap();
+            if enabled {
+                // Check the published outputs after later steps have used their scratch.
+                retained.push(volume);
+            } else {
+                frames.push(snapshot(volume));
+            }
+        }
+        if edited.is_some() && enabled && cfg!(any(windows, target_os = "linux")) {
+            assert!(edit_counts.0 > original_counts.0, "original graph must record before the edit");
+            assert!(host::solver_recording_counts(&host).0 > edit_counts.0, "edited graph must record again");
+        }
+        frames.extend(retained.into_iter().map(snapshot));
+        session::close(&mut session);
+        (frames, fallback)
+    };
+    let (general, full_fallbacks) = run(false);
+    let (planned, planned_fallbacks) = run(true);
+    host::close(&host);
+    assert_eq!(planned.len(), general.len());
+    for (frame, (planned, general)) in planned.iter().zip(&general).enumerate() {
+        assert_eq!(planned.len(), general.len());
+        for ((key, planned), (reference_key, general)) in planned.iter().zip(general) {
+            assert_eq!(key, reference_key, "frame {frame} grid name");
+            assert_eq!(planned.len(), general.len(), "frame {frame}, grid {key} length");
+            if let Some((index, (got, want))) = planned.iter().zip(general).enumerate().find(|(_, (a, b))| a != b) {
+                panic!("frame {frame}, grid {key}, lane {index}: planned {} != reference {}", f64::from_bits(*got), f64::from_bits(*want));
+            }
+        }
+    }
+    assert!(full_fallbacks > 0, "general binding must exercise the fallback");
+    assert_eq!(planned_fallbacks, 0, "warm frames must use the binding plan for every dispatch");
+}
+
+fn resident_volume_uses_device_budget() {
+    use flow_syntax::{ty::Ty, value::Value};
+
+    let (host, _, _) = native();
+    let resolution = [8; 3];
+    let count = 512;
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    let grid = solver_fixture::constant_grid(resident.as_ref(), count, Ty::Float, Value::Float(1.0));
+    resident.close();
+    drop(scope);
+    let volume = ok(volume::create_device(resolution, [0.0; 3], [1.0; 3], vec![("density".into(), grid)]));
+    let root = node::build::make(node::build::args("resident-budget"), None, Arc::new(move |_, _, _| {
+        Ok(node::Cooked { payload: payload::T::Volume(volume.clone()), instances: None })
+    }));
+    let mut session = session::create(8, 64).unwrap();
+    let cooked = cook(&mut session, &root, 0);
+    let again = cook(&mut session, &root, 0);
+    let cached = session::stats(&session);
+    let volume = payload::volume(&cooked.payload).unwrap();
+    let on_device = !volume::on_host(&volume) && volume::device(&volume).len() == 1;
+    let same = payload::ptr_eq(&cooked.payload, &again.payload);
+    session::close(&mut session);
+
+    let previous = mem::device_budget();
+    mem::set_device_budget(64);
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    let over_budget = resident.fill(&Ty::Array(Box::new(Ty::Float)), 1 << 18, &Value::Float(0.0));
+    resident.close();
+    drop(scope);
+    mem::set_device_budget(previous);
+    drop(root);
+    host::close(&host);
+
+    assert!(on_device && same);
+    assert_eq!(cached.hits, 1);
+    assert_eq!(cached.retained_payload_bytes, 0);
+    assert_eq!(over_budget.err().expect("device allocation exceeded its ceiling").code, "E_ARRAY_MEMORY");
+}
+
 fn smoke_scalar_storage_kernel_parity() {
     use flow_ir::core_ir::region::{rebuild, Rebuild};
     use flow_syntax::{ty::Ty, value::Value};
@@ -330,6 +457,39 @@ fn sample_line(line: &str) {
         writeln!(output, "{line}").unwrap();
     }
 }
+
+fn cpu_elapsed_ms(start: Option<u64>) -> Option<f64> {
+    let end = thread_cpu_ns()?;
+    Some(end.checked_sub(start?)? as f64 / 1e6)
+}
+
+fn report_cook_profile(frame: i64, totals: [flow_syntax::cook_profile::Totals; flow_syntax::cook_profile::PHASES.len()]) {
+    for (phase, total) in flow_syntax::cook_profile::PHASES.into_iter().zip(totals) {
+        sample_line(&format!("cook phase {frame} {phase:?}: {:.3} ms; {} allocations; {} entries",
+            total.nanos as f64 / 1e6, total.allocations, total.entries));
+    }
+}
+
+#[cfg(windows)]
+fn thread_cpu_ns() -> Option<u64> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn GetThreadTimes(thread: isize, created: *mut [u32; 2], exited: *mut [u32; 2],
+            kernel: *mut [u32; 2], user: *mut [u32; 2]) -> i32;
+    }
+    let (mut created, mut exited, mut kernel, mut user) = ([0; 2], [0; 2], [0; 2], [0; 2]);
+    // FILETIME is two aligned DWORDs in low-to-high order, in units of 100 ns.
+    let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+    let ticks = |[low, high]: [u32; 2]| (u64::from(high) << 32) | u64::from(low);
+    (ok != 0).then(|| (ticks(kernel) + ticks(user)) * 100)
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn thread_cpu_ns() -> Option<u64> { mem_sys::profile::thread_cpu_time_ns().ok() }
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+fn thread_cpu_ns() -> Option<u64> { None }
 
 fn solver_source(solver: &str, [nx, ny, nz]: [i64; 3], sweeps: i64, tier_b: bool) -> String {
     format!(r#"(workspace solver_bench
@@ -687,6 +847,7 @@ fn ink_refined_keeps_state_resident() {
     use flow_syntax::{ty::Ty, value::Value};
 
     let (host, queue, config) = native();
+    let budget_at_creation = mem::attributed_device();
     let mut factories = lisp_sop::factories();
     let coarse = [8, 8, 4];
     let fine = [16, 16, 8];
@@ -709,10 +870,14 @@ fn ink_refined_keeps_state_resident() {
     });
     resident.close();
     drop(scope);
+    // Warm-up (frames 0..WARM) holds the maximum source speed until the ink substep bound saturates and makes
+    // every source transition the checked window makes, so the window adds no variant.
+    const WARM: usize = 50;
+    const SOURCE_AT: [usize; 70] = [0, 0, 0, 0, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 0, 0, 2, 2, 0, 0, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 0, 0, 2, 2, 1, 1, 2, 2, 0, 0, 2, 2, 1, 1, 2, 2, 0, 0];
     let name = "refined_force";
     let args = node::build::Args { dependencies: deps::one(Fact::Frame), ..node::build::args(name) };
     let source_node = node::build::make(args, None, Arc::new(move |_, ctx, _| {
-        let index = match context::frame(ctx) { 0..=4 => 0, 5 => 1, _ => 2 };
+        let index = SOURCE_AT[context::frame(ctx) as usize];
         let volume = sources[index].clone();
         Ok(node::Cooked { payload: payload::T::Volume(volume), instances: None })
     }));
@@ -725,20 +890,22 @@ fn ink_refined_keeps_state_resident() {
           :dt 0.05 :weight 0.0 :sweeps 2 :dye_advection "limited" :density_threshold 0.1 :density_transition 2.0)))"#;
     let checked = check_solver(source, &factories);
     let root = lower_solver(&checked, factories, config);
-    let run = |epoch, reference| {
+    let run = |epoch, reference, frame_count: i64| {
         let mut session = session::create(8, 24 << 20).unwrap();
-        let frames: Vec<_> = (0..7).map(|frame| {
+        let frames: Vec<_> = (0..frame_count).map(|frame| {
             let ctx = context::create(context::Options { frame: Some(frame), state_epoch: Some(epoch), ..Default::default() }).unwrap();
             let stats = host::stats(&host);
-            let submitted = ogpu::gpu_timing(&queue).submitted_epoch;
+            let timing = ogpu::gpu_timing(&queue);
             let mut step = || ok(session::cook(&mut session, None, &ctx, &root));
             let output = if reference { flow_ir::core_exec::with_ink_transport(None, step) } else { step() };
-            let submissions = ogpu::gpu_timing(&queue).submitted_epoch - submitted;
+            let done = ogpu::gpu_timing(&queue);
+            let submissions = done.submitted_epoch - timing.submitted_epoch;
+            let waits = done.host_waits - timing.host_waits;
             let after = host::stats(&host);
             let allocations = after.buffer_creations - stats.buffer_creations;
             let dispatches = after.resident_dispatches - stats.resident_dispatches;
             assert_eq!(after.payload_readback_bytes, stats.payload_readback_bytes, "frame {frame}");
-            sample_line(&format!("refined ink frame {frame}: {submissions} submissions, {allocations} allocations, {dispatches} dispatches, reference={reference}"));
+            sample_line(&format!("refined ink frame {frame}: {submissions} submissions, {waits} waits, {allocations} allocations, {dispatches} dispatches, {} held, {} arena bytes, reference={reference}", after.held_buffers, after.scratch_arena_bytes));
             let volume = payload::volume(&output.payload).unwrap();
             assert_eq!(volume::resolution(&volume), fine);
             assert_eq!(volume::device(&volume).len(), 2);
@@ -747,20 +914,34 @@ fn ink_refined_keeps_state_resident() {
                 grids.iter().find(|(name, _)| name == field).unwrap().1.values.iter()
                     .map(|&v| { assert!(v.is_finite(), "{field}, frame {frame}"); v.to_bits() }).collect::<Vec<_>>()
             });
-            (submissions, allocations, dispatches, bits)
+            (submissions, allocations, dispatches, bits, after.held_buffers, after.scratch_arena_bytes)
         }).collect();
         session::close(&mut session);
         frames
     };
-    let reference = run(1, true);
-    let device = run(2, false);
+    let reference = run(1, true, 7);
+    let device = run(2, false, 70);
+    // no explicit release: each session's close releases the solver scratch and the evaluator state it owns
+    // Known gap (OPEN_ISSUES): 21 holders of the last cooks' state outlive the sessions, so the budget and the
+    // held count do not return to the post-fixture values yet. The solver scratch itself is released here.
+    assert_eq!(host::stats(&host).scratch_arena_bytes, 0, "the solver scratch is released with its session");
     host::close(&host);
-    for (frame, ((submissions, allocations, _, actual), (_, _, _, expected))) in device.iter().zip(&reference).enumerate() {
-        for (field, (actual, expected)) in ["dye", "density"].into_iter().zip(actual.iter().zip(expected)) {
-            assert_eq!(actual.len(), expected.len());
-            assert_eq!(actual.iter().zip(expected).position(|(a, b)| a != b), None, "{field}, frame {frame}");
+    assert_eq!(mem::attributed_device(), budget_at_creation, "device budget returns to its baseline after teardown");
+    // the warm window is a steady state: the scratch arena and the held outputs stop growing
+    let warm_held = device[..WARM].iter().map(|frame| frame.4).max().unwrap_or(0);
+    let window_arena = device[WARM].5;
+    for (frame, (submissions, allocations, _, actual, held, arena)) in device.iter().enumerate() {
+        if frame >= WARM {
+            assert_eq!(*arena, window_arena, "scratch arena grows in warm frame {frame}");
+            assert!(*held <= warm_held, "held outputs grow in warm frame {frame}: {held} > {warm_held}");
         }
-        if frame >= 4 {
+        if let Some((_, _, _, expected, ..)) = reference.get(frame) {
+            for (field, (actual, expected)) in ["dye", "density"].into_iter().zip(actual.iter().zip(expected)) {
+                assert_eq!(actual.len(), expected.len());
+                assert_eq!(actual.iter().zip(expected).position(|(a, b)| a != b), None, "{field}, frame {frame}");
+            }
+        }
+        if frame >= WARM {
             assert_eq!(*allocations, 0, "warm frame {frame}");
         }
         if (1..6).contains(&frame) {
@@ -982,7 +1163,54 @@ fn step_keeps_state_resident_extra(solver: &str, n: i64, tier_b: bool, submissio
 }
 
 fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
-    if !enabled() { return; }
+    workload_with_mask(solver, resolution, tier_b, false);
+}
+
+fn workload_with_mask(solver: &str, resolution: [i64; 3], tier_b: bool, explicit_mask: bool) {
+    solver_workload(solver, resolution, tier_b, explicit_mask, false);
+}
+
+/// Tracer: every evaluated 8^3 smoke step must match the one before it (`volume_kernel::replay_drift`).
+fn gpu_smoke_8_replay_drift_free() {
+    flow_sop::volume_kernel::enable_replay_check();
+    step_keeps_state_resident("smoke", 8, false, 1);
+    assert!(flow_sop::volume_kernel::replay_checks() > 0, "the drift check compared no consecutive steps");
+}
+
+/// Regression: a reader holding a published frame keeps its slot, so replays never write it, and the held
+/// grids stay bit-exact while later frames replay into the other slots.
+fn solver_replay_leaves_a_held_payload_bit_exact() {
+    flow_sop::volume_kernel::enable_replay();
+    let (host, _, config) = native();
+    let source = solver_source("smoke", [8, 12, 8], 3, true)
+        .replace(" :solid (array/float n 0.0)", "")
+        .replace(":dt 0.04", ":dt 0.04 :turbulence 0.2");
+    let root = root(&source, "simulation", config);
+    let bits = |volume: &volume::T| {
+        volume::materialise(volume).unwrap();
+        volume::grids(volume).iter()
+            .map(|(name, grid)| (name.clone(), grid.values.iter().map(|value| value.to_bits()).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+    };
+    let mut session = session::create(8, 8 << 20).unwrap();
+    let mut held = None;
+    for frame in 0..10 {
+        let cooked = cook(&mut session, &root, frame);
+        let volume = payload::volume(&cooked.payload).unwrap().clone();
+        if frame == 2 {
+            let expected = bits(&volume);
+            held = Some((volume, expected));
+        }
+    }
+    let (volume, expected) = held.expect("frame 2 is held");
+    assert_eq!(bits(&volume), expected, "a reader's frame changed while later frames replayed");
+    assert!(host::solver_recording_counts(&host).1 > 0, "later frames must replay into the free slots");
+    session::close(&mut session);
+    host::close(&host);
+}
+
+fn solver_workload(solver: &str, resolution: [i64; 3], tier_b: bool, explicit_mask: bool, warm_budget: bool) {
+    if !warm_budget && !enabled() { return; }
     let [nx, ny, nz] = resolution;
     let (host, queue, config) = native();
     sample_line(&format!("{solver} {nx}x{ny}x{nz} tier {}, building workload", if tier_b { "B" } else { "A" }));
@@ -991,12 +1219,13 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     let resident = scope.executor();
     let cells = ok(volume::cell_count(resolution)) as i64;
     let grid = |ty, value| solver_fixture::constant_grid(resident.as_ref(), cells, ty, value);
-    let solid = grid(Ty::Float, Value::Float(0.0));
     let fixture = |name, k: f64| {
         let mut grids = vec![
             ("velocity".into(), grid(Ty::Vec3, Value::Vec3(0.0, k * 0.1, 0.0))),
-            ("solid".into(), solid.clone()),
         ];
+        if explicit_mask && name == "bench_seed" {
+            grids.push(("solid".into(), grid(Ty::Float, Value::Float(0.0))));
+        }
         if solver == "smoke" {
             let scalar = grid(Ty::Float, Value::Float(k));
             grids.push(("density".into(), scalar.clone()));
@@ -1011,10 +1240,13 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     factories.push(fixture("bench_source", 0.5));
     resident.close();
     drop(scope);
+    let transport = if solver == "ink" && std::env::var_os("RAYS_BENCH_LIMITED").is_some() {
+        r#":dye_advection "limited""#
+    } else { "" };
     let source = format!(r#"(workspace solver_bench
         (graph simulation :context sop
             (sop/{solver}_solve (sop/bench_seed) (sop/bench_source)
-              :dt 0.04 :sweeps 40 :tier_b {tier_b})))"#);
+              :dt 0.04 :sweeps 40 :tier_b {tier_b} {transport})))"#);
     let checked = check_solver(&source, &factories);
     let root = lower_solver(&checked, factories, config);
     sample_line("workload ready");
@@ -1026,12 +1258,16 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     let profile = std::env::var("RAYS_BENCH_KERNELS").as_deref() == Ok("1");
     let profile_all = std::env::var("RAYS_BENCH_KERNELS").as_deref() == Ok("all");
     let dump_dir = std::env::var_os("RAYS_BENCH_SPIRV").map(std::path::PathBuf::from);
+    // RAYS_BENCH_WARM=<file>: record a backtrace per allocation made by frame 4's cook and write them to <file>.
+    let warm_path = std::env::var_os("RAYS_BENCH_WARM");
     let mut wall_ms = Vec::new();
     let mut gpu_ms = Vec::new();
     flow_ir::fallback::reset();
     let sample_path = std::env::var_os("RAYS_BENCH_SAMPLE").map(std::path::PathBuf::from);
     let mut sampler = None;
-    for frame in 0..if probe { 1 } else if profile { 4 } else { 23 } {
+    let capture_sites = std::env::var_os("RAYS_BENCH_HOST_SITES").is_some();
+    let capture_phases = capture_sites || std::env::var_os("RAYS_BENCH_HOST_PHASES").is_some();
+    for frame in 0..if warm_budget { 6 } else if probe { 1 } else if profile { 4 } else { 23 } {
         if frame == 3 {
             sampler = sample_path.clone().map(sampler::start);
         }
@@ -1045,8 +1281,25 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
             sample_line(&format!("frame {frame}: start Unix ms {}", std::time::UNIX_EPOCH.elapsed().unwrap().as_millis()));
         }
         let cache_before = session::stats(&session);
+        let cpu_start = thread_cpu_ns();
+        let ctx = context::create(context::Options { frame: Some(frame), ..Default::default() }).unwrap();
+        mem_sys::local_reset();
+        let capture = ((capture_phases || warm_budget) && frame >= 4).then(|| flow_syntax::cook_profile::Capture::start_with_sites(mem_sys::local_alloc_count, capture_sites && frame == 4));
+        let alloc_count = mem_sys::local_alloc_count();
+        let alloc_bytes = mem_sys::alloc_bytes_total();
         let started = Instant::now();
-        let cooked = cook(&mut session, &root, frame);
+        let warm = (frame == 4 && warm_path.is_some()).then(mem_sys::warm_scope);
+        let cooked = ok(session::cook(&mut session, None, &ctx, &root));
+        drop(warm);
+        let cook_elapsed = started.elapsed();
+        let cooked_ms = cook_elapsed.as_secs_f64() * 1e3;
+        let allocations = mem_sys::local_alloc_count() - alloc_count;
+        let bytes = mem_sys::alloc_bytes_total() - alloc_bytes;
+        let cpu_ms = cpu_elapsed_ms(cpu_start);
+        let profile = capture.map(flow_syntax::cook_profile::Capture::finish_with_sites);
+        if let (4, Some(path)) = (frame, &warm_path) {
+            std::fs::write(path, mem_sys::take_reports().join("\n====\n")).unwrap();
+        }
         let cache_after = session::stats(&session);
         let submitted = ogpu::gpu_timing(&queue).submitted_epoch;
         if submitted > ogpu::completed_epoch(&queue) {
@@ -1056,6 +1309,33 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
         let timing_after = ogpu::gpu_timing(&queue);
         let time = (timing_after.gpu_seconds - timing_before.gpu_seconds) * 1_000.0;
         let after = host::stats(&host);
+        if frame >= 4 && resolution == [128; 3] {
+            let host_transport = std::env::var_os("RAYS_INK_HOST_TRANSPORT").is_some();
+            let expected = if solver == "ink" && host_transport { 2 } else { 1 };
+            assert_eq!(timing_after.submitted_epoch - timing_before.submitted_epoch, expected,
+                "{solver} benchmark frame {frame}, explicit mask {explicit_mask}");
+        }
+        if let Some((totals, sites)) = profile {
+            report_cook_profile(frame, totals);
+            for site in sites {
+                let phases = flow_syntax::cook_profile::PHASES.into_iter().zip(site.phases)
+                    .filter(|(_, entry)| entry.allocations != 0)
+                    .map(|(phase, entry)| format!("{phase:?}={}", entry.allocations))
+                    .collect::<Vec<_>>().join(" ");
+                sample_line(&format!("cook site {frame} {} {phases}", site.name));
+            }
+            if warm_budget {
+                use flow_syntax::cook_profile::Phase;
+                let wait = std::time::Duration::from_nanos(totals[Phase::DeviceWait as usize].nanos);
+                let prep = cook_elapsed.saturating_sub(wait);
+                assert!(
+                    allocations == 0 && prep < std::time::Duration::from_millis(1),
+                    "{solver} tier_b={tier_b} frame {frame}: {allocations} Rust allocations, {prep:?} CPU preparation"
+                );
+            }
+        }
+        sample_line(&format!("host step {frame}: cook {cooked_ms:.3} ms; cook CPU {cpu_ms:?} ms; {allocations} thread allocations; {bytes} process bytes; (recordings, replays) {:?}", host::solver_recording_counts(&host)));
+        sample_line(&format!("frame {frame}: {} scratch arena bytes", after.scratch_arena_bytes));
         assert_eq!(volume::resolution(&payload::volume(&cooked.payload).unwrap()), resolution);
         assert!(after.resident_dispatches > before.resident_dispatches && time > 0.0, "frame {frame} must execute on the device");
         sample_line(&format!("frame {frame}: wall {wall:.3} ms, GPU {time:.3} ms, {} resident dispatches, {} payload bytes, {} status reads, {} submissions, {} host waits",
@@ -1132,7 +1412,8 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
         samples.sort_by(f64::total_cmp);
         ((samples[9] + samples[10]) / 2.0, samples[17])
     };
-    if !probe && !profile {
+    // The warm-budget run has six frames and asserts frame 4 directly; the 20-sample report needs the full run.
+    if !probe && !profile && !warm_budget {
         sample_line(&format!("{solver} {nx}x{ny}x{nz} tier {}: 20 warm samples, wall median/p90 {:?} ms, GPU median/p90 {:?} ms",
             if tier_b { "B" } else { "A" }, quantiles(wall_ms), quantiles(gpu_ms)));
     }
@@ -1165,16 +1446,27 @@ fn scene_workload() {
         if profile_frame {
             host::start_dispatch_profile(&host);
         }
+        let cpu_start = thread_cpu_ns();
         let started = Instant::now();
+        mem_sys::local_reset();
+        let alloc_count = mem_sys::local_alloc_count();
+        let alloc_bytes = mem_sys::alloc_bytes_total();
         let output = cook(&mut session, &root, frame);
+        let cooked_ms = started.elapsed().as_secs_f64() * 1e3;
+        let allocations = mem_sys::local_alloc_count() - alloc_count;
+        let bytes = mem_sys::alloc_bytes_total() - alloc_bytes;
+        let cpu_ms = cpu_elapsed_ms(cpu_start);
         let submitted = ogpu::gpu_timing(&queue).submitted_epoch;
         if submitted > ogpu::completed_epoch(&queue) {
             ogpu::complete_through(&queue, submitted).unwrap();
         }
+        let wall = started.elapsed().as_secs_f64() * 1e3;
         let after = ogpu::gpu_timing(&queue);
-        sample_line(&format!("scene step {frame}: wall {:.1} ms, GPU {:.1} ms, {} submissions, {} payload bytes",
-            started.elapsed().as_secs_f64() * 1e3, (after.gpu_seconds - timing.gpu_seconds) * 1e3,
-            after.submitted_epoch - timing.submitted_epoch, host::stats(&host).payload_readback_bytes - before.payload_readback_bytes));
+        sample_line(&format!("host step {frame}: cook {cooked_ms:.3} ms; cook CPU {cpu_ms:?} ms; {allocations} thread allocations; {bytes} process bytes; (recordings, replays) {:?}", host::solver_recording_counts(&host)));
+        sample_line(&format!("scene step {frame}: wall {wall:.3} ms, GPU {:.3} ms, {} submissions, {} host waits, {} payload bytes",
+            (after.gpu_seconds - timing.gpu_seconds) * 1e3,
+            after.submitted_epoch - timing.submitted_epoch, after.host_waits - timing.host_waits,
+            host::stats(&host).payload_readback_bytes - before.payload_readback_bytes));
         if profile_frame {
             let names = host::finish_dispatch_profile(&host);
             let samples = ogpu::take_dispatch_timings(&queue);
@@ -1424,11 +1716,18 @@ fn main() {
         ("gpu_smoke_strands_native", smoke_strands_native),
         ("gpu_smoke_step_consumes_resident_volumes", smoke_step_consumes_resident_volumes),
         ("gpu_scene_workload", scene_workload),
+        ("resident_volume_uses_device_budget", resident_volume_uses_device_budget),
+        ("solver_range_plan_matches_general_binding", solver_range_plan_matches_general_binding),
+        ("solver_plan_rerecords_after_dt_edit", solver_plan_rerecords_after_dt_edit),
+        ("solver_plan_rerecords_after_graph_edit", solver_plan_rerecords_after_graph_edit),
         ("gpu_lowering_profile_smoke", || lowering_profile("smoke", [32; 3])),
         ("gpu_lowering_profile_ink", || lowering_profile("ink", [16; 3])),
         ("gpu_lowering_shader_hash_smoke", || lowering_shader_hash("smoke", [32; 3], 0xdafab733b103b4be)),
         ("gpu_lowering_shader_hash_ink", || lowering_shader_hash("ink", [16; 3], 0x23e241c3ff159e79)),
         ("gpu_smoke_step_keeps_state_resident", || step_keeps_state_resident("smoke", 32, false, 1)),
+        ("gpu_smoke_8_replay_drift_free", gpu_smoke_8_replay_drift_free),
+        ("gpu_smoke_replay_held_payload_bit_exact", solver_replay_leaves_a_held_payload_bit_exact),
+        ("gpu_smoke_128_step_keeps_state_resident", || solver_workload("smoke", [128; 3], false, false, true)),
         ("gpu_smoke_b_step_keeps_state_resident", || step_keeps_state_resident("smoke", 64, true, 1)),
         ("gpu_open_smoke_b_step_keeps_state_resident", || step_keeps_state_resident_extra("smoke", 64, true, 1, " :open_top true")),
         ("gpu_ink_step_keeps_state_resident", || step_keeps_state_resident("ink", 32, true, 1)),
@@ -1463,6 +1762,8 @@ fn main() {
         ("gpu_smoke_256_a", || workload("smoke", [256; 3], false)),
         ("gpu_smoke_256_b", || workload("smoke", [256; 3], true)),
         ("gpu_ink_128_a", || workload("ink", [128; 3], false)),
+        ("gpu_ink_128_explicit_mask", || workload_with_mask("ink", [128; 3], false, true)),
+        ("gpu_smoke_128_explicit_mask", || workload_with_mask("smoke", [128; 3], false, true)),
         ("gpu_ink_128_b", || workload("ink", [128; 3], true)),
         ("gpu_ink_256_a", || workload("ink", [256; 3], false)),
         ("gpu_ink_256_b", || workload("ink", [256; 3], true)),

@@ -370,11 +370,13 @@ struct StateData {
     savepoints: Vec<StateSavepoint>,
     transaction_depth: usize,
     transaction_owner: Option<std::thread::ThreadId>,
+    /// Pending transactions whose savepoints live in their `PendingState`, not here.
+    pending: usize,
 }
 impl Default for StateData {
     fn default() -> Self {
         Self { source: Arc::from(""), frame: None, before: empty_state_map(), next: Vec::new(), host: None, epoch: 0,
-            savepoints: Vec::new(), transaction_depth: 0, transaction_owner: None }
+            savepoints: Vec::new(), transaction_depth: 0, transaction_owner: None, pending: 0 }
     }
 }
 
@@ -418,6 +420,24 @@ struct StateSavepoint {
     primary: PlaneSavepoint,
     host: PlaneSavepoint,
     host_created: bool,
+}
+
+impl StateSavepoint {
+    fn restore(&mut self, source: &mut Arc<str>, frame: &mut Option<i64>, epoch: &mut i64, before: &mut Shared<BTreeMap<StateKey, Value>>, next: &mut Vec<(StateKey, Value)>, host: &mut Option<StatePlane>) {
+        self.primary.restore(source, frame, epoch, before, next);
+        if self.host_created {
+            *host = None;
+        } else if self.host.metadata.is_some() {
+            let plane = host.get_or_insert_with(StatePlane::default);
+            self.host.restore(&mut plane.source, &mut plane.frame, &mut plane.epoch, &mut plane.before, &mut plane.next);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.primary.clear();
+        self.host.clear();
+        self.host_created = false;
+    }
 }
 
 impl StateData {
@@ -2017,7 +2037,7 @@ fn eval_raw_body(a: &mut Arena, c: &ExecCtx, env: &Env, t: &Term) -> Result<Valu
                 let (state, _) = state_plane(a, c)?;
                 let key = state_key(c, &zone);
                 let existing = { let data = state.inner.lock().unwrap(); if c.host { data.host.as_ref().and_then(|p| next_get(&p.next, &key).cloned()) } else { next_get(&data.next, &key).cloned() } };
-                if let Some(v) = existing { return Ok(device::thaw(&v)); }
+                if let Some(v) = existing { return device::try_thaw(&v); }
                 let value = coerce(t.ty(), &eval_at(a, c, &local, &step)?)?;
                 state_write(a, c, &zone, value)
             }
@@ -2649,7 +2669,7 @@ fn state_previous(a: &mut Arena, c: &ExecCtx, env: &Env, zone: &Path, init: &Ter
     };
     let value = match previous { Some(value) => state_data(value), None => state_data(eval_at(a, c, env, init)?) }?;
     // The interpreter needs host data; compiled state reads keep device placeholders.
-    Ok(device::thaw(&value))
+    device::try_thaw(&value)
 }
 fn state_write(a: &mut Arena, c: &ExecCtx, zone: &Path, value: Value) -> Result<Value, Diagnostic> {
     let value = state_data(concrete(a, value)?)?;
@@ -3267,29 +3287,145 @@ fn snapshot_state_data(state: &State) -> StateData {
         savepoints: Vec::new(),
         transaction_depth: 0,
         transaction_owner: None,
+        pending: 0,
     }
 }
 pub fn state_stamp(state:&State)->StateStamp{let s=state.inner.lock().unwrap();StateStamp(s.epoch,s.host.as_ref().map(|x|x.epoch))}
 /// Process-local epoch of the state's plane (bumps on source reset); for warm canvas stamps.
 pub fn state_epoch(state: &State) -> i64 { state.inner.lock().unwrap().epoch }
+/// A state plane's replay witness: its identity and, per entry, the rendered key and the value's kind.
+/// A warm replay must reproduce these exactly; the values themselves are shared and not compared here.
+#[derive(Clone, Debug)]
+pub struct StateWitness {
+    pub epoch: i64,
+    pub frame: Option<i64>,
+    pub source: Arc<str>,
+    pub host: Option<(i64, Option<i64>)>,
+    pub pending: usize,
+    pub entries: Vec<(String, std::mem::Discriminant<Value>)>,
+}
+pub fn state_witness(state: &State) -> StateWitness {
+    let s = state.inner.lock().unwrap();
+    // The logical plane: `next` overrides `before` for the same key, so a key written each step counts once.
+    let mut kinds = std::collections::BTreeMap::new();
+    for (key, value) in s.before.iter() { kinds.insert(format!("{key:?}"), std::mem::discriminant(value)); }
+    for (key, value) in &s.next { kinds.insert(format!("{key:?}"), std::mem::discriminant(value)); }
+    let entries = kinds.into_iter().collect();
+    StateWitness {
+        epoch: s.epoch, frame: s.frame, source: s.source.clone(),
+        host: s.host.as_ref().map(|host| (host.epoch, host.frame)), pending: s.next.len(), entries,
+    }
+}
+/// One step's state writes, captured after the step so a replay can install them in place.
+#[derive(Clone, Debug)]
+pub struct StepWrites {
+    source: Arc<str>,
+    entries: Vec<(StateKey, Value)>,
+}
+
+/// The writes of the step that just finished, when a replay may reproduce them. Refused while a host plane,
+/// an open transaction or a pending (unresolved) transaction exists.
+pub fn capture_writes(state: &State) -> Option<StepWrites> {
+    let data = state.inner.lock().unwrap();
+    (data.host.is_none() && data.transaction_depth == 0 && data.pending == 0 && data.frame.is_some())
+        .then(|| StepWrites { source: data.source.clone(), entries: data.next.clone() })
+}
+
+/// Install a replayed step's writes at `frame`, as the evaluator's writes would: the plane advances to
+/// `frame`, each written key is replaced in place, and the epoch moves.
+pub fn replay_writes(state: &State, writes: &StepWrites, frame: i64) {
+    let mut data = state.inner.lock().unwrap();
+    data.record_change(false);
+    begin_frame(&mut data, &writes.source, frame);
+    for (key, value) in &writes.entries {
+        next_insert(&mut data.next, key.clone(), value.clone());
+    }
+    data.epoch = STATE_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+/// Whether a replay may install writes now: no host plane and no open or pending transaction.
+pub fn replay_clean(state: &State) -> bool {
+    let data = state.inner.lock().unwrap();
+    data.host.is_none() && data.transaction_depth == 0 && data.pending == 0
+}
 pub fn state_values(state:&State)->Vec<Value>{let state=state.inner.lock().unwrap();let mut values=state.before.values().cloned().chain(state.next.iter().map(|(_,v)| v.clone())).collect::<Vec<_>>();if let Some(host)=&state.host{values.extend(host.before.values().cloned().chain(host.next.iter().map(|(_,v)| v.clone())));}values}
 pub fn transaction<T>(state: &State, f: &mut dyn FnMut() -> Result<T, Diagnostic>) -> Result<T, Diagnostic> {
-    {
-        let mut data = state.inner.lock().unwrap();
-        let owner = std::thread::current().id();
-        if data.transaction_owner.is_some_and(|active| active != owner) {
-            return Err(error("E_STATE", "This state is already being evaluated on another thread."));
-        }
-        data.transaction_depth += 1;
-        data.transaction_owner = Some(owner);
-    }
-    let mut transaction = StateTransaction { state, committed: false };
+    let mut transaction = begin_transaction(state, false)?;
     let result = f();
     transaction.committed = result.is_ok();
     result
 }
 
-struct StateTransaction<'a> {
+/// Execute a top-level transaction and keep its lazy savepoint until an external verdict.
+pub fn transaction_pending<T>(state: &State, f: &mut dyn FnMut() -> Result<T, Diagnostic>) -> Result<(T, PendingState), Diagnostic> {
+    let mut transaction = begin_transaction(state, true)?;
+    let value = f()?;
+    let saved = {
+        let mut data = state.inner.lock().unwrap();
+        data.savepoints.first_mut().map(std::mem::take).unwrap_or_default()
+    };
+    transaction.committed = true;
+    state.inner.lock().unwrap().pending += 1;
+    Ok((value, PendingState { state: state.clone(), saved: Some(saved), counted: true }))
+}
+
+fn begin_transaction(state: &State, top_level: bool) -> Result<StateTransaction<'_>, Diagnostic> {
+    let mut data = state.inner.lock().unwrap();
+    let owner = std::thread::current().id();
+    if data.transaction_owner.is_some_and(|active| active != owner) {
+        return Err(error("E_STATE", "This state is already being evaluated on another thread."));
+    }
+    if top_level && data.transaction_depth != 0 {
+        return Err(error("E_STATE", "A pending state transaction must be top level."));
+    }
+    data.transaction_depth += 1;
+    data.transaction_owner = Some(owner);
+    Ok(StateTransaction { state, committed: false })
+}
+
+/// The owner must resolve speculative transactions newest first when rolling back.
+/// Dropping a pending transaction rolls it back.
+pub struct PendingState {
+    state: State,
+    saved: Option<StateSavepoint>,
+    counted: bool,
+}
+
+impl PendingState {
+    /// Ends this transaction's pending count, once.
+    fn release(&mut self) {
+        if std::mem::take(&mut self.counted) {
+            self.state.inner.lock().unwrap_or_else(|error| error.into_inner()).pending -= 1;
+        }
+    }
+
+    pub fn commit(mut self) {
+        self.release();
+        let mut saved = self.saved.take().expect("pending state");
+        saved.clear();
+        // Keep the journal's allocation for a subsequent cook if the slot is idle.
+        let mut data = self.state.inner.lock().unwrap();
+        if data.transaction_depth == 0 {
+            if let Some(slot) = data.savepoints.first_mut() {
+                if slot.primary.before.capacity() < saved.primary.before.capacity()
+                    || slot.primary.next.capacity() < saved.primary.next.capacity()
+                {
+                    *slot = saved;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PendingState {
+    fn drop(&mut self) {
+        self.release();
+        if let Some(mut saved) = self.saved.take() {
+            let mut data = self.state.inner.lock().unwrap_or_else(|error| error.into_inner());
+            let StateData { source, frame, epoch, before, next, host, .. } = &mut *data;
+            saved.restore(source, frame, epoch, before, next, host);
+        }
+    }
+}struct StateTransaction<'a> {
     state: &'a State,
     committed: bool,
 }
@@ -3298,23 +3434,15 @@ impl Drop for StateTransaction<'_> {
     fn drop(&mut self) {
         let mut data = self.state.inner.lock().unwrap_or_else(|error| error.into_inner());
         data.transaction_depth -= 1;
-        let StateData { source, frame, epoch, before, next, host, savepoints, transaction_depth, transaction_owner } = &mut *data;
+        let StateData { source, frame, epoch, before, next, host, savepoints, transaction_depth, transaction_owner, .. } = &mut *data;
         if *transaction_depth == 0 {
             *transaction_owner = None;
         }
         let Some(saved) = savepoints.get_mut(*transaction_depth) else { return };
         if !self.committed {
-            saved.primary.restore(source, frame, epoch, before, next);
-            if saved.host_created {
-                *host = None;
-            } else if saved.host.metadata.is_some() {
-                let plane = host.get_or_insert_with(StatePlane::default);
-                saved.host.restore(&mut plane.source, &mut plane.frame, &mut plane.epoch, &mut plane.before, &mut plane.next);
-            }
+            saved.restore(source, frame, epoch, before, next, host);
         }
-        saved.primary.clear();
-        saved.host.clear();
-        saved.host_created = false;
+        saved.clear();
     }
 }
 
@@ -3778,12 +3906,28 @@ pub fn interruptible(f: &mut dyn FnMut()) -> Result<(), Diagnostic> {
 
 struct HeldArray {
     data: Weak<dyn std::any::Any + Send + Sync>,
-    read: Arc<dyn Fn() -> Value + Send + Sync>,
+    read: HeldRead,
 }
+#[derive(Clone)]
+enum HeldRead {
+    Infallible(Arc<dyn Fn() -> Value + Send + Sync>),
+    Fallible(device::Reader),
+}
+
 static HELD_ARRAYS: LazyLock<Mutex<HashMap<usize, HeldArray>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 pub mod device {
     use super::*;
+    pub type Reader = Arc<dyn Fn() -> Result<Value, Diagnostic> + Send + Sync>;
+
     pub fn add(placeholder: &Value, read: Arc<dyn Fn() -> Value + Send + Sync>) -> Result<(), Diagnostic> {
+        add_read(placeholder, HeldRead::Infallible(read))
+    }
+
+    pub fn add_fallible(placeholder: &Value, read: Reader) -> Result<(), Diagnostic> {
+        add_read(placeholder, HeldRead::Fallible(read))
+    }
+
+    fn add_read(placeholder: &Value, read: HeldRead) -> Result<(), Diagnostic> {
         // an integer array's placeholder is its id (and its count, for a view): one or two words
         let (key, data): (usize, Weak<dyn std::any::Any + Send + Sync>) = match placeholder {
             Value::Floats(1..=4, data) => (Arc::as_ptr(data) as usize, Arc::downgrade(data) as _),
@@ -3795,9 +3939,14 @@ pub mod device {
         held.insert(key, HeldArray { data, read });
         Ok(())
     }
+    /// Drop weak-keyed readers before the native owner looks for reusable slots.
+    pub fn prune_readers() {
+        HELD_ARRAYS.lock().unwrap().retain(|_, entry| entry.data.strong_count() != 0);
+    }
+
     /// the reader of a placeholder's allocation, while it lives (a dead entry's address cannot be
     /// reused: its weak keeps the allocation)
-    fn reader(key: usize) -> Option<Arc<dyn Fn() -> Value + Send + Sync>> {
+    fn reader(key: usize) -> Option<HeldRead> {
         let mut held = HELD_ARRAYS.lock().unwrap();
         let entry = held.get(&key)?;
         if entry.data.strong_count() != 0 { return Some(entry.read.clone()); }
@@ -3812,13 +3961,24 @@ pub mod device {
         }
     }
     pub fn thaw(value: &Value) -> Value {
-        match value {
-            Value::Floats(..) | Value::IntArray(_) => small(value).and_then(reader).map_or_else(|| value.clone(), |read| read()),
-            Value::List(values) => Value::List(Arc::new(values.iter().map(thaw).collect())),
-            Value::Record(fields) => Value::Record(fields.iter().map(|(name, value)| (name.clone(), thaw(value))).collect::<Vec<_>>().into()),
-            Value::Struct(g) => value::struct_value(g.name.clone(), g.ty.clone(), g.fields.iter().map(|(name, value)| (name.clone(), thaw(value))).collect::<Vec<_>>().into()),
+        try_thaw(value).expect("an infallible read of a validated device result")
+    }
+
+    pub fn try_thaw(value: &Value) -> Result<Value, Diagnostic> {
+        let fields = |fields: &value::Record| {
+            fields.iter().map(|(name, value)| Ok((*name, try_thaw(value)?))).collect::<Result<Vec<_>, Diagnostic>>()
+        };
+        Ok(match value {
+            Value::Floats(..) | Value::IntArray(_) => return match small(value).and_then(reader) {
+                Some(HeldRead::Infallible(read)) => Ok(read()),
+                Some(HeldRead::Fallible(read)) => read(),
+                None => Ok(value.clone()),
+            },
+            Value::List(values) => Value::List(Arc::new(values.iter().map(try_thaw).collect::<Result<_, _>>()?)),
+            Value::Record(record) => Value::Record(fields(record)?.into()),
+            Value::Struct(g) => value::struct_value(g.name.clone(), g.ty.clone(), fields(&g.fields)?.into()),
             _ => value.clone(),
-        }
+        })
     }
     pub fn held_by_device(value: &Value) -> bool {
         small(value).and_then(reader).is_some()
@@ -4414,6 +4574,52 @@ fn text_clones_and_parameter_reads_share_binary_payloads() {
 }
 
     use super::*;
+
+    #[test]
+    fn state_witness_reports_plane_identity_and_entry_kinds() {
+        let state = create_state();
+        {
+            let mut data = state.inner.lock().unwrap();
+            data.source = "source".into();
+            data.frame = Some(4);
+            data.epoch = 7;
+            data.next.push((StateKey { instance: 1, path: empty_path_arc(), iter: empty_iter() }, Value::Float(1.0)));
+        }
+        let witness = state_witness(&state);
+        assert_eq!((witness.epoch, witness.frame, &*witness.source, witness.pending), (7, Some(4), "source", 1));
+        assert_eq!(witness.entries.len(), 1);
+        assert_eq!(witness.entries[0].1, std::mem::discriminant(&Value::Float(0.0)));
+        assert!(witness.host.is_none());
+    }
+
+    #[test]
+    fn replayed_writes_advance_the_plane_as_the_evaluator_would() {
+        let state = create_state();
+        let key = || StateKey { instance: 1, path: empty_path_arc(), iter: empty_iter() };
+        {
+            let mut data = state.inner.lock().unwrap();
+            data.source = "source".into();
+            data.frame = Some(4);
+            data.next.push((key(), Value::Float(1.0)));
+        }
+        let writes = capture_writes(&state).expect("a clean step can be replayed");
+        state.inner.lock().unwrap().next.clear();
+        let epoch = state_epoch(&state);
+        replay_writes(&state, &writes, 5);
+        let witness = state_witness(&state);
+        assert_eq!((witness.frame, witness.pending, witness.entries.len()), (Some(5), 1, 1));
+        assert!(witness.epoch > epoch, "a replay moves the epoch like a write");
+    }
+
+    #[test]
+    fn a_pending_transaction_refuses_capture() {
+        let state = create_state();
+        state.inner.lock().unwrap().frame = Some(4);
+        let (_, pending) = transaction_pending(&state, &mut || Ok(())).unwrap();
+        assert!(capture_writes(&state).is_none());
+        drop(pending);
+        assert!(capture_writes(&state).is_some());
+    }
 
     #[test]
     fn state_fork_deep_copies_so_live_maps_stay_unique() {

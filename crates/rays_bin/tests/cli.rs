@@ -355,3 +355,52 @@ fn gpu_cli_render_scene_sequence_raster_and_traced() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn gpu_cli_traces_each_resident_solver_frame_without_readback() {
+    traced_volume_sequence(true);
+}
+
+#[test]
+fn gpu_cli_traces_each_host_volume_frame() {
+    traced_volume_sequence(false);
+}
+
+fn traced_volume_sequence(resident: bool) {
+    let dir = std::env::temp_dir().join(format!("rays-cli-volume-{}-{resident}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("volume.rays");
+    let body = if resident {
+        r#"(sop/smoke_solve (sop/volume_pack (seed 0.0)) (sop/volume_pack (seed 1.0))
+               :dt 0.25 :buoyancy 0.0 :sweeps 1)"#
+    } else {
+        "(sop/volume_pack (seed 0.5))"
+    };
+    std::fs::write(&source, format!(r#"(workspace traced_volume
+      (defn seed :context value [(k : float)]
+        (let* [s (volume_shape [4 4 4] [-1 -1 -1] [2 2 2]) n (grid_count s)]
+          {{:nx s.nx :ny s.ny :nz s.nz :origin s.origin :size s.size
+            :velocity (array/vec3 n [0.0 0.0 0.0]) :density (array/float n k)
+            :temperature (array/float n 0.0)}}))
+      (graph smoke :context sop {body})
+      (graph scene :context scene
+        (let* [cloud (scene/volume (ref smoke) :name "cloud" :absorption [0.5 0.5 0.5] :scattering [0.5 0.5 0.5])
+               camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0])
+               key (scene/light :name "key" :translate [2.0 3.0 2.0])]
+          (scene/root (scene/merge cloud camera key) :camera camera :renderer "Path traced"
+            :width 16 :height 16 :max_spp 1 :bounces 1))))"#)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rays"))
+        .current_dir(root()).arg("render").arg(&source)
+        .args(["--camera", "main", "--frames", "3", "--samples", "1", "-o"])
+        .arg(dir.join("out.png")).env("RAYS_RENDER_PROFILE", "volumes").output().unwrap();
+    let profile = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{profile}");
+    for frame in 0..3 {
+        let device = usize::from(resident);
+        let host = usize::from(!resident);
+        assert!(profile.contains(&format!("render frame={frame} device_volumes={device} host_volumes={host} payload_readback_bytes=0 volume_materialisations=0")), "{profile}");
+        let png = std::fs::read(dir.join(format!("out_{frame:04}.png"))).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

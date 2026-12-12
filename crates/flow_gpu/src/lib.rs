@@ -10,3 +10,4 @@ pub mod run;
 pub mod host;
 pub mod image_sink;
 pub mod volume_grid;
+pub mod solver_slots;

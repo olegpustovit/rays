@@ -7,7 +7,7 @@ use flow_syntax::value::{self, Value};
 use ogpu_core::backend::{self as b, Accel, Buffer, Commands, ComputeEncoder, Device, Queue, Sampler, Texture};
 use ogpu_core::types::{BufferDescriptor, BufferUsage, Memory};
 use rays_diagnostic::Diagnostic;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -89,6 +89,7 @@ pub struct Fate {
     half: bool,
     materialised: Arc<AtomicI64>,
     materialised_bytes: Arc<AtomicI64>,
+    slot_lease: Option<crate::solver_slots::SlotLease>,
 }
 
 impl Fate {
@@ -148,6 +149,7 @@ pub struct Kept {
     settled: Arc<AtomicBool>,
     /// its box once reduced: it never changes
     bounds_memo: RefCell<Option<Option<Vec<f64>>>>,
+    extent: Cell<Option<(f64, f64)>>,
     owner: T,
 }
 
@@ -319,8 +321,9 @@ pub(crate) fn drain_pool(pool: &Pool) {
             pool.0.shared.released.lock().unwrap().push(id);
             continue;
         }
-        let (buffer, capacity, _) = s.held.remove(&id).unwrap();
+        let (buffer, capacity, fate) = s.held.remove(&id).unwrap();
         KEPT.with(|k| k.borrow_mut().remove(&id));
+        if fate.slot_lease.is_some() { continue; }
         mem::release(&HELD_OWNER, capacity);
         // the size class's own free bytes: another class's big buffers must not turn this one's away
         let fits = |free: i64, limit: i64| free + capacity <= limit.max(8 * capacity);
@@ -405,7 +408,29 @@ pub(crate) fn recycled_at_most(pool: &Pool, device: &Device, length: i64, maximu
         return Some(found);
     }
     reclaim(pool, device);
-    take_free(pool, length, maximum)
+    if let Some(found) = take_free(pool, length, maximum) {
+        return Some(found);
+    }
+    // A holder that another thread is still reading gives its buffer back when the read ends: its
+    // release is deferred by drain_pool. Wait for those reads (serving the owner's requests meanwhile)
+    // before a miss creates a buffer. Bounded: about a second.
+    for _ in 0..5000 {
+        if !readers_pending(pool) { break; }
+        service();
+        std::thread::sleep(std::time::Duration::from_micros(200));
+        drain_pool(pool);
+        if let Some(found) = take_free(pool, length, maximum) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Some released holder is still being read on another thread (drain_pool keeps it for the next drain).
+fn readers_pending(pool: &Pool) -> bool {
+    let released = pool.0.shared.released.lock().unwrap().clone();
+    let s = pool.0.s.borrow();
+    released.iter().any(|id| s.held.get(id).is_some_and(|(_, _, fate)| fate.readers.load(Ordering::SeqCst) > 0))
 }
 
 // Only returned buffers are eligible. Retained holders can still be read by
@@ -452,8 +477,10 @@ pub fn close_pool(pool: &Pool) {
             fate.destroy();
         }
         KEPT.with(|k| k.borrow_mut().remove(&id));
-        mem::release(&HELD_OWNER, capacity);
-        let _ = b::destroy_buffer(&buffer);
+        if fate.slot_lease.is_none() {
+            mem::release(&HELD_OWNER, capacity);
+            let _ = b::destroy_buffer(&buffer);
+        }
     }
     for (buffer, capacity) in s.free.drain(..).rev() {
         mem::release(&FREE_OWNER, capacity);
@@ -477,6 +504,7 @@ struct State {
     table: Slot,
     gathers: Vec<Slot>,
     status: Slot,
+    resident_status: Vec<Rc<ResidentStatus>>,
     counted: Slot,
     /// a counted dispatch's threadgroup counts, written on the device
     groups: Slot,
@@ -500,12 +528,30 @@ struct State {
     verdicts: Vec<(i64, Diagnostic)>,
 }
 
+#[derive(Default)]
+struct DispatchBuffers {
+    inputs: Vec<(usize, Buffer)>,
+    outputs: Vec<Buffer>,
+    gathers: Vec<Buffer>,
+}
+
+struct DispatchScratch<'a>(std::cell::RefMut<'a, DispatchBuffers>);
+
+impl Drop for DispatchScratch<'_> {
+    fn drop(&mut self) {
+        self.0.inputs.clear();
+        self.0.outputs.clear();
+        self.0.gathers.clear();
+    }
+}
+
 struct Data {
     device: Device,
     queue: Queue,
     pipelines: pipelines::T,
     kernel: Kernel,
     layout: Vec<Entry>,
+    capture_offsets: Vec<usize>,
     domain: ThreadId,
     pool: Pool,
     /// made for this runner alone: closed with it
@@ -513,6 +559,7 @@ struct Data {
     materialised: Arc<AtomicI64>,
     materialised_bytes: Arc<AtomicI64>,
     state: RefCell<State>,
+    dispatch_buffers: RefCell<DispatchBuffers>,
 }
 
 #[derive(Clone)]
@@ -674,23 +721,34 @@ pub fn create_owned(pool_: Option<&Pool>, device: &Device, queue: &Queue, pipeli
         Some(p) => (p.clone(), false),
         None => (pool(), true),
     };
+    let layout = entries(kernel);
+    let capture_offsets = layout.iter()
+        .filter_map(|entry| match *entry {
+            Entry::UniformAt(_, offset, width) => Some((offset, width)),
+            _ => None,
+        })
+        .flat_map(|(offset, width)| (0..width).map(move |component| offset + 4 * component))
+        .collect();
     T(Rc::new(Data {
         device: device.clone(),
         queue: queue.clone(),
         pipelines: pipelines.clone(),
         kernel: kernel.clone(),
-        layout: entries(kernel),
+        layout,
+        capture_offsets,
         domain: me(),
         pool: pool_,
         own_pool,
         materialised: Arc::new(AtomicI64::new(0)),
         materialised_bytes: Arc::new(AtomicI64::new(0)),
+        dispatch_buffers: RefCell::new(DispatchBuffers::default()),
         state: RefCell::new(State {
             inputs: kernel.input_widths.iter().map(|_| slot()).collect(),
             outputs: kernel.output_widths.iter().map(|_| slot()).collect(),
             table: slot(),
             gathers: kernel.gathers.iter().map(|_| slot()).collect(),
             status: slot(),
+            resident_status: Vec::new(),
             counted: slot(),
             groups: slot(),
             uniforms: vec![0; kernel.uniform_bytes as usize],
@@ -877,6 +935,7 @@ enum SceneTail {
 }
 
 pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: BoundTable, values: &flow_ir::packed::host::Inputs) -> Result<Output, Diagnostic> {
+    let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::KernelInputs);
     let d = &*t.0;
     let kernel = &d.kernel;
     let sparse = kernel.sparse_shape;
@@ -1019,16 +1078,13 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
             }
         }
     }
-    let captures: Vec<usize> = d.layout.iter().flat_map(|e| match *e {
-        Entry::UniformAt(_, offset, width) => (0..width).map(|c| offset + 4 * c).collect(),
-        _ => vec![],
-    }).collect();
-    let compiled = pipelines::specialized(&d.pipelines, kernel, &captures, &st.uniforms).unwrap_or(compiled);
+    let compiled = pipelines::specialized(&d.pipelines, kernel, &d.capture_offsets, &st.uniforms).unwrap_or(compiled);
     // a buffer this runner's last dispatch still reads is not rewritten under it
     if o.commands.is_none() && st.last_epoch > b::completed_epoch(&d.queue) {
         gpu(b::complete_through(&d.queue, st.last_epoch))?;
     }
-    let mut buffers = Vec::with_capacity(n_inputs);
+    let mut scratch = DispatchScratch(d.dispatch_buffers.borrow_mut());
+    let DispatchBuffers { inputs: buffers, outputs, gathers } = &mut *scratch.0;
     for index in 0..n_inputs {
         if index_input(index) { continue; }
         match bound(index as i64) {
@@ -1058,16 +1114,17 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
             }
         }
     }
-    let outputs: Vec<Buffer> = match &o.into {
-        Some((output, _)) if st.outputs.len() == 1 + o.into_more.len() => std::iter::once(output.clone()).chain(o.into_more.iter().cloned()).collect(),
-        _ => {
-            let mut v = Vec::new();
-            for k in 0..st.outputs.len() {
-                v.push(ensure(d, &mut st.outputs[k], &mut st.creations, true, values.count * kernel.output_widths[k] * 4)?);
-            }
-            v
+    match &o.into {
+        Some((output, _)) if st.outputs.len() == 1 + o.into_more.len() => {
+            outputs.push(output.clone());
+            outputs.extend(o.into_more.iter().cloned());
         }
-    };
+        _ => {
+            for k in 0..st.outputs.len() {
+                outputs.push(ensure(d, &mut st.outputs[k], &mut st.creations, true, values.count * kernel.output_widths[k] * 4)?);
+            }
+        }
+    }
     let status = match &o.status {
         Some(buffer) if o.commands.is_some() && !reset_status => buffer.clone(),
         Some(_) => return error("External GPU status requires caller-owned commands and status reset."),
@@ -1129,7 +1186,6 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
         Some(buffer)
     };
     // the tables gathers read, uploaded when their array changed
-    let mut gathers: Vec<Buffer> = Vec::new();
     for k in 0..st.gathers.len() {
         let u = kernel.gathers[k].0;
         match bound_table(u) {
@@ -1156,8 +1212,9 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
         }
     }
     let groups_buffer = if counted.is_some() && o.count.is_some() { Some(ensure(d, &mut st.groups, &mut st.creations, false, 12)?) } else { None };
-    let uniforms = st.uniforms.clone();
+    let uniforms = &st.uniforms;
     let encode = |commands: &Commands| -> Result<(), Diagnostic> {
+        let _phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::Encoding);
         let shared = o.encoder.clone();
         let encoder = match &shared {
             Some(encoder) => encoder.clone(),
@@ -1183,7 +1240,7 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
                 _ => None,
             };
             gpu(b::set_pipeline(&encoder, &compiled.pipeline))?;
-            for (index, buffer) in &buffers {
+            for (index, buffer) in buffers.iter() {
                 gpu(b::set_buffer(&encoder, *index as i64, buffer))?;
             }
             let index = n_inputs as i64;
@@ -1191,7 +1248,7 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
                 gpu(b::set_buffer(&encoder, index + k as i64, output))?;
             }
             let index = index + outputs.len() as i64;
-            gpu(b::set_bytes(&encoder, index, &uniforms))?;
+            gpu(b::set_bytes(&encoder, index, uniforms))?;
             gpu(b::set_buffer(&encoder, index + 1, &status))?;
             if let Some(table) = &table {
                 gpu(b::set_buffer(&encoder, index + 2, table))?;
@@ -1297,6 +1354,68 @@ pub fn select_output(index: i64, output: &Output) -> Option<Output> {
     } else {
         Some(Output { index, width: output.owner.0.kernel.output_widths[index as usize], ..output.clone() })
     }
+}
+
+pub(crate) struct ResidentStatus {
+    pub(crate) buffer: Buffer,
+    pub(crate) epoch: Cell<i64>,
+    capacity: i64,
+}
+
+impl Drop for ResidentStatus {
+    fn drop(&mut self) {
+        let _ = b::destroy_buffer(&self.buffer);
+        mem::release(&SLOT_OWNER, self.capacity);
+    }
+}
+
+/// A caller-owned submission leases its own status until the verdict is consumed.
+/// A fourth concurrent submission may use an overflow slot instead of blocking.
+pub(crate) fn reserve_resident_status(t: &T) -> Result<Rc<ResidentStatus>, Diagnostic> {
+    let d = &*t.0;
+    let mut st = d.state.borrow_mut();
+    let State { resident_status, creations, .. } = &mut *st;
+    let mut allocate = || -> Result<Rc<ResidentStatus>, Diagnostic> {
+        let mut slot = slot();
+        let buffer = ensure(d, &mut slot, creations, false, 4)?;
+        Ok(Rc::new(ResidentStatus { buffer, epoch: Cell::new(0), capacity: slot.capacity }))
+    };
+    while resident_status.len() < 3 {
+        resident_status.push(allocate()?);
+    }
+    let done = b::completed_epoch(&d.queue);
+    let status = match resident_status.iter().find(|status| Rc::strong_count(status) == 1 && status.epoch.get() <= done) {
+        Some(status) => status.clone(),
+        None => {
+            let status = allocate()?;
+            resident_status.push(status.clone());
+            status
+        }
+    };
+    gpu(b::write_buffer(&status.buffer, 0, &[0; 4]))?;
+    status.epoch.set(0);
+    Ok(status)
+}
+
+pub(crate) fn resident_busy(t: &T) -> bool {
+    let d = &*t.0;
+    let complete = b::completed_epoch(&d.queue);
+    d.state.borrow().resident_status.iter().any(|status| {
+        let epoch = status.epoch.get();
+        Rc::strong_count(status) > 1 || epoch > complete
+    })
+}
+
+pub(crate) fn read_resident_status(t: &T, status: &ResidentStatus, epoch: i64) -> Result<(), Diagnostic> {
+    let d = &*t.0;
+    if epoch > b::completed_epoch(&d.queue) {
+        gpu(b::complete_through(&d.queue, epoch))?;
+    }
+    let mut bytes = [0; 4];
+    gpu(b::read_buffer_into(&status.buffer, 0, &mut bytes))?;
+    d.state.borrow_mut().status_reads += 1;
+    let flags = i32::from_le_bytes(bytes);
+    if flags == 0 { Ok(()) } else { Err(kernel_status(flags)) }
 }
 
 pub(crate) fn check_status(t: &T, epoch: i64) -> Result<(), Diagnostic> {
@@ -1779,16 +1898,16 @@ impl gpu::PlanesOps for Held {
     }
 }
 
-fn hold(t: &T, uint32: bool, half: bool, buffer: &Buffer, capacity: i64, count: i64, width: i64, epoch: i64, settled: bool) -> (gpu::Planes, Rc<Kept>) {
+fn hold(t: &T, uint32: bool, half: bool, buffer: &Buffer, capacity: i64, count: i64, width: i64, epoch: i64, settled: bool, slot_lease: Option<crate::solver_slots::SlotLease>) -> (gpu::Planes, Rc<Kept>) {
     let d = &*t.0;
-    mem::charge(&HELD_OWNER, capacity);
+    if slot_lease.is_none() { mem::charge(&HELD_OWNER, capacity); }
     let id = NEXT_KEPT.fetch_add(1, Ordering::SeqCst);
     let fate = Arc::new(Fate {
         lock: Mutex::new(()), planes: Mutex::new(None), interleaved: Mutex::new(None),
         destroyed: AtomicBool::new(false), retired: AtomicBool::new(false), readers: AtomicI64::new(0),
         readback: Mutex::new(Some(b::owned_readback(buffer).expect("kept output owns mapped storage"))),
         count, width, uint32, half,
-        materialised: d.materialised.clone(), materialised_bytes: d.materialised_bytes.clone(),
+        materialised: d.materialised.clone(), materialised_bytes: d.materialised_bytes.clone(), slot_lease,
     });
     let settled = Arc::new(AtomicBool::new(settled));
     let placeholder = Arc::new(vec![id as f64; width as usize]);
@@ -1803,6 +1922,7 @@ fn hold(t: &T, uint32: bool, half: bool, buffer: &Buffer, capacity: i64, count: 
         epoch,
         settled: settled.clone(),
         bounds_memo: RefCell::new(None),
+        extent: Cell::new(None),
         owner: t.clone(),
     });
     let token = Arc::new(Token { id, owner: d.domain, fate: fate.clone(), shared: d.pool.0.shared.clone(), settled: settled.clone() });
@@ -1856,7 +1976,7 @@ fn keep_storage(uint32: bool, index: Option<i64>, output: &Output) -> Result<(gp
     };
     match taken {
         Some((buffer, capacity)) => {
-            let (planes, kept) = hold(t, uint32, false, &buffer, capacity, output.count, width, output.epoch, false);
+            let (planes, kept) = hold(t, uint32, false, &buffer, capacity, output.count, width, output.epoch, false, None);
             Ok((planes, Some(kept)))
         }
         None => {
@@ -2057,7 +2177,7 @@ pub fn keep_uint32(output: &Output, index: Option<i64>) -> Result<Uint32Holder, 
     Ok(integer_holder(output.owner.0.domain, planes, kept))
 }
 
-fn adopt_storage(t: &T, uint32: bool, half: bool, buffer: &Buffer, count: i64, width: i64) -> Result<(gpu::Planes, Rc<Kept>), Diagnostic> {
+fn adopt_storage(t: &T, uint32: bool, half: bool, buffer: &Buffer, count: i64, width: i64, slot_lease: Option<crate::solver_slots::SlotLease>) -> Result<(gpu::Planes, Rc<Kept>), Diagnostic> {
     let d = &*t.0;
     if d.state.borrow().closed || me() != d.domain {
         return Err(e_gpu("GPU owner is closed or called from another domain."));
@@ -2069,21 +2189,26 @@ fn adopt_storage(t: &T, uint32: bool, half: bool, buffer: &Buffer, count: i64, w
         return Err(e_gpu("Adopted array requires mapped storage for worker reads."));
     }
     drain(d, &mut d.state.borrow_mut());
-    Ok(hold(t, uint32, half, buffer, b::buffer_size(buffer), count, width, b::completed_epoch(&d.queue), true))
+    Ok(hold(t, uint32, half, buffer, b::buffer_size(buffer), count, width, b::completed_epoch(&d.queue), true, slot_lease))
 }
 
 pub fn adopt_uint32(t: &T, buffer: &Buffer, count: i64) -> Result<Uint32Holder, Diagnostic> {
-    let (planes, kept) = adopt_storage(t, true, false, buffer, count, 1)?;
+    let (planes, kept) = adopt_storage(t, true, false, buffer, count, 1, None)?;
     Ok(integer_holder(t.0.domain, planes, Some(kept)))
 }
 
 /// Transfer a caller-owned, completed and status-validated buffer without copying or reading it.
 pub fn adopt_float(t: &T, buffer: &Buffer, count: i64, width: i64) -> Result<gpu::Planes, Diagnostic> {
-    adopt_storage(t, false, false, buffer, count, width).map(|(planes, _)| planes)
+    adopt_storage(t, false, false, buffer, count, width, None).map(|(planes, _)| planes)
+}
+
+/// Publish a mapped slot without giving it to the ordinary buffer pool.
+pub(crate) fn adopt_slot_float(t: &T, buffer: &Buffer, count: i64, width: i64, lease: crate::solver_slots::SlotLease) -> Result<gpu::Planes, Diagnostic> {
+    adopt_storage(t, false, false, buffer, count, width, Some(lease)).map(|(planes, _)| planes)
 }
 
 pub(crate) fn adopt_half(t: &T, buffer: &Buffer, count: i64) -> Result<gpu::Planes, Diagnostic> {
-    adopt_storage(t, false, true, buffer, count, 1).map(|(planes, _)| planes)
+    adopt_storage(t, false, true, buffer, count, 1, None).map(|(planes, _)| planes)
 }
 
 pub fn pin_half(placeholder: &Arc<Vec<f64>>) -> Option<Pin> {
@@ -2125,6 +2250,18 @@ fn kept_placeholder(placeholder: &Arc<Vec<f64>>) -> Option<Rc<Kept>> {
     bindable_live();
     let id = BINDABLE.with(|b| b.borrow().iter().rev().find(|(p, _, _, _)| p.upgrade().is_some_and(|p| Arc::ptr_eq(&p, placeholder))).map(|(_, _, id, _)| *id))?;
     kept_of(id)
+}
+
+pub(crate) fn retained_extent(placeholder: &Arc<Vec<f64>>, count: i64) -> Option<(f64, f64)> {
+    let kept = kept_placeholder(placeholder)?;
+    if kept.count != count || kept.width != 1 || kept.fate.destroyed() { return None; }
+    kept.extent.get()
+}
+
+pub(crate) fn remember_extent(placeholder: &Arc<Vec<f64>>, count: i64, extent: (f64, f64)) {
+    if let Some(kept) = kept_placeholder(placeholder).filter(|kept| kept.count == count && kept.width == 1) {
+        kept.extent.set(Some(extent));
+    }
 }
 
 /// `pin` of a float array, or (`uint32`) of an integer array's words, which a holder's `integers` stand for.
@@ -2222,10 +2359,12 @@ pub fn close(t: &T, discard: bool) {
                 let _g = k.fate.lock.lock().unwrap();
                 k.fate.destroy();
             }
-            mem::release(&HELD_OWNER, capacity);
             d.pool.0.s.borrow_mut().held.remove(&id);
             KEPT.with(|m| m.borrow_mut().remove(&id));
-            let _ = b::destroy_buffer(&buffer);
+            if k.fate.slot_lease.is_none() {
+                mem::release(&HELD_OWNER, capacity);
+                let _ = b::destroy_buffer(&buffer);
+            }
         }
     }
     {
@@ -2239,6 +2378,7 @@ pub fn close(t: &T, discard: bool) {
     }
     let mut st = d.state.borrow_mut();
     let st = &mut *st;
+    st.resident_status.clear();
     let tail = [&mut st.table, &mut st.status, &mut st.counted, &mut st.groups];
     for slot in st.inputs.iter_mut().chain(st.outputs.iter_mut()).chain(st.gathers.iter_mut()).chain(tail.into_iter()) {
         if let Some(buffer) = &slot.buffer {

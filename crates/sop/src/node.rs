@@ -456,6 +456,11 @@ pub mod build {
         value.0.inputs.clone()
     }
 
+    /// The node's inputs, borrowed (no copy).
+    pub fn inputs(value: &T) -> &[T] {
+        &value.0.inputs
+    }
+
     pub fn with_inputs(value: &T, inputs: &[T]) -> T {
         if let InputPolicy::Only(index) = value.0.input_policy {
             assert!(index >= 0 && (index as usize) < inputs.len(), "Node.with_inputs: selected input is out of bounds");

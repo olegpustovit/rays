@@ -213,11 +213,74 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   ink_drop 4.28 s (retry), smoke/ink solve-node match 4.69 / 4.15 s on M1 debug.
 - **Run caps on Windows:** `flow_sop --lib` and `rays_editor` exceed the 60 s run. `rays_editor` also fails ~20 grouped
   UI/inspector cases (run_ui_frames, run_movers, inspector/spreadsheet/text cases) at base 41e69474a on Windows.
+- **Solver host preparation.** `d7fb693ea` reuses fixed-size count cells and skips reading
+  counts already known to the host. On M1 the median host gap fell from 67.7 to 48.8 ms for donor and
+  from 161.2 to 71.2 ms for limited ink on the animated 192×336×192 fixture. The Windows table below predates device-selected ink transport.
+  Windows RTX 2080 Ti measurements, debug-optimized, from frame 4 onward. CPU is mean active cook-thread
+  time from the coarse Windows thread clock. Allocation counts and process allocation bytes are medians.
+
+  | Fixture | Cook CPU ms before → after | Thread allocations before → after | Process MiB before → after | Submissions / waits |
+  |---|---:|---:|---:|---:|
+  | Smoke A 128³ | 9.9 → 9.0 | 47,013 → 46,702 | 5.27 → 5.25 | 2 / 2 |
+  | Smoke B 128³ | 21.4 → 16.4 | 69,614 → 68,695 | 10.36 → 10.31 | 2 / 2 |
+  | Donor ink 128³ | 8.2 → 10.7 | 33,600 → 33,243 | 4.52 → 4.50 | 3 / 3 |
+  | Limited ink 128³ | 14.0 → 9.0 | 35,600 → 35,213 | 5.64 → 5.62 | 3 / 3 |
+  | Animated donor ink 192×336×192 | 23.4 → 27.3 | 62,018 → 60,912 | 11.15 → 11.09 | 2 / 2 |
+  | Animated limited ink 192×336×192 | 23.4 → 27.3 | 65,228 → 64,071 | 12.87 → 12.81 | 2 / 2 |
+
+  Borrowing uniform bytes and using stack storage for dispatch type checks and fill arguments
+  cuts some allocations. The Lisp cook now retains its body across frame changes when the frame
+  affects execution only. Explicit context specialization and observed shape projections still
+  revalidate. The 128³ benchmarks cover both an explicit zero device obstacle mask and an omitted
+  mask with identical submission counts. A constant device fill retains its known extent. For a
+  general immutable device mask the first reduction is still synchronous, and later steps reuse its
+  result for that grid. A newly produced nonconstant mask still needs device-side selection of the
+  masked solver path to avoid the extra submission.
+
+  Obstacle-free 128³ Vulkan warm medians use `Instant` and exclude the instrumented device waits.
+  The allocation counter covers Rust allocations on the cook thread. The limited ink profile hit
+  the 5 s cap after frame 21. Its after column uses the 18 completed warm samples.
+
+  | Fixture | Host prep ms before → after | Rust allocations before → after | Submissions / waits |
+  |---|---:|---:|---:|
+  | Smoke A | 8.48 → 2.76 | 46,424 → 3,382 | 1 / 1 |
+  | Smoke B | 17.46 → 7.32 | 68,447 → 9,440 | 1 / 1 |
+  | Donor ink | 8.28 → 3.30 | 33,413 → 3,570 | 1 / 1 |
+  | Limited ink | 9.22 → 3.49 | 35,381 → 3,731 | 1 / 1 |
+
+  Enable `RAYS_BENCH_HOST_PHASES=1` with `RAYS_BENCH=1` for exclusive per-phase samples and
+  `RAYS_BENCH_HOST_SITES=1` for per-dispatch allocation attribution. Planned volume captures and
+  reusable dispatch scratch bring Smoke A to 1,087 allocations and 2.66 ms of preparation, including
+  1.21 ms of command encoding. All 47 dispatches use the binding plan. Set
+  `RAYS_BENCH_BINDING_REJECTION=1` to diagnose a plan miss.
+
+  Fixed command replay also needs stable buffer identities. A diagnostic run that kept scratch
+  local to each site cut the number of Smoke A dispatches changing output bindings between frames
+  from 33 to 3. Those remaining outputs feed the next step. Growing a publication ring when a reader
+  pins an output changes which prior buffer feeds the next slot, so a replay needs stable solver
+  state separate from publication or recordings keyed by both predecessor and destination.
+  Disabling cross-site scratch reuse also raises the 32³ tier-B residency fixture's scratch peak
+  from 2,264,920 to 3,575,640 bytes, exceeding its 3,145,728-byte ceiling. A fixed layout must
+  assign nonoverlapping scratch lifetimes to shared buffers to preserve that ceiling. Feeding
+  one 32³ tier-B dispatch trace into `core_exec::arena_buffers` produced a 2,022,144-byte
+  assignment for the 51 traced kernel outputs, before status, counts, publication pins and
+  other commands. Two copies of that assignment would cost 4,044,288 bytes. Replay needs to
+  distinguish queue-ordered transient scratch from state and publication storage that overlap
+  between frames.
+
+  Resident submissions now lease their own status buffers, and scratch retirement
+  is gated by queue completion. Nonblocking verdict polling and a detached lazy state journal are
+  tested together. The solver still validates before publishing its device grids. Connecting that
+  path to deferred verdicts, removing warm allocations, and bringing preparation under 1 ms remain
+  open. An experimental deferred publication path reached zero smoke waits in some runs, but it
+  overran the solver rollback case cap and allocated GPU buffers on some warm frames. The branch
+  retains synchronous solver publication.
 - **Warm ink submissions fixed on Metal (`f3dea2a9d`).** The GPU selects the dye substep count from the
   projected-flux extent and enables the passes with indirect arguments. Shared-grid ink went from two
   warm submissions to one, with zero new device buffers from frame 4. Output retention still waits once
-  and reads a four-byte schedule verdict. Hostpath owns the retention wait. Vulkan qualification is
-  assigned to the RTX lane.
+  and reads a four-byte schedule verdict. The RTX 2080 Ti Vulkan donor and limited schedule cases
+  also pass bit-for-bit parity through forced overflow replay. The standard residency case recorded
+  one submission, one wait, and zero new buffers on frames 4–5.
 
   M1 Metal debug, animated 192×336×192, two runs per mode with frames 3–22 of `solver_grid scene FILE ink 23`.
   Before and after use the same build with and without `RAYS_INK_HOST_TRANSPORT=1`. Times are milliseconds.
@@ -256,11 +319,18 @@ Vulkan ICB re-encoding rebinds its slot. Open:
   | Dark hero, 160×280×160 | 51.88 / 55.53 | 50.28 / 55.07 | 81.27 / 85.72 | 77.96 / 83.27 |
   | White plume, 256×448×256 | 842.16 / 873.70 | 825.04 / 861.78 | 994.02 / 1097.87 | 965.85 / 983.31 |
 
-  The dark hero timing used half the authored dimensions on each axis. Full-grid dark and refined
-  Vulkan timings remain open.
+  The dark hero timing used half the authored dimensions on each axis. The refined parity case also
+  passes on RTX 2080 Ti Vulkan. Frames 4 and 5 record one submission and one wait. The forced overflow
+  frame records three submissions and three waits with no new buffers. All seven frames match the
+  host-counted GPU loop bit for bit. Full-grid Vulkan timings remain open.
 - **Resident path-tracer volumes.** `eb017fd37` prepares supported device grids and builds
-  their majorants on the GPU. Host-backed scenes use the CPU preparation path.
-- **Session accounting (vol-cpu):** device grids charge as float32; editor cook ceiling 2 GiB (was 4 GiB ponytail).
+  their majorants on the GPU. The CLI regression checks the resident route and zero volume readback
+  for each of three written solver frames. A separate three-frame case covers host-backed scenes,
+  which use CPU preparation.
+- **Session accounting:** resident volume grids are charged by the device allocator. On cache
+  insertion, the host cook budget includes any materialised float64 planes. The editor cook ceiling is 2 GiB.
+  The Vulkan solver budget regression retains a resident grid above the host ceiling and checks
+  `E_ARRAY_MEMORY` when a device allocation exceeds its ceiling.
 - **Solver lowering is 2.73 s for smoke and 3.36 s for ink**, above the 1.5 s target.
   Measured on Windows with `cargo t -p flow_native --test solver_bench gpu_lowering_profile`
   at `b7607c841` (debug-optimized test profile, 32^3 smoke and 16^3 ink).
@@ -845,3 +915,23 @@ These five failures reproduce on pre-volume `afe0b4b8c` with the atlas cases run
   14,165 pixels. The fixture allows less than 0.5% of pixels to differ by that amount.
 - `source_netwerk_fixture_overview` and `source_netwerk_fixture_zoom` each
   dispatch four extra regions across the still-camera frames. The expected count is zero.
+
+## Resident solver validation
+
+- On macOS, `cargo t -p flow_sop` timed out after four minutes. A separate `--list` run was still compiling `rdk_geom` and `flow_ir` under the runner's build subprocess. No test case had started.
+- Session close hooks (`mem::session_hooks`): the solver registers `release_scratch` for its host, and the Lisp node registers its per-node evaluator and graph close, both with the session being cooked. Counted in one run: hooks registered and run at each session close, the evaluator closed, the host found and released. The arena is freed at session close.
+- Still held after both sessions close: 27 buffers, 6 from the test's fixtures and 21 from the device and reference runs' last state (`kept_value` in `flow_ir`). Clearing the Lisp body cache does not release them. The owner is not identified. The ink test therefore asserts only the arena is freed; the budget and held-count regression is not yet in place.
+- `gpu_ink_refined_keeps_state_resident` failed in about 1 of 10 runs with one 24576 B invoke output allocated at a source-transition frame (warm frames 52 and 54). Fix: `recycled_at_most` now waits (serving the owner's requests) for holders that another thread is still reading, then drains, before a miss creates a buffer. 30 consecutive passes after the change.
+
+## Solver scratch ownership (open before merge)
+
+- The solver scratch (`host::release_scratch`: arena, rings, spares, 104 MiB at 128^3) is still released only by an explicit call or at `host::close`. Nothing ties it to the session or node that owns it.
+- Attempted: release when the host's last scope ends (`Guard` drop). It fires between frames of an open session (`gpu_smoke_replay_held_payload_bit_exact` loses its replay state), so it is wrong.
+- Held outputs after the device session closes: 15 buffers (about 370 KB) stay charged until `host::close`. Their acquisition stacks come from `run::hold` (retain from `flow_ir` `kept_value` in the last cook's state). Ruled out: the solver arena and rings, the slot caches, the node root drop, `flow_eval` thread arenas (`RECENT_ARENAS`, `HELD`, `SPARE`), the scope retirements, `resident_values`. Not yet found: the holder that keeps the last cook's state values alive.
+- Needed: an owner hook that a session or node drop reaches (for example a close hook in `sop::session`, registered by the solver's `gpu::Config`), then a regression that held is 0 and the budget returns to the post-fixture baseline after the session closes.
+
+## Inherited test failures
+
+- `flow_native` `source_atlas_fixture_strata`, `source_atlas_fixture_overview`, `source_atlas_fixture_zoom`, `source_netwerk_fixture_overview` and `source_netwerk_fixture_zoom` fail under `RAYS_SLOW=1 RAYS_BENCH=1` (payload readback, warm resident dispatch or golden pixels at `source_atlas.rs:53/57/62`). They fail the same way at the merge base `19da8c305`, so they predate the branch; not investigated on this branch.
+- `flow_eval` `test_op::every_operator_shape_and_arithmetic` asserts `op::all().len() == 204`, but the table has 205. The extra entry is `ink/transport_plan`, added by `f3dea2a9d` ("Schedule warm ink transport in one GPU submission") without updating the count. Not edited here: the count should change only with a review that the operator is intended for the sweep. Reproduces alone with `cargo t -p flow_eval every_operator_shape_and_arithmetic`.
+- `flow_native` `loop_integer_array_is_exact`, `int_intermediate_is_exact`, `resident_int_map_is_reused` (`source_atlas`), `source_atlas_full_table_budget` and `test_workspace_gpu_service::a_worker_cook_selects_cpu_when_slower_and_reads_back_when_cheaper` fail at the merge base `19da8c305` (dev), run under the GPU lock with `RAYS_BENCH=1 RAYS_SLOW=1`, so they predate this branch. Observed: `loop_integer_array_is_exact` and the two integer resident cases differ from the reference picture; `source_atlas_full_table_budget` reads a wrong integer intermediate (`source_atlas.rs:313`); the worker case counts 6/2/2/2 cost/prepare/run/readback against one dispatch and one readback. Not investigated further on this branch.

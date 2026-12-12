@@ -299,6 +299,42 @@ fn literal_map_stays_resident() {
     flow_gpu::host::close(&host);
 }
 
+fn retained_extent_is_reused_across_scopes() {
+    assert!(common::gpu());
+    let lease = common::lease();
+    let host = flow_gpu::host::create(&|| 0., &lease);
+    let source = r#"(workspace w (graph g :context value
+      (let* [tested (map (fn [(i : int)] (+ (float i) t)) (array/range 1024 :type "int"))] 0.)))"#;
+    let ws = common::test_program::check_workspace(source);
+    let evaluated = flow_eval::r#static(&ws, true, None).unwrap();
+    let value = &evaluated.records.iter().find(|(p, _)| p == &["g", "tested"]).unwrap().1[0].1;
+    let compiled = executor::compile(value, &executor::CompileOptions { strict: true, ..Default::default() }).unwrap();
+    let backend = flow_gpu::host::backend(&host);
+    let scope = || backend.residency_with_resolver(true, Some(std::sync::Arc::new(|v| Ok(v.clone())))).unwrap();
+    let seed = scope();
+    let resident = seed.executor();
+    let make = |t| {
+        let made = executor::force(&compiled, &executor::ForceOptions { strict: true, resident: Some(resident.clone()), ..Default::default() }, &input::at_time(t)).unwrap();
+        resident.keep(&made).unwrap().expect("retain the scalar grid")
+    };
+    let first = make(0.);
+    let second = make(10.);
+    resident.close();
+
+    for (grid, expected) in [(first, (0., 1023.)), (second, (10., 1033.))] {
+        let before = flow_gpu::host::stats(&host).count_readback_bytes;
+        for read in 1..=2 {
+            let frame = scope();
+            let resident = frame.executor();
+            let actual = resident.extent(&grid).unwrap();
+            resident.close();
+            assert_eq!(actual, Some(expected));
+            assert_eq!(flow_gpu::host::stats(&host).count_readback_bytes, before + 12, "extent read {read}");
+        }
+    }
+    flow_gpu::host::close(&host);
+}
+
 pub const CASES: &[(&str, fn())] = &[
     ("incidence", incidence),
     ("cell_order", cell_order),
@@ -308,4 +344,5 @@ pub const CASES: &[(&str, fn())] = &[
     ("planes", planes),
     ("constant_arrays", constant_arrays),
     ("literal_map_stays_resident", literal_map_stays_resident),
+    ("retained_extent_is_reused_across_scopes", retained_extent_is_reused_across_scopes),
 ];

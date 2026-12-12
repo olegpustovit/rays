@@ -1145,6 +1145,9 @@ pub mod trace {
     pub use mem_sys::trace::*;
 }
 
+/// Release hooks of the session a cook runs in: see `session_hooks`.
+pub mod session_hooks;
+
 /// Start malloc stack capture when the `trace` feature is on; otherwise a no-op.
 pub fn trace_start() {
     #[cfg(all(feature = "trace", any(target_os = "macos", target_os = "ios")))]

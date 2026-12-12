@@ -291,15 +291,21 @@ pub fn settle(value: &T, all: bool) -> Vec<i64> {
 
 /// The slice of the host input a fact reads (empty for a fact that is not an input slice); exact bits.
 pub fn input_part(fact: Fact, i: &input::Frame) -> Vec<u8> {
+    let mut out = Vec::new();
+    input_part_into(&mut out, fact, i);
+    out
+}
+
+/// Appends the input slice `fact` reads to `out`: the numeric facts write without an intermediate allocation.
+pub fn input_part_into(out: &mut Vec<u8>, fact: Fact, i: &input::Frame) {
     fn bits(out: &mut Vec<u8>, x: f64) {
         out.extend_from_slice(&x.to_bits().to_le_bytes());
     }
-    let mut out = Vec::new();
     match fact {
-        Fact::Time => bits(&mut out, i.t),
+        Fact::Time => bits(out, i.t),
         Fact::Pointer => {
-            bits(&mut out, i.pointer.0);
-            bits(&mut out, i.pointer.1);
+            bits(out, i.pointer.0);
+            bits(out, i.pointer.1);
             out.extend_from_slice(format!("{:?}", i.buttons).as_bytes());
         }
         Fact::Keys => out.extend_from_slice(format!("{:?}", i.keys).as_bytes()),
@@ -308,14 +314,13 @@ pub fn input_part(fact: Fact, i: &input::Frame) -> Vec<u8> {
             out.extend_from_slice(&i.size.1.to_le_bytes());
         }
         Fact::Step => {
-            bits(&mut out, i.dt);
+            bits(out, i.dt);
             out.extend_from_slice(&i.tick.to_le_bytes());
             out.extend_from_slice(&i.frame.to_le_bytes());
         }
         Fact::Input => out.extend_from_slice(input::identity(i).as_bytes()),
         Fact::Frame | Fact::Seed | Fact::Domains | Fact::Grain | Fact::CookState => {}
     }
-    out
 }
 
 /// Whether any input slice the dependencies read differs between two frames.
@@ -327,42 +332,55 @@ pub fn input_changed(deps: dependencies::T, a: &input::Frame, b: &input::Frame) 
 }
 
 /// Exact cache-key projection for the declared facts. Static dependencies always return the same
-/// (empty) projection, independent of the context.
+/// (empty) projection, independent of the context. Each fact is tagged and ends with `;`, so the parts cannot run
+/// together; the buffer is written in place (no per-fact strings).
 pub fn cache_projection(deps: dependencies::T, value: &T) -> Vec<u8> {
-    if deps == dependencies::STATIC {
-        return Vec::new();
-    }
     let mut buffer = Vec::with_capacity(80);
-    let add = |buffer: &mut Vec<u8>, tag: u8, data: &[u8]| {
+    append_cache_projection(&mut buffer, deps, value);
+    buffer
+}
+
+/// Appends the projection to `buffer` (a cache key under construction), so no buffer is allocated.
+pub fn append_cache_projection(buffer: &mut Vec<u8>, deps: dependencies::T, value: &T) {
+    use std::io::Write;
+    if deps == dependencies::STATIC {
+        return;
+    }
+    fn digits(buffer: &mut Vec<u8>, tag: u8, value: impl std::fmt::Display) {
         buffer.push(tag);
-        buffer.extend_from_slice(data);
+        let _ = write!(buffer, "{value}");
         buffer.push(b';');
-    };
+    }
     if dependencies::mem(Fact::Frame, deps) {
-        add(&mut buffer, b'f', value.frame.to_string().as_bytes());
+        digits(buffer, b'f', value.frame);
     }
     if dependencies::mem(Fact::Time, deps) {
-        add(&mut buffer, b't', (value.time.to_bits() as i64).to_string().as_bytes());
+        digits(buffer, b't', value.time.to_bits() as i64);
     }
     if dependencies::mem(Fact::Seed, deps) {
-        add(&mut buffer, b's', value.seed.to_string().as_bytes());
+        digits(buffer, b's', value.seed);
     }
     if dependencies::mem(Fact::Domains, deps) {
-        add(&mut buffer, b'd', value.domains.to_string().as_bytes());
+        digits(buffer, b'd', value.domains);
     }
     if dependencies::mem(Fact::Grain, deps) {
-        add(&mut buffer, b'g', value.grain.to_string().as_bytes());
+        digits(buffer, b'g', value.grain);
     }
     if dependencies::mem(Fact::CookState, deps) {
-        add(&mut buffer, b'S', &value.state_epoch.to_le_bytes());
+        buffer.push(b'S');
+        buffer.extend_from_slice(&value.state_epoch.to_le_bytes());
+        buffer.push(b';');
     }
     if dependencies::mem(Fact::Input, deps) {
-        add(&mut buffer, b'i', input::identity(&value.input).as_bytes());
+        buffer.push(b'i');
+        buffer.extend_from_slice(input::identity(&value.input).as_bytes());
+        buffer.push(b';');
     }
     for (tag, fact) in [(b'p', Fact::Pointer), (b'k', Fact::Keys), (b'z', Fact::Size), (b'e', Fact::Step)] {
         if dependencies::mem(fact, deps) {
-            add(&mut buffer, tag, &input_part(fact, &value.input));
+            buffer.push(tag);
+            input_part_into(buffer, fact, &value.input);
+            buffer.push(b';');
         }
     }
-    buffer
 }

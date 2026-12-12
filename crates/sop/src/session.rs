@@ -213,6 +213,10 @@ pub struct T {
     /// the cache key's buffer, kept after a hit
     key_pool: Vec<u8>,
     memo_pool: (HashMap<i64, Vec<(node::T, Result<Output, Box<Diagnostic>>)>>, Vec<i64>),
+    /// This session's prediction table, kept across cooks (cleared, not reallocated).
+    predictions: RefCell<Predictions>,
+    /// Payloads of a node's inputs in the current cook, kept across cooks (cleared, not reallocated).
+    payload_pool: Vec<Vec<payload::T>>,
     clock: Arc<dyn Fn() -> f64 + Send + Sync>,
     max_entries: i64,
     max_payload_bytes: i64,
@@ -236,6 +240,8 @@ pub struct T {
     last_node: Option<LastNode>,
     times: Arc<Mutex<HashMap<i64, NodeTiming>>>,
     closed: bool,
+    /// run at close: the owners that registered while cooking this session release their state
+    hooks: mem::session_hooks::Hooks,
     materialized: Vec<(Output, rdk_core::geometry::T)>,
     /// Some in a worker snapshot while it records its cache traffic
     journal: Option<Vec<CacheEvent>>,
@@ -253,6 +259,17 @@ fn key_hash(bytes: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
+}
+
+thread_local! { static KEY_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) }; }
+
+/// A reusable key buffer for lookups that only read the key (predictions run on the cook's own thread).
+fn take_key_scratch() -> Vec<u8> {
+    KEY_SCRATCH.with(|scratch| std::mem::take(&mut *scratch.borrow_mut()))
+}
+
+fn give_key_scratch(key: Vec<u8>) {
+    KEY_SCRATCH.with(|scratch| *scratch.borrow_mut() = key);
 }
 
 fn key_of(bytes: &[u8]) -> Key {
@@ -312,6 +329,8 @@ pub fn create(max_entries: i64, max_payload_bytes: i64) -> Result<T, String> {
         hits: 0,
         misses: 0,
         memo_pool: Default::default(),
+        predictions: Default::default(),
+        payload_pool: Default::default(),
         key_pool: Vec::new(),
         volatile: Arc::new(|_| false),
         slots: HashMap::new(),
@@ -323,6 +342,7 @@ pub fn create(max_entries: i64, max_payload_bytes: i64) -> Result<T, String> {
         last_node: None,
         times: Arc::new(Mutex::new(HashMap::new())),
         closed: false,
+        hooks: mem::session_hooks::new(),
         materialized: Vec::new(),
         journal: None,
         parallel_override: None,
@@ -439,6 +459,8 @@ fn store_slot(session: &mut T, id: i64, key: &[u8], entry: Entry) {
     let fresh_ids: Vec<i64> = fresh.iter().map(|(i, _)| *i).collect();
     // bounded: one slot per node id, dropped wholesale past max_entries
     let mut gone: Vec<(i64, Option<Vec<i64>>, Vec<i64>)> = Vec::new();
+    // The one entry a volatile node replaces each cook is handled without a list.
+    let mut replaced: Option<(i64, Option<Vec<i64>>, Vec<i64>)> = None;
     let collect = |slot_id: i64, old: &Entry, residents: Option<&Vec<i64>>| -> (i64, Option<Vec<i64>>, Vec<i64>) {
         (slot_id, residents.cloned(), releasers(&old.output).iter().map(|(i, _)| *i).collect())
     };
@@ -449,9 +471,9 @@ fn store_slot(session: &mut T, id: i64, key: &[u8], entry: Entry) {
         session.slots.clear();
         // slot_residents/slot_bytes are reset after their bytes are released below
     } else if let Some((_, old)) = session.slots.get(&id) {
-        gone.push(collect(id, old, session.slot_residents.get(&id)));
+        replaced = Some(collect(id, old, session.slot_residents.get(&id)));
     }
-    for (slot_id, residents, current) in &gone {
+    for (slot_id, residents, current) in gone.iter().chain(replaced.iter()) {
         release_slot_bytes(session, *slot_id);
         let ids = residents.clone().unwrap_or_else(|| current.clone());
         let mut pool = session.payload.lock().unwrap();
@@ -479,7 +501,23 @@ fn store_slot(session: &mut T, id: i64, key: &[u8], entry: Entry) {
     session.written.push(Written::Slot(id));
     session.slot_residents.insert(id, fresh_ids);
     session.slot_bytes.insert(id, components.iter().map(|(c, _)| *c).collect());
-    session.slots.insert(id, (key.to_vec(), Arc::new(Entry { components, ..entry })));
+    let entry = Entry { components, ..entry };
+    // Overwrite the previous entry in place when nothing else holds it: its key buffer and allocation are reused.
+    let unplaced = match session.slots.get_mut(&id) {
+        Some((stored_key, slot)) => match Arc::get_mut(slot) {
+            Some(slot) => {
+                stored_key.clear();
+                stored_key.extend_from_slice(key);
+                *slot = entry;
+                None
+            }
+            None => Some(entry),
+        },
+        None => Some(entry),
+    };
+    if let Some(entry) = unplaced {
+        session.slots.insert(id, (key.to_vec(), Arc::new(entry)));
+    }
 }
 
 /// Marks nodes whose cache key changes every cook (time-driven nodes and what is downstream of
@@ -575,7 +613,7 @@ fn cache_key(mut buffer: Vec<u8>, n: &node::T, context: &context::T, inputs: &[p
             add_int(&mut buffer, rdk_core::edge_group::data_id(g));
         }
     }
-    buffer.extend_from_slice(&context::cache_projection(node::dependencies(n), context));
+    context::append_cache_projection(&mut buffer, node::dependencies(n), context);
     buffer
 }
 
@@ -704,22 +742,55 @@ fn refresh(inputs: &[payload::T], entry: &Entry) -> Result<Option<Entry>, Diagno
     }))
 }
 
-fn timing(n: &node::T, geometries: &[payload::T], points: i64, seconds: f64, cache_hit: bool) -> NodeTiming {
-    NodeTiming {
-        node_id: node::id(n),
-        label: node::label(n).to_owned(),
-        operation: node::operation(n).to_owned(),
-        input_points: geometries.iter().map(payload::element_count).sum(),
-        points,
-        seconds,
-        cache_hit,
-    }
-}
 
 /// a cache hit keeps the node's last real cook time; bounded: a full table starts over
 const TIMES_CAPACITY: usize = 4096;
 
-fn record_time(session: &mut T, sample: NodeTiming) {
+/// Records a node's timing. An existing entry is overwritten in place, so a warm cook allocates no strings; the
+/// journal (when it is on) gets its own copy.
+fn record_time(session: &mut T, n: &node::T, input_points: i64, points: i64, seconds: f64, cache_hit: bool) {
+    let id = node::id(n);
+    if let Some(events) = &mut session.journal {
+        events.push(CacheEvent::Time(NodeTiming {
+            node_id: id,
+            label: node::label(n).to_owned(),
+            operation: node::operation(n).to_owned(),
+            input_points,
+            points,
+            seconds,
+            cache_hit,
+        }));
+    }
+    let mut times = session.times.lock().unwrap();
+    if times.len() >= TIMES_CAPACITY && !times.contains_key(&id) {
+        times.clear();
+    }
+    match times.get_mut(&id) {
+        Some(entry) => {
+            entry.label.clear();
+            entry.label.push_str(node::label(n));
+            entry.operation.clear();
+            entry.operation.push_str(node::operation(n));
+            entry.input_points = input_points;
+            entry.points = points;
+            entry.seconds = seconds;
+            entry.cache_hit = cache_hit;
+        }
+        None => {
+            times.insert(id, NodeTiming {
+                node_id: id,
+                label: node::label(n).to_owned(),
+                operation: node::operation(n).to_owned(),
+                input_points,
+                points,
+                seconds,
+                cache_hit,
+            });
+        }
+    }
+}
+
+fn store_time(session: &mut T, sample: NodeTiming) {
     if let Some(events) = &mut session.journal {
         events.push(CacheEvent::Time(sample.clone()));
     }
@@ -791,6 +862,23 @@ struct Memo {
     left: Vec<i64>,
 }
 
+/// Empties the per-cook memo but keeps each node's Vec, so the next cook pushes without allocating. A
+/// graph that keeps growing its node ids drops the map once it is large.
+fn clear_results(results: &mut Results) {
+    clear_keep_capacity(results);
+}
+
+/// Clears a per-node table, keeping each node's Vec (a large table is dropped instead).
+fn clear_keep_capacity<V>(table: &mut HashMap<i64, Vec<V>>) {
+    if table.len() > 4096 {
+        table.clear();
+    } else {
+        for entries in table.values_mut() {
+            entries.clear();
+        }
+    }
+}
+
 fn memo_find(memo: &Memo, n: &node::T) -> Option<Result<Output, Diagnostic>> {
     memo.results.get(&node::id(n))?.iter().find(|(seen, _)| node::ptr_eq(seen, n)).map(|(_, r)| r.clone().map_err(|error| *error))
 }
@@ -798,9 +886,7 @@ fn memo_find(memo: &Memo, n: &node::T) -> Option<Result<Output, Diagnostic>> {
 fn memo_remove(memo: &mut Memo, n: &node::T) {
     if let Some(list) = memo.results.get_mut(&node::id(n)) {
         list.retain(|(seen, _)| !node::ptr_eq(seen, n));
-        if list.is_empty() {
-            memo.results.remove(&node::id(n));
-        }
+        // An emptied list stays in the table: its capacity serves the next cook.
     }
 }
 
@@ -817,11 +903,11 @@ fn consumed(memo: &mut Memo, n: &node::T) {
     }
 }
 
-fn selected_inputs(n: &node::T) -> Vec<node::T> {
-    let inputs = build::input_array(n);
+fn selected_inputs(n: &node::T) -> std::borrow::Cow<'_, [node::T]> {
+    let inputs = build::inputs(n);
     match build::input_policy(n) {
-        node::InputPolicy::All => inputs,
-        node::InputPolicy::Only(i) => vec![inputs[i as usize].clone()],
+        node::InputPolicy::All => std::borrow::Cow::Borrowed(inputs),
+        node::InputPolicy::Only(i) => std::borrow::Cow::Owned(vec![inputs[i as usize].clone()]),
     }
 }
 
@@ -855,7 +941,7 @@ fn scan_visit(scan: &mut Scan, n: &node::T) -> usize {
         unknown_consumer: false,
     });
     scan.by_id.entry(node::id(n)).or_default().push(serial);
-    for child in selected_inputs(n) {
+    for child in selected_inputs(n).iter() {
         scan_visit(scan, &child);
     }
     scan.post.push(serial);
@@ -869,7 +955,10 @@ fn scan_find(scan: &Scan, n: &node::T) -> usize {
 fn consumer_context(session: &mut T, context: &context::T, root: &node::T, external_readers: Option<i64>) -> (context::T, Arc<Census>) {
     let base = consumers_of::consumers(context);
     if let Some(plan) = &session.consumer_plan {
-        if node::ptr_eq(&plan.root, root) && plan.readers == external_readers && Arc::ptr_eq(&plan.previous, &base) {
+        // The plan depends on the consumers' contents, not their identity: a new context with the same (empty) map reuses it.
+        if node::ptr_eq(&plan.root, root) && plan.readers == external_readers
+            && (Arc::ptr_eq(&plan.previous, &base) || *plan.previous == *base)
+        {
             return (consumers_of::with_consumers(context, Arc::clone(&plan.planned)), Arc::clone(&plan.census));
         }
     }
@@ -886,13 +975,13 @@ fn consumer_context(session: &mut T, context: &context::T, root: &node::T, exter
         let consumer = scan.entries[*serial].node.clone();
         match node::input_use(&consumer) {
             node::InputUse::Unknown => {
-                for child in selected_inputs(&consumer) {
+                for child in selected_inputs(&consumer).iter() {
                     let c = scan_find(&scan, &child);
                     scan.entries[c].unknown_consumer = true;
                 }
             }
             node::InputUse::Cpu => {
-                for child in selected_inputs(&consumer) {
+                for child in selected_inputs(&consumer).iter() {
                     let c = scan_find(&scan, &child);
                     scan.entries[c].known_consumer = true;
                     scan.entries[c].readers.insert(*serial);
@@ -1021,15 +1110,16 @@ fn predict(predictions: &mut Predictions, results: &Results, session: &T, contex
         Prediction::Missing
     } else {
         let geometries: Vec<payload::T> = values.into_iter().flatten().collect();
-        let key = cache_key(Vec::new(), n, context, &geometries);
+        let key = cache_key(take_key_scratch(), n, context, &geometries);
         let found = if is_volatile(session, n) {
             match session.slots.get(&node::id(n)) {
                 Some((stored, entry)) if stored == &key => Some(Arc::clone(entry)),
                 _ => None,
             }
         } else {
-            session.cache.peek(&key_of(&key)).map(|v| entry_of(&v))
+            session.cache.peek_by(key_hash(&key), &key).map(|v| entry_of(&v))
         };
+        give_key_scratch(key);
         match found {
             None => Prediction::Missing,
             Some(entry) => match &entry.delta {
@@ -1106,6 +1196,8 @@ fn snapshot(session: &T) -> T {
         slot_residents: session.slot_residents.clone(),
         slot_bytes: session.slot_bytes.clone(),
         memo_pool: Default::default(),
+        predictions: Default::default(),
+        payload_pool: Default::default(),
         key_pool: Vec::new(),
         volatile_hits: 0,
         volatile_misses: 0,
@@ -1113,6 +1205,7 @@ fn snapshot(session: &T) -> T {
         last_node: None,
         times: Arc::new(Mutex::new(HashMap::new())),
         closed: session.closed,
+        hooks: mem::session_hooks::new(),
         materialized: session.materialized.clone(),
         journal: None,
         parallel_override: Some(false),
@@ -1168,7 +1261,7 @@ fn replay_event(session: &mut T, event: &CacheEvent) -> bool {
             true
         }
         CacheEvent::Time(sample) => {
-            record_time(session, sample.clone());
+            store_time(session, sample.clone());
             true
         }
     }
@@ -1233,7 +1326,7 @@ fn costly(predictions: &mut Predictions, results: &Results, session: &T, context
                             .is_some_and(|value| payload::element_count(&entry_of(&value).output.payload) >= BRANCH_MIN_POINTS);
                     }
                 }
-                for input in selected_inputs(n) {
+                for input in selected_inputs(n).iter() {
                     visit(b, predictions, results, session, context, &input);
                 }
             }
@@ -1271,7 +1364,7 @@ fn shared_prefix(memo: &mut Memo, session: &mut T, context: &context::T, roots: 
             if build::has_expand(n) {
                 *opaque = true;
             }
-            for input in selected_inputs(n) {
+            for input in selected_inputs(n).iter() {
                 visit(&input, memo, visited, counts, opaque);
             }
         }
@@ -1303,7 +1396,7 @@ fn shared_prefix(memo: &mut Memo, session: &mut T, context: &context::T, roots: 
             pending.retain(|shared| !results_has(&memo.results, shared));
             return Ok(());
         }
-        for child in selected_inputs(n) {
+        for child in selected_inputs(n).iter() {
             if pending.is_empty() {
                 break;
             }
@@ -1347,37 +1440,45 @@ fn evaluate_branch(memo: &mut Memo, session: &mut T, context: &context::T, root:
 /// the current parent before any journal is applied; a prior branch's eviction may require a
 /// sequential recook. This keeps CLOCK order, retention and counters identical to input-order
 /// execution.
-fn evaluate_many(memo: &mut Memo, session: &mut T, context: &context::T, roots: &[node::T]) -> Result<Vec<(Output, payload::T)>, Diagnostic> {
+/// Evaluates the roots in input order into `out` (payloads only), fanning out to worker threads when that
+/// is safe. The sequential path pushes straight into `out`: no per-cook list.
+fn evaluate_many(memo: &mut Memo, session: &mut T, context: &context::T, roots: &[node::T], out: &mut Vec<payload::T>) -> Result<(), Diagnostic> {
     let count = roots.len();
     let candidates = |memo: &Memo, session: &T| -> Vec<usize> {
-        let mut predictions: Predictions = HashMap::new();
-        (0..count)
+        let mut predictions = session.predictions.take();
+        let found: Vec<usize> = (0..count)
             .filter(|i| {
                 let n = &roots[*i];
                 !results_has(&memo.results, n)
                     && costly(&mut predictions, &memo.results, session, context, n)
                     && matches!(cached_output(&mut predictions, &memo.results, session, context, n), Prediction::Missing)
             })
-            .collect()
+            .collect();
+        clear_keep_capacity(&mut predictions);
+        session.predictions.replace(predictions);
+        found
     };
-    let sequential = |memo: &mut Memo, session: &mut T| -> Result<Vec<(Output, payload::T)>, Diagnostic> {
-        roots.iter().map(|root| evaluate_branch(memo, session, context, root)).collect()
+    let sequential = |memo: &mut Memo, session: &mut T, out: &mut Vec<payload::T>| -> Result<(), Diagnostic> {
+        for root in roots {
+            out.push(evaluate_branch(memo, session, context, root)?.1);
+        }
+        Ok(())
     };
     if count < 2
         || context::domains(context) < 2
         || session.parallel_override == Some(false)
         || candidates(memo, session).len() < 2
     {
-        return sequential(memo, session);
+        return sequential(memo, session, out);
     }
     match shared_prefix(memo, session, context, roots) {
-        None => return sequential(memo, session),
+        None => return sequential(memo, session, out),
         Some(Err(error)) => return Err(error),
         Some(Ok(())) => {}
     }
     let indices = candidates(memo, session);
     if indices.len() < 2 {
-        return sequential(memo, session);
+        return sequential(memo, session, out);
     }
     // the shared prefix's device work settles before branches read it
     context::settle(context, true);
@@ -1464,7 +1565,8 @@ fn evaluate_many(memo: &mut Memo, session: &mut T, context: &context::T, roots: 
         };
         outputs.push(result?);
     }
-    Ok(outputs)
+    out.extend(outputs.into_iter().map(|(_, p)| p));
+    Ok(())
 }
 
 /// A zone expands on its caller; its concrete element roots use the same input-order join as
@@ -1474,12 +1576,10 @@ fn cook_node(memo: &mut Memo, session: &mut T, context: &context::T, n: &node::T
         None => build::cook(n, context, geometries),
         Some(expand) => {
             let roots = expand(context, &build::input_array(n), geometries)?;
-            match evaluate_many(memo, session, context, &roots) {
+            let mut payloads = Vec::with_capacity(roots.len());
+            match evaluate_many(memo, session, context, &roots, &mut payloads) {
                 Err(error) => Err(traced(n, error)),
-                Ok(outputs) => {
-                    let payloads: Vec<payload::T> = outputs.into_iter().map(|(_, p)| p).collect();
-                    build::cook(n, context, &payloads)
-                }
+                Ok(()) => build::cook(n, context, &payloads),
             }
         }
     }
@@ -1493,8 +1593,18 @@ fn evaluate_uncached(memo: &mut Memo, session: &mut T, context: &context::T, n: 
     if context::cancelled(context) {
         return Err(cancellation_error(n));
     }
-    let outputs = evaluate_many(memo, session, context, &selected_inputs(n)).map_err(|e| traced(n, e))?;
-    let geometries: Vec<payload::T> = outputs.into_iter().map(|(_, p)| p).collect();
+    // Without a fan-out the branches run in input order: each payload goes straight into the pooled list.
+    let inputs = selected_inputs(n);
+    let mut geometries = session.payload_pool.pop().unwrap_or_default();
+    geometries.clear();
+    if inputs.len() < 2 || context::domains(context) < 2 || session.parallel_override == Some(false) {
+        for root in inputs.iter() {
+            let (_, payload) = evaluate_branch(memo, session, context, root).map_err(|e| traced(n, e))?;
+            geometries.push(payload);
+        }
+    } else {
+        evaluate_many(memo, session, context, &inputs, &mut geometries).map_err(|e| traced(n, e))?;
+    }
     // Zero-entry sessions need only the per-cook memo. Speculative worker journals still need semantic
     // keys for ordered parent replay.
     let cache_active = session.max_entries > 0 || session.journal.is_some();
@@ -1521,6 +1631,7 @@ fn evaluate_uncached(memo: &mut Memo, session: &mut T, context: &context::T, n: 
         }
         session.last_node = Some(LastNode { node: n.clone(), input_points: geometries.iter().map(payload::element_count).sum(), points: payload::element_count(&output.payload), seconds: 0.0, cache_hit: true });
         session.key_pool = key;
+        session.payload_pool.push(geometries);
         return Ok(output);
     }
     session.misses += 1;
@@ -1561,9 +1672,9 @@ fn evaluate_uncached(memo: &mut Memo, session: &mut T, context: &context::T, n: 
         Ok((output, _)) => payload::element_count(&output.payload),
         Err(_) => 0,
     };
-    let sample = timing(n, &geometries, points, seconds, false);
-    session.last_node = Some(LastNode { node: n.clone(), input_points: sample.input_points, points, seconds, cache_hit: false });
-    record_time(session, sample);
+    let input_points: i64 = geometries.iter().map(payload::element_count).sum();
+    session.last_node = Some(LastNode { node: n.clone(), input_points, points, seconds, cache_hit: false });
+    record_time(session, n, input_points, points, seconds, false);
     match cooked {
         Err(error) => Err(traced(n, error)),
         Ok(_) if context::cancelled(context) => Err(cancellation_error(n)),
@@ -1577,6 +1688,8 @@ fn evaluate_uncached(memo: &mut Memo, session: &mut T, context: &context::T, n: 
                     insert(session, &key, entry);
                 }
             }
+            session.key_pool = key;
+            session.payload_pool.push(geometries);
             Ok(output)
         }
     }
@@ -1633,6 +1746,11 @@ fn release_dropped(session: &mut T, result: &Result<Output, Diagnostic>) {
 /// forwarders. `cpu_consumers` declares the root's external use; `None` is unknown, zero is a known
 /// resident consumer. Counts are scoped to this cook.
 pub fn cook(session: &mut T, cpu_consumers: Option<i64>, context: &context::T, n: &node::T) -> Result<Output, Diagnostic> {
+    let hooks = session.hooks.clone();
+    mem::session_hooks::enter(&hooks, || cook_in(session, cpu_consumers, context, n))
+}
+
+fn cook_in(session: &mut T, cpu_consumers: Option<i64>, context: &context::T, n: &node::T) -> Result<Output, Diagnostic> {
     if session.closed {
         return Err(traced(n, crate::support::diagnostic("session_closed", "cannot cook with a closed procedural session")));
     }
@@ -1658,7 +1776,7 @@ pub fn cook(session: &mut T, cpu_consumers: Option<i64>, context: &context::T, n
             let mut memo = Memo { results: std::mem::take(&mut session.memo_pool.0), left: std::mem::take(&mut session.memo_pool.1), census: Arc::clone(&census) };
             memo.left.clone_from(&census.consumers);
             let result = evaluate(&mut memo, session, &context, n);
-            memo.results.clear();
+            clear_results(&mut memo.results);
             session.memo_pool = (memo.results, memo.left);
             context::settle(&context, true);
             if context::refusals(&context) == refused {
@@ -1741,6 +1859,7 @@ pub fn clear(session: &mut T) {
 pub fn close(session: &mut T) {
     if !session.closed {
         clear(session);
+        mem::session_hooks::run(&session.hooks);
         session.closed = true;
     }
 }

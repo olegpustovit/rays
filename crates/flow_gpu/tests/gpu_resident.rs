@@ -104,6 +104,83 @@ fn fold_case(gpu: &renderer::renderer::Gpu, n: i64, levels: i64, keep: &str, slo
     println!("resident fold over {range}: {} device regions draw the CPU's {} points", ran.load(Ordering::Relaxed), expected.0);
     host::close(&h);
 }
+fn resident_submissions_keep_independent_verdicts() {
+    let Some(lease) = start() else { return };
+    let host = host::create(&|| 0.0, &lease);
+    let code = tp::compile("(map (fn [(x : int)] (if (> t 0.) (float (int/div x (int/sub (frame/index) (frame/index)))) (float x))) (array/range 1024 :type int))");
+    let backend = host::backend(&host);
+    let scope = || backend.residency_with_resolver(true, Some(Arc::new(|v| Ok(v.clone())))).unwrap();
+    let workspace = tp::check_workspace("(workspace w (graph g :context value (state [n 0] (+ n 1))))");
+    let evaluated = tp::ok(flow_eval::r#static(&workspace, false, None));
+    let state_value = &evaluated.results.iter().find(|(name, _)| name == "g").unwrap().1;
+    let state = flow_eval::create_state();
+    let advance = |frame| {
+        let mut live = input::at_time(0.0);
+        live.frame = frame;
+        live.tick = frame;
+        flow_eval::force(state_value, &live, Some(&state))
+    };
+    assert_eq!(advance(0).unwrap(), Value::Int(1));
+
+    let first = scope();
+    let bad = first.executor();
+    let (_, journal) = tp::ok(flow_eval::transaction_pending(&state, &mut || {
+        assert_eq!(advance(1)?, Value::Int(2));
+        let grid = bad.invoke(&code, &[], &[], &input::at_time(1.0))?.expect("first device dispatch");
+        // A scalar extent submits the first commands without consuming their kernel verdict.
+        bad.extent(&grid)?;
+        Ok(())
+    }));
+
+    let second = scope();
+    let good = second.executor();
+    tp::ok(good.invoke(&code, &[], &[], &input::at_time(0.0))).expect("second device dispatch");
+    let good_verdict = good.settle();
+    let queue = renderer::renderer::gpu_queue(&lease);
+    let waits = b::gpu_timing(&queue).host_waits;
+    let bad_verdict = first.poll_verdict();
+    assert_eq!(b::gpu_timing(&queue).host_waits, waits);
+    assert_eq!(bad.settle().unwrap_err().code, "E_RANGE");
+    good.close();
+    bad.close();
+    let runner_count = host::stats(&host).site_creations;
+    host::close(&host);
+
+    assert_eq!(runner_count, 1, "both scopes must use the same runner");
+    assert!(good_verdict.is_ok());
+    let error = bad_verdict.expect_err("the second submission overwrote the first verdict");
+    drop(journal);
+    assert_eq!(advance(2).unwrap(), Value::Int(2));
+    assert_eq!((error.code.as_str(), error.message.as_str()), ("E_RANGE", "Integer division by zero."));
+}
+
+fn resident_close_retires_at_completion_without_waiting() {
+    let Some(lease) = start() else { return };
+    let host = host::create(&|| 0.0, &lease);
+    let queue = renderer::renderer::gpu_queue(&lease);
+    let code = tp::compile("(map (fn [(x : int)] (+ (float x) t)) (array/range 65536 :type int))");
+    let backend = host::backend(&host);
+    let scope = || backend.residency_with_resolver(true, Some(Arc::new(|v| Ok(v.clone())))).unwrap();
+    let before = b::gpu_timing(&queue);
+    let abandoned = scope();
+    let resident = abandoned.executor();
+    tp::ok(resident.invoke(&code, &[], &[], &input::at_time(10.0))).expect("first device dispatch");
+    resident.close();
+    let after = b::gpu_timing(&queue);
+    assert_eq!(after.submitted_epoch, before.submitted_epoch + 1);
+    assert_eq!(after.host_waits, before.host_waits, "scope close must not wait for outstanding work");
+
+    b::complete_through(&queue, after.submitted_epoch).unwrap();
+    let buffers = host::stats(&host).buffer_creations;
+    let following = scope();
+    let resident = following.executor();
+    let result = tp::ok(resident.invoke(&code, &[], &[], &input::at_time(2.0))).expect("next device dispatch");
+    assert_eq!(tp::ok(resident.nth(&result, 1000)), Some(Value::Float(1002.0)));
+    resident.close();
+    assert_eq!(host::stats(&host).buffer_creations, buffers, "completed scratch must be recycled");
+    host::close(&host);
+}
+
 fn resident_fold() {
     let Some(gpu) = start() else { return };
     let keep = "(>= (int/mod (int i) 3) 1)";
@@ -593,4 +670,4 @@ fn resident_scenarios() {
     common::release_keepalive();
     assert_eq!(ogpu_core::impl_::live_handles().expect("native handles"), baseline);
 }
-pub const CASES: &[(&str, fn())] = &[("resident_state", resident_state), ("resident_state_stencil", resident_state_stencil), ("resident_range_past_float32_limit", resident_range_past_float32_limit), ("volume_state_snapshot_keeps_its_gpu_buffer", volume_state_snapshot_keeps_its_gpu_buffer), ("warm_volume_state_reuses_device_buffers", warm_volume_state_reuses_device_buffers), ("resident_unfold", resident_unfold), ("resident_scenarios", resident_scenarios)];
+pub const CASES: &[(&str, fn())] = &[("resident_close_retires_at_completion_without_waiting", resident_close_retires_at_completion_without_waiting), ("resident_submissions_keep_independent_verdicts", resident_submissions_keep_independent_verdicts), ("resident_state", resident_state), ("resident_state_stencil", resident_state_stencil), ("resident_range_past_float32_limit", resident_range_past_float32_limit), ("volume_state_snapshot_keeps_its_gpu_buffer", volume_state_snapshot_keeps_its_gpu_buffer), ("warm_volume_state_reuses_device_buffers", warm_volume_state_reuses_device_buffers), ("resident_unfold", resident_unfold), ("resident_scenarios", resident_scenarios)];

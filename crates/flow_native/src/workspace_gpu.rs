@@ -643,6 +643,12 @@ impl G::Residency for ProxyResidency {
     fn executor(&self) -> &Arc<dyn c::Resident> {
         &self.executor
     }
+    fn solver_revision(&self, revision: u64) {
+        let _ = in_scope(&self.shared, &self.guard, move |scope| {
+            scope.solver_revision(revision);
+            Ok(())
+        });
+    }
     fn retain_uint32(&self, value: &Value) -> Option<G::Integers> {
         let (id, value) = (self.guard.0, value.clone());
         ready_first(&self.shared, id);
@@ -681,6 +687,9 @@ impl G::Residency for ProxyResidency {
     }
     fn ready(&self) -> bool {
         scope_ready(&self.shared, self.guard.0)
+    }
+    fn poll_verdict(&self) -> Result<Option<i64>, Diagnostic> {
+        in_scope(&self.shared, &self.guard, |scope| scope.poll_verdict())
     }
 }
 

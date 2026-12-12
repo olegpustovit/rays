@@ -210,6 +210,14 @@ fn kept_value(resident: &dyn Resident, value: &Value) -> Result<Value, Diagnosti
 /// buffer each takes, -1 for a local alone in its buffer. Largest first; an array's first fitting
 /// buffer.
 pub fn arena_buffers(first: &[i64], last: &[i64], size: &[i64]) -> Vec<i64> {
+    let (mut assignment, buffers) = colour_intervals(first, last, size);
+    for (_, members) in &buffers {
+        if let [alone] = members.as_slice() { assignment[*alone] = -1; }
+    }
+    assignment
+}
+
+fn colour_intervals(first: &[i64], last: &[i64], size: &[i64]) -> (Vec<i64>, Vec<(i64, Vec<usize>)>) {
     let mut order: Vec<usize> = (0..size.len()).filter(|n| size[*n] >= 0).collect();
     order.sort_by(|a, b| size[*b].cmp(&size[*a]));
     // (class, members), in creation order
@@ -231,10 +239,38 @@ pub fn arena_buffers(first: &[i64], last: &[i64], size: &[i64]) -> Vec<i64> {
             }
         }
     }
-    for (_, members) in &buffers {
-        if let [alone] = members.as_slice() { assignment[*alone] = -1; }
+    (assignment, buffers)
+}
+
+/// Byte ranges for an allocation shared by queue-ordered scratch lifetimes.
+/// A negative size denotes a value that lives outside this arena. Scratch with
+/// no compatible colour still gets an offset in the same allocation.
+pub struct ArenaBufferLayout {
+    pub offsets: Vec<Option<i64>>,
+    pub bytes: i64,
+}
+
+pub fn arena_buffer_layout(first: &[i64], last: &[i64], size: &[i64], alignment: i64) -> Option<ArenaBufferLayout> {
+    if alignment <= 0 || first.len() != size.len() || last.len() != size.len() {
+        return None;
     }
-    assignment
+    for (index, &bytes) in size.iter().enumerate() {
+        if bytes >= 0 && (bytes == 0 || first[index] < 0 || last[index] < first[index]) {
+            return None;
+        }
+    }
+    let (_, colours) = colour_intervals(first, last, size);
+    let mut offsets = vec![None; size.len()];
+    let mut bytes = 0i64;
+    for (length, members) in colours {
+        let padding = (alignment - bytes % alignment) % alignment;
+        let offset = bytes.checked_add(padding)?;
+        bytes = offset.checked_add(length)?;
+        for member in members {
+            offsets[member] = Some(offset);
+        }
+    }
+    Some(ArenaBufferLayout { offsets, bytes })
 }
 
 #[derive(Clone, Debug)]
@@ -371,6 +407,7 @@ struct State {
     id: u64,
     arena: Option<Arena>,
     values: Vec<Value>,
+    resident_args: Vec<Value>,
     /// allocated by the first builder, so a call that builds nothing pays nothing
     builders: Vec<Option<Arc<AtomicBool>>>,
     /// by region: a fused sibling's result, made by its group's first member in this pass
@@ -418,6 +455,7 @@ pub struct Prepared {
     body: Run,
     /// the locals of a large or all-scalar program, reused across calls
     pool: Mutex<Option<Vec<Value>>>,
+    resident_args_pool: Mutex<Vec<Value>>,
     pooled: bool,
     /// no state slot and no region: a failure leaves the evaluation state untouched
     stateless: bool,
@@ -1438,7 +1476,7 @@ fn prepare_invoke(packed_region: Packed, args: Vec<i64>, result: i64, on_device:
                 return Ok(());
             }
         }
-        let region = bound.clone()?;
+        let region = bound.as_ref().map_err(Clone::clone)?;
         let bind = |st: &State, validate: Option<bool>, region: &Packed| -> Result<Packed, Diagnostic> {
             if args.is_empty() {
                 Ok(region.clone())
@@ -1451,18 +1489,22 @@ fn prepare_invoke(packed_region: Packed, args: Vec<i64>, result: i64, on_device:
         // attribute through `device`, any other region there, its array kept
         let held = !st.kept.is_empty() && args.iter().any(|n| st.kept.contains(n));
         let argv = |st: &State| -> Vec<Value> { args.iter().map(|n| st.values[ix(*n)].clone()).collect() };
+        if st.resident.is_some() && (st.resident_on || (held && !on_device)) {
+            st.resident_args.extend(args.iter().map(|n| st.values[ix(*n)].clone()));
+        }
         let resident = match st.resident.clone() {
-            Some(r) if st.resident_on => match r.invoke(&region, &argv(st), &st.values, &st.live)? {
+            Some(r) if st.resident_on => match r.invoke(region, &st.resident_args, &st.values, &st.live)? {
                 Some(value) => {
                     st.values[ix(result)] = value;
                     true
                 }
-                None => match device_fold(&*r, &region, &argv(st), &st.live)? {
+                None => match device_fold(&*r, region, &st.resident_args, &st.live)? {
                     Some(value) => {
                         st.values[ix(result)] = value;
                         true
                     }
                     None => {
+                        st.resident_args.clear();
                         for n in &args {
                             let value = host_value(&*r, &st.values[ix(*n)])?;
                             st.values[ix(*n)] = value;
@@ -1471,18 +1513,20 @@ fn prepare_invoke(packed_region: Packed, args: Vec<i64>, result: i64, on_device:
                     }
                 },
             },
-            Some(r) if held && !on_device => match r.invoke(&region, &argv(st), &st.values, &st.live)? {
+            Some(r) if held && !on_device => match r.invoke(region, &st.resident_args, &st.values, &st.live)? {
                 Some(value) => {
                     st.values[ix(result)] = value;
                     true
                 }
                 None => {
+                    st.resident_args.clear();
                     release_kept(&*r, st)?;
                     false
                 }
             },
             _ => false,
         };
+        st.resident_args.clear();
         if resident { return Ok(()); }
         // A resident step reruns its host regions every cook. One over unchanged host arrays (a
         // constant source grid, such as a solid mask) reuses its last value instead of rescanning
@@ -1499,8 +1543,7 @@ fn prepare_invoke(packed_region: Packed, args: Vec<i64>, result: i64, on_device:
                 return Ok(());
             }
         }
-        let unbound = region.clone();
-        let mut bound_region = bind(st, if held { Some(false) } else { None }, &region)?;
+        let mut bound_region = bind(st, if held { Some(false) } else { None }, region)?;
         let mut device_done = false;
         if let (Some(device), Some(sink)) = (st.device.clone(), st.marks.as_ref()) {
             if on_device {
@@ -1521,7 +1564,7 @@ fn prepare_invoke(packed_region: Packed, args: Vec<i64>, result: i64, on_device:
         if let Some(r) = st.resident.clone() {
             if held && !st.kept.is_empty() {
                 release_kept(&*r, st)?;
-                bound_region = bind(st, None, &unbound)?;
+                bound_region = bind(st, None, region)?;
             }
         }
         let destination: Option<Arc<c::region::Destination>> = match st.arena.as_mut() {
@@ -2152,7 +2195,7 @@ impl Ctx {
                         }
                         source = resident.finish(&source)?;
                     }
-                    st.values[n] = v::binary16_array(&e::device::thaw(&source))?;
+                    st.values[n] = v::binary16_array(&e::device::try_thaw(&source)?)?;
                     Ok(())
                 })
             }
@@ -2653,7 +2696,7 @@ impl Ctx {
                     drop(cell);
                     if let Some(d) = failed.into_inner() { return Err(d); }
                     let value = value?;
-                    st.values[result] = if st.resident_on { value } else { e::device::thaw(&value) };
+                    st.values[result] = if st.resident_on { value } else { e::device::try_thaw(&value)? };
                     Ok(())
                 })
             }
@@ -2666,7 +2709,7 @@ impl Ctx {
                     let pending = e::residual::state_peek(root, &site);
                     st.values[found] = Value::Bool(pending.is_some());
                     let pending = pending.unwrap_or(Value::NoGeo);
-                    st.values[value] = if st.resident_on { pending } else { e::device::thaw(&pending) };
+                    st.values[value] = if st.resident_on { pending } else { e::device::try_thaw(&pending)? };
                     Ok(())
                 })
             }
@@ -2901,6 +2944,7 @@ fn prepare_impl(program: &Program, clobber: bool, remember_loops: bool, approx: 
         program,
         body,
         pool: Mutex::new(None),
+        resident_args_pool: Mutex::new(Vec::new()),
         pooled,
         stateless,
         scalar,
@@ -2977,6 +3021,7 @@ fn new_state(prepared: &Prepared, values: Vec<Value>, arena: Option<Arena>, live
         id: STATE_IDS.fetch_add(1, Ordering::Relaxed),
         arena,
         values,
+        resident_args: Vec::new(),
         builders: Vec::new(),
         fused_done: Vec::new(),
         calls: call_counters(&prepared.program),
@@ -3018,6 +3063,9 @@ fn general_values(prepared: &Prepared, live: &Frame, o: &Options) -> Result<Valu
     };
     let arena = arena_for(prepared, o.resident.is_some());
     let mut st = new_state(prepared, values, arena, live, o);
+    if o.resident.is_some() {
+        st.resident_args = std::mem::take(&mut *prepared.resident_args_pool.lock().unwrap());
+    }
     let before = o.resident.as_ref().and_then(|r| r.work_stamp());
     let result = (|| -> Result<Value, Diagnostic> {
         (prepared.body)(&mut st)?;
@@ -3029,6 +3077,10 @@ fn general_values(prepared: &Prepared, live: &Frame, o: &Options) -> Result<Valu
         if program.results.len() != 1 { return Err(v::fail("E_CORE", "Expected one core result.")); }
         Ok(st.values[ix(program.results[0])].clone())
     })();
+    if o.resident.is_some() {
+        st.resident_args.clear();
+        *prepared.resident_args_pool.lock().unwrap() = std::mem::take(&mut st.resident_args);
+    }
     if prepared.pooled {
         if o.resident.is_some() {
             // Returned values and committed state own their handles. Keeping
