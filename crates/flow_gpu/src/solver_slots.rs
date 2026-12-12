@@ -1,10 +1,30 @@
 //! Queue-local slots for solver state and published grids.
+use std::any::Any;
 use std::sync::Arc;
+
+/// A published payload the ring keeps for replay. It must hold exactly one `SlotLease` of its slot
+/// (a volume's device grids do): then the slot is free to replay when the ring and the cache are its only
+/// holders, which is `lease == 2` and `cache == 1`. Any other holder, a reader clone of the payload or of the
+/// lease, makes the counts higher, so the slot is busy and the step takes the miss path.
+pub type Cached = Arc<dyn Any + Send + Sync>;
 
 struct Slot<T> {
     storage: T,
     last_use: i64,
     lease: Arc<()>,
+    cache: Option<Cached>,
+}
+
+impl<T> Slot<T> {
+    /// The cache is the only holder of the slot's contents besides the ring.
+    fn cache_only(&self) -> bool {
+        self.cache.as_ref().is_some_and(|cache| Arc::strong_count(cache) == 1 && Arc::strong_count(&self.lease) == 2)
+    }
+
+    /// No holder outside the ring, or only its own cache (which a writer may then drop).
+    fn lease_free(&self) -> bool {
+        Arc::strong_count(&self.lease) == 1 || self.cache_only()
+    }
 }
 
 /// Keeps a slot's contents stable independently of the GPU retirement epoch.
@@ -48,14 +68,15 @@ impl<T, R> SolverSlots<T, R> {
 
     /// Choose a destination whose readers and queued uses have both retired.
     /// The caller records or submits the step before reserving another slot.
+    /// The step overwrites the slot's contents, so a cache held only by the ring is dropped here.
     pub fn reserve<E>(
         &mut self, predecessor: Option<usize>, completed: i64, create: impl FnOnce() -> Result<T, E>,
     ) -> Result<usize, E> {
         let count = self.slots.len();
         for distance in 0..count {
             let index = (self.next + distance) % count;
-            let slot = &self.slots[index];
-            if Some(index) != predecessor && slot.last_use <= completed && Arc::strong_count(&slot.lease) == 1 {
+            if Some(index) != predecessor && self.slots[index].last_use <= completed && self.slots[index].lease_free() {
+                self.slots[index].cache = None;
                 self.next = (index + 1) % count;
                 return Ok(index);
             }
@@ -65,13 +86,29 @@ impl<T, R> SolverSlots<T, R> {
         Ok(count)
     }
 
+    /// Whether a replay may write `index` now: its cache is the only holder and its queued uses have retired.
+    /// A busy slot is never waited for; the caller takes the miss path.
+    pub fn replay_free(&self, index: usize, predecessor: Option<usize>, completed: i64) -> bool {
+        Some(index) != predecessor && index < self.slots.len()
+            && self.slots[index].last_use <= completed && self.slots[index].cache_only()
+    }
+
+    /// Keep `payload` as the published contents of `index` for replay.
+    pub fn cache(&mut self, index: usize, payload: Cached) {
+        self.slots[index].cache = Some(payload);
+    }
+
+    pub fn cached(&self, index: usize) -> Option<&Cached> {
+        self.slots[index].cache.as_ref()
+    }
+
     pub fn prime<E>(&mut self, count: usize, mut create: impl FnMut() -> Result<T, E>) -> Result<(), E> {
         while self.slots.len() < count { self.append(create()?); }
         Ok(())
     }
 
     fn append(&mut self, storage: T) {
-        self.slots.push(Slot { storage, last_use: 0, lease: Arc::new(()) });
+        self.slots.push(Slot { storage, last_use: 0, lease: Arc::new(()), cache: None });
         for row in &mut self.recordings { row.push(None); }
         self.recordings.push((0..self.slots.len()).map(|_| None).collect());
     }
@@ -93,7 +130,7 @@ impl<T, R> SolverSlots<T, R> {
     }
 
     pub fn retired(&self, completed: i64) -> bool {
-        self.slots.iter().all(|slot| slot.last_use <= completed && Arc::strong_count(&slot.lease) == 1)
+        self.slots.iter().all(|slot| slot.last_use <= completed && slot.lease_free())
     }
 
     pub fn drain_storage(&mut self) -> impl Iterator<Item = T> + '_ {
@@ -119,11 +156,24 @@ impl<T, R> SolverSlots<T, R> {
             }
         }
     }
+
+    /// Drop every cached payload: an edit, a plan change or a re-record makes its contents stale.
+    pub fn clear_caches(&mut self) {
+        for slot in &mut self.slots {
+            slot.cache = None;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SolverSlots;
+    use super::{Cached, SlotLease, SolverSlots};
+    use std::sync::Arc;
+
+    /// A published payload that holds one lease of its slot, as a volume's device grids do.
+    fn payload(lease: SlotLease) -> Cached {
+        Arc::new(lease)
+    }
 
     #[test]
     fn solver_slots_grow_for_readers_and_queue_epochs() {
@@ -154,5 +204,51 @@ mod tests {
         assert!(!first_reader.same_slot(&third_reader));
         slots.clear_recordings();
         assert_eq!(slots.recording(first, second), None);
+    }
+
+    #[test]
+    fn reader_of_a_cached_payload_blocks_replay_until_it_is_dropped() {
+        let mut slots = SolverSlots::<_, i32>::default();
+        let create = || Ok::<_, ()>(10);
+        let index = slots.reserve(None, 0, create).unwrap();
+        let lease = slots.submit(None, index, 1);
+        slots.cache(index, payload(lease));
+        assert!(slots.replay_free(index, None, 1), "the ring's cache alone may be replayed");
+
+        let reader = Arc::clone(slots.cached(index).unwrap());
+        assert!(!slots.replay_free(index, None, 1), "an external reader of the payload pins the slot");
+        assert_eq!(slots.reserve(None, 1, || Err(())), Err(()), "a miss does not take a pinned slot either");
+        drop(reader);
+        assert!(slots.replay_free(index, None, 1));
+    }
+
+    #[test]
+    fn miss_takes_a_cache_only_slot_and_drops_its_payload() {
+        let mut slots = SolverSlots::<_, i32>::default();
+        let create = || Ok::<_, ()>(10);
+        let index = slots.reserve(None, 0, create).unwrap();
+        let lease = slots.submit(None, index, 1);
+        slots.cache(index, payload(lease));
+        assert_eq!(slots.reserve(None, 1, || Err(())).unwrap(), index);
+        assert!(slots.cached(index).is_none());
+        // With the cache gone the lease is the ring's alone again, so the old rule applies.
+        let lease = slots.submit(None, index, 2);
+        assert!(!slots.replay_free(index, None, 2));
+        drop(lease);
+    }
+
+    #[test]
+    fn a_reader_of_the_lease_itself_blocks_replay_and_miss() {
+        let mut slots = SolverSlots::<_, i32>::default();
+        let create = || Ok::<_, ()>(10);
+        let index = slots.reserve(None, 0, create).unwrap();
+        let cached = slots.submit(None, index, 1);
+        let extra = cached.clone();
+        slots.cache(index, payload(cached));
+        assert!(!slots.replay_free(index, None, 1));
+        assert_eq!(slots.reserve(None, 1, create).unwrap(), 1, "a miss grows the ring past a busy slot");
+        drop(extra);
+        slots.clear_caches();
+        assert!(slots.cached(index).is_none());
     }
 }
