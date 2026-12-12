@@ -705,7 +705,9 @@ fn check_embedded_with(
             });
             syntax::renumber(entry.base, &parsed[entry.form]).0
         }).collect();
-        let prelude = workspace::prelude(ops, library_flag, false, &catalog, &sources);
+        // Embedded helpers are checked at their calls. Eagerly expanding each standalone body
+        // repeats solver work the node has already asked the checker to do.
+        let prelude = workspace::prelude(ops, library_flag, !library_flag, &catalog, &sources);
         (catalog, prelude)
     };
     let cached = prelude_cached(ops, library_flag, catalog, &positions, &make);

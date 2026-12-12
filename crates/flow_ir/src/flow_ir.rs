@@ -1103,19 +1103,25 @@ pub fn qualify_workspace(options: &QualifyOptions, workspace: &w::Workspace) -> 
     };
     // A library-only workspace evaluates no graph, so no producers can be observed.
     if !workspace.graphs.is_empty() {
+        // The inline evaluator runs checked node bodies. Embedded helpers that were checked at a
+        // call site have their producer rows here, even without a standalone checked body.
+        let node_bodies = workspace.nodes.iter().map(|node| &node.body);
         for graph in workspace.defs.iter() { walker.callable(&vec![format!("def:{}", graph.name).into()], graph.body.arena(), graph.body.row_id()); }
         {
             // Callable ownership depends on the function's authored zone, not its caller.
             let mut visited = HashMap::new();
-            for graph in workspace.graphs.iter().chain(workspace.defs.iter()) {
+            for graph in workspace.graphs.iter().chain(workspace.defs.iter()).chain(node_bodies.clone()) {
                 for (_, _, input) in &graph.inputs {
                     if let Some(term) = input { walker.collect_callables(term, &mut visited); }
                 }
                 walker.collect_callables(&graph.body, &mut visited);
             }
         }
-        for (i, graph) in workspace.graphs.iter().chain(workspace.defs.iter()).enumerate() {
-            let owner: Path = if i >= workspace.graphs.len() { vec![format!("def:{}", graph.name).into()] } else { vec![graph.name.clone().into()] };
+        let owned = workspace.graphs.iter().map(|graph| (graph, graph.name.clone()))
+            .chain(workspace.defs.iter().map(|graph| (graph, format!("def:{}", graph.name))))
+            .chain(node_bodies.map(|graph| (graph, format!("node:{}", graph.name))));
+        for (graph, name) in owned {
+            let owner = vec![name.into()];
             for (_, _, term) in &graph.inputs {
                 if let Some(term) = term { walker.walk(&owner, term.arena(), term.row_id()); }
             }
