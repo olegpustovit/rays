@@ -1795,7 +1795,14 @@ impl Scope {
         }
         let site = self.site(packed);
         if site.plan.borrow().is_none() {
-            *site.plan.borrow_mut() = Some(phost::plan(packed));
+            let plan = phost::plan(packed);
+            if let Err(reason) = plan.as_ref() {
+                if std::env::var_os("RAYS_BENCH_BINDING_REJECTION").is_some() {
+                    let (_, path, _) = flow_ir::packed::site(packed);
+                    eprintln!("resident binding plan {}: {reason}", flow_syntax::symbol::join_path(&path, "/"));
+                }
+            }
+            *site.plan.borrow_mut() = Some(plan.ok());
             *site.shape.borrow_mut() = Some((phost::view(packed).uniform_widths, packed.code.clone()));
         }
         // `steps` > 0: the kernel run that many passes in each lane, its output `steps` times as long

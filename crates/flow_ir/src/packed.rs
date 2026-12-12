@@ -4209,7 +4209,7 @@ pub mod host {
     /// arguments decide them, worked out once, so a caller holding the arguments makes
     /// `device_inputs`' result without binding or evaluating; `None` when a source or uniform is any
     /// other form (or the region has no sources, a static count or a product).
-    pub fn plan(t: &T) -> Option<Plan> {
+    pub fn plan(t: &T) -> Result<Plan, &'static str> {
         let argument = |v: &Value| -> Option<i64> {
             match argument_index(v) {
                 Ok(Some((_, i))) => Some(i),
@@ -4217,26 +4217,27 @@ pub mod host {
             }
         };
         if t.iteration != Iteration::Zip || t.count.is_some() || t.sources.is_empty() {
-            return None;
+            return Err("non-zip iteration, explicit count, or no sources");
         }
         let mut plan_sources = Vec::new();
         for (r, term) in t.sources.iter() {
             plan_sources.push(match shape(*r, term) {
-                Shape::Value(v) => Argument::Argument(argument(&v)?),
-                Shape::Range(v, mul, div) => Argument::ArgumentRange(argument(&v)?, mul, div),
-                Shape::Opaque(_) => return None,
+                Shape::Value(v) => Argument::Argument(argument(&v).ok_or("source is not a direct argument")?),
+                Shape::Range(v, mul, div) => Argument::ArgumentRange(argument(&v).ok_or("range count is not a direct argument")?, mul, div),
+                Shape::Opaque(_) if index_range(*r, term).is_some() => return Err("generated range length requires evaluation"),
+                Shape::Opaque(_) => return Err("source requires evaluation"),
             });
         }
         let mut plan_uniforms = Vec::new();
         for v in t.uniforms.iter() {
             let v = match v {
-                Value::Residual(r) => match shape(*r, E::residual::residual_term(*r)?.as_ref()) {
+                Value::Residual(r) => match shape(*r, E::residual::residual_term(*r).ok_or("uniform residual is unavailable")?.as_ref()) {
                     Shape::Value(v) => v,
-                    _ => return None,
+                    _ => return Err("uniform requires evaluation"),
                 },
                 v => v.clone(),
             };
-            plan_uniforms.push(argument(&v)?);
+            plan_uniforms.push(argument(&v).ok_or("uniform is not a direct argument")?);
         }
         let mut plan_frames: Vec<(usize, Arc<dyn Fn(&Live) -> f64 + Send + Sync>)> = Vec::new();
         for (i, instruction) in t.code.iter().enumerate() {
@@ -4245,7 +4246,7 @@ pub mod host {
                     plan_frames.push((i, Arc::new(|live: &Live| live.t)));
                 }
                 Instruction::Frame(name) | Instruction::IntFrame(name) => {
-                    op::find(&[], name, &context::value())?;
+                    op::find(&[], name, &context::value()).ok_or("frame operator is unavailable")?;
                     let name = name.clone();
                     plan_frames.push((
                         i,
@@ -4258,7 +4259,7 @@ pub mod host {
                 _ => {}
             }
         }
-        Some(Plan { plan_sources, plan_uniforms, plan_frames })
+        Ok(Plan { plan_sources, plan_uniforms, plan_frames })
     }
 
     pub fn device_inputs(values: &ValueInputs) -> Result<Inputs, Diagnostic> {
