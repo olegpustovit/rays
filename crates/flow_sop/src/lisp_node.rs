@@ -334,18 +334,26 @@ pub(crate) fn cached_body(key: Vec<u8>, context: &context::T, build: &mut dyn Fn
 /// The body graph a node built on an earlier cook, with what it was built for.
 struct Reused {
     body: Body,
-    seed: i64,
-    time: u64,
     inputs: Vec<i64>,
     graph: node::T,
 }
 
-/// Where a node keeps its built graph, and which context facts its body reads (from its construction).
+/// Where a node keeps its built graph, and whether this cook may reuse it.
 struct GraphReuse<'a> {
     slot: &'a Mutex<Option<Reused>>,
-    seeded: bool,
-    framed: bool,
-    timed: bool,
+    reusable: bool,
+}
+
+/// Whether a body's graph can depend on what a cook reads from its context (the node's cook dependencies). Such
+/// a body is built again every cook; a context-free one keeps its graph while its body and inputs are unchanged.
+fn reads_context(deps: dependencies::T) -> bool {
+    [
+        dependencies::Fact::Seed, dependencies::Fact::Frame, dependencies::Fact::Time, dependencies::Fact::Pointer,
+        dependencies::Fact::Keys, dependencies::Fact::Size, dependencies::Fact::Step, dependencies::Fact::Input,
+        dependencies::Fact::Domains, dependencies::Fact::Grain, dependencies::Fact::CookState,
+    ]
+    .into_iter()
+    .any(|fact| dependencies::mem(fact, deps))
 }
 
 fn cook_body(
@@ -362,27 +370,21 @@ fn cook_body(
         std::mem::replace(&mut *inputs.borrow_mut(), next)
     });
     let _scope = InputsScope { previous: Some(previous), arguments: None, cache: None, invocation: None };
-    // `body(context)` makes a new graph with new node ids every call, so a cook that keeps the body, the
-    // inputs and the facts the body reads reuses the graph it built earlier (a framed body rebuilds every cook).
-    let (seed, time) = (context::seed(context), context::time(context).to_bits());
+    // `body(context)` makes a new graph with new node ids every call. A context-free body with no live slot this
+    // cook keeps the graph it built (same body, same inputs); anything else is built again.
     let graph = {
         let mut slot = reuse.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let fits = !reuse.framed
+        let fits = reuse.reusable
             && slot.as_ref().is_some_and(|built| {
-                Arc::ptr_eq(&built.body, body)
-                    && (!reuse.seeded || built.seed == seed)
-                    && (!reuse.timed || built.time == time)
-                    && built.inputs.iter().copied().eq(payloads.iter().map(payload::data_id))
+                Arc::ptr_eq(&built.body, body) && built.inputs.iter().copied().eq(payloads.iter().map(payload::data_id))
             });
         if fits {
             slot.as_ref().map(|built| built.graph.clone()).expect("fits")
         } else {
             let graph = body(context)?;
-            if !reuse.framed {
+            if reuse.reusable {
                 *slot = Some(Reused {
                     body: Arc::clone(body),
-                    seed,
-                    time,
                     inputs: payloads.iter().map(payload::data_id).collect(),
                     graph: graph.clone(),
                 });
@@ -504,6 +506,8 @@ pub fn node(options: &NodeOptions, build_body: BuildFn, inputs: &[node::T]) -> R
         let context_seeded = dependencies::mem(dependencies::Fact::Seed, construction);
         let framed = dependencies::mem(dependencies::Fact::Frame, construction);
         let timed = dependencies::mem(dependencies::Fact::Time, construction);
+        // A framed body is built again when the frame changes; a body that reads context is built every cook.
+        let graph_reusable = !framed && !reads_context(dependencies);
         let (label_owned, inputs_owned, arguments_owned) = (label.to_owned(), inputs.to_vec(), arguments);
         let evaluator_slot = Arc::new(Mutex::new(None::<session::T>));
         let graph_slot = Arc::new(Mutex::new(None::<Reused>));
@@ -521,7 +525,7 @@ pub fn node(options: &NodeOptions, build_body: BuildFn, inputs: &[node::T]) -> R
             None,
             Arc::new(move |node_id, context, payloads| {
                 let evaluator = Arc::clone(&evaluator_slot);
-                let graph = GraphReuse { slot: &graph_slot, seeded: context_seeded, framed, timed };
+                let graph = GraphReuse { slot: &graph_slot, reusable: graph_reusable && slots.is_empty() };
                 let _scope = argument_scope(kind.clone(), slots.clone(), arguments_owned.clone(), cache.clone());
                 let wrong = geometry_inputs
                     .iter()
