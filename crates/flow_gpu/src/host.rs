@@ -22,7 +22,7 @@ use rays_diagnostic::Diagnostic;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::thread::ThreadId;
 
@@ -263,6 +263,10 @@ struct SolverScratch {
     /// buffers of retired publication rings, still charged, reused by size by the next ring (capped)
     spare: Vec<Buffer>,
     predecessor: Option<usize>,
+    /// the device's substep-overflow counter of this solver's ink schedule, when its step scheduled ink
+    ink_last: Option<InkCounter>,
+    /// the replays whose counters are not read yet: their epochs, and the flag that fails each entry
+    ink_pending: Vec<(i64, Arc<AtomicBool>)>,
 }
 
 struct SlotRecording {
@@ -386,6 +390,11 @@ pub(crate) struct Data {
     dispatch_profile: RefCell<Option<Vec<(String, emit::SpirvLazy)>>>,
     solver_recordings: Cell<u64>,
     solver_replays: Cell<u64>,
+    ink_overflows: Cell<u64>,
+    ink_warned: Cell<bool>,
+    ink_non_finite: Cell<u64>,
+    ink_nonfinite_warned: Cell<bool>,
+    ink_nonfinite_pending: Cell<bool>,
     sparse_volume_dispatches: Cell<i64>,
     binary16_storage: bool,
     id: i64,
@@ -411,6 +420,8 @@ pub(crate) struct Data {
     retired_buffers: RefCell<Vec<(Buffer, Option<i64>)>>,
     retired_scopes: RefCell<Vec<ScopeRetirement>>,
     solver_scratch: RefCell<Option<SolverScratch>>,
+    /// the device's last substep count, one per solver (keyed by its count cell): the schedule kernel bounds each step by it
+    ink_last: RefCell<Vec<(std::sync::Weak<std::sync::atomic::AtomicU32>, InkCounter)>>,
     /// pending while the session that cooks the solver scratch is open: its close releases the scratch
     scratch_hook: Arc<std::sync::atomic::AtomicBool>,
     resident_outputs: RefCell<Vec<((Buffer, i64), (Buffer, i64))>>,
@@ -586,6 +597,7 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
         retired_buffers: RefCell::new(vec![]),
         retired_scopes: RefCell::new(Vec::new()),
         solver_scratch: RefCell::new(None),
+        ink_last: RefCell::new(Vec::new()),
         scratch_hook: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         resident_outputs: RefCell::new(Vec::new()),
         resident_values: RefCell::new(Vec::new()),
@@ -599,6 +611,11 @@ pub fn create(_clock: &dyn Fn() -> f64, gpu_: &renderer::renderer::Gpu) -> T {
         dispatch_profile: RefCell::new(None),
         solver_recordings: Cell::new(0),
         solver_replays: Cell::new(0),
+        ink_overflows: Cell::new(0),
+        ink_warned: Cell::new(false),
+        ink_non_finite: Cell::new(0),
+        ink_nonfinite_warned: Cell::new(false),
+        ink_nonfinite_pending: Cell::new(false),
         sparse_volume_dispatches: Cell::new(0),
         adopted_cache: RefCell::new(vec![]),
         adopted_uploaded_bytes: Cell::new(0),
@@ -977,6 +994,7 @@ struct SState {
     table: Vec<Rc<Placeholder>>,
     ink_transport: Option<ink::Transport>,
     ink_schedule_result: Option<(Buffer, core_exec::InkSubsteps)>,
+    ink_last: Option<InkCounter>,
     literal_extents: Vec<(usize, f64)>,
     ledger: bool,
     reuse_scratch: bool,
@@ -1751,7 +1769,8 @@ impl Scope {
                     // The payload's grids hold the lease clones; the ring's own holder and the step's `current.lease` are not its.
                     let holders = arena.slots.lease_count(destination).saturating_sub(1 + arena.current.lease.is_some() as usize);
                     let dispatches = self.s.borrow().dispatched;
-                    arena.slots.cache(destination, Arc::new(Published { reads, entry, dispatches }), holders);
+                    if let Some(last) = self.s.borrow().ink_last.clone() { arena.ink_last = Some(last); }
+                    arena.slots.cache(destination, Arc::new(Published { reads, entry, dispatches, failed: Arc::new(AtomicBool::new(false)) }), holders);
                 }
             }
             for (current, previous) in arena.current.outputs.iter_mut().zip(&arena.previous.outputs) {
@@ -3126,6 +3145,9 @@ impl Scope {
     /// the encoded work completed, no count cut and no status raised: what the host reads rests on
     /// every count before it, so a cut is checked before the statuses a cut array may raise
     fn settle_inner(&self) -> Result<(), Diagnostic> {
+        if self.t.0.ink_nonfinite_pending.replace(false) {
+            return Err(value::fail("E_NONFINITE", "Ink transport read a non-finite rate or flux in a replayed frame; that step kept its input dye."));
+        }
         {
             let state = self.s.borrow();
             if let Some(error) = &state.status_error { return Err(error.clone()); }
@@ -3243,6 +3265,7 @@ impl Scope {
             s.literal_extents.clear();
             s.ink_transport = None;
             s.ink_schedule_result = None;
+            s.ink_last = None;
             s.invoked = 0;
             s.exact = s.cut;
             s.cut = i64::MAX;
@@ -3924,6 +3947,7 @@ fn new_scope(t: &T, uint32: bool, signed: bool, resolve: Option<core_exec::Resol
             publish: None, frame_dependent: false, dispatched: 0,
             ink_transport: None,
             ink_schedule_result: None,
+        ink_last: None,
             literal_extents: Vec::new(),
             ledger: std::env::var_os("RAYS_BENCH_BUFFER_LEDGER").is_some(),
             reuse_scratch,
@@ -3999,8 +4023,8 @@ impl core_exec::Resident for HostResident {
     fn unfold(&self, packed: &Packed, args: &[Value], steps: i64, source: &Value, locals: &[Value], live_: &Frame) -> Result<Option<Value>, Diagnostic> {
         scope_of(&self.0).map_or(Ok(None), |s| s.invoke(steps, Some(source), packed, args, locals, live_))
     }
-    fn ink_transport_plan(&self, rates: &Value, dye: &Value, spacing: [f64; 3], dt: f64, limited: bool, history: core_exec::InkSubsteps) -> Result<Option<Value>, Diagnostic> {
-        scope_of(&self.0).map_or(Ok(None), |s| s.ink_transport_plan(rates, dye, spacing, dt, limited, history))
+    fn ink_transport_plan(&self, rates: &Value, dye: &Value, flux: &Value, spacing: [f64; 3], dt: f64, limited: bool, history: core_exec::InkSubsteps) -> Result<Option<Value>, Diagnostic> {
+        scope_of(&self.0).map_or(Ok(None), |s| s.ink_transport_plan(rates, dye, flux, spacing, dt, limited, history))
     }
     fn compact(&self, mask: &Value) -> Result<Option<Value>, Diagnostic> {
         scope_of(&self.0).map_or(Ok(None), |s| s.compact(mask))
@@ -4170,6 +4194,66 @@ pub fn trim_resident_scratch(t: &T) -> i64 {
     released + run::trim_free(&t.0.shared, i64::MAX)
 }
 
+/// The device's substep-overflow counter of one solver's ink schedule (word 1 of its `last` buffer). It only grows, so
+/// `seen` holds the value last read and each read reports the steps counted since.
+#[derive(Clone)]
+pub(crate) struct InkCounter {
+    pub(crate) buffer: Buffer,
+    seen: Rc<Cell<[u32; 2]>>,
+}
+
+impl T {
+    /// Diagnostic: report what the device counted since the last read, clamped steps and skipped (non-finite) steps.
+    /// Reads only a completed counter. Returns the new (clamped, skipped) counts.
+    pub(crate) fn note_ink_overflows(&self, counter: &InkCounter) -> (u32, u32) {
+        let Ok(bytes) = gpu_r(b::read_buffer(&counter.buffer, 4, 8)) else { return (0, 0) };
+        let clamps = u32::from_le_bytes(bytes[0..4].try_into().expect("clamp counter word"));
+        let skipped = u32::from_le_bytes(bytes[4..8].try_into().expect("skip counter word"));
+        let seen = counter.seen.get();
+        let (new_clamps, new_skipped) = (clamps.wrapping_sub(seen[0]), skipped.wrapping_sub(seen[1]));
+        counter.seen.set([clamps, skipped]);
+        // ponytail: stderr only; add a runtime diagnostics field on sop::session::Output when a second runtime warning appears.
+        if new_clamps != 0 {
+            self.0.ink_overflows.set(self.0.ink_overflows.get() + u64::from(new_clamps));
+            if !self.0.ink_warned.replace(true) {
+                eprintln!("note: ink transport needed more than {} substeps on some step; those steps retry on the host with their exact count (slower)", ink::MAX_SUBSTEPS);
+            }
+        }
+        if new_skipped != 0 {
+            self.0.ink_non_finite.set(self.0.ink_non_finite.get() + u64::from(new_skipped));
+            if !self.0.ink_nonfinite_warned.replace(true) {
+                eprintln!("warning: ink transport read a non-finite rate or flux; the step kept its input dye (E_NONFINITE)");
+            }
+        }
+        if std::env::var_os("RAYS_INK_SUBSTEPS").is_some() && (new_clamps | new_skipped) != 0 {
+            eprintln!("ink-overflow: {new_clamps} clamped, {new_skipped} skipped");
+        }
+        (new_clamps, new_skipped)
+    }
+
+    /// The device's last substep count for the solver that holds `history`: created once, zero before its first count.
+    pub(crate) fn ink_last(&self, history: &flow_ir::core_exec::InkSubsteps) -> Result<InkCounter, Diagnostic> {
+        let d = &*self.0;
+        let mut kept = d.ink_last.borrow_mut();
+        if let Some((_, counter)) = kept.iter().find(|(weak, _)| weak.upgrade().is_some_and(|live| Arc::ptr_eq(&live, history))) {
+            return Ok(counter.clone());
+        }
+        let buffer = gpu_r(b::create_mapped_buffer(&device_of(self), BufferDescriptor {
+            label: Some("Flow ink substep count".to_owned()), size: 12, usage: vec![BufferUsage::Storage, BufferUsage::CopyDst],
+        }))?;
+        // zero before the first count: the schedule kernel reads the cap from it
+        if let Some(view) = b::mapped_view(&buffer) {
+            view.borrow_mut().iter_mut().take(3).for_each(|word| *word = 0.0);
+        }
+        gpu_r(b::flush_mapped(&buffer, 12))?;
+        d.resident_buffers.set(d.resident_buffers.get() + 1);
+        mem::charge(&RESIDENT_OWNER, resident_bytes(&buffer));
+        let counter = InkCounter { buffer, seen: Rc::new(Cell::new([0, 0])) };
+        kept.push((Arc::downgrade(history), counter.clone()));
+        Ok(counter)
+    }
+}
+
 /// The solver's scratch: its storage, rings and spares, all charged to the device budget. Freed by the
 /// host's close, and by `release_scratch` at a solver's teardown; a later cook starts it cold.
 pub fn release_scratch(t: &T) {
@@ -4223,6 +4307,9 @@ pub fn close(t: &T) {
     }
     run::close_pool(&d.shared);
     release_scratch(t);
+    for (_, counter) in d.ink_last.borrow_mut().drain(..) {
+        destroy_resident(&counter.buffer);
+    }
     let mut doomed: Vec<Buffer> = vec![];
     doomed.extend(d.iota.borrow_mut().take().map(|x| x.0));
     doomed.extend(d.iota_uint32.borrow_mut().take().map(|x| x.0));
@@ -4433,6 +4520,37 @@ pub fn solver_recording_counts(t: &T) -> (u64, u64) {
     (t.0.solver_recordings.get(), t.0.solver_replays.get())
 }
 
+/// Steps the device counted as needing more substeps than the slots: clamped to them, on every path.
+#[doc(hidden)]
+pub fn ink_overflow_count(t: &T) -> u64 {
+    t.0.ink_overflows.get()
+}
+
+/// Steps skipped because a rate or flux was non-finite (E_NONFINITE).
+#[doc(hidden)]
+pub fn ink_non_finite_count(t: &T) -> u64 {
+    t.0.ink_non_finite.get()
+}
+
+/// Test support: write one float of a resident grid through an upload buffer and a device copy. The next cook reads it.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn poison_grid(t: &T, array: &Arc<Vec<f64>>, cell: i64, value: f32) -> Result<(), Diagnostic> {
+    let (buffer, words) = run::held(array).ok_or_else(|| value::fail("E_TEST", "the poisoned grid is not resident"))?;
+    if cell < 0 || cell >= words { return Err(value::fail("E_TEST", "the poisoned cell is outside the grid")); }
+    let device = device_of(t);
+    let queue = queue_of(t);
+    let upload = gpu_r(b::create_buffer(&device, BufferDescriptor { label: Some("Flow test poison".to_owned()), size: 4, usage: vec![BufferUsage::CopySrc] }, None))?;
+    let pipelines = &t.0.pipelines;
+    let result = gpu_r(b::write_buffer(&upload, 0, &value.to_le_bytes())).and_then(|()| run::one_pass(&queue, &|commands| {
+        let encoder = gpu_r(b::compute_encoder(commands))?;
+        run::copy(&encoder, pipelines, &upload, 0, &buffer, cell, 1)?;
+        gpu_r(b::end_compute(&encoder))
+    }));
+    let _ = b::destroy_buffer(&upload);
+    result
+}
+
 /// Disable the direct plan when qualifying its results against general binding.
 #[doc(hidden)]
 pub fn use_direct_binding(t: &T, enabled: bool) {
@@ -4590,6 +4708,8 @@ struct Published {
     reads: Vec<usize>,
     entry: Arc<dyn flow_ir::flow_ir::gpu::Replay>,
     dispatches: i64,
+    /// set when a replay of this step found a non-finite rate or flux: it is not replayed again
+    failed: Arc<AtomicBool>,
 }
 
 impl flow_ir::flow_ir::gpu::Replay for Published {
@@ -4600,6 +4720,20 @@ impl flow_ir::flow_ir::gpu::Replay for Published {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+/// Reads the device's counters once the newest pending replay has completed (never waits). A skipped step found on a
+/// replay fails the entries it covers: they are not replayed again, and the next settle raises E_NONFINITE.
+fn probe_overflows(t: &T, arena: &mut SolverScratch, completed: i64) {
+    let Some(newest) = arena.ink_pending.last().map(|pending| pending.0) else { return };
+    if newest > completed { return; }
+    let Some(counter) = arena.ink_last.as_ref() else { return };
+    let (_, skipped) = t.note_ink_overflows(counter);
+    if skipped != 0 {
+        for (_, failed) in &arena.ink_pending { failed.store(true, Ordering::Relaxed); }
+        t.0.ink_nonfinite_pending.set(true);
+    }
+    arena.ink_pending.clear();
 }
 
 /// Replays the cached step that follows the solver's last step, if one passes `accept` and its slot is free:
@@ -4616,6 +4750,7 @@ fn replay(t: &T, accept: &dyn Fn(&dyn flow_ir::flow_ir::gpu::Replay) -> bool) ->
     let arena = saved.as_mut()?;
     if !arena.ready || arena.current.scope.is_some() { return None; }
     let predecessor = arena.predecessor?;
+    probe_overflows(t, arena, completed);
     let mut chosen = None;
     for destination in 0..arena.slots.len() {
         if !arena.slots.replay_free(destination, Some(predecessor), completed) || arena.slots.recording(predecessor, destination).is_none() {
@@ -4623,7 +4758,7 @@ fn replay(t: &T, accept: &dyn Fn(&dyn flow_ir::flow_ir::gpu::Replay) -> bool) ->
         }
         let Some(cached) = arena.slots.cached(destination).cloned() else { continue };
         let fits = cached.as_any().downcast_ref::<Published>()
-            .is_some_and(|published| accept(published.entry.as_ref()));
+            .is_some_and(|published| accept(published.entry.as_ref()) && !published.failed.load(Ordering::Relaxed));
         if fits { chosen = Some((destination, cached)); break; }
     }
     let (destination, cached) = chosen?;
@@ -4642,6 +4777,7 @@ fn replay(t: &T, accept: &dyn Fn(&dyn flow_ir::flow_ir::gpu::Replay) -> bool) ->
     for retired in &mut arena.retired_slots {
         for slot in 0..retired.len() { retired.mark_used(slot, epoch); }
     }
+    if arena.ink_last.is_some() { arena.ink_pending.push((epoch, published.failed.clone())); }
     arena.predecessor = Some(destination);
     let entry = published.entry.clone();
     let published_dispatches = published.dispatches;

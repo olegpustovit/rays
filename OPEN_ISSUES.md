@@ -916,10 +916,26 @@ These five failures reproduce on pre-volume `afe0b4b8c` with the atlas cases run
 - `source_netwerk_fixture_overview` and `source_netwerk_fixture_zoom` each
   dispatch four extra regions across the still-camera frames. The expected count is zero.
 
+## Windows/Vulkan inherited hangs
+
+These three `flow_native` cases hang on Windows and exceed the 60 s per-test limit when run alone with `RAYS_SLOW=1`, including the retry. The same hang occurs on the Windows-compilable base `5cd9651c9` (checked 2026-12-13 05:4x, locked run, base and branch both 60 s per attempt), so they are inherited, not introduced by the ink work. Each process blocks with almost no CPU time.
+
+- `int_intermediate_is_exact`
+- `loop_integer_array_is_exact`
+- `resident_int_map_is_reused`
+
 ## Resident solver validation
 
-- Replayed ink frames bypass the status and overflow checks and can reuse a stale transport
-  substep count. The fix is in progress on `vol-replay-status`.
+- ponytail: ink transport steps never replay; they always evaluate (`volume_kernel`: a step that ran ink plans
+  is not published). Measured on `a4df667e2` (`RAYS_INK_SUBSTEPS=1`): the 256 bench case needs 45 to 204 substeps
+  at its outward rates (`ceil(dt * rate)`, dt 0.04), above the 32-slot device schedule, so the host retries those steps
+  with their exact count. Upgrade path: a device-side indirect substep loop with a large slot count, or a multi-dispatch
+  chain. Replaying those steps needs that, since a replayed step must not depend on a host-retried count.
+- Retracted: an earlier design clamped the substep count to the slot count and called the donor (upwind) transport
+  stable under the clamp. It is not: per substep the CFL number stays above 1, and the dye went non-finite (`E_KERNEL`)
+  on the 256 case. The exact count with the host retry is the only correct form for these steps.
+- The ramp regression (`ink_replay_courant_ramp`, constant source) mismatched at frame 4 before this change; it passes
+  now because ink steps evaluate. Its root cause (replayed dye residue 6.8e-22 against 5.2e-36 evaluated) was never found.
 - On macOS, `cargo t -p flow_sop` timed out after four minutes. A separate `--list` run was still compiling `rdk_geom` and `flow_ir` under the runner's build subprocess. No test case had started.
 - Session close hooks (`mem::session_hooks`): the solver registers `release_scratch` for its host, and the Lisp node registers its per-node evaluator and graph close, both with the session being cooked. Counted in one run: hooks registered and run at each session close, the evaluator closed, the host found and released. The arena is freed at session close.
 - Still held after both sessions close: 27 buffers, 6 from the test's fixtures and 21 from the device and reference runs' last state (`kept_value` in `flow_ir`). Clearing the Lisp body cache does not release them. The owner is not identified. The ink test therefore asserts only the arena is freed; the budget and held-count regression is not yet in place.

@@ -39,12 +39,15 @@ fn is_ds_code(ds: &[rays_diagnostic::Diagnostic], code: &str) -> bool {
 }
 
 #[test]
-fn device_memory_refusal_does_not_retry_the_array_on_the_host() {
+fn only_resident_overflow_retries_the_array_on_the_host() {
     use crate::{core_exec, flow_ir::executor};
     use std::sync::Arc;
 
     struct Refuse(&'static str);
     impl core_exec::Resident for Refuse {
+        fn fill(&self, _: &Ty, _: i64, _: &Value) -> Result<Option<Value>, rays_diagnostic::Diagnostic> {
+            Err(v::fail(self.0, "device refused the array"))
+        }
         fn invoke(&self, _: &core_exec::Packed, _: &[Value], _: &[Value], _: &input::Frame) -> Result<Option<Value>, rays_diagnostic::Diagnostic> {
             Err(v::fail(self.0, "device refused the array"))
         }
@@ -53,11 +56,22 @@ fn device_memory_refusal_does_not_retry_the_array_on_the_host() {
     let val = value("(map (fn [(x : float)] (+ x t)) (array/range 32))");
     let compiled = executor_compile(&val, true);
     let live = live_at(1.0);
-    let force = |code| executor::force(&compiled, &executor::ForceOptions {
-        resident: Some(Arc::new(Refuse(code))), strict: true, ..Default::default()
+    let force = |program, code, resolve| executor::force(program, &executor::ForceOptions {
+        resident: Some(Arc::new(Refuse(code))), strict: true, resolve, ..Default::default()
     }, &live);
-    failure("E_ARRAY_MEMORY", force("E_ARRAY_MEMORY"));
-    assert_eq!(ok(force("E_GPU")), ok(force_reference(&val, &live)));
+    failure("E_ARRAY_MEMORY", force(&compiled, "E_ARRAY_MEMORY", None));
+    failure("E_GPU", force(&compiled, "E_GPU", None));
+
+    // A standalone array fill reaches the executor outside the compiled kernel's own resizing loop.
+    let constant = ok(op::constant_array_record_descriptor("array/float", &vec![
+        ("count".into(), Value::Int(32)), ("value".into(), Value::Float(2.0)),
+    ].into()));
+    let constant_program = executor_compile(&constant, true);
+    let expected = Value::Floats(1, Arc::new(vec![2.0; 32]));
+    let host_array = expected.clone();
+    let resolve: core_exec::ResolveFn = Arc::new(move |_| Ok(host_array.clone()));
+    failure("E_GPU", force(&constant_program, "E_GPU", Some(resolve.clone())));
+    assert_eq!(ok(force(&constant_program, core_exec::RESIDENT_OVERFLOW, Some(resolve))), expected);
 }
 
 #[test]

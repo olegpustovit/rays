@@ -165,6 +165,7 @@ const CASES: &[(&str, &str)] = &[
     ("take", "(sum [x (take 2 (list t 1 2))] (* x t))"),
     ("drop", "(sum [x (drop 1 (list t 1 2))] (* x t))"),
     ("live?", "(+ t (if (live? 2.0) 1.0 0.0))"),
+    ("ink/transport_plan", "(ink/transport_plan (array/float 3 1.0) (array/vec3 3 [1 1 0]) (array/vec3 3 [0 0 0]) [1 1 1] t false)"),
 ];
 
 const TIMES: [f64; 8] = [-3., -0., 0., 0.37, 1., 1.9, 3., 7.5];

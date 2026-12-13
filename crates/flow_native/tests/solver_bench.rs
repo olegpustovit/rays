@@ -757,6 +757,222 @@ fn ink_limited_parity() {
     solver_parity_source("ink_limited", true, &source);
 }
 
+/// A non-finite flux (NaN or +inf poisoned into the device velocity between frames) skips the ink step: the device copies
+/// the seed and the host raises E_NONFINITE in that frame. Ink steps always evaluate, so the replayed and the evaluated run
+/// agree frame by frame. Each run gets its own host: a failed cook closes its scope, which owns the inputs.
+fn ink_nonfinite_flux_raises(poison: f32) {
+    const FRAMES: i64 = 6;
+    const POISON_AT: usize = 3;
+    let run = |epoch, replay: bool| {
+        let (host, _, config) = native();
+        use context::dependencies::{self as deps, Fact};
+        let mut factories = lisp_sop::factories();
+        let size = [8, 8, 4];
+        use flow_syntax::{ty::Ty, value::Value};
+        let scope = host::resident_exact(&host);
+        let resident = scope.executor();
+        let grid = |value| solver_fixture::constant_grid(resident.as_ref(), 256, Ty::Vec3, value);
+        let dye = grid(Value::Vec3(1.0, 0.5, 0.25));
+        factories.push(solver_fixture::volume_factory("nonfinite_seed", size, [1.0; 3], vec![("dye".into(), dye)]));
+        let flux = grid(Value::Vec3(14.0, 0.0, 0.0));
+        let velocity = flux.handle.clone();
+        let sources = vec![ok(volume::create_device(size, [0.0; 3], [1.0; 3], vec![("velocity".into(), flux)]))];
+        resident.close();
+        drop(scope);
+        let name = "nonfinite_source";
+        let args = node::build::Args { dependencies: deps::one(Fact::Frame), ..node::build::args(name) };
+        let source_node = node::build::make(args, None, Arc::new(move |_, _, _| {
+            let volume = sources[0].clone();
+            Ok(node::Cooked { payload: payload::T::Volume(volume), instances: None })
+        }));
+        let factory = sop::edit_graph::factory(sop::edit_graph::factory_args(name, name, &["Benchmark"]), 0,
+            Arc::new(move |_| Ok(source_node.clone())));
+        factories.push(sop::edit_graph::with_output(factory, "volume"));
+        let source = r#"(workspace nonfinite_transport
+          (defnode sop/nonfinite_probe :output volume [(seed : volume) (flow : volume)]
+            (let* [s (volume_shape [8 8 4] [0 0 0] [1 1 1])
+                   dye (sop/volume_grid seed "dye" :type "vec3")
+                   velocity (sop/volume_grid flow "velocity" :type "vec3")
+                   faces (fluid_faces s (array/float 256 0.0))
+                   flux (exact (fluid_at_faces s velocity faces))]
+              (sop/volume_pack (state [previous (assoc s :dye dye)]
+                (assoc s :dye (ink_transport s previous.dye flux 0.05))))))
+          (graph simulation :context sop (sop/nonfinite_probe (sop/nonfinite_seed) (sop/nonfinite_source))))"#;
+        let checked = check_solver(source, &factories);
+        let root = lower_solver(&checked, factories, config);
+        if replay { flow_sop::volume_kernel::enable_replay() } else { flow_sop::volume_kernel::disable_replay() }
+        let mut session = session::create(8, 24 << 20).unwrap();
+        let mut frames: Vec<Result<Vec<u64>, String>> = Vec::new();
+        for frame in 0..FRAMES {
+            // cell 0's x velocity starts finite in every run: frame 0 restores it, the poisoned frame writes the test value
+            if frame == 0 { host::poison_grid(&host, &velocity, 0, 14.0).unwrap(); }
+            if frame == POISON_AT as i64 { host::poison_grid(&host, &velocity, 0, poison).unwrap(); }
+            let ctx = context::create(context::Options { frame: Some(frame), state_epoch: Some(epoch), ..Default::default() }).unwrap();
+            let outcome = match session::cook(&mut session, None, &ctx, &root) {
+                Ok(output) => {
+                    let volume = payload::volume(&output.payload).unwrap();
+                    ok(volume::materialise(&volume));
+                    Ok(volume::find(&volume, "dye").unwrap().values.iter().map(|value| value.to_bits()).collect())
+                }
+                Err(diagnostic) => {
+                    if std::env::var_os("RAYS_FALLBACK_TRACE").is_some() { eprintln!("cook error replay={replay} frame {frame}: {} {}", diagnostic.code, diagnostic.message); }
+                    Err(diagnostic.code.to_string())
+                }
+            };
+            frames.push(outcome);
+        }
+        session::close(&mut session);
+        let counted = host::ink_non_finite_count(&host);
+        host::close(&host);
+        (frames, counted)
+    };
+    let (replayed, counted) = run(1, true);
+    let (evaluated, _) = run(2, false);
+    let outcomes = |frames: &[Result<Vec<u64>, String>]| frames.iter().map(|frame| match frame { Ok(_) => "ok".to_owned(), Err(code) => code.clone() }).collect::<Vec<_>>().join(" ");
+    let raised = |frames: &[Result<Vec<u64>, String>], frame: usize| matches!(&frames[frame], Err(code) if code == "E_NONFINITE");
+    assert!(replayed[..POISON_AT].iter().chain(&evaluated[..POISON_AT]).all(Result::is_ok), "frames before the poison must cook: replayed [{}], evaluated [{}]", outcomes(&replayed), outcomes(&evaluated));
+    assert!(raised(&evaluated, POISON_AT), "an evaluated non-finite step raises in its own frame: {:?}", evaluated[POISON_AT]);
+    assert!(raised(&replayed, POISON_AT), "the replayed run raises in the same frame: {:?}", replayed[POISON_AT]);
+    assert_eq!(outcomes(&replayed), outcomes(&evaluated), "replay and evaluation must agree frame by frame");
+    assert!(counted > 0, "the device must count the skipped steps");
+}
+
+/// Replay must not change what a frame computes. The source is constant, so the replay key holds, while the ink
+/// substep bound climbs frame by frame: an evaluated frame records a longer stream each time, and a replayed frame
+/// would keep the stream it recorded. Replayed and evaluated runs must agree on dispatches and dye in every frame.
+fn ink_replay_courant_ramp() {
+    const FRAMES: i64 = 16;
+    let (host, _, config) = native();
+    use context::dependencies::{self as deps, Fact};
+    let mut factories = lisp_sop::factories();
+    let size = [8, 8, 4];
+    use flow_syntax::{ty::Ty, value::Value};
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    let grid = |value| solver_fixture::constant_grid(resident.as_ref(), 256, Ty::Vec3, value);
+    let dye = grid(Value::Vec3(1.0, 0.5, 0.25));
+    factories.push(solver_fixture::volume_factory("ramp_seed", size, [1.0; 3], vec![("dye".into(), dye)]));
+    let flux = grid(Value::Vec3(14.0, 0.0, 0.0));
+    let sources = vec![ok(volume::create_device(size, [0.0; 3], [1.0; 3], vec![("velocity".into(), flux)]))];
+    resident.close();
+    drop(scope);
+    let name = "ramp_source";
+    let args = node::build::Args { dependencies: deps::one(Fact::Frame), ..node::build::args(name) };
+    let source_node = node::build::make(args, None, Arc::new(move |_, _, _| {
+        let volume = sources[0].clone();
+        Ok(node::Cooked { payload: payload::T::Volume(volume), instances: None })
+    }));
+    let factory = sop::edit_graph::factory(sop::edit_graph::factory_args(name, name, &["Benchmark"]), 0,
+        Arc::new(move |_| Ok(source_node.clone())));
+    factories.push(sop::edit_graph::with_output(factory, "volume"));
+    let source = r#"(workspace ramp_transport
+      (defnode sop/transport_probe :output volume [(seed : volume) (flow : volume)]
+        (let* [s (volume_shape [8 8 4] [0 0 0] [1 1 1])
+               dye (sop/volume_grid seed "dye" :type "vec3")
+               velocity (sop/volume_grid flow "velocity" :type "vec3")
+               faces (fluid_faces s (array/float 256 0.0))
+               flux (exact (fluid_at_faces s velocity faces))]
+          (sop/volume_pack (state [previous (assoc s :dye dye)]
+            (assoc s :dye (ink_transport s previous.dye flux 0.05))))))
+      (graph simulation :context sop (sop/transport_probe (sop/ramp_seed) (sop/ramp_source))))"#;
+    let checked = check_solver(source, &factories);
+    let root = lower_solver(&checked, factories, config);
+    let run = |epoch, replay: bool| {
+        if replay { flow_sop::volume_kernel::enable_replay() } else { flow_sop::volume_kernel::disable_replay() }
+        let mut session = session::create(8, 24 << 20).unwrap();
+        let mut frames = Vec::new();
+        for frame in 0..FRAMES {
+            let ctx = context::create(context::Options { frame: Some(frame), state_epoch: Some(epoch), ..Default::default() }).unwrap();
+            let before = host::stats(&host).resident_dispatches;
+            let output = ok(session::cook(&mut session, None, &ctx, &root));
+            let dispatches = host::stats(&host).resident_dispatches - before;
+            let volume = payload::volume(&output.payload).unwrap();
+            ok(volume::materialise(&volume));
+            let bits = volume::find(&volume, "dye").unwrap().values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+            frames.push((dispatches, bits));
+        }
+        session::close(&mut session);
+        frames
+    };
+    let replayed = run(1, true);
+    let evaluated = run(2, false);
+    host::close(&host);
+    for (frame, ((replay_dispatches, replay_bits), (eval_dispatches, eval_bits))) in replayed.iter().zip(&evaluated).enumerate() {
+        assert_eq!(replay_dispatches, eval_dispatches, "frame {frame}: replayed and evaluated dispatch counts");
+        let first = replay_bits.iter().zip(eval_bits).position(|(x, y)| x != y);
+        assert!(replay_bits == eval_bits, "frame {frame}: a replayed frame changed dye: first cell {first:?} replay {:?} evaluated {:?}, {} cells differ", first.map(|i| f64::from_bits(replay_bits[i])), first.map(|i| f64::from_bits(eval_bits[i])), replay_bits.iter().zip(eval_bits).filter(|(x, y)| x != y).count());
+    }
+    assert_ne!(evaluated.first().map(|frame| &frame.1), evaluated.last().map(|frame| &frame.1), "the flow must move dye over the run");
+}
+
+/// A step that exceeds the device slots is counted and retried with its exact host-counted schedule.
+/// With replay enabled or disabled, the dye must agree bit for bit on every frame.
+fn ink_replay_overflow_detected() {
+    const FRAMES: i64 = 16;
+    let (host, _, config) = native();
+    use context::dependencies::{self as deps, Fact};
+    let mut factories = lisp_sop::factories();
+    let size = [8, 8, 4];
+    use flow_syntax::{ty::Ty, value::Value};
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    let grid = |value| solver_fixture::constant_grid(resident.as_ref(), 256, Ty::Vec3, value);
+    let dye = grid(Value::Vec3(1.0, 0.5, 0.25));
+    factories.push(solver_fixture::volume_factory("overflow_seed", size, [1.0; 3], vec![("dye".into(), dye)]));
+    let flux = grid(Value::Vec3(4000.0, 0.0, 0.0));
+    let sources = vec![ok(volume::create_device(size, [0.0; 3], [1.0; 3], vec![("velocity".into(), flux)]))];
+    resident.close();
+    drop(scope);
+    let name = "overflow_source";
+    let args = node::build::Args { dependencies: deps::one(Fact::Frame), ..node::build::args(name) };
+    let source_node = node::build::make(args, None, Arc::new(move |_, _, _| {
+        let volume = sources[0].clone();
+        Ok(node::Cooked { payload: payload::T::Volume(volume), instances: None })
+    }));
+    let factory = sop::edit_graph::factory(sop::edit_graph::factory_args(name, name, &["Benchmark"]), 0,
+        Arc::new(move |_| Ok(source_node.clone())));
+    factories.push(sop::edit_graph::with_output(factory, "volume"));
+    let source = r#"(workspace overflow_transport
+      (defnode sop/overflow_probe :output volume [(seed : volume) (flow : volume)]
+        (let* [s (volume_shape [8 8 4] [0 0 0] [1 1 1])
+               dye (sop/volume_grid seed "dye" :type "vec3")
+               velocity (sop/volume_grid flow "velocity" :type "vec3")
+               faces (fluid_faces s (array/float 256 0.0))
+               flux (exact (fluid_at_faces s velocity faces))]
+          (sop/volume_pack (state [previous (assoc s :dye dye)]
+            (assoc s :dye (ink_transport s previous.dye flux 0.05))))))
+      (graph simulation :context sop (sop/overflow_probe (sop/overflow_seed) (sop/overflow_source))))"#;
+    let checked = check_solver(source, &factories);
+    let root = lower_solver(&checked, factories, config);
+    let run = |epoch, replay: bool| {
+        if replay { flow_sop::volume_kernel::enable_replay() } else { flow_sop::volume_kernel::disable_replay() }
+        let mut session = session::create(8, 24 << 20).unwrap();
+        let mut frames = Vec::new();
+        for frame in 0..FRAMES {
+            let ctx = context::create(context::Options { frame: Some(frame), state_epoch: Some(epoch), ..Default::default() }).unwrap();
+            let before = host::stats(&host).resident_dispatches;
+            let output = ok(session::cook(&mut session, None, &ctx, &root));
+            let dispatches = host::stats(&host).resident_dispatches - before;
+            let volume = payload::volume(&output.payload).unwrap();
+            ok(volume::materialise(&volume));
+            let bits = volume::find(&volume, "dye").unwrap().values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+            frames.push((dispatches, bits));
+        }
+        session::close(&mut session);
+        frames
+    };
+    let overflows_before = host::ink_overflow_count(&host);
+    let replayed = run(1, true);
+    let counted = host::ink_overflow_count(&host) - overflows_before;
+    let evaluated = run(2, false);
+    host::close(&host);
+    assert!(counted > 0, "steps past the substep slots must be counted by the device");
+    for (frame, ((replay_dispatches, replay_bits), (eval_dispatches, eval_bits))) in replayed.iter().zip(&evaluated).enumerate() {
+        assert_eq!(replay_dispatches, eval_dispatches, "frame {frame}: replayed and evaluated dispatch counts");
+        assert!(replay_bits == eval_bits, "frame {frame}: a replayed frame changed dye");
+    }
+}
+
 fn ink_transport_schedule_parity(limited: bool) {
     let (host, queue, config) = native();
     use context::dependencies::{self as deps, Fact};
@@ -768,8 +984,7 @@ fn ink_transport_schedule_parity(limited: bool) {
     let grid = |value| solver_fixture::constant_grid(resident.as_ref(), 256, Ty::Vec3, value);
     let dye = grid(Value::Vec3(1.0, 0.5, 0.25));
     factories.push(solver_fixture::volume_factory("schedule_seed", size, [1.0; 3], vec![("dye".into(), dye)]));
-    // Both paths start with counts 1, 3, 6. Exceed the adaptive bound in both modes
-    // and the absolute device bound in donor mode.
+    // Both paths start with counts 1, 3, 6. Only the donor fixture exceeds the 32 device slots.
     let overflow_speed = if limited { 26.0 } else { 100.0 };
     let sources = [0.3, 6.0, 14.0, overflow_speed].map(|speed| {
         let flux = grid(Value::Vec3(speed, 0.0, 0.0));
@@ -833,10 +1048,10 @@ fn ink_transport_schedule_parity(limited: bool) {
             "limited={limited}, frame={frame}");
         assert!(expected.iter().any(|&value| value != 0), "the reference must transport dye");
         assert_ne!(expected, previous, "dye must change on frame {frame}");
-        if frame == 3 {
-            assert!(submissions > host_submissions, "the large Courant number should replay on the host");
-        } else if frame > 0 {
-            assert_eq!((submissions, host_submissions), (1, 2), "limited={limited}, frame={frame}");
+        if frame > 0 {
+            // The donor overflow spends one submission before retrying the two-submit host-counted path.
+            let scheduled = if frame == 3 && !limited { 3 } else { 1 };
+            assert_eq!((submissions, host_submissions), (scheduled, 2), "limited={limited}, frame={frame}");
         }
         previous = expected;
     }
@@ -950,7 +1165,7 @@ fn ink_refined_keeps_state_resident() {
     }
     assert_ne!(reference[4].3[0], reference[5].3[0], "the changing source must affect dye");
     assert_ne!(reference[4].2, reference[5].2, "the host loop must take a different number of transport passes");
-    assert!(device[6].0 > reference[6].0, "the Courant spike must replay on the host");
+    assert_eq!(device[6].0, 1, "the Courant spike is clamped on the device, not retried on the host");
 }
 
 fn ink_limited_transport_native_parity() {
@@ -1768,6 +1983,10 @@ fn main() {
         ("gpu_ink_256_a", || workload("ink", [256; 3], false)),
         // Regression: evaluated, frame 14 retries its Courant schedule on the host and frame 15 binds what it published.
         ("gpu_ink_256_a_evaluated", || { flow_sop::volume_kernel::disable_replay(); workload("ink", [256; 3], false) }),
+        ("ink_replay_courant_ramp", ink_replay_courant_ramp),
+        ("ink_replay_overflow_detected", ink_replay_overflow_detected),
+        ("ink_nonfinite_flux_nan_raises", || ink_nonfinite_flux_raises(f32::NAN)),
+        ("ink_nonfinite_flux_inf_raises", || ink_nonfinite_flux_raises(f32::INFINITY)),
         ("gpu_ink_256_b", || workload("ink", [256; 3], true)),
     ];
     cases.push(("gpu_smoke_scalar_storage_kernel_parity", smoke_scalar_storage_kernel_parity));

@@ -4,9 +4,9 @@
 use super::*;
 use std::sync::atomic::Ordering::Relaxed;
 
-// The refined hero reaches 28 and grows by at most three substeps per frame.
-const MAX_SUBSTEPS: u32 = 32;
-const SUBSTEP_HEADROOM: u32 = 3;
+// Every step records these slots. A step that needs more is retried on the host with its exact count (no clamp:
+// a clamped donor transport leaves its CFL bound and blows up).
+pub(super) const MAX_SUBSTEPS: u32 = 32;
 const DISPATCH_BYTES: i64 = 12;
 
 pub(super) struct Transport {
@@ -15,6 +15,12 @@ pub(super) struct Transport {
     dt: f64,
     cap: u32,
     history: core_exec::InkSubsteps,
+    /// the device's substep-overflow counter for this solver (the schedule kernel increments it on a clamp)
+    last: InkCounter,
+    /// the flux's non-finite flag: ink_flux_check writes it every step, after it is zeroed
+    flux_bad: Buffer,
+    /// the flux, one vec3 a cell
+    flux: Buffer,
     parameters: Buffer,
     correction: Buffer,
     arguments: Buffer,
@@ -41,15 +47,15 @@ fn rate_limit(dt: f64, limited: bool, count: u32) -> f32 {
 }
 
 impl Scope {
-    pub(super) fn ink_transport_plan(&self, rates: &Value, dye: &Value, spacing: [f64; 3], dt: f64, limited: bool, history: core_exec::InkSubsteps) -> Result<Option<Value>, Diagnostic> {
+    pub(super) fn ink_transport_plan(&self, rates: &Value, dye: &Value, flux: &Value, spacing: [f64; 3], dt: f64, limited: bool, history: core_exec::InkSubsteps) -> Result<Option<Value>, Diagnostic> {
         if self.s.borrow().ink_schedule_result.is_some() || self.s.borrow().ink_transport.is_some() || !self.live_ok()
             || !dt.is_finite() || dt < 0.0 || spacing.iter().any(|h| !h.is_finite() || *h <= 0.0)
         {
             return Ok(None);
         }
-        let (Some(rates), Some(seed)) = (self.find(rates), self.find(dye)) else { return Ok(None) };
+        let (Some(rates), Some(seed), Some(flux)) = (self.find(rates), self.find(dye), self.find(flux)) else { return Ok(None) };
         let n = rates.length;
-        if !rates.known || !seed.known || n <= 0 || n * 3 >= 1 << 30 || seed.length != n || rates.kind != 1 || seed.kind != 3 || rates.half.get() {
+        if !rates.known || !seed.known || n <= 0 || n * 3 >= 1 << 30 || seed.length != n || rates.kind != 1 || seed.kind != 3 || rates.half.get() || !flux.known || flux.length != n || flux.kind != 3 || flux.half.get() {
             return Ok(None);
         }
         let slot = self.half_slot();
@@ -63,43 +69,40 @@ impl Scope {
         let parameters = parameter_storage.0.clone();
         let params = self.placeholder(false, true, i64::MAX, None, &slot, &Ty::Array(Box::new(Ty::Vec4)), parameter_storage, None, 2);
         let correction = scratch(32)?;
+        let flux_bad = scratch(12)?;
         // Reserve once for every possible warm bound, including an increase after a replay.
-        let arguments = scratch(DISPATCH_BYTES * (2 + 2 * i64::from(MAX_SUBSTEPS)))?;
-        let previous = history.load(Relaxed);
-        let cap = std::env::var("RAYS_INK_FIXED_CAP").ok().and_then(|value| value.parse::<u32>().ok())
-            .filter(|value| (1..=MAX_SUBSTEPS).contains(value))
-            .unwrap_or_else(|| match previous {
-                0 => MAX_SUBSTEPS,
-                last => (last + SUBSTEP_HEADROOM).min(MAX_SUBSTEPS),
-            });
+        let arguments = scratch(DISPATCH_BYTES * (3 + 2 * i64::from(MAX_SUBSTEPS)))?;
+        // The recording always covers every substep slot; the device clamps the count to them.
+        let cap = MAX_SUBSTEPS;
+        let last = self.t.ink_last(&history)?;
         let original_storage = self.alloc_with_trim(&slot, n * 12, true, false)?;
         let alternate = original_storage.0.clone();
         let original = self.placeholder(false, true, i64::MAX, None, &slot, &Ty::Array(Box::new(Ty::Vec3)), original_storage, None, n);
         let predicted = if limited { Some(scratch(n * 12)?) } else { None };
         let extent = self.encode_extent(&rates.buffer.0, n)?;
         let mut state = self.s.borrow_mut();
-        state.ink_transport = Some(Transport { extent, spacing, dt, cap, history, parameters, correction, arguments, seed: seed.buffer.0.clone(), scratch: alternate, predicted });
+        state.ink_transport = Some(Transport { extent, spacing, dt, cap, history, last, parameters, correction, arguments, seed: seed.buffer.0.clone(), flux: flux.buffer.0.clone(), flux_bad, scratch: alternate, predicted });
         Ok(Some(Value::Record(vec![("params".into(), params), ("original".into(), original)].into())))
     }
 
     pub(super) fn check_ink_transport(&self) -> Result<(), Diagnostic> {
-        let (result, pending) = {
+        let (result, pending, counter) = {
             let state = self.s.borrow();
-            (state.ink_schedule_result.clone(), state.ink_transport.is_some())
+            (state.ink_schedule_result.clone(), state.ink_transport.is_some(), state.ink_last.clone())
         };
         if let Some((result, history)) = result {
             let count = self.read_count(&result)?;
-            history.store(if count == 0 { core_exec::INK_SUBSTEPS_OVERFLOW } else { count as u32 }, Relaxed);
+            let (_, skipped) = match &counter { Some(counter) => self.t.note_ink_overflows(counter), None => (0, 0) };
             if std::env::var_os("RAYS_INK_SUBSTEPS").is_some() {
-                if count == 0 {
-                    let bytes = gpu_r(b::read_buffer(&result, 4, 4))?;
-                    let rate = f32::from_le_bytes(bytes.try_into().expect("Courant rate word"));
-                    eprintln!("ink-courant: host fallback at outward rate {rate}");
-                } else {
-                    eprintln!("ink-courant: {count} substeps");
-                }
+                eprintln!("ink-courant: {count} substeps");
             }
             self.s.borrow_mut().ink_schedule_result = None;
+            if skipped != 0 {
+                // a non-finite rate or flux: the device copied the seed, so the step kept its input dye. Not a retry.
+                return Err(value::fail("E_NONFINITE", "Ink transport read a non-finite rate or flux; that step kept its input dye."));
+            }
+            // count 0 without a skip is a step needing more substeps than the slots: the host retries it exactly
+            history.store(if count == 0 { core_exec::INK_SUBSTEPS_OVERFLOW } else { count as u32 }, Relaxed);
         } else if pending {
             // A declined packed kernel cannot evaluate with unwritten device parameters.
             self.s.borrow_mut().ink_transport = None;
@@ -142,14 +145,26 @@ impl Transport {
             config.push((step as f32).to_bits());
         }
         let bytes: Vec<u8> = config.into_iter().flat_map(u32::to_le_bytes).collect();
+        // The flux check: zero the flag, then mark any non-finite flux component (classified by bits, so fast-math cannot fold it).
+        run::encode_float_fill(encoder, &scope.t.0.pipelines, &self.flux_bad, 1, &[0.0; 3])?;
+        let words = n * 3;
+        let (fx, fy, fz) = run::dispatch_grid(words);
+        let check_bytes: Vec<u8> = [words as u32, fx as u32].into_iter().flat_map(u32::to_le_bytes).collect();
+        let check = pipelines::get(&scope.t.0.pipelines, kernels::ink_flux_check())?;
+        gpu_r(b::set_pipeline(encoder, &check.pipeline))?;
+        gpu_r(b::set_bytes(encoder, 1, &check_bytes))?;
+        gpu_r(b::set_buffer(encoder, 0, &self.flux))?;
+        gpu_r(b::set_buffer(encoder, 2, &self.flux_bad))?;
+        gpu_r(b::dispatch_threads(encoder, (fx, fy, fz), (run::GROUP, 1, 1)))?;
         let compiled = pipelines::get(&scope.t.0.pipelines, kernels::ink_schedule())?;
         gpu_r(b::set_pipeline(encoder, &compiled.pipeline))?;
         gpu_r(b::set_bytes(encoder, 1, &bytes))?;
-        for (binding, buffer) in [(0, &self.extent), (2, &self.parameters), (3, &self.correction), (4, &self.arguments), (5, tiles.unwrap_or(&self.extent))] {
+        for (binding, buffer) in [(0, &self.extent), (2, &self.parameters), (3, &self.correction), (4, &self.arguments), (5, tiles.unwrap_or(&self.extent)), (6, &self.last.buffer), (7, &self.flux_bad)] {
             gpu_r(b::set_buffer(encoder, binding, buffer))?;
         }
         gpu_r(b::dispatch_threads(encoder, (1, 1, 1), (1, 1, 1)))?;
         scope.s.borrow_mut().ink_schedule_result = Some((self.arguments.clone(), self.history.clone()));
+        scope.s.borrow_mut().ink_last = Some(self.last.clone());
         if opts.sparse_tiles.is_some() {
             for buffer in [&self.scratch, output].into_iter().chain(self.predicted.iter()) {
                 run::encode_float_fill(encoder, &scope.t.0.pipelines, buffer, n, &[0.0; 3])?;
@@ -165,7 +180,7 @@ impl Transport {
             }
             bindings[params] = Some((if correction { self.correction.clone() } else { self.parameters.clone() }, 8));
             opts.into = Some((target.clone(), cell.clone()));
-            opts.indirect = Some((self.arguments.clone(), DISPATCH_BYTES * (2 + i64::from(substep) * 2 + stage)));
+            opts.indirect = Some((self.arguments.clone(), DISPATCH_BYTES * (3 + i64::from(substep) * 2 + stage)));
             run::dispatch(runner, &opts, *input, Some(&|slot| bindings.get(slot as usize).cloned().flatten()), values)?;
             opts.reset_status = Some(false);
             dispatches += 1;
@@ -193,6 +208,11 @@ impl Transport {
         gpu_r(b::set_buffer(encoder, 1, output))?;
         gpu_r(b::set_bytes(encoder, 2, &bound))?;
         gpu_r(b::dispatch_threadgroups_indirect(encoder, &self.arguments, DISPATCH_BYTES, (run::GROUP, 1, 1)))?;
+        // The seed copy: a skipped step's output is its input dye (the substeps dispatched nothing).
+        gpu_r(b::set_buffer(encoder, 0, &self.seed))?;
+        gpu_r(b::set_buffer(encoder, 1, output))?;
+        gpu_r(b::set_bytes(encoder, 2, &bound))?;
+        gpu_r(b::dispatch_threadgroups_indirect(encoder, &self.arguments, DISPATCH_BYTES * 2, (run::GROUP, 1, 1)))?;
         Ok(dispatches + 1)
     }
 }

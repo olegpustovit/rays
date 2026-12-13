@@ -614,8 +614,8 @@ pub fn node(
                     state.last = None;
                 }
             }
-            if let Some(cooked) = active.as_mut().filter(|_| !op_owned.contains("ink")) {
-                // ponytail: ink transport keeps its substep history outside the state, so it always evaluates.
+            if let Some(cooked) = active.as_mut() {
+                // Steps that ran ink transport were never published, so this finds nothing for them (they always evaluate).
                 if let Some(hit) = replay_step(cooked, &gpu, frame)? {
                     return Ok(hit);
                 }
@@ -737,6 +737,7 @@ pub fn node(
                 }))
             };
             options.resident = scope.as_ref().map(|s| s.executor().clone());
+            let plans_before = flow_ir::core_exec::ink_plans();
             let mut result = step(&options, Some(cooked.ink_substeps.clone()));
             if result.as_ref().is_err_and(|d| d.code == flow_ir::core_exec::INK_TRANSPORT_RETRY) {
                 // ponytail: replay out-of-range Courant steps with the host count in a fresh scope.
@@ -749,8 +750,9 @@ pub fn node(
                 options.resident = scope.as_ref().map(|s| s.executor().clone());
                 result = step(&options, None);
             }
+            let ink_step = flow_ir::core_exec::ink_plans() != plans_before;
             if let (Some(scope), Ok(step)) = (&scope, &result) {
-                if replay_enabled() && !op_owned.contains("ink") {
+                if replay_enabled() && !ink_step {
                     if let Some(writes) = E::capture_writes(&cooked.state) {
                         scope.solver_publish(Arc::new(ReplayEntry { payload: step.payload.clone(), writes, owner: cooked.owner, revision: cooked.revision }));
                     }

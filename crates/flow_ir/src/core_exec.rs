@@ -36,7 +36,11 @@ pub fn is_resident_overflow(d: &Diagnostic) -> bool { d.code == RESIDENT_OVERFLO
 
 pub const INK_TRANSPORT_RETRY: &str = "E_INK_TRANSPORT_RETRY";
 pub type InkSubsteps = Arc<std::sync::atomic::AtomicU32>;
+/// A transport whose history reads this: the host retries the step with its exact count.
 pub const INK_SUBSTEPS_OVERFLOW: u32 = u32::MAX;
+// Ink transport plans evaluated so far on this thread: a step that moved it ran ink, and is never replayed.
+thread_local! { static INK_PLANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+pub fn ink_plans() -> u64 { INK_PLANS.with(std::cell::Cell::get) }
 thread_local! { static INK_TRANSPORT: std::cell::RefCell<Option<Option<InkSubsteps>>> = const { std::cell::RefCell::new(None) }; }
 
 /// Allow GPU scheduling only inside a solver transaction that can replay an overflow.
@@ -73,7 +77,7 @@ pub trait Resident: Send + Sync {
     /// the region run `steps` passes in each lane over its one carried input, every pass kept
     fn unfold(&self, _region: &Packed, _args: &[Value], _steps: i64, _source: &Value, _locals: &[Value], _live: &Frame) -> Result<Option<Value>, Diagnostic> { Ok(None) }
     /// Optional device schedule for conservative dye transport. Empty params select the Lisp loop.
-    fn ink_transport_plan(&self, _rates: &Value, _dye: &Value, _spacing: [f64; 3], _dt: f64, _limited: bool, _history: InkSubsteps) -> Result<Option<Value>, Diagnostic> { Ok(None) }
+    fn ink_transport_plan(&self, _rates: &Value, _dye: &Value, _flux: &Value, _spacing: [f64; 3], _dt: f64, _limited: bool, _history: InkSubsteps) -> Result<Option<Value>, Diagnostic> { Ok(None) }
     fn compact(&self, _value: &Value) -> Result<Option<Value>, Diagnostic> { Ok(None) }
     fn coerce(&self, _ty: &Ty, _value: &Value) -> Result<Option<Value>, Diagnostic> { Ok(None) }
     fn concat(&self, _a: &Value, _b: &Value) -> Result<Option<Value>, Diagnostic> { Ok(None) }
@@ -697,15 +701,16 @@ fn primitive(track: bool, locals: &[Ty], operation: &Primitive, args: &[(Symbol,
             })
         }
         Primitive::InkTransportPlan => {
-            let (rates, dye, spacing, dt, limited) = (arg(args, "rates").unwrap(), arg(args, "dye").unwrap(),
-                arg(args, "spacing").unwrap(), arg(args, "dt").unwrap(), arg(args, "limited").unwrap());
+            let (rates, dye, flux, spacing, dt, limited) = (arg(args, "rates").unwrap(), arg(args, "dye").unwrap(),
+                arg(args, "flux").unwrap(), arg(args, "spacing").unwrap(), arg(args, "dt").unwrap(), arg(args, "limited").unwrap());
             let fallback = generic();
             Arc::new(move |st| {
+                INK_PLANS.with(|plans| plans.set(plans.get() + 1));
                 if let (Some(resident), Some(history)) = (st.resident.as_ref().filter(|_| st.resident_on), ink_substeps()) {
                     if let (Value::Vec3(x, y, z), Value::Float(dt), Value::Bool(limited)) =
                         (&st.values[ix(spacing)], &st.values[ix(dt)], &st.values[ix(limited)])
                     {
-                        if let Some(plan) = resident.ink_transport_plan(&st.values[ix(rates)], &st.values[ix(dye)], [*x, *y, *z], *dt, *limited, history)? {
+                        if let Some(plan) = resident.ink_transport_plan(&st.values[ix(rates)], &st.values[ix(dye)], &st.values[ix(flux)], [*x, *y, *z], *dt, *limited, history)? {
                             return Ok(plan);
                         }
                     }
@@ -3118,11 +3123,16 @@ pub fn execute(prepared: &Prepared, live: &Frame, o: &Options) -> Result<Value, 
         None => result,
         Some(r) => match result {
             Ok(_) => result,
-            Err(d) if d.code == "E_CORE_RESIDENT" => Err(d),
+            // E_NONFINITE is the step's answer: a walker rerun would read the NaN as an index (E_ARRAY_RANGE).
+            // On the device only a resident overflow means "can't run resident"; any other device error is the answer.
+            Err(d) if o.resident.is_some() && !is_resident_overflow(&d) => Err(d),
             Err(d) if d.code == "cancelled" || d.code == "E_CANCELLED" || o.strict || o.resolve.is_some() || !o.rerun_on_error => {
                 Err(d)
             }
-            Err(_) => e::residual::transaction(r, &mut || e::residual::rerun(r, o.on_walk.as_deref())),
+            Err(d) => {
+                if std::env::var_os("RAYS_FALLBACK_TRACE").is_some() { eprintln!("device error before walker rerun: {} {}", d.code, d.message); }
+                e::residual::transaction(r, &mut || e::residual::rerun(r, o.on_walk.as_deref()))
+            }
         },
     }
 }

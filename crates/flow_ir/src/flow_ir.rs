@@ -2065,13 +2065,17 @@ pub mod executor {
     /// supported scalar dataflow uses its operator records. Failures rerun the reference for its
     /// precise diagnostic. `strict` requires packed numeric bodies at compilation and execution,
     /// without cost-based interpreter placement or error fallback. A failed resident attempt
-    /// closes the scope and retries on CPU, except when an allocation was refused.
+    /// closes the scope. Only resident overflow can retry on the CPU.
     pub fn force(program: &Program, o: &ForceOptions, live: &Frame) -> Result<Value, Diagnostic> {
         match force_impl(program, o, None, &Counters::default(), live) {
             Err(error) if o.resident.is_some() => {
                 // A failed field closed the shared scope: earlier fields' placeholders are invalid too.
+                // RAYS_FALLBACK_TRACE=1 prints the device error this retry would otherwise hide.
+                if std::env::var_os("RAYS_FALLBACK_TRACE").is_some() { eprintln!("device error before CPU fallback: {} {}\n{}", error.code, error.message, std::backtrace::Backtrace::force_capture()); }
+                // Only a resident overflow means this can't run on the device; every other error is the answer (a CPU rerun
+                // would hide it, e.g. a NaN read as an index).
                 o.resident.as_ref().unwrap().close();
-                if error.code == "E_ARRAY_MEMORY" { return Err(error); }
+                if !core_exec::is_resident_overflow(&error) { return Err(error); }
                 let mut o = o.clone();
                 o.resident = None;
                 force_impl(program, &o, None, &Counters::default(), live)
@@ -2993,7 +2997,7 @@ mod tests {
     }
 
     #[test]
-    fn resident_field_failure_discards_earlier_placeholders_and_reruns_the_cpu_value() {
+    fn resident_field_failure_discards_earlier_placeholders_and_preserves_the_error() {
         let (record, _, _) = compile_value(
             "{:first (map (fn [(i : int)] (int/add i 1)) (array/range (int t) :type int)) :second (map (fn [(i : int)] (int/mul i 2)) (array/range (int t) :type int))}",
         );
@@ -3012,19 +3016,15 @@ mod tests {
         let program = ok(executor::compile(&value, &executor::CompileOptions::default()));
         let live = input::at_time(5001.0);
         let d = device(false, false, false);
-        // the second field's settle fails
-        let invokes = d.invokes.clone();
-        let inner = d.resident.clone();
-        let closes = d.closes.clone();
-        let reads = d.reads.clone();
-        let resident = FailingSettle { inner, invokes: invokes.clone() };
-        let actual = ok(executor::force(
+        let resident = FailingSettle { inner: d.resident.clone(), invokes: d.invokes.clone() };
+        let error = executor::force(
             &program,
             &executor::ForceOptions { strict: true, resident: Some(Arc::new(resident)), ..Default::default() },
             &live,
-        ));
-        assert!(invokes.load(Ordering::SeqCst) == 2 && closes.load(Ordering::SeqCst) > 0 && reads.load(Ordering::SeqCst) == 0);
-        assert_eq!(actual, ok(e::host::force_reference(&value, &live, None, None, None)));
+        ).unwrap_err();
+        assert!(d.invokes.load(Ordering::SeqCst) == 2 && d.closes.load(Ordering::SeqCst) > 0 && d.reads.load(Ordering::SeqCst) == 0);
+        assert_eq!(error.code, "E_TEST_STATUS");
+        assert_eq!(error.message, "second field failed");
     }
 
     // --- parity () ----------------------------------------------------------

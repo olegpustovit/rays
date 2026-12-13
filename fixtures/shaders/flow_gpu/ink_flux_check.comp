@@ -1,0 +1,12 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer Flux { float flux[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Config { uint config[]; };
+// Word 0: set to 1 when a component's bits are non-finite. Zeroed before the dispatch; every writer writes 1.
+layout(set = 0, binding = 2, std430) buffer Bad { uint bad[]; };
+void main() {
+    const uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * config[1];
+    if (i >= config[0]) return;
+    // Classify by bits: a fast-math compiler may fold isnan/isinf away, it cannot change exponent bits.
+    if ((floatBitsToUint(flux[i]) & 0x7f800000u) == 0x7f800000u) bad[0] = 1u;
+}
