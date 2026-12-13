@@ -1136,10 +1136,15 @@ impl rays::volume::DeviceVolume for SopDeviceVolume {
     fn has_dye(&self) -> bool {
         vec3_dye(&sop::volume::grid_types(&self.0))
     }
-    // shortcut: a dyed medium reads the resident dye back once per cooked frame; bind the device dye buffer when hero animation needs it.
     fn read_dye(&self) -> Result<Arc<Vec<f64>>, String> {
         let grids = sop::volume::materialise(&self.0).map_err(|d| rays_diagnostic::error_to_string(&d))?;
         grids.iter().find(|(n, g)| n == "dye" && g.components == 3).map(|(_, g)| g.values.clone()).ok_or_else(|| "scene/volume has no vec3 dye grid".to_owned())
+    }
+    fn dye_buffer(&self) -> Option<Box<dyn std::any::Any>> {
+        let cells = sop::volume::cells(&self.0);
+        let (_, grid) = sop::volume::device(&self.0).iter().find(|(n, g)| n == "dye" && g.components == 3)?;
+        let (buffer, words) = flow_gpu::run::held(&grid.handle)?;
+        (words >= 3 * cells).then(|| Box::new(buffer) as Box<dyn std::any::Any>)
     }
 }
 

@@ -1,0 +1,54 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// The dye table of volume::Dye::table on the device (see dye_prepare.metal).
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Dye { float dye[]; };
+layout(std430, binding = 1) writeonly buffer Table { float16_t table[]; };
+layout(std430, binding = 2) writeonly buffer Bounds { float bounds[]; };
+layout(std140, binding = 3) uniform Params {
+    uvec4 shape;
+    vec4 dyes[3];
+};
+
+vec3 absorption(uint cell) {
+    vec3 sum = vec3(0.0);
+    for (uint i = 0u; i < 3u; ++i) {
+        sum += max(dye[3u * cell + i], 0.0) * dyes[i].xyz;
+    }
+    return vec3(f16vec3(min(sum, vec3(65504.0))));
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * shape.w;
+    uvec3 bricks = (shape.xyz + 7u) / 8u;
+    if (index >= bricks.x * bricks.y * bricks.z) {
+        return;
+    }
+    uvec3 brick = uvec3(index % bricks.x, index / bricks.x % bricks.y, index / (bricks.x * bricks.y));
+    ivec3 first = ivec3(brick * 8u);
+    ivec3 core_end = min(ivec3(shape.xyz), first + 8);
+    ivec3 begin = max(first - 1, ivec3(0));
+    ivec3 end = min(ivec3(shape.xyz), core_end + 1);
+    float bound = 0.0;
+    for (int z = begin.z; z < end.z; ++z) {
+        for (int y = begin.y; y < end.y; ++y) {
+            uint row = shape.x * (uint(y) + shape.y * uint(z));
+            for (int x = begin.x; x < end.x; ++x) {
+                uint cell = row + uint(x);
+                vec3 value = absorption(cell);
+                if (all(greaterThanEqual(ivec3(x, y, z), first)) && all(lessThan(ivec3(x, y, z), core_end))) {
+                    table[3u * cell] = float16_t(value.x);
+                    table[3u * cell + 1u] = float16_t(value.y);
+                    table[3u * cell + 2u] = float16_t(value.z);
+                }
+                bound = max(bound, max(value.x, max(value.y, value.z)));
+            }
+        }
+    }
+    if (bound > 0.0) {
+        bound = max(bound * 1.0000009536743164, 1.17549435e-38);
+    }
+    bounds[index] = bound;
+}

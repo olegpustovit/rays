@@ -65,21 +65,31 @@ impl Drop for SampledDensity {
     }
 }
 
-const ENTRY: &str = "volume_prepare";
 const GROUP: i64 = 64;
 const ROW: i64 = flow_shader::emit::NATIVE_ROW_THREADS;
 
+/// One compute pass over a volume's bricks, one lane a brick: buffers 0-2 are storage, 3 the parameters.
 pub(crate) struct Prepare {
     library: Library,
     pipeline: Pipeline,
 }
 
 impl Prepare {
+    /// Scaled (or prefiltered) density and its brick majorants.
     pub fn new(device: &Device) -> Result<Self, String> {
+        Self::compile(device, "volume_prepare", include_bytes!("volume_prepare.metal"), include_bytes!("volume_prepare.spv"))
+    }
+
+    /// The binary16 dye table (`volume::Dye::table`) and its brick bounds, from a resident vec3 dye grid.
+    pub fn dye(device: &Device) -> Result<Self, String> {
+        Self::compile(device, "dye_prepare", include_bytes!("dye_prepare.metal"), include_bytes!("dye_prepare.spv"))
+    }
+
+    fn compile(device: &Device, entry: &str, metal: &[u8], spirv: &[u8]) -> Result<Self, String> {
         let backend = ogpu_core::impl_::backend().map_err(gpu_err)?;
         let bytes = match backend.as_str() {
-            "metal" => include_bytes!("volume_prepare.metal").as_slice(),
-            "vulkan" => include_bytes!("volume_prepare.spv").as_slice(),
+            "metal" => metal,
+            "vulkan" => spirv,
             _ => return Err(format!("Resident volume preparation is unavailable on {backend}")),
         };
         let bindings: Vec<_> = (0..=3).map(|binding| Binding {
@@ -90,13 +100,13 @@ impl Prepare {
         }).collect();
         let shader = shader::create(shader::Descriptor {
             backend,
-            label: Some("pathtracer-volume-prepare".into()),
+            label: Some(format!("pathtracer-{entry}")),
             bytes: bytes.to_vec(),
-            entry_points: vec![EntryPoint { name: ENTRY.into(), stage: Stage::Compute }],
+            entry_points: vec![EntryPoint { name: entry.into(), stage: Stage::Compute }],
             bindings: bindings.clone(),
         }).map_err(gpu_err)?;
         let library = b::create_library(device, &shader).map_err(gpu_err)?;
-        match b::create_compute_pipeline_from(&library, ENTRY, None, &bindings) {
+        match b::create_compute_pipeline_from(&library, entry, None, &bindings) {
             Ok(pipeline) => Ok(Self { library, pipeline }),
             Err(error) => {
                 let _ = b::destroy_library(&library);
@@ -117,48 +127,64 @@ impl Prepare {
         {
             return Err("path tracer volume needs finite temperature coefficients".into());
         }
-        let cells = medium.resolution.into_iter().try_fold(1usize, usize::checked_mul)
-            .filter(|&n| n > 0 && n <= i32::MAX as usize)
-            .ok_or("invalid path tracer volume resolution")? as i64;
+        let cells = cells(medium.resolution)?;
         if b::buffer_size(density) < cells * 4 {
             return Err("path tracer resident density is smaller than the volume".into());
         }
-        let bricks = medium.resolution.map(|n| n.div_ceil(8)).into_iter().product::<usize>() as i64;
-        let allocate = |label, size| buffer(Memory::DeviceLocal, vec![BufferUsage::Storage], device, label, size);
-        let scaled = buffer(Memory::DeviceLocal, vec![BufferUsage::Storage, BufferUsage::CopySrc], device,
-            "pathtracer-resident-density", cells * 4)?;
-        let majorants = match allocate("pathtracer-resident-majorants", bricks * 4) {
+        let mut params = [0; 32];
+        put_f32(&mut params, 16, volume.density_scale);
+        put_f32(&mut params, 20, medium.look.density_floor);
+        put_f32(&mut params, 24, medium.look.density_gamma);
+        let halo = medium.density_halo() as f64;
+        put_f32(&mut params, 28, if medium.look.prefilter_density { -halo } else { halo });
+        self.run(device, queue, medium.resolution, density, ("pathtracer-resident-density", cells * 4), &mut params)
+    }
+
+    /// `absorption[i]` is dye i's RGB absorption with the density scale applied.
+    pub fn prepare_dye(&self, device: &Device, queue: &Queue, resolution: [usize; 3], absorption: [[f64; 3]; 3], dye: &Buffer) -> Result<(Buffer, Buffer), String> {
+        if absorption.iter().flatten().any(|&c| !(c >= 0. && (c as f32).is_finite())) {
+            return Err("path tracer dye absorption must be finite and nonnegative".into());
+        }
+        let cells = cells(resolution)?;
+        if b::buffer_size(dye) < cells * 12 {
+            return Err("path tracer resident dye is smaller than the volume".into());
+        }
+        let mut params = [0; 64];
+        for (i, rgb) in absorption.iter().enumerate() {
+            for (c, &value) in rgb.iter().enumerate() {
+                put_f32(&mut params, 16 + 16 * i + 4 * c, value);
+            }
+        }
+        // three binary16 values a cell, in whole words
+        self.run(device, queue, resolution, dye, ("pathtracer-dye", (cells * 6 + 3) / 4 * 4), &mut params)
+    }
+
+    /// Fills the shape words of `params` and returns the per-cell output and the brick bounds.
+    fn run(&self, device: &Device, queue: &Queue, resolution: [usize; 3], input: &Buffer, (label, size): (&str, i64), params: &mut [u8]) -> Result<(Buffer, Buffer), String> {
+        let bricks = resolution.map(|n| n.div_ceil(8)).into_iter().product::<usize>() as i64;
+        let cells = buffer(Memory::DeviceLocal, vec![BufferUsage::Storage, BufferUsage::CopySrc], device, label, size)?;
+        let bounds = match buffer(Memory::DeviceLocal, vec![BufferUsage::Storage], device, "pathtracer-resident-majorants", bricks * 4) {
             Ok(buffer) => buffer,
             Err(error) => {
-                let _ = b::destroy_buffer(&scaled);
+                let _ = b::destroy_buffer(&cells);
                 return Err(error);
             }
         };
+        let (width, height) = if bricks <= 65_535 * GROUP { (bricks, 1) } else { (ROW, (bricks + ROW - 1) / ROW) };
+        for (i, n) in resolution.into_iter().enumerate() {
+            put_u32(params, 4 * i, n as i64);
+        }
+        put_u32(params, 12, width);
         let result = (|| {
             let commands = b::begin_commands(queue)?;
             let submit = (|| {
                 let encoder = b::compute_encoder(&commands)?;
                 let encoded = (|| {
                     b::set_pipeline(&encoder, &self.pipeline)?;
-                    b::set_buffer(&encoder, 0, density)?;
-                    b::set_buffer(&encoder, 1, &scaled)?;
-                    b::set_buffer(&encoder, 2, &majorants)?;
-                    let (width, height) = if bricks <= 65_535 * GROUP {
-                        (bricks, 1)
-                    } else {
-                        (ROW, (bricks + ROW - 1) / ROW)
-                    };
-                    let mut params = [0; 32];
-                    for (i, n) in medium.resolution.into_iter().enumerate() {
-                        put_u32(&mut params, 4 * i, n as i64);
-                    }
-                    put_u32(&mut params, 12, width);
-                    put_f32(&mut params, 16, volume.density_scale);
-                    put_f32(&mut params, 20, medium.look.density_floor);
-                    put_f32(&mut params, 24, medium.look.density_gamma);
-                    let halo = medium.density_halo() as f64;
-                    put_f32(&mut params, 28, if medium.look.prefilter_density { -halo } else { halo });
-                    b::set_bytes(&encoder, 3, &params)?;
+                    b::set_buffer(&encoder, 0, input)?;
+                    b::set_buffer(&encoder, 1, &cells)?;
+                    b::set_buffer(&encoder, 2, &bounds)?;
+                    b::set_bytes(&encoder, 3, params)?;
                     b::dispatch_threads(&encoder, (width, height, 1), (GROUP, 1, 1))
                 })();
                 encoded.and(b::end_compute(&encoder))?;
@@ -173,12 +199,18 @@ impl Prepare {
             }
         })();
         if let Err(error) = result {
-            let _ = b::destroy_buffer(&scaled);
-            let _ = b::destroy_buffer(&majorants);
+            let _ = b::destroy_buffer(&cells);
+            let _ = b::destroy_buffer(&bounds);
             return Err(gpu_err(error));
         }
-        Ok((scaled, majorants))
+        Ok((cells, bounds))
     }
+}
+
+fn cells(resolution: [usize; 3]) -> Result<i64, String> {
+    Ok(resolution.into_iter().try_fold(1usize, usize::checked_mul)
+        .filter(|&n| n > 0 && n <= i32::MAX as usize)
+        .ok_or("invalid path tracer volume resolution")? as i64)
 }
 
 impl Drop for Prepare {

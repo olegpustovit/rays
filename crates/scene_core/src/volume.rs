@@ -179,9 +179,11 @@ pub trait DeviceVolume: Send + Sync {
     fn has_temperature(&self) -> bool;
     fn read(&self) -> Result<(Arc<Vec<f64>>, Option<Arc<Vec<f64>>>), String>;
     fn buffers(&self) -> Option<Box<dyn std::any::Any>>;
-    /// Whether the device also holds a vec3 dye grid, and its host copy (read on first use).
+    /// Whether the device also holds a vec3 dye grid, its host copy (read on first use, for CPU
+    /// consumers) and, on the device thread, its native storage (three floats a cell), like `buffers`.
     fn has_dye(&self) -> bool { false }
     fn read_dye(&self) -> Result<Arc<Vec<f64>>, String> { Err("this device volume has no dye grid".into()) }
+    fn dye_buffer(&self) -> Option<Box<dyn std::any::Any>> { None }
 }
 
 struct VolumeData {

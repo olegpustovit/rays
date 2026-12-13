@@ -140,6 +140,66 @@ fn gpu_refined_ink_trace_host_footprint() {
     assert!(rust_peak < 64 * 1024 * 1024);
 }
 
+/// A dyed medium over the resident refined ink step: the tracer builds its dye table on the device from
+/// the solver's dye grid, so tracing reads nothing back and materialises nothing; the image matches the
+/// host route (the same step read back, its dye table built on the host) within 3/255 per channel.
+fn gpu_refined_ink_dye_trace_stays_resident() {
+    if !common::gpu() { return; }
+    use rays_editor::editor_renderer;
+    use rays_pathtracer::rays_pathtracer as trace;
+
+    let mut rig = rig_for_source(REFINED_INK_SOURCE, "simulation", true);
+    let cooked = cook(&mut rig, 0);
+    let output_is_resident = !volume::device(&cooked).is_empty() && !volume::on_host(&cooked);
+    let medium = rays::volume::Medium {
+        dye_absorption: [vec3::create(6.0, 0.6, 0.3), vec3::create(0.4, 5.0, 0.8), vec3::create(0.2, 0.4, 4.0)],
+        ..rays::volume::smoke(1.5, 0.0, 0.3).unwrap()
+    };
+    let camera = camera::perspective(None, None, None, vec3::create(0., 0., 4.), vec3::zero()).unwrap();
+    let render = |vol: rays::volume::Volume| -> Result<Vec<u8>, String> {
+        let scene = d3::create(None, None, None, None, vec![d3::volume(Some(medium), vol)]).unwrap();
+        let (_, mesh, first, volume) = editor_renderer::traced_scene(&editor_renderer::empty_meshes(), &scene)?;
+        let input = trace::Scene {
+            objects: vec![first], spheres: vec![], strands: vec![], lights: vec![],
+            environment: trace::Environment { sky: trace::Linear_color::rgb(0.8, 0.8, 0.8),
+                ground: trace::Linear_color::rgb(0.8, 0.8, 0.8), panels: vec![] },
+        };
+        let mut tracer = trace::create(&trace::CreateOptions { spp: Some(4), bounces: Some(2), ..Default::default() }, 32, 32, &input)?;
+        let result = (|| {
+            trace::replace_mesh(&mut tracer, &mesh)?;
+            trace::set_scene_volume(&mut tracer, volume.as_ref())?;
+            trace::render(&mut tracer, &camera)?;
+            trace::flush(&mut tracer)?;
+            rays::image::pixels(&trace::image(&tracer))
+        })();
+        trace::destroy(&mut tracer);
+        result
+    };
+    let (readback, materialised) = (host::stats(&rig.host).payload_readback_bytes, volume::materialisations());
+    let device = rays_editor::cook::volume_of_sop(&cooked).and_then(|vol| {
+        let resident = rays::volume::device(&vol).is_some();
+        render(vol).map(|pixels| (resident, pixels))
+    });
+    let reads = host::stats(&rig.host).payload_readback_bytes - readback;
+    let materialisations = volume::materialisations() - materialised;
+    let host_route = volume::materialise(&cooked).map_err(|d| rays_diagnostic::to_string(&d))
+        .and_then(|_| rays_editor::cook::volume_of_sop(&cooked)).and_then(render);
+    drop(cooked);
+    close(rig);
+
+    assert!(output_is_resident);
+    let (resident, device) = device.unwrap();
+    assert!(resident, "the scene volume must keep the solver's device grids");
+    assert_eq!((reads, materialisations), (0, 0), "a resident dye trace reads back {reads} bytes, materialises {materialisations}");
+    let host_px = host_route.unwrap();
+    let worst = device.iter().zip(&host_px).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(255);
+    // the ink seed is dye [0.8 0.2 0.1]: dye 0 absorbs red, so the plume reads cyan against grey
+    let tinted = device.chunks_exact(4).filter(|p| u16::from(p[2]) > u16::from(p[0]) + 20).count();
+    println!("resident dye trace: max channel difference {worst}/255 against the host route, {tinted} tinted pixels");
+    assert!(worst <= 3, "device and host dye routes differ by {worst}/255");
+    assert!(tinted > 50, "the dye must colour the plume ({tinted} tinted pixels)");
+}
+
 fn cook(rig: &mut Rig, frame: i64) -> volume::T {
     let context = context::create(context::Options { frame: Some(frame), ..Default::default() }).unwrap();
     payload::volume(&ok(session::cook(&mut rig.session, None, &context, &rig.root)).payload).unwrap()
@@ -703,6 +763,7 @@ fn main() {
         ("gpu_render_seek_steps_solver", gpu_render_seek_steps_solver),
         ("gpu_refined_ink_source_is_resident", gpu_refined_ink_source_is_resident),
         ("gpu_refined_ink_trace_host_footprint", gpu_refined_ink_trace_host_footprint),
+        ("gpu_refined_ink_dye_trace_stays_resident", gpu_refined_ink_dye_trace_stays_resident),
         ("gpu_volume_frame_stays_resident", gpu_volume_frame_stays_resident),
         ("gpu_one_slice_volume_frame_stays_resident", gpu_one_slice_volume_frame_stays_resident),
         ("gpu_volume_frame_bench_128_device", || bench(128, false)),

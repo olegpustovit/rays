@@ -305,8 +305,6 @@ pub struct SceneVolume {
     pub(crate) source: rays::volume::Volume,
     pub(crate) density_scale: f64,
     pub(crate) flow_bake: Option<renderer::volume_flow_bake::Input>,
-    /// each dye's absorption with the density scale applied; None without dyes
-    pub(crate) dyes: Option<[[f64; 3]; 3]>,
 }
 
 /// Resolve the box and coefficients without materializing device grids.
@@ -333,6 +331,8 @@ pub fn scene_volume(scene: &rays::scene3::Scene3) -> Result<Option<SceneVolume>,
     if dyed && !source::has_dye(v) {
         return Err(SceneVolumeError::Dye);
     }
+    // the grid stays in source until the installation path chooses the device or the host
+    let dye = dyed.then(|| Dye { grid: Default::default(), absorption: m.dye_absorption.map(|c| [c.x, c.y, c.z].map(|a| a * m.density_scale)) });
     let rgb = |v: rays_math::vec3::T| [v.x, v.y, v.z];
     let [sx, sy, sz] = rgb(m.scattering);
     if !m.spectral && (sx != sy || sx != sz) {
@@ -380,18 +380,17 @@ pub fn scene_volume(scene: &rays::scene3::Scene3) -> Result<Option<SceneVolume>,
         anisotropy: m.phase_g,
         temperature,
         look: m.look,
-        dye: None,
+        dye,
     };
     let flow_bake = if m.flow_per_sample || m.look.cubic_density || m.look.prefilter_density { None } else { renderer::volume_flow_bake::Input::new(v, m) };
-    let dyes = dyed.then(|| m.dye_absorption.map(|c| [c.x, c.y, c.z].map(|a| a * m.density_scale)));
-    Ok(Some(SceneVolume { description, source: v.clone(), density_scale: m.density_scale, flow_bake, dyes }))
+    Ok(Some(SceneVolume { description, source: v.clone(), density_scale: m.density_scale, flow_bake }))
 }
 
 impl SceneVolume {
-    /// The dye of a dyed medium. Reads a device volume's dye grid once (empty if that read failed,
-    /// which the dye tables then refuse).
+    /// The host dye of a dyed medium. Reads a device volume's dye grid once (empty if that read failed,
+    /// which the dye tables then refuse); the tracer builds a resident grid's table on the device instead.
     pub(crate) fn dye(&self) -> Option<Dye> {
-        self.dyes.map(|absorption| Dye { grid: rays::volume::dye(&self.source).cloned().unwrap_or_default(), absorption })
+        self.description.dye.as_ref().map(|d| Dye { grid: rays::volume::dye(&self.source).cloned().unwrap_or_default(), absorption: d.absorption })
     }
 
     pub(crate) fn materialize(&self) -> Volume {

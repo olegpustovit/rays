@@ -237,6 +237,7 @@ pub struct PathTracer {
     pub world: Option<rays::world::Baked>,
     volume: Option<VolumeTables>,
     volume_prepare: Option<crate::volume_prepare::Prepare>,
+    dye_prepare: Option<crate::volume_prepare::Prepare>,
     flow_bake: Option<renderer::volume_flow_bake::Bake>,
     pub world_buffer: Buffer,
     /// the World's CDF alone, for the Lisp kernel
@@ -717,6 +718,7 @@ fn create_tracer(o: &CreateOptions, width: i64, height: i64, scene_: &Scene) -> 
             world: None,
             volume: None,
             volume_prepare: None,
+            dye_prepare: None,
             flow_bake: None,
             world_buffer,
             cdf_buffer,
@@ -2109,11 +2111,10 @@ pub fn set_scene_volume(t: &mut PathTracer, volume: Option<&SceneVolume>) -> Res
         volume.description.flow = None;
         let (density, majorants) = t.volume_prepare.as_ref().unwrap().prepare(&t.device, &t.queue, &volume, &baked.density)?;
         let temperature = volume.description.temperature.as_ref().and_then(|_| baked.temperature.take());
-        volume.description.dye = volume.dye();
         let mut tables = VolumeTables {
-            description: volume.description, density: Some(density), majorants, temperature, flow: None, sampled_density: None, dye: None, source: None,
+            description: volume.description.clone(), density: Some(density), majorants, temperature, flow: None, sampled_density: None, dye: None, source: None,
         };
-        upload_dye(&t.device, &mut tables)?;
+        scene_dye(t, &volume, &mut tables)?;
         install_volume(t, Some(tables));
         return Ok(());
     }
@@ -2163,8 +2164,7 @@ pub fn set_scene_volume(t: &mut PathTracer, volume: Option<&SceneVolume>) -> Res
         dye: None,
         source: Some(volume.source.clone()),
     };
-    tables.description.dye = volume.dye();
-    upload_dye(&t.device, &mut tables)?;
+    scene_dye(t, volume, &mut tables)?;
     tables.flow = match upload_volume_flow(&t.device, &tables.description) {
         Ok(flow) => flow,
         Err(error) => { tables.destroy(); return Err(error); }
@@ -2181,6 +2181,29 @@ pub fn set_scene_volume(t: &mut PathTracer, volume: Option<&SceneVolume>) -> Res
     }
     install_volume(t, Some(tables));
     Ok(())
+}
+
+/// A dyed scene medium's dye tables: built on the device from a resident dye grid (nothing read back),
+/// else uploaded from the host grid. On failure the tables are destroyed.
+fn scene_dye(t: &mut PathTracer, volume: &SceneVolume, tables: &mut VolumeTables) -> Result<(), String> {
+    let Some(dye) = &volume.description.dye else { return Ok(()) };
+    let resident = rays::volume::device(&volume.source)
+        .and_then(|source| source.dye_buffer())
+        .and_then(|buffer| buffer.downcast::<Buffer>().ok());
+    let Some(resident) = resident else {
+        tables.description.dye = volume.dye();
+        return upload_dye(&t.device, tables);
+    };
+    let built = (|| {
+        if t.dye_prepare.is_none() {
+            t.dye_prepare = Some(crate::volume_prepare::Prepare::dye(&t.device)?);
+        }
+        t.dye_prepare.as_ref().unwrap().prepare_dye(&t.device, &t.queue, tables.description.resolution, dye.absorption, &resident)
+    })();
+    match built {
+        Ok(pair) => { tables.dye = Some(pair); Ok(()) }
+        Err(error) => { tables.destroy(); Err(error) }
+    }
 }
 
 fn prepare_scene_volume(t: &mut PathTracer) -> Result<(), String> {
@@ -2260,6 +2283,7 @@ pub fn destroy(t: &mut PathTracer) {
     destroy_gpu(&t.gpu);
     if let Some(v) = t.volume.take() { v.destroy(); }
     t.volume_prepare = None;
+    t.dye_prepare = None;
     t.flow_bake = None;
     trace("geometry");
     for value in [&t.panels, &t.lights, &t.world_buffer, &t.cdf_buffer, &t.cell] {
