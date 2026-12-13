@@ -243,8 +243,13 @@ fn reuse_case(source: &str) {
 // An integer intermediate stays on the device exactly: negatives and values up to 2^31 - 1, read
 // by later kernels as values and as indices into another table, drawn as the readback path draws
 // them, with no readback and no allocation in a warm frame.
+// Written straight to RAYS_WG_TRACE_FILE: the runner captures a test's stderr and drops it on a timeout.
 fn step(name: &str) {
-    if std::env::var_os("RAYS_WG_TRACE").is_some() { eprintln!("STEP {name}"); }
+    if let Some(path) = std::env::var_os("RAYS_WG_TRACE_FILE") {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+        writeln!(file, "STEP {name}").unwrap();
+    }
 }
 
 fn int_intermediate_is_exact() {

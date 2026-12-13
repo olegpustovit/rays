@@ -95,10 +95,17 @@ impl Drop for Finisher<'_> {
 
 /// Runs `f` on the owner: directly when called there, else queued for `pump` and waited for. The
 /// result crosses as a boxed `Any`, the one downcast of the queue.
-/// RAYS_WG_TRACE=1 prints the service's waits (a hang shows as the last line).
+/// RAYS_WG_TRACE=1 records the service's waits (a hang shows as the last line) in RAYS_WG_TRACE_FILE.
 fn wg_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAYS_WG_TRACE").is_some())
+}
+
+fn wg_trace_line(message: &str) {
+    if let Some(path) = std::env::var_os("RAYS_WG_TRACE_FILE") {
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) { let _ = writeln!(file, "{message}"); }
+    }
 }
 
 fn route<T: Send + 'static>(shared: &Arc<Shared>, waits: bool, f: impl FnOnce() -> T + Send + 'static) -> Result<T, Diagnostic> {
@@ -113,11 +120,11 @@ fn route<T: Send + 'static>(shared: &Arc<Shared>, waits: bool, f: impl FnOnce() 
     }
     queue.jobs.push_back(job.clone());
     shared.wake.notify_all();
-    if wg_trace() { eprintln!("WG route waiting for owner (waits={waits})"); }
+    if wg_trace() { wg_trace_line(&format!("WG route waiting for owner (waits={waits})")); }
     while !job.finished.load(Ordering::SeqCst) {
         queue = shared.ready.wait(queue).unwrap();
     }
-    if wg_trace() { eprintln!("WG route done"); }
+    if wg_trace() { wg_trace_line("WG route done"); }
     drop(queue);
     let result = job.slot.lock().unwrap().take();
     result.unwrap_or_else(|| Err(error("The workspace GPU request was cancelled."))).map(|b| *b.downcast::<T>().expect("route type"))
@@ -517,7 +524,7 @@ fn ready_first(shared: &Arc<Shared>, id: i64) {
     while !scope_ready(shared, id) {
         std::thread::sleep(Duration::from_micros(200));
         spins += 1;
-        if wg_trace() && spins % 5000 == 0 { eprintln!("WG ready_first still waiting on scope {id} after {spins} polls"); }
+        if wg_trace() && spins % 5000 == 0 { wg_trace_line(&format!("WG ready_first still waiting on scope {id} after {spins} polls")); }
     }
 }
 
