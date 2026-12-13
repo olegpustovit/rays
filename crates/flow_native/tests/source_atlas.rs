@@ -252,6 +252,14 @@ fn step(name: &str) {
     }
 }
 
+/// Writes "dropped NAME" to the step trace when the local it precedes is dropped (the unwind's order).
+struct DropMark(&'static str);
+impl Drop for DropMark {
+    fn drop(&mut self) {
+        step(&format!("dropped {}", self.0));
+    }
+}
+
 fn int_intermediate_is_exact() {
     if let Some(path) = std::env::var_os("RAYS_WG_TRACE_FILE") {
         // The runner drops a timed-out test's stderr: a panic reaches the trace file before the unwind.
@@ -296,14 +304,21 @@ fn int_intermediate_is_exact() {
     flow_ir::fallback::reset();
     let lowered = flow_sop::lower::of_checked(None, flow_sop::lower::Options { inputs: Some((*doc.inputs).clone()), ..Default::default() }, &doc.checked).unwrap();
     step("lowered");
+    let _dm_ws = DropMark("ws");
     let ws = wg::create(None);
     step("ws created");
     let prepare = |gpu| drawing::prepare(&drawing::PrepareOptions { gpu, states: lowered.states.clone(), ..Default::default() }, &lowered.evaluated.plan, &atlas::result(&lowered, "picture")).unwrap();
     // the reference is the host's own evaluation: 64-bit integers, no kernel
+    let _dm_prepared = DropMark("prepared");
+    let _dm_plain = DropMark("plain");
     let (prepared, plain) = (prepare(Some(wg::config(&ws, true))), prepare(None));
     step("prepared");
+    let _dm_state = DropMark("state");
+    let _dm_reference = DropMark("reference");
     let (state, reference) = (e::create_state(), e::create_state());
     let size = (320, 240);
+    let _dm_c = DropMark("canvas c");
+    let _dm_expected = DropMark("canvas expected");
     let (c, expected) = (canvas::create(size.0, size.1).unwrap(), canvas::create(size.0, size.1).unwrap());
     let live = |k: i64| input::Frame { size, frame: k, tick: k, dt: 1. / 60., ..input::at_time(k as f64 / 60.) };
     let frame = |k: i64| {
