@@ -1980,6 +1980,14 @@ impl EP {
             self.e.from_long(w)
         } else if self.integer(slot) {
             let r = self.registers[slot as usize];
+            // An Int past 2^24 is not exact as float32: flag it (E_GPU_FLOAT_RANGE, bit 128) instead of rounding it.
+            let limit = self.e.l(16777216);
+            let negative = self.e.l(-16777216);
+            let boolean = self.e.boolean;
+            let high = self.e.compare(173, r, limit);
+            let low = self.e.compare(177, r, negative);
+            let out = self.e.result(boolean, 166, &[high, low]);
+            self.e.record_status(out, 128);
             self.e.from_long(r)
         } else {
             self.registers[slot as usize]
