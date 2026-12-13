@@ -3,11 +3,11 @@
 use flow_ir::test_support as tp;
 use flow_shader::emit::{self, Options};
 
-/// `h * 65536` is an intermediate: its only consumer converts it to float, and the region's output is that float.
-const PROGRAM: &str = "(map (fn [(i : int)] (float (int/mul (int/mod (int/mul i 40503) 65537) 65536))) (array/range 16 :type int))";
+/// `(16777217 + i) * 65536` is an intermediate: its only consumer converts it to float, and the region's output is that float.
+const PROGRAM: &str = "(map (fn [(i : int)] (float (* (+ (+ 16777217 i) (int t)) 65536))) (array/range 16 :type int))";
 
 fn msl() {
-    let kernel = emit::kernel(&Options::default(), &tp::compile(PROGRAM)).unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+    let kernel = emit::kernel(&Options { fast: true, ..Options::default() }, &tp::compile(PROGRAM)).unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
     let source = kernel.source;
     assert!(source.contains("16777216L"), "no 2^24 bound in the MSL:\n{source}");
     assert!(source.contains("?128u:0u"), "the range check does not set E_GPU_FLOAT_RANGE:\n{source}");
@@ -27,7 +27,7 @@ fn instructions(words: &[u32]) -> Vec<(u32, &[u32])> {
 }
 
 fn spirv() {
-    let kernel = emit::kernel(&Options::default(), &tp::compile(PROGRAM)).unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+    let kernel = emit::kernel(&Options { fast: true, ..Options::default() }, &tp::compile(PROGRAM)).unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
     let (bytes, _, _) = kernel.spirv.force().unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
     let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let code = instructions(&words);

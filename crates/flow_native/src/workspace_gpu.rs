@@ -927,7 +927,11 @@ pub fn config(t_: &WorkspaceGpu, fast: bool) -> G::Config {
 struct PumpOnDrop<'a>(&'a WorkspaceGpu);
 impl Drop for PumpOnDrop<'_> {
     fn drop(&mut self) {
+        // Runs on every exit of with_backend, including an unwind from a failed assertion: traced so a hang here shows.
+        let unwinding = std::thread::panicking();
+        if wg_trace() { wg_trace_line(&format!("WG PumpOnDrop pump start (unwinding={unwinding})")); }
         pump(self.0, true);
+        if wg_trace() { wg_trace_line("WG PumpOnDrop pump done"); }
     }
 }
 
