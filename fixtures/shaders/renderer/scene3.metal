@@ -452,8 +452,7 @@ fragment float4 scene3_fragment(
       long r255=long(round((sqrt(fabs((buffer2[((r89+r251))*1+0]))))));
       long r256=r255;
       long r258=(((r256<long(r190)?1.0f:0.0f))!=0.0f?long(r190):r256);
-      long r259=as_type<long>(ulong(r258)*ulong(r258));
-      float r260=float(r259);
+      float r260=float((as_type<long>(ulong(r258)*ulong(r258))));
       bool over262=r258>long(r261) && ulong(r258-long(r261))>4096uL;
       sb|=over262?1u:0u;
       r263=r189;

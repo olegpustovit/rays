@@ -469,7 +469,6 @@ type Guards = Vec<(i64, bool)>;
 struct Gen {
     strand_stats: bool,
     layout: Arc<kernel_layout::T>,
-    fast: bool,
     /// Int registers are 32-bit (`integer32`): a fast compute kernel, never a raster stage.
     int32: bool,
     raster: Option<Raster>,
@@ -621,13 +620,15 @@ impl Gen {
         if self.integer_register(r) {
             return Some(self.int_of(r));
         }
+        // the shared rule (kernel_layout::whole_leaves) decides; the arms below only print what it accepted
+        if !kernel_layout::whole_leaves(&self.layout.view, r, self.int32, &mut Vec::new()) {
+            return None;
+        }
         let instruction = self.layout.view.code[u(r)].clone();
         match Instruction::unguarded(&instruction) {
             Instruction::Convert(Conversion::ToFloat, x) if self.integer_register(*x) => Some(self.int_of(*x)),
-            Instruction::Const(c) if c.is_finite() && c.fract() == 0.0 && c.abs() < if self.int32 { 2147483648.0 } else { 9007199254740992.0 } => {
-                Some(if self.int32 { int_literal(*c as i64) } else { format!("{:.0}L", c) })
-            }
-            Instruction::Binary(op @ (Binary::Add | Binary::Sub | Binary::Mul | Binary::Mod | Binary::Min | Binary::Max), a, b) if self.fast => {
+            Instruction::Const(c) => Some(if self.int32 { int_literal(*c as i64) } else { format!("{:.0}L", c) }),
+            Instruction::Binary(op @ (Binary::Add | Binary::Sub | Binary::Mul | Binary::Mod | Binary::Min | Binary::Max), a, b) => {
                 let wb = self.whole(*b);
                 let wa = self.whole(*a);
                 match (wa, wb) {
@@ -661,9 +662,20 @@ impl Gen {
 
     fn float_of(&mut self, r: i64) -> String {
         if self.integer_register(r) {
-            format!("float({})", self.reg(r))
+            let x = self.reg(r);
+            self.float_range_status(&x);
+            format!("float({x})")
         } else {
             self.reg(r)
+        }
+    }
+
+    /// An Int past 2^24 is not exact as float32: flag it (E_GPU_FLOAT_RANGE, bit 128) instead of rounding it.
+    /// The statement goes before the instruction that converts it, in the same guard scope.
+    fn float_range_status(&mut self, x: &str) {
+        if self.raster.is_some() { return; }
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.code.push_str(&format!("  sb|=(long({x})>16777216L||long({x})<-16777216L)?128u:0u;\n"));
         }
     }
 
@@ -1037,19 +1049,30 @@ impl Gen {
             Instruction::Frame(_) => format!("as_type<float>(uniforms[{}])", self.layout.frames[u(slot)]),
             Instruction::Accumulator(_) => panic!("accumulator in a GPU kernel"),
             Instruction::Binary(Binary::Add | Binary::Sub | Binary::Mul | Binary::Mod | Binary::Min | Binary::Max, _, _)
-                if self.fast && self.whole(slot).is_some() =>
+                if self.whole(slot).is_some() =>
             {
                 format!("float({})", self.whole(slot).unwrap())
             }
             Instruction::Convert(Conversion::Truncate | Conversion::CoerceInt | Conversion::IntegerResult(_) | Conversion::Floor | Conversion::Ceil | Conversion::Round, a)
-                if self.fast && self.whole(*a).is_some() =>
+                if self.whole(*a).is_some() =>
             {
                 self.whole(*a).unwrap()
             }
             Instruction::Binary(op, a, b) => {
                 let fb = self.float_of(*b);
                 let fa = self.float_of(*a);
-                let r = if self.int32 && *op == Binary::Mod { Ok(format!("rays_mod({fa},{fb})")) } else { binary(*op, &fa, &fb) };
+                // In this position, `(float((int(i)))) + x` can be parsed as a cast
+                // to a function type. The functional cast already binds its operand.
+                let left = match Instruction::unguarded(self.code(*a)) {
+                    Instruction::Convert(Conversion::ToFloat, inner)
+                        if matches!(op, Binary::Add | Binary::Sub | Binary::Mul)
+                            && self.integer_register(*inner) && self.inlined[u(*inner)].is_some() =>
+                    {
+                        self.inlined[u(*a)].as_deref().unwrap_or(&fa)
+                    }
+                    _ => &fa,
+                };
+                let r = if self.int32 && *op == Binary::Mod { Ok(format!("rays_mod({left},{fb})")) } else { binary(*op, left, &fb) };
                 self.ok(r)
             }
             Instruction::Unary(op, a) => {
@@ -1567,7 +1590,6 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     let is_raster = raster.is_some();
     let mut g = Gen {
         strand_stats: o.strand_stats,
-        fast,
         int32: fast && raster.is_none(),
         raster,
         unfold: o.unfold,

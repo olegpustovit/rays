@@ -609,26 +609,16 @@ fn integer_float_binary(e: &mut Emitter, operation: Binary, a: i64, b: i64) -> i
 
 
 
+/// Whether a kernel needs 64-bit Int words: an integer register, or a whole-number arithmetic slot the shared
+/// rule rebuilds from integer leaves. `output_checks` is the fast flag, the Int mode both emitters use.
 fn needs_integer(layout: &kernel_layout::T) -> bool {
-    let mut whole = vec![false; layout.view.code.len()];
-    let mut needed = false;
-    for (slot, instruction) in layout.view.code.iter().enumerate() {
+    layout.view.code.iter().enumerate().any(|(slot, instruction)| {
         let instruction = Instruction::unguarded(instruction);
-        let integer = region::integer_register(instruction);
-        whole[slot] = integer
-            || match instruction {
-                Instruction::Const(value) => value.is_finite() && value.fract() == 0.0 && value.abs() < 9007199254740992.0,
-                Instruction::Convert(Conversion::ToFloat, a) => whole[*a as usize],
-                Instruction::Binary(Binary::Add | Binary::Sub | Binary::Mul | Binary::Mod | Binary::Min | Binary::Max, a, b) => whole[*a as usize] && whole[*b as usize],
-                _ => false,
-            };
-        if layout.used[slot]
-            && (integer || matches!(instruction, Instruction::Binary(Binary::Add | Binary::Sub | Binary::Mul | Binary::Mod | Binary::Min | Binary::Max, _, _)) && whole[slot])
-        {
-            needed = true;
-        }
-    }
-    needed
+        layout.used[slot]
+            && (region::integer_register(instruction)
+                || (matches!(instruction, Instruction::Binary(Binary::Add | Binary::Sub | Binary::Mul | Binary::Mod | Binary::Min | Binary::Max, _, _))
+                    && kernel_layout::whole_leaves(&layout.view, slot as i64, layout.output_checks, &mut Vec::new())))
+    })
 }
 
 fn round_float(e: &mut Emitter, op: &Conversion, value: i64) -> i64 {
@@ -1948,8 +1938,9 @@ impl EP {
     fn narrow(&self, slot: i64) -> bool {
         self.layout.narrow[slot as usize]
     }
-    fn known(&self, slot: i64) -> bool {
-        self.narrow(slot) || self.whole[slot as usize].is_some()
+    /// The shared rule (kernel_layout::whole_leaves) in this kernel's Int mode.
+    fn whole_accepts(&self, slot: i64) -> bool {
+        self.narrow(slot) || kernel_layout::whole_leaves(&self.layout.view, slot, self.e.int32, &mut Vec::new())
     }
     fn is_uint32(&self, words: i64) -> bool {
         self.uint32_words.contains(&words)
@@ -1969,9 +1960,21 @@ impl EP {
     }
     fn whole_of(&mut self, slot: i64) -> i64 {
         if self.narrow(slot) {
-            self.widen(slot)
-        } else {
-            self.whole[slot as usize].expect("a known whole value")
+            return self.widen(slot);
+        }
+        if self.integer(slot) {
+            return self.whole[slot as usize].unwrap_or(self.registers[slot as usize]);
+        }
+        // a float-typed whole expression is rebuilt from its integer leaves: its float register is not read
+        match Instruction::unguarded(&self.layout.view.code[slot as usize]).clone() {
+            Instruction::Const(value) => self.e.l(value as i64),
+            Instruction::Convert(_, a) => self.whole_of(a),
+            Instruction::Binary(op, a, b) => {
+                let wa = self.whole_of(a);
+                let wb = self.whole_of(b);
+                integer_float_binary(&mut self.e, op, wa, wb)
+            }
+            _ => panic!("a whole expression with no integer leaves"),
         }
     }
     fn float_of(&mut self, slot: i64) -> i64 {
@@ -1980,6 +1983,14 @@ impl EP {
             self.e.from_long(w)
         } else if self.integer(slot) {
             let r = self.registers[slot as usize];
+            // An Int past 2^24 is not exact as float32: flag it (E_GPU_FLOAT_RANGE, bit 128) instead of rounding it.
+            let limit = self.e.l(16777216);
+            let negative = self.e.l(-16777216);
+            let boolean = self.e.boolean;
+            let high = self.e.compare(173, r, limit);
+            let low = self.e.compare(177, r, negative);
+            let out = self.e.result(boolean, 166, &[high, low]);
+            self.e.record_status(out, 128);
             self.e.from_long(r)
         } else {
             self.registers[slot as usize]
@@ -2023,14 +2034,11 @@ impl EP {
             self.widen(slot)
         } else if self.integer(slot) {
             self.registers[slot as usize]
+        } else if self.whole_accepts(slot) {
+            self.whole_of(slot)
         } else {
-            match self.whole[slot as usize] {
-                Some(value) => value,
-                None => {
-                    let f = self.float_of(slot);
-                    self.to_int(f)
-                }
-            }
+            let f = self.float_of(slot);
+            self.to_int(f)
         }
     }
     fn low(&mut self, slot: i64) -> i64 {
@@ -2365,9 +2373,6 @@ impl EP {
             Instruction::Stage(stage, r) if !raster => self.stage_value(stage, r, integer),
             Instruction::IntFrame(name) if kernel_layout::scene_fact(name) => self.scene_count(name, true),
             Instruction::Const(value) => {
-                if self.e.long.is_some() && value.is_finite() && value.fract() == 0.0 && value.abs() < if self.e.int32 { 2147483648.0 } else { 9007199254740992.0 } {
-                    self.whole[slot as usize] = Some(self.e.l(*value as i64));
-                }
                 self.e.f(*value)
             }
             Instruction::Input(..) | Instruction::IntInput(_) | Instruction::Gather(..) | Instruction::IntGather(..) | Instruction::Stage(..) if raster => match instruction {
@@ -2421,11 +2426,8 @@ impl EP {
             }
             Instruction::Uniform(input, component) => self.e.uniform_float(self.layout.uniforms[*input as usize] + component),
             Instruction::Frame(_) | Instruction::Guarded(..) => panic!("frames and guards are resolved before printing"),
-            Instruction::Binary(op @ (Binary::Add | Binary::Sub | Binary::Mul | Binary::Mod | Binary::Min | Binary::Max), a, b) if self.known(*a) && self.known(*b) => {
-                let wa = self.whole_of(*a);
-                let wb = self.whole_of(*b);
-                let value = integer_float_binary(&mut self.e, *op, wa, wb);
-                self.whole[slot as usize] = Some(value);
+            Instruction::Binary(Binary::Add | Binary::Sub | Binary::Mul | Binary::Mod | Binary::Min | Binary::Max, _, _) if self.whole_accepts(slot) => {
+                let value = self.whole_of(slot);
                 self.e.from_long(value)
             }
             Instruction::Binary(op, a, b) => {
@@ -2554,11 +2556,8 @@ impl EP {
                 let f = self.element(*prepared, *at, 1, 0);
                 self.to_int(f)
             }
-            Instruction::Convert(Conversion::ToFloat, a) => {
-                self.whole[slot as usize] = if self.known(*a) { Some(self.whole_of(*a)) } else { None };
-                self.float_of(*a)
-            }
-            Instruction::Convert(_, a) if self.known(*a) => self.whole_of(*a),
+            Instruction::Convert(Conversion::ToFloat, a) => self.float_of(*a),
+            Instruction::Convert(Conversion::Truncate | Conversion::CoerceInt | Conversion::IntegerResult(_) | Conversion::Floor | Conversion::Ceil | Conversion::Round, a) if self.whole_accepts(*a) => self.whole_of(*a),
             Instruction::Convert(Conversion::Truncate | Conversion::CoerceInt | Conversion::IntegerResult(_), a) => {
                 let f = self.float_of(*a);
                 self.to_int(f)
