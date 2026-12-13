@@ -2070,6 +2070,8 @@ pub mod executor {
         match force_impl(program, o, None, &Counters::default(), live) {
             Err(error) if o.resident.is_some() => {
                 // A failed field closed the shared scope: earlier fields' placeholders are invalid too.
+                // RAYS_FALLBACK_TRACE=1 prints the device error this retry would otherwise hide.
+                if std::env::var_os("RAYS_FALLBACK_TRACE").is_some() { eprintln!("device error before CPU fallback: {} {}", error.code, error.message); }
                 o.resident.as_ref().unwrap().close();
                 if error.code == "E_ARRAY_MEMORY" { return Err(error); }
                 let mut o = o.clone();
