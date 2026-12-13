@@ -10,6 +10,8 @@ thread_local! {
 }
 
 pub fn release_keepalive() {
+    step_trace("release: workspaces");
+    flow_native::workspace_gpu::close_owned_services();
     step_trace("release: clear_thread_state");
     flow_gpu::host::clear_thread_state();
     step_trace("release: release_gpu");
