@@ -526,6 +526,14 @@ fn child_loop_then_panic() {
     }
 }
 
+/// A panic inside the GPU backend's closure, after one good frame, with no GPU error: the unwind alone.
+fn child_panic_inside_backend() {
+    if child_enabled() && common::gpu() {
+        let ws = wg::create(None);
+        wg::with_backend(&ws, true, &mut |_| panic!("deliberate panic inside the GPU backend closure"));
+    }
+}
+
 fn child_failed_cook() {
     if child_enabled() { int_intermediate_is_exact(); }
 }
@@ -536,6 +544,10 @@ fn exit_within_cap_after_normal_return() {
 
 fn exit_within_cap_after_gpu_panic() {
     if !child_enabled() { exits_within_cap("child_loop_then_panic", 101); }
+}
+
+fn exit_within_cap_after_panic_inside_backend() {
+    if !child_enabled() { exits_within_cap("child_panic_inside_backend", 101); }
 }
 
 fn exit_within_cap_after_failed_cook() {
@@ -563,7 +575,9 @@ fn main() {
                                              ("exit_within_cap_after_failed_cook", exit_within_cap_after_failed_cook),
                                              ("child_loop_then_return", child_loop_then_return),
                                              ("child_loop_then_panic", child_loop_then_panic),
-                                             ("child_failed_cook", child_failed_cook)];
+                                             ("child_failed_cook", child_failed_cook),
+                                             ("exit_within_cap_after_panic_inside_backend", exit_within_cap_after_panic_inside_backend),
+                                             ("child_panic_inside_backend", child_panic_inside_backend)];
     if std::env::var("RAYS_SLOW").as_deref() == Ok("1") { cases.push(("source_atlas_full_table_budget", full_table_budget)); }
     common::window::run(&cases);
 }
