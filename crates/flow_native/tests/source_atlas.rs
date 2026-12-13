@@ -336,8 +336,11 @@ fn int_intermediate_is_exact() {
     assert!(after.resident_dispatches > before.resident_dispatches, "the intermediate never ran on the device");
     assert_eq!(after.payload_readback_bytes, before.payload_readback_bytes, "the integer intermediate came back to the host");
     assert_eq!(after.buffer_creations, before.buffer_creations, "warm GPU buffer allocation");
+    step("asserts passed");
     canvas::destroy(&c).unwrap();
+    step("destroyed drawn");
     canvas::destroy(&expected).unwrap();
+    step("destroyed expected");
     step("closing");
     wg::close(&ws);
 }
