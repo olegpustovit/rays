@@ -253,6 +253,14 @@ fn step(name: &str) {
 }
 
 fn int_intermediate_is_exact() {
+    if let Some(path) = std::env::var_os("RAYS_WG_TRACE_FILE") {
+        // The runner drops a timed-out test's stderr: a panic reaches the trace file before the unwind.
+        let path = path.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) { let _ = writeln!(file, "PANIC {info}"); }
+        }));
+    }
     if !common::gpu() { return; }
     let source = r##"(workspace exact_ints
   (graph view :context host (state [old {:zoom 1.0}] {:zoom (+ old.zoom 0.01)}))
