@@ -482,6 +482,66 @@ fn loop_ints(start: i64, refused: bool) {
     wg::close(&ws);
 }
 
+// Exit checks: a GPU case that returns or panics must leave the process within the cap. Each parent runs
+// one child case in its own process (this binary, with RAYS_EXIT_CHILD set, so the child runs only that case).
+const EXIT_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn child_enabled() -> bool {
+    std::env::var_os("RAYS_EXIT_CHILD").is_some()
+}
+
+fn exits_within_cap(case: &str, expected_code: i32) {
+    let exe = std::env::current_exe().expect("this test binary");
+    let mut child = std::process::Command::new(exe)
+        .arg(case)
+        .env("RAYS_EXIT_CHILD", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the child case");
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().expect("the child's status") {
+            assert_eq!(status.code(), Some(expected_code), "{case}: exit code");
+            return;
+        }
+        if started.elapsed() >= EXIT_CAP {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{case}: the process did not exit within {EXIT_CAP:?} of its case ending");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn child_loop_then_return() {
+    if child_enabled() { loop_integer_array_is_exact(); }
+}
+
+fn child_loop_then_panic() {
+    if child_enabled() {
+        loop_integer_array_is_exact();
+        panic!("deliberate panic after a complete GPU case");
+    }
+}
+
+fn child_failed_cook() {
+    if child_enabled() { int_intermediate_is_exact(); }
+}
+
+fn exit_within_cap_after_normal_return() {
+    if !child_enabled() { exits_within_cap("child_loop_then_return", 0); }
+}
+
+fn exit_within_cap_after_gpu_panic() {
+    if !child_enabled() { exits_within_cap("child_loop_then_panic", 101); }
+}
+
+fn exit_within_cap_after_failed_cook() {
+    if !child_enabled() { exits_within_cap("child_failed_cook", 101); }
+}
+
 fn main() {
     let mut cases: Vec<(&str, fn())> = vec![
                                              ("source_atlas_fixture_overview", || view("overview", None, 1.0)),
@@ -497,7 +557,13 @@ fn main() {
                                              ("resident_int_map_is_reused", resident_int_map_is_reused),
                                              ("loop_integer_array_is_exact", loop_integer_array_is_exact),
                                              ("adopted_table_uploads_once", adopted_table_uploads_once),
-                                             ("int_intermediate_is_exact", int_intermediate_is_exact)];
+                                             ("int_intermediate_is_exact", int_intermediate_is_exact),
+                                             ("exit_within_cap_after_normal_return", exit_within_cap_after_normal_return),
+                                             ("exit_within_cap_after_gpu_panic", exit_within_cap_after_gpu_panic),
+                                             ("exit_within_cap_after_failed_cook", exit_within_cap_after_failed_cook),
+                                             ("child_loop_then_return", child_loop_then_return),
+                                             ("child_loop_then_panic", child_loop_then_panic),
+                                             ("child_failed_cook", child_failed_cook)];
     if std::env::var("RAYS_SLOW").as_deref() == Ok("1") { cases.push(("source_atlas_full_table_budget", full_table_budget)); }
     common::window::run(&cases);
 }
