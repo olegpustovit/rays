@@ -1918,7 +1918,7 @@ fn volume_from_resident_points(weighted: bool) {
     flow_gpu::host::close(&host);
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let mut cases: Vec<(&str, fn())> = vec![
         ("gpu_pressure_128_divergence", || pressure_projection_native(128)),
         ("gpu_pressure_256_divergence", || pressure_projection_native(256)),
@@ -1994,5 +1994,5 @@ fn main() {
         cases.push(("gpu_smoke_f32_storage_reference", || smoke_storage_precision(false)));
         cases.push(("gpu_smoke_half_storage_parity", || smoke_storage_precision(true)));
     }
-    common::window::run(&cases);
+    common::window::run(&cases)
 }

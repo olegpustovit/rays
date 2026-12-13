@@ -107,6 +107,6 @@ fn display_producers_publish_resident_images() {
     workspace_gpu::close(&ws);
 }
 
-fn main() {
-    common::window::run(&[("noise_image_is_resolved_and_kept", noise_image_is_resolved_and_kept), ("drawing_resolves_its_images_through_the_owner", drawing_resolves_its_images_through_the_owner), ("display_producers_publish_resident_images", display_producers_publish_resident_images)]);
+fn main() -> std::process::ExitCode {
+    common::window::run(&[("noise_image_is_resolved_and_kept", noise_image_is_resolved_and_kept), ("drawing_resolves_its_images_through_the_owner", drawing_resolves_its_images_through_the_owner), ("display_producers_publish_resident_images", display_producers_publish_resident_images)])
 }

@@ -84,6 +84,6 @@ fn frame() {
     assert!(per_frame <= BUDGET && made == 0, "recursive_signals: {per_frame} allocated bytes (budget {BUDGET}) and {made} GPU buffers a frame");
 }
 
-fn main() {
-    common::window::run(&[("frame_alloc_recursive_signals", frame)]);
+fn main() -> std::process::ExitCode {
+    common::window::run(&[("frame_alloc_recursive_signals", frame)])
 }

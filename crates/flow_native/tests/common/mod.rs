@@ -1,6 +1,6 @@
 //! Native test helpers select Metal or fatal-validation Vulkan (RAYS_BENCH_NO_VALIDATION=1 turns validation off for timing). Tests report device absence explicitly.
 #![allow(dead_code)]
-#[path = "../../../../pxui/tools/t/window_harness.rs"]
+#[path = "window_harness.rs"]
 pub mod window;
 
 use ogpu_core::error::{self, ErrorKind};

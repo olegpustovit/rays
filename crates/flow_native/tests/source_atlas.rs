@@ -577,11 +577,6 @@ fn exit_within_cap_after_panic_inside_backend() {
     if !child_enabled() { exits_within_cap("child_panic_inside_backend", 101); }
 }
 
-/// Experiment: the same panic with the unwind's pump skipped (RAYS_EXPERIMENT_NO_UNWIND_PUMP).
-fn exit_within_cap_after_panic_inside_backend_no_unwind_pump() {
-    if !child_enabled() { exits_within_cap_with("child_panic_inside_backend", 101, &[("RAYS_EXPERIMENT_NO_UNWIND_PUMP", "1")]); }
-}
-
 fn exit_within_cap_after_ws_return() {
     if !child_enabled() { exits_within_cap("child_ws_then_return", 0); }
 }
@@ -598,7 +593,7 @@ fn exit_within_cap_after_failed_cook() {
     if !child_enabled() { exits_within_cap("child_failed_cook", 101); }
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let mut cases: Vec<(&str, fn())> = vec![
                                              ("source_atlas_fixture_overview", || view("overview", None, 1.0)),
                                              ("source_atlas_fixture_zoom", || view("zoom", None, 8.0)),
@@ -622,7 +617,6 @@ fn main() {
                                              ("child_failed_cook", child_failed_cook),
                                              ("exit_within_cap_after_panic_inside_backend", exit_within_cap_after_panic_inside_backend),
                                              ("child_panic_inside_backend", child_panic_inside_backend),
-                                             ("exit_within_cap_after_panic_inside_backend_no_unwind_pump", exit_within_cap_after_panic_inside_backend_no_unwind_pump),
                                              ("exit_within_cap_after_ws_return", exit_within_cap_after_ws_return),
                                              ("child_ws_then_return", child_ws_then_return),
                                              ("exit_within_cap_after_ws_panic", exit_within_cap_after_ws_panic),
@@ -630,7 +624,7 @@ fn main() {
                                              ("exit_within_cap_after_bare_panic", exit_within_cap_after_bare_panic),
                                              ("child_bare_panic", child_bare_panic)];
     if std::env::var("RAYS_SLOW").as_deref() == Ok("1") { cases.push(("source_atlas_full_table_budget", full_table_budget)); }
-    common::window::run(&cases);
+    common::window::run(&cases)
 }
 
 // Explicit qualification uses the generated real table and times completed native frames,
