@@ -1,0 +1,99 @@
+; Two inks collide: a cyan jet from the left and a magenta jet from the right, on a small sop/ink_solve grid.
+; Each jet writes its own channel of the solver's vec3 dye; scene/volume gives each channel its own absorption
+; colour (:dye0_absorption, :dye1_absorption), and the path tracer sums them per voxel, so the overlap mixes
+; subtractively to blue instead of averaging to one ink colour.
+(workspace ink_two_colour
+
+  (defn ink_state :context value [(res : vec3) (origin : vec3) (size : vec3)]
+    (let* [s (volume_shape res origin size)
+           n (grid_count s)
+           zero (exact (map (fn [(i : int)] [0.0 0.0 0.0])
+                            (array/range n :type int)))]
+      {:nx s.nx
+       :ny s.ny
+       :nz s.nz
+       :origin s.origin
+       :size s.size
+       :velocity zero
+       :dye zero
+       :density (exact (map (fn [(i : int)] 0.0) (array/range n :type int)))}))
+
+  ; Two noisy nozzles facing each other; rates per second.
+  (defn ink_jets :context value [(res : vec3) (origin : vec3) (size : vec3) (speed : float) (rate : float)]
+    (let* [s (volume_shape res origin size)
+           nozzle (fn [(p : vec3) (at : vec3)]
+                    (let* [r (+ (length (- p at))
+                                (* 0.03
+                                   (- (noise3 (* p 14.0) :seed 11 :octaves 2) 0.5)))]
+                      (max 0.0 (min 1.0 (/ (- 0.13 r) 0.04)))))
+           left (fn [(p : vec3)] (nozzle p [-0.75 0.06 0.0]))
+           right (fn [(p : vec3)] (nozzle p [0.75 -0.06 0.0]))]
+      {:nx s.nx
+       :ny s.ny
+       :nz s.nz
+       :origin s.origin
+       :size s.size
+       :velocity (exact (grid_map s
+                                  (fn [(p : vec3)]
+                                    (* speed
+                                       [(- (left p) (right p)) (* 0.15 (- (right p) (left p))) 0.0]))))
+       :dye (exact (grid_map s (fn [(p : vec3)] (* rate [(left p) (right p) 0.0]))))}))
+
+  (graph ink :context sop [(nx : float 48.0) (ny : float 32.0) (nz : float 32.0) (speed : float 9.0) (rate : float 6.0) (dt : float 0.04)]
+    (let* [res [nx ny nz]
+           origin [-1.0 -0.66 -0.66]
+           size [2.0 1.33 1.33]]
+      (sop/ink_solve (sop/volume_pack (ink_state res origin size))
+                     (sop/volume_pack (ink_jets res origin size speed rate))
+                     :dt dt
+                     :weight 0.0
+                     :sweeps 16
+                     :tier_b true
+                     :dye_advection "limited")))
+
+  (graph scene :context scene
+    (let* [tank (scene/volume (ref ink)
+                              :name "inks"
+                              :absorption [0.0 0.0 0.0]
+                              :scattering [0.6 0.6 0.6]
+                              :phase 0.4
+                              :density_scale 6.0
+                              :dye0_absorption [7.0 0.9 0.4]
+                              :dye1_absorption [0.5 7.0 1.2])
+           camera (scene/camera :name "main"
+                                :eye [0.0 0.5 3.4]
+                                :target [0.0 0.0 0.0]
+                                :fov 0.62)
+           key (scene/light :name "key"
+                            :shape "Area"
+                            :translate [-2.0 2.6 2.4]
+                            :target [0.0 0.0 0.0]
+                            :color "#fff6ea"
+                            :intensity 60.0
+                            :width 2.4
+                            :height 2.4)
+           sky (scene/world (ref world) :name "studio" :exposure 0.4)]
+      (scene/root (scene/merge tank camera key sky)
+                  :camera camera
+                  :renderer "Path traced"
+                  :bounces 4
+                  :width 640
+                  :height 360
+                  :max_spp 64)))
+
+  (graph world :context world
+    (world/shape (world/gradient :name "studio"
+                                 :zenith [0.95 0.96 0.98]
+                                 :horizon [0.9 0.91 0.94]
+                                 :nadir [0.78 0.8 0.84]
+                                 :sharpness 1)
+                 :name "fill"
+                 :azimuth 3.141592653589793
+                 :elevation 0.35
+                 :width 1.8
+                 :height 1.4
+                 :softness 0.4
+                 :intensity 0.5))
+
+  (graph settings :context settings
+    (settings/config :title "Two ink colours" :width 640 :height 360)))
