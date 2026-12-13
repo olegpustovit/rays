@@ -935,7 +935,7 @@ pub fn resident(gpu: &G::Config, t_: &WorkspaceGpu) -> Option<drawing::Resident>
     let (_, host) = owner(&t_.0).ok()?;
     let show_host = host.clone();
     let show: drawing::Show = Rc::new(move |packed: &Packed, live: &Frame| h::show(&show_host, packed, live));
-    let made = (h::resident(false, gpu.fast, &host), show);
+    let made = (h::resident_drawing(&host), show);
     *t_.0.drawing_resident.borrow_mut() = Some(made.clone());
     Some(made)
 }

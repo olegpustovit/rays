@@ -4001,13 +4001,26 @@ pub fn resident_exact(t: &T) -> HostResidency {
     resident_words(true, true, t, None)
 }
 
+/// A drawing's resident scope: its float scope, which offers an exact scope to `exact()`. core_exec asks only a
+/// drawing with no resident loop (from its plan), so the exact scope is made then, and no idle one is flushed per frame.
+pub fn resident_drawing(t: &T) -> Arc<dyn core_exec::Resident> {
+    let (_, guard) = new_scope(t, false, false, None);
+    Arc::new_cyclic(|executor| HostResident(guard, executor.clone(), Some(ExactOnDemand { host: t.0.id, made: std::sync::Mutex::new(None) })))
+}
+
+/// The exact scope of a drawing's host, made on the first `exact()` call (on the owner thread, where `host_of` finds it).
+struct ExactOnDemand {
+    host: i64,
+    made: std::sync::Mutex<Option<Arc<dyn core_exec::Resident>>>,
+}
+
 fn resident_words(uint32: bool, signed: bool, t: &T, resolve: Option<core_exec::ResolveFn>) -> HostResidency {
     let (_, guard) = new_scope(t, uint32, signed, resolve);
-    HostResidency { executor: Arc::new_cyclic(|executor| HostResident(guard.clone(), executor.clone())), guard, id: t.0.id, t: t.clone() }
+    HostResidency { executor: Arc::new_cyclic(|executor| HostResident(guard.clone(), executor.clone(), None)), guard, id: t.0.id, t: t.clone() }
 }
 
 /// The resident fold's device: the scope, found by its guard, which the last holder dropping ends.
-struct HostResident(Arc<Guard>, std::sync::Weak<HostResident>);
+struct HostResident(Arc<Guard>, std::sync::Weak<HostResident>, Option<ExactOnDemand>);
 
 impl core_exec::Resident for HostResident {
     fn half(&self, v: &Value) -> Result<Option<Value>, Diagnostic> {
@@ -4086,7 +4099,17 @@ impl core_exec::Resident for HostResident {
     }
     fn exact(&self) -> Option<Arc<dyn core_exec::Resident>> {
         scope_of(&self.0).filter(|s| live(&s.t))?;
-        self.1.upgrade().map(|resident| resident as Arc<dyn core_exec::Resident>)
+        match &self.2 {
+            Some(on_demand) => {
+                let mut made = on_demand.made.lock().unwrap();
+                if made.is_none() {
+                    let host = host_of(on_demand.host)?;
+                    *made = Some(resident_exact(&host).executor);
+                }
+                made.clone()
+            }
+            None => self.1.upgrade().map(|resident| resident as Arc<dyn core_exec::Resident>),
+        }
     }
 }
 
