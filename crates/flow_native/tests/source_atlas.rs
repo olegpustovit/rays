@@ -302,10 +302,14 @@ fn int_intermediate_is_exact() {
         step(&format!("frame {k} begin"));
         wg::with_backend(&ws, true, &mut |gpu| {
             let scene = drawing::render_prepared(&prepared, &live(k), size, &drawing::RenderOptions { state: Some(state.clone()), gpu: Some(wg::marks(&ws)), resident: wg::resident(gpu, &ws), ..Default::default() }).unwrap();
+            step(&format!("frame {k} scene built"));
             assert!(drawing::borrows_gpu(&prepared), "mark attributes left the device");
             canvas::render(None, &c, &scene).unwrap();
+            step(&format!("frame {k} canvas rendered"));
         });
+        step(&format!("frame {k} with_backend returned"));
         wg::frame(&ws, None);
+        step(&format!("frame {k} done"));
     };
     let reference_frame = |k: i64| {
         wg::with_backend(&ws, true, &mut |_| {
