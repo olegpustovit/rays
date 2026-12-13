@@ -661,9 +661,20 @@ impl Gen {
 
     fn float_of(&mut self, r: i64) -> String {
         if self.integer_register(r) {
-            format!("float({})", self.reg(r))
+            let x = self.reg(r);
+            self.float_range_status(&x);
+            format!("float({x})")
         } else {
             self.reg(r)
+        }
+    }
+
+    /// An Int past 2^24 is not exact as float32: flag it (E_GPU_FLOAT_RANGE, bit 128) instead of rounding it.
+    /// The statement goes before the instruction that converts it, in the same guard scope.
+    fn float_range_status(&mut self, x: &str) {
+        if self.raster.is_some() { return; }
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.code.push_str(&format!("  sb|=(long({x})>16777216L||long({x})<-16777216L)?128u:0u;\n"));
         }
     }
 
