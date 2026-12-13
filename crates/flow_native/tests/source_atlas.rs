@@ -322,8 +322,10 @@ fn int_intermediate_is_exact() {
     let before = wg::image_stats(&ws).0;
     for k in 4..=7 { frame(k); }
     let after = wg::image_stats(&ws).0;
-    for k in 1..=7 { reference_frame(k); }
+    for k in 1..=7 { step(&format!("reference {k} begin")); reference_frame(k); step(&format!("reference {k} done")); }
+    step("reading drawn");
     let drawn = canvas::pixels(&c).unwrap();
+    step("read drawn");
     assert!(drawn.iter().any(|p| *p != drawn[0]), "nothing drawn");
     // the host's doubles and the device's floats place a rect a hair apart: count only visible differences (a wrong digit moves a rect by tens of pixels)
     let exact = canvas::pixels(&expected).unwrap();
