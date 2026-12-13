@@ -7,7 +7,7 @@
 
 use crate::core_ir::region::{self, Instruction, Loop};
 use crate::packed::{self, host};
-use flow_syntax::packed_ops::{Binary, Comparison, Integer, Unary};
+use flow_syntax::packed_ops::{Binary, Comparison, Conversion, Integer, Unary};
 use flow_syntax::ty::Ty;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
@@ -516,6 +516,67 @@ fn operands(i: &Instruction) -> Vec<i64> {
     }
 }
 
+/// The one rule for a whole-number expression, shared by reachability and both emitters: an integer
+/// register; the float conversion of one; an integral constant within the Int range (32-bit when `int32`, else
+/// 53-bit); or +, -, *, mod, min, max of such. The expression is rebuilt from its integer leaves alone, so the float
+/// registers under it are not read. `out` gets the leaves; it is left as it was when the answer is false.
+pub fn whole_leaves(view: &host::View, r: i64, int32: bool, out: &mut Vec<i64>) -> bool {
+    let mark = out.len();
+    let ok = whole_leaves_at(view, r, int32, out);
+    if !ok {
+        out.truncate(mark);
+    }
+    ok
+}
+
+fn whole_leaves_at(view: &host::View, r: i64, int32: bool, out: &mut Vec<i64>) -> bool {
+    let code = &view.code[r as usize];
+    if region::integer_register(code) {
+        out.push(r);
+        return true;
+    }
+    match Instruction::unguarded(code) {
+        Instruction::Convert(Conversion::ToFloat, x) if region::integer_register(&view.code[*x as usize]) => {
+            out.push(*x);
+            true
+        }
+        Instruction::Const(c) => c.is_finite() && c.fract() == 0.0 && c.abs() < if int32 { 2147483648.0 } else { 9007199254740992.0 },
+        Instruction::Binary(Binary::Add | Binary::Sub | Binary::Mul | Binary::Mod | Binary::Min | Binary::Max, a, b) => {
+            whole_leaves(view, *a, int32, out) && whole_leaves(view, *b, int32, out)
+        }
+        _ => false,
+    }
+}
+
+/// The leaves of a slot that a whole-number consumer rebuilds: an arithmetic slot itself, or the operand of an
+/// integer conversion (Truncate, CoerceInt, IntegerResult, Floor, Ceil, Round). Any other slot reads its operands.
+pub fn whole_expression_leaves(view: &host::View, slot: i64, int32: bool, out: &mut Vec<i64>) -> bool {
+    match Instruction::unguarded(&view.code[slot as usize]) {
+        Instruction::Binary(Binary::Add | Binary::Sub | Binary::Mul | Binary::Mod | Binary::Min | Binary::Max, _, _) => whole_leaves(view, slot, int32, out),
+        Instruction::Convert(Conversion::Truncate | Conversion::CoerceInt | Conversion::IntegerResult(_) | Conversion::Floor | Conversion::Ceil | Conversion::Round, a) => {
+            whole_leaves(view, *a, int32, out)
+        }
+        _ => false,
+    }
+}
+
+/// The registers a slot reads. A rebuilt whole-number expression reads only its integer leaves (strict bound:
+/// the 32-bit one, which every emitter accepts), so reachability never keeps a float register it will not read.
+fn reads(view: &host::View, slot: usize) -> Vec<i64> {
+    let code = &view.code[slot];
+    let mut leaves = Vec::new();
+    if !whole_expression_leaves(view, slot as i64, true, &mut leaves) {
+        return operands(code);
+    }
+    // a guarded value still reads its guard conditions
+    let mut out: Vec<i64> = match code {
+        Instruction::Guarded(guards, _) => guards.iter().map(|(c, _)| *c).collect(),
+        _ => Vec::new(),
+    };
+    out.extend(leaves);
+    out
+}
+
 fn reachable(whole_loops: bool, view: &host::View, dead: &[bool]) -> Vec<bool> {
     let mut used = vec![false; view.code.len()];
     fn mark(whole_loops: bool, view: &host::View, dead: &[bool], used: &mut Vec<bool>, slot: usize) {
@@ -523,7 +584,7 @@ fn reachable(whole_loops: bool, view: &host::View, dead: &[bool]) -> Vec<bool> {
             return;
         }
         used[slot] = true;
-        for r in operands(&view.code[slot]) {
+        for r in reads(view, slot) {
             mark(whole_loops, view, dead, used, r as usize);
         }
         if let Instruction::LoopBegin(loop_) = Instruction::unguarded(&view.code[slot]) {

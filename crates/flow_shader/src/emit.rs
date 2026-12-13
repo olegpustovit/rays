@@ -469,7 +469,6 @@ type Guards = Vec<(i64, bool)>;
 struct Gen {
     strand_stats: bool,
     layout: Arc<kernel_layout::T>,
-    fast: bool,
     /// Int registers are 32-bit (`integer32`): a fast compute kernel, never a raster stage.
     int32: bool,
     raster: Option<Raster>,
@@ -621,13 +620,15 @@ impl Gen {
         if self.integer_register(r) {
             return Some(self.int_of(r));
         }
+        // the shared rule (kernel_layout::whole_leaves) decides; the arms below only print what it accepted
+        if !kernel_layout::whole_leaves(&self.layout.view, r, self.int32, &mut Vec::new()) {
+            return None;
+        }
         let instruction = self.layout.view.code[u(r)].clone();
         match Instruction::unguarded(&instruction) {
             Instruction::Convert(Conversion::ToFloat, x) if self.integer_register(*x) => Some(self.int_of(*x)),
-            Instruction::Const(c) if c.is_finite() && c.fract() == 0.0 && c.abs() < if self.int32 { 2147483648.0 } else { 9007199254740992.0 } => {
-                Some(if self.int32 { int_literal(*c as i64) } else { format!("{:.0}L", c) })
-            }
-            Instruction::Binary(op @ (Binary::Add | Binary::Sub | Binary::Mul | Binary::Mod | Binary::Min | Binary::Max), a, b) if self.fast => {
+            Instruction::Const(c) => Some(if self.int32 { int_literal(*c as i64) } else { format!("{:.0}L", c) }),
+            Instruction::Binary(op @ (Binary::Add | Binary::Sub | Binary::Mul | Binary::Mod | Binary::Min | Binary::Max), a, b) => {
                 let wb = self.whole(*b);
                 let wa = self.whole(*a);
                 match (wa, wb) {
@@ -1048,12 +1049,12 @@ impl Gen {
             Instruction::Frame(_) => format!("as_type<float>(uniforms[{}])", self.layout.frames[u(slot)]),
             Instruction::Accumulator(_) => panic!("accumulator in a GPU kernel"),
             Instruction::Binary(Binary::Add | Binary::Sub | Binary::Mul | Binary::Mod | Binary::Min | Binary::Max, _, _)
-                if self.fast && self.whole(slot).is_some() =>
+                if self.whole(slot).is_some() =>
             {
                 format!("float({})", self.whole(slot).unwrap())
             }
             Instruction::Convert(Conversion::Truncate | Conversion::CoerceInt | Conversion::IntegerResult(_) | Conversion::Floor | Conversion::Ceil | Conversion::Round, a)
-                if self.fast && self.whole(*a).is_some() =>
+                if self.whole(*a).is_some() =>
             {
                 self.whole(*a).unwrap()
             }
@@ -1578,7 +1579,6 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
     let is_raster = raster.is_some();
     let mut g = Gen {
         strand_stats: o.strand_stats,
-        fast,
         int32: fast && raster.is_none(),
         raster,
         unfold: o.unfold,

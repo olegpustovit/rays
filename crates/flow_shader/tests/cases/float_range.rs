@@ -41,7 +41,24 @@ fn spirv() {
     assert!(code.iter().any(|(op, ops)| *op == 43 && ops.last() == Some(&128)), "no E_GPU_FLOAT_RANGE status bit in the SPIR-V");
 }
 
+/// A uint32 output past 2^24 stays an integer word: it is exact, so it must not set E_GPU_FLOAT_RANGE.
+const UINT32_PROGRAM: &str = "(map (fn [(i : int)] (+ (+ 16777217 i) (int t))) (array/range 16 :type int))";
+
+fn uint32_output_is_not_range_checked() {
+    let options = Options { fast: true, uint32_outputs: vec![0], ..Options::default() };
+    let kernel = emit::kernel(&options, &tp::compile(UINT32_PROGRAM)).unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+    assert_eq!(kernel.output_uint32, vec![true]);
+    let source = kernel.source;
+    assert!(!source.contains("?128u:0u"), "a uint32 output sets E_GPU_FLOAT_RANGE:\n{source}");
+    let (bytes, _, _) = kernel.spirv.force().unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+    let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let code = instructions(&words);
+    assert!(!code.iter().any(|(op, ops)| *op == 43 && ops.last() == Some(&128)), "a uint32 output carries the E_GPU_FLOAT_RANGE bit in the SPIR-V");
+}
+
+
 pub const CASES: &[(&str, fn())] = &[
     ("float_range_checks_an_integer_intermediate_in_msl", msl),
     ("float_range_checks_an_integer_intermediate_in_spirv", spirv),
+    ("uint32_output_is_not_range_checked", uint32_output_is_not_range_checked),
 ];

@@ -514,7 +514,7 @@ fragment float4 world_fragment(
           r624=r621;
           for(r623=long(r622);r623<(over623?long(r622):r618);r623++){
   uint r629=0u;
-  float r636=0.0f,r641=0.0f,r648=as_type<float>(0x437f0000u),r659=as_type<float>(0x43800000u),r664=0.0f,r669=0.0f,r671=0.0f,r674=0.0f,r676=0.0f;
+  float r636=0.0f,r641=0.0f,r648=as_type<float>(0x437f0000u),r664=0.0f,r669=0.0f,r671=0.0f,r674=0.0f,r676=0.0f;
   if(r41==0.0f) {
     if(r195==0.0f) {
       if(r492!=0.0f) {
@@ -531,10 +531,9 @@ fragment float4 world_fragment(
               float r643=float(r628);
               float r649=((texture13.read(uint2(r642,r643)).x)*r648);
               long r650=long(round(r649));
-              float r652=((texture13.read(uint2(r642,r643)).y)*r648);
-              long r653=long(round(r652));
-              float r654=round(r652);
+              long r653=long(round((((texture13.read(uint2(r642,r643)).y)*r648))));
               float r655=((texture13.read(uint2(r642,r643)).z)*r648);
+              long r656=long(round(r655));
               r664=((as_type<float>(0x4b7fffffu))==0.0f?0.0f:(((fma((round(r649)),(as_type<float>(0x47800000u)),(float((r653*256L)))))+(round(r655))))/(as_type<float>(0x4b7fffffu)));
             }
             if(r641==0.0f) {
@@ -728,8 +727,7 @@ fragment float4 world_fragment(
               long r964=long(round((sqrt(fabs((buffer2[((r790+r960))*1+0]))))));
               long r965=r964;
               long r967=(((r965<long(r899)?1.0f:0.0f))!=0.0f?long(r899):r965);
-              long r968=as_type<long>(ulong(r967)*ulong(r967));
-              float r969=float(r968);
+              float r969=float((as_type<long>(ulong(r967)*ulong(r967))));
               bool over972=r967>long(r971) && ulong(r967-long(r971))>4096uL;
               sb|=over972?1u:0u;
               r973=r970;
@@ -874,8 +872,7 @@ fragment float4 world_fragment(
               long r1149=long(round((sqrt(fabs((buffer2[((r790+r1145))*1+0]))))));
               long r1150=r1149;
               long r1152=(((r1150<long(r1084)?1.0f:0.0f))!=0.0f?long(r1084):r1150);
-              long r1153=as_type<long>(ulong(r1152)*ulong(r1152));
-              float r1154=float(r1153);
+              float r1154=float((as_type<long>(ulong(r1152)*ulong(r1152))));
               bool over1156=r1152>long(r1155) && ulong(r1152-long(r1155))>4096uL;
               sb|=over1156?1u:0u;
               r1157=r1083;

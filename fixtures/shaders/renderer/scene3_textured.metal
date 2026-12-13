@@ -454,8 +454,7 @@ fragment float4 scene3_textured_fragment(
       long r258=long(round((sqrt(fabs((buffer2[((r92+r254))*1+0]))))));
       long r259=r258;
       long r261=(((r259<long(r193)?1.0f:0.0f))!=0.0f?long(r193):r259);
-      long r262=as_type<long>(ulong(r261)*ulong(r261));
-      float r263=float(r262);
+      float r263=float((as_type<long>(ulong(r261)*ulong(r261))));
       bool over265=r261>long(r264) && ulong(r261-long(r264))>4096uL;
       sb|=over265?1u:0u;
       r266=r192;
