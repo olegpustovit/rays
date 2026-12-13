@@ -916,13 +916,23 @@ These five failures reproduce on pre-volume `afe0b4b8c` with the atlas cases run
 - `source_netwerk_fixture_overview` and `source_netwerk_fixture_zoom` each
   dispatch four extra regions across the still-camera frames. The expected count is zero.
 
-## Windows/Vulkan inherited hangs
+## Windows/Vulkan process exit after a GPU case
 
-These three `flow_native` cases hang on Windows and exceed the 60 s per-test limit when run alone with `RAYS_SLOW=1`, including the retry. The same hang occurs on the Windows-compilable base `5cd9651c9` (checked 2026-12-13 05:4x, locked run, base and branch both 60 s per attempt), so they are inherited, not introduced by the ink work. Each process blocks with almost no CPU time.
+Fixed: a case that fails or returns while a GPU workspace is still open used to hang or abort at process exit.
+The workspace's Vulkan device stayed in the thread's service table, and was dropped at thread-local teardown after
+the C++ runtime had destroyed its mutex statics. `rv_device_destroy` then threw `std::system_error` through a
+Rust frame (abort 0xC0000409). `release_keepalive` now closes the thread's workspaces first
+(`workspace_gpu::close_owned_services`). Regression: the seven `exit_within_cap_*` cases, validation on, each exits
+within 5 s.
 
-- `int_intermediate_is_exact`
-- `loop_integer_array_is_exact`
-- `resident_int_map_is_reused`
+Still open on the same path:
+
+- `resident_int_map_is_reused`: fails with 9 dispatches where 5 are expected (the Mac lane sees the same 9-vs-5 on
+  Metal), then aborts at exit with 0xC0000409. Another thread-local still holds a device after this failure; not
+  identified.
+- `int_intermediate_is_exact`: fails fast with `E_GPU_FLOAT_RANGE` (the integer range check) and exits within the
+  cap. It still fails.
+- `loop_integer_array_is_exact`: passes in the full run.
 
 ## Resident solver validation
 
@@ -953,6 +963,12 @@ These three `flow_native` cases hang on Windows and exceed the 60 s per-test lim
 - `flow_native` `source_atlas_fixture_strata`, `source_atlas_fixture_overview`, `source_atlas_fixture_zoom`, `source_netwerk_fixture_overview` and `source_netwerk_fixture_zoom` fail under `RAYS_SLOW=1 RAYS_BENCH=1` (payload readback, warm resident dispatch or golden pixels at `source_atlas.rs:53/57/62`). They fail the same way at the merge base `19da8c305`, so they predate the branch; not investigated on this branch.
 - `flow_eval` `test_op::every_operator_shape_and_arithmetic` asserts `op::all().len() == 204`, but the table has 205. The extra entry is `ink/transport_plan`, added by `f3dea2a9d` ("Schedule warm ink transport in one GPU submission") without updating the count. Not edited here: the count should change only with a review that the operator is intended for the sweep. Reproduces alone with `cargo t -p flow_eval every_operator_shape_and_arithmetic`.
 - `flow_native` `loop_integer_array_is_exact`, `int_intermediate_is_exact`, `resident_int_map_is_reused` (`source_atlas`), `source_atlas_full_table_budget` and `test_workspace_gpu_service::a_worker_cook_selects_cpu_when_slower_and_reads_back_when_cheaper` fail at the merge base `19da8c305` (dev), run under the GPU lock with `RAYS_BENCH=1 RAYS_SLOW=1`, so they predate this branch. Observed: `loop_integer_array_is_exact` and the two integer resident cases differ from the reference picture; `source_atlas_full_table_budget` reads a wrong integer intermediate (`source_atlas.rs:313`); the worker case counts 6/2/2/2 cost/prepare/run/readback against one dispatch and one readback. Not investigated further on this branch.
+
+- `gpu_lowering_shader_hash_smoke` and `gpu_lowering_shader_hash_ink` (`solver_bench.rs:429`): the lowered shader
+  bytes changed with the integer-to-float range check (smoke 355049639998832594, pinned 15779125677086979262; ink
+  3513142620797715611, pinned 2585701446118121081). Refresh the pins once the final codegen is accepted. The dead-
+  conversion change on `fix-float-range` changes these bytes again.
+- `frame_alloc_recursive_signals`: the resident-loop blocker above.
 
 ## Heavy ink
 
