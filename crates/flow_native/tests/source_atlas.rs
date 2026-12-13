@@ -328,7 +328,9 @@ fn int_intermediate_is_exact() {
     step("read drawn");
     assert!(drawn.iter().any(|p| *p != drawn[0]), "nothing drawn");
     // the host's doubles and the device's floats place a rect a hair apart: count only visible differences (a wrong digit moves a rect by tens of pixels)
+    step("reading expected");
     let exact = canvas::pixels(&expected).unwrap();
+    step("read expected");
     let differ = drawn.iter().zip(exact.iter()).filter(|(a, b)| (a.r - b.r).abs().max((a.g - b.g).abs()).max((a.b - b.b).abs()) > 24).count();
     assert!(differ * 5000 < drawn.len(), "a resident integer intermediate drew another picture: {differ} pixels");
     assert!(after.resident_dispatches > before.resident_dispatches, "the intermediate never ran on the device");
