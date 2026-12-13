@@ -243,6 +243,10 @@ fn reuse_case(source: &str) {
 // An integer intermediate stays on the device exactly: negatives and values up to 2^31 - 1, read
 // by later kernels as values and as indices into another table, drawn as the readback path draws
 // them, with no readback and no allocation in a warm frame.
+fn step(name: &str) {
+    if std::env::var_os("RAYS_WG_TRACE").is_some() { eprintln!("STEP {name}"); }
+}
+
 fn int_intermediate_is_exact() {
     if !common::gpu() { return; }
     let source = r##"(workspace exact_ints
@@ -275,17 +279,22 @@ fn int_intermediate_is_exact() {
                   :fill "#e1d8c0"))))"##;
     let catalog = editor_document::kinds::shared(None).unwrap();
     let doc = editor_document::workspace_doc::of_text(&editor_document::workspace_doc::TextOptions::default(), &catalog, source).unwrap_or_else(|ds| panic!("{ds:?}"));
+    step("doc");
     flow_ir::fallback::reset();
     let lowered = flow_sop::lower::of_checked(None, flow_sop::lower::Options { inputs: Some((*doc.inputs).clone()), ..Default::default() }, &doc.checked).unwrap();
+    step("lowered");
     let ws = wg::create(None);
+    step("ws created");
     let prepare = |gpu| drawing::prepare(&drawing::PrepareOptions { gpu, states: lowered.states.clone(), ..Default::default() }, &lowered.evaluated.plan, &atlas::result(&lowered, "picture")).unwrap();
     // the reference is the host's own evaluation: 64-bit integers, no kernel
     let (prepared, plain) = (prepare(Some(wg::config(&ws, true))), prepare(None));
+    step("prepared");
     let (state, reference) = (e::create_state(), e::create_state());
     let size = (320, 240);
     let (c, expected) = (canvas::create(size.0, size.1).unwrap(), canvas::create(size.0, size.1).unwrap());
     let live = |k: i64| input::Frame { size, frame: k, tick: k, dt: 1. / 60., ..input::at_time(k as f64 / 60.) };
     let frame = |k: i64| {
+        step(&format!("frame {k} begin"));
         wg::with_backend(&ws, true, &mut |gpu| {
             let scene = drawing::render_prepared(&prepared, &live(k), size, &drawing::RenderOptions { state: Some(state.clone()), gpu: Some(wg::marks(&ws)), resident: wg::resident(gpu, &ws), ..Default::default() }).unwrap();
             assert!(drawing::borrows_gpu(&prepared), "mark attributes left the device");
@@ -316,6 +325,7 @@ fn int_intermediate_is_exact() {
     assert_eq!(after.buffer_creations, before.buffer_creations, "warm GPU buffer allocation");
     canvas::destroy(&c).unwrap();
     canvas::destroy(&expected).unwrap();
+    step("closing");
     wg::close(&ws);
 }
 
