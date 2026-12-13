@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Layout as ink_schedule.comp: word 0 count, word 1 clamps, word 2 skipped steps; slot 1 the final copy, slot 2 the seed copy.
+// Layout as ink_schedule.comp: word 0 count, word 1 overflowed steps (retried on the host), word 2 skipped steps.
 kernel void ink_schedule(device const float* extent [[buffer(0)]],
     constant uint* config [[buffer(1)]], device float* predict [[buffer(2)]],
     device float* correct [[buffer(3)]], device uint* groups [[buffer(4)]],
@@ -13,12 +13,12 @@ kernel void ink_schedule(device const float* extent [[buffer(0)]],
     for (uint i = 0; i < slots; ++i) {
         if (rate <= as_type<float>(config[8 + i * 5])) { count = i + 1; break; }
     }
-    uint clamped = 0u;
+    uint overflowed = 0u;
     uint skipped = 0u;
     if (extent[2] != 0.0f || flux_bad[0] != 0u) { count = 0; skipped = 1u; }
-    else if (count == 0u) { count = slots; clamped = 1u; }
+    else if (count == 0u) { overflowed = 1u; }
     last[0] = count;
-    last[1] += clamped;
+    last[1] += overflowed;
     last[2] += skipped;
     const uint scheduled = max(1u, count);
     for (uint j = 0; j < 4; ++j) {

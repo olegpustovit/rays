@@ -4216,7 +4216,7 @@ impl T {
         if new_clamps != 0 {
             self.0.ink_overflows.set(self.0.ink_overflows.get() + u64::from(new_clamps));
             if !self.0.ink_warned.replace(true) {
-                eprintln!("warning: ink transport needed more than {0} substeps on some step; those steps are clamped to {0} (less accurate, the same on replay and on evaluation)", ink::MAX_SUBSTEPS);
+                eprintln!("note: ink transport needed more than {} substeps on some step; those steps retry on the host with their exact count (slower)", ink::MAX_SUBSTEPS);
             }
         }
         if new_skipped != 0 {

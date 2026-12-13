@@ -4,7 +4,8 @@
 use super::*;
 use std::sync::atomic::Ordering::Relaxed;
 
-// Every step records these slots: a step that needs more is clamped to them, and the device counts it.
+// Every step records these slots. A step that needs more is retried on the host with its exact count (no clamp:
+// a clamped donor transport leaves its CFL bound and blows up).
 pub(super) const MAX_SUBSTEPS: u32 = 32;
 const DISPATCH_BYTES: i64 = 12;
 
@@ -91,13 +92,13 @@ impl Scope {
         };
         if let Some((result, history)) = result {
             let count = self.read_count(&result)?;
-            if let Some(counter) = &counter { self.t.note_ink_overflows(counter); }
-            history.store(count as u32, Relaxed);
+            let (_, skipped) = match &counter { Some(counter) => self.t.note_ink_overflows(counter), None => (0, 0) };
+            history.store(if count == 0 { core_exec::INK_SUBSTEPS_OVERFLOW } else { count as u32 }, Relaxed);
             if std::env::var_os("RAYS_INK_SUBSTEPS").is_some() {
                 eprintln!("ink-courant: {count} substeps");
             }
             self.s.borrow_mut().ink_schedule_result = None;
-            if count == 0 {
+            if skipped != 0 {
                 // a non-finite rate or flux: the device copied the seed, so the step kept its input dye
                 return Err(value::fail("E_NONFINITE", "Ink transport read a non-finite rate or flux; that step kept its input dye."));
             }

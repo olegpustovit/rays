@@ -2072,6 +2072,8 @@ pub mod executor {
                 // A failed field closed the shared scope: earlier fields' placeholders are invalid too.
                 // RAYS_FALLBACK_TRACE=1 prints the device error this retry would otherwise hide.
                 if std::env::var_os("RAYS_FALLBACK_TRACE").is_some() { eprintln!("device error before CPU fallback: {} {}", error.code, error.message); }
+                // A non-finite flux is the answer, not a failure to retry on the CPU (the CPU would read NaN as an index); the scope stays open for the caller.
+                if error.code == "E_NONFINITE" { return Err(error); }
                 o.resident.as_ref().unwrap().close();
                 if error.code == "E_ARRAY_MEMORY" { return Err(error); }
                 let mut o = o.clone();

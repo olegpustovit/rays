@@ -7,7 +7,7 @@ layout(set = 0, binding = 3, std430) writeonly buffer Correct { float correct[];
 layout(set = 0, binding = 4, std430) writeonly buffer Groups { uint groups[]; };
 layout(set = 0, binding = 5, std430) readonly buffer Tiles { uint tiles[]; };
 // Word 0: this step's substep count (0 when the step is skipped).
-// Word 1: the number of steps that needed more substeps than the slots (clamped to them).
+// Word 1: the number of steps that needed more substeps than the slots (the host retries them).
 // Word 2: the number of steps skipped for a non-finite rate or flux.
 layout(set = 0, binding = 6, std430) buffer Last { uint last[]; };
 // Word 0: 1 when ink_flux_check found a non-finite flux component (zeroed before that dispatch).
@@ -19,13 +19,14 @@ void main() {
     for (uint i = 0; i < slots; ++i) {
         if (rate <= uintBitsToFloat(config[8 + i * 5])) { count = i + 1; break; }
     }
-    uint clamped = 0u;
+    uint overflowed = 0u;
     uint skipped = 0u;
-    // A non-finite rate or flux skips the step: its output is the seed copy below.
+    // A non-finite rate or flux skips the step (output: the seed copy below). A step needing more than the slots is not
+    // evaluated here: count 0 hands it to the host, which retries it with its exact count.
     if (extent[2] != 0.0 || flux_bad[0] != 0u) { count = 0; skipped = 1u; }
-    else if (count == 0u) { count = slots; clamped = 1u; }
+    else if (count == 0u) { overflowed = 1u; }
     last[0] = count;
-    last[1] += clamped;
+    last[1] += overflowed;
     last[2] += skipped;
     const uint scheduled = max(1u, count);
     for (uint j = 0; j < 4; ++j) {

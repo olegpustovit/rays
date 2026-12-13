@@ -95,8 +95,7 @@
       (let* [rate (reduce (fn [(a : float) (b : float)] (max a b)) 0.0 (exact rates))
              courant (* dt rate)
              minimum (if (and limited (> courant 0.5)) 2 1)
-             ; Substeps past the device's slots clamp to them on both paths (the device counts the clamp).
-             steps (min 32 (max minimum (ceil (if limited (/ courant 0.95) courant))))
+             steps (max minimum (ceil (if limited (/ courant 0.95) courant)))
              step (/ dt (float steps))
              ratio (/ step h)]
         (if limited
