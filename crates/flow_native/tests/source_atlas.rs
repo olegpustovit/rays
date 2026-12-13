@@ -539,6 +539,28 @@ fn child_panic_inside_backend() {
     }
 }
 
+/// A workspace and one empty GPU backend entry, no panic: the workspace's own teardown at exit.
+fn child_ws_then_return() {
+    if child_enabled() && common::gpu() {
+        let ws = wg::create(None);
+        wg::with_backend(&ws, true, &mut |_| {});
+    }
+}
+
+/// The same, then a panic outside with_backend.
+fn child_ws_then_panic() {
+    if child_enabled() && common::gpu() {
+        let ws = wg::create(None);
+        wg::with_backend(&ws, true, &mut |_| {});
+        panic!("deliberate panic after an empty backend entry");
+    }
+}
+
+/// A panic with no GPU and no workspace at all: the exit path on its own.
+fn child_bare_panic() {
+    if child_enabled() { panic!("deliberate bare panic"); }
+}
+
 fn child_failed_cook() {
     if child_enabled() { int_intermediate_is_exact(); }
 }
@@ -558,6 +580,18 @@ fn exit_within_cap_after_panic_inside_backend() {
 /// Experiment: the same panic with the unwind's pump skipped (RAYS_EXPERIMENT_NO_UNWIND_PUMP).
 fn exit_within_cap_after_panic_inside_backend_no_unwind_pump() {
     if !child_enabled() { exits_within_cap_with("child_panic_inside_backend", 101, &[("RAYS_EXPERIMENT_NO_UNWIND_PUMP", "1")]); }
+}
+
+fn exit_within_cap_after_ws_return() {
+    if !child_enabled() { exits_within_cap("child_ws_then_return", 0); }
+}
+
+fn exit_within_cap_after_ws_panic() {
+    if !child_enabled() { exits_within_cap("child_ws_then_panic", 101); }
+}
+
+fn exit_within_cap_after_bare_panic() {
+    if !child_enabled() { exits_within_cap("child_bare_panic", 101); }
 }
 
 fn exit_within_cap_after_failed_cook() {
@@ -588,7 +622,13 @@ fn main() {
                                              ("child_failed_cook", child_failed_cook),
                                              ("exit_within_cap_after_panic_inside_backend", exit_within_cap_after_panic_inside_backend),
                                              ("child_panic_inside_backend", child_panic_inside_backend),
-                                             ("exit_within_cap_after_panic_inside_backend_no_unwind_pump", exit_within_cap_after_panic_inside_backend_no_unwind_pump)];
+                                             ("exit_within_cap_after_panic_inside_backend_no_unwind_pump", exit_within_cap_after_panic_inside_backend_no_unwind_pump),
+                                             ("exit_within_cap_after_ws_return", exit_within_cap_after_ws_return),
+                                             ("child_ws_then_return", child_ws_then_return),
+                                             ("exit_within_cap_after_ws_panic", exit_within_cap_after_ws_panic),
+                                             ("child_ws_then_panic", child_ws_then_panic),
+                                             ("exit_within_cap_after_bare_panic", exit_within_cap_after_bare_panic),
+                                             ("child_bare_panic", child_bare_panic)];
     if std::env::var("RAYS_SLOW").as_deref() == Ok("1") { cases.push(("source_atlas_full_table_budget", full_table_budget)); }
     common::window::run(&cases);
 }
