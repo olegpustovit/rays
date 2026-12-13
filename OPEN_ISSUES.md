@@ -989,3 +989,16 @@ These three `flow_native` cases hang on Windows and exceed the 60 s per-test lim
   all three runs. The coordinator's Metal baseline was 93/93.
 - The private CPU walker needs host-accessible volume tables. Native
   device-resident scene rendering continues to run its own parity case.
+
+## Windows/Vulkan process exit after a GPU case
+
+Fixed: a case that returns or fails while a GPU workspace is still open used to hang or abort at process exit.
+The workspace's Vulkan device stayed in the thread's service table and was dropped at thread-local teardown, after
+the C++ runtime had destroyed its mutex statics. `rv_device_destroy` then threw `std::system_error` through a Rust
+frame (abort 0xC0000409). `release_keepalive` now closes the thread's workspaces first
+(`workspace_gpu::close_owned_services`). Regression, validation on, each under 5 s:
+`exit_within_cap_after_ws_return`, `_ws_panic`, `_panic_inside_backend`, `_bare_panic`.
+
+Not in this branch: the loop and failed-cook exit children (`child_loop_then_return`, `child_loop_then_panic`,
+`child_failed_cook`). They call the integer-range checks, which come with the codegen change; without it they run
+past the 5 s cap on Windows.

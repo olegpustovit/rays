@@ -433,6 +433,90 @@ fn loop_ints(start: i64, refused: bool) {
     wg::close(&ws);
 }
 
+// Exit checks: a GPU case that returns or panics must leave the process within the cap. Each parent runs
+// one child case in its own process (this binary, with RAYS_EXIT_CHILD set, so the child runs only that case).
+const EXIT_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn child_enabled() -> bool {
+    std::env::var_os("RAYS_EXIT_CHILD").is_some()
+}
+
+fn exits_within_cap(case: &str, expected_code: i32) {
+    exits_within_cap_with(case, expected_code, &[]);
+}
+
+fn exits_within_cap_with(case: &str, expected_code: i32, extra: &[(&str, &str)]) {
+    let exe = std::env::current_exe().expect("this test binary");
+    let mut command = std::process::Command::new(exe);
+    command.arg(case).env("RAYS_EXIT_CHILD", "1");
+    for (key, value) in extra { command.env(key, value); }
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the child case");
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().expect("the child's status") {
+            assert_eq!(status.code(), Some(expected_code), "{case}: exit code");
+            return;
+        }
+        if started.elapsed() >= EXIT_CAP {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{case}: the process did not exit within {EXIT_CAP:?} of its case ending");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// A panic inside the GPU backend's closure, after one good frame, with no GPU error: the unwind alone.
+fn child_panic_inside_backend() {
+    if child_enabled() && common::gpu() {
+        let ws = wg::create(None);
+        wg::with_backend(&ws, true, &mut |_| panic!("deliberate panic inside the GPU backend closure"));
+    }
+}
+
+/// A workspace and one empty GPU backend entry, no panic: the workspace's own teardown at exit.
+fn child_ws_then_return() {
+    if child_enabled() && common::gpu() {
+        let ws = wg::create(None);
+        wg::with_backend(&ws, true, &mut |_| {});
+    }
+}
+
+/// The same, then a panic outside with_backend.
+fn child_ws_then_panic() {
+    if child_enabled() && common::gpu() {
+        let ws = wg::create(None);
+        wg::with_backend(&ws, true, &mut |_| {});
+        panic!("deliberate panic after an empty backend entry");
+    }
+}
+
+/// A panic with no GPU and no workspace at all: the exit path on its own.
+fn child_bare_panic() {
+    if child_enabled() { panic!("deliberate bare panic"); }
+}
+
+fn exit_within_cap_after_panic_inside_backend() {
+    if !child_enabled() { exits_within_cap("child_panic_inside_backend", 101); }
+}
+
+fn exit_within_cap_after_ws_return() {
+    if !child_enabled() { exits_within_cap("child_ws_then_return", 0); }
+}
+
+fn exit_within_cap_after_ws_panic() {
+    if !child_enabled() { exits_within_cap("child_ws_then_panic", 101); }
+}
+
+fn exit_within_cap_after_bare_panic() {
+    if !child_enabled() { exits_within_cap("child_bare_panic", 101); }
+}
+
 fn main() {
     let mut cases: Vec<(&str, fn())> = vec![
                                              ("source_atlas_fixture_overview", || view("overview", None, 1.0)),
@@ -448,7 +532,15 @@ fn main() {
                                              ("resident_int_map_is_reused", resident_int_map_is_reused),
                                              ("loop_integer_array_is_exact", loop_integer_array_is_exact),
                                              ("adopted_table_uploads_once", adopted_table_uploads_once),
-                                             ("int_intermediate_is_exact", int_intermediate_is_exact)];
+                                             ("int_intermediate_is_exact", int_intermediate_is_exact),
+                                             ("exit_within_cap_after_panic_inside_backend", exit_within_cap_after_panic_inside_backend),
+                                             ("exit_within_cap_after_ws_return", exit_within_cap_after_ws_return),
+                                             ("exit_within_cap_after_ws_panic", exit_within_cap_after_ws_panic),
+                                             ("exit_within_cap_after_bare_panic", exit_within_cap_after_bare_panic),
+                                             ("child_panic_inside_backend", child_panic_inside_backend),
+                                             ("child_ws_then_return", child_ws_then_return),
+                                             ("child_ws_then_panic", child_ws_then_panic),
+                                             ("child_bare_panic", child_bare_panic)];
     if std::env::var("RAYS_SLOW").as_deref() == Ok("1") { cases.push(("source_atlas_full_table_budget", full_table_budget)); }
     common::window::run(&cases);
 }
