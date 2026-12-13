@@ -10,9 +10,20 @@ thread_local! {
 }
 
 pub fn release_keepalive() {
+    step_trace("release: clear_thread_state");
     flow_gpu::host::clear_thread_state();
+    step_trace("release: release_gpu");
     if let Some(lease) = KEEP.with(|k| k.borrow_mut().take()) {
         ::renderer::renderer::release_gpu(&lease);
+    }
+    step_trace("release: done");
+}
+
+/// RAYS_WG_TRACE_FILE gets each step of the release (a hang shows as the last line).
+fn step_trace(name: &str) {
+    if let Some(path) = std::env::var_os("RAYS_WG_TRACE_FILE") {
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) { let _ = writeln!(file, "STEP {name}"); }
     }
 }
 

@@ -1581,6 +1581,14 @@ pub fn gpu_shared(value: &Gpu) -> bool {
     value.0.shared
 }
 
+/// RAYS_WG_TRACE_FILE gets each step of a GPU release (diagnostic: a hang at teardown shows as its last line).
+fn release_step(name: &str) {
+    if let Some(path) = std::env::var_os("RAYS_WG_TRACE_FILE") {
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) { let _ = writeln!(file, "STEP {name}"); }
+    }
+}
+
 pub fn release_gpu(value: &Gpu) {
     if !value.0.released.get() {
         let owned: Vec<GpuMarks> = value
@@ -1595,9 +1603,12 @@ pub fn release_gpu(value: &Gpu) {
         for marks_ in &owned {
             close_gpu_marks(marks_);
         }
+        release_step("release_gpu: marks closed");
         value.0.released.set(true);
         let _ = backend::destroy_queue(&value.0.queue);
+        release_step("release_gpu: queue destroyed");
         release_device(value.0.shared, &value.0.owner);
+        release_step("release_gpu: device released");
     }
 }
 
