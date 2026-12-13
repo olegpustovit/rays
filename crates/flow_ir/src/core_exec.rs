@@ -3124,7 +3124,8 @@ pub fn execute(prepared: &Prepared, live: &Frame, o: &Options) -> Result<Value, 
         Some(r) => match result {
             Ok(_) => result,
             // E_NONFINITE is the step's answer: a walker rerun would read the NaN as an index (E_ARRAY_RANGE).
-            Err(d) if d.code == "E_CORE_RESIDENT" || d.code == "E_NONFINITE" => Err(d),
+            // On the device only a resident overflow means "can't run resident"; any other device error is the answer.
+            Err(d) if o.resident.is_some() && !is_resident_overflow(&d) => Err(d),
             Err(d) if d.code == "cancelled" || d.code == "E_CANCELLED" || o.strict || o.resolve.is_some() || !o.rerun_on_error => {
                 Err(d)
             }

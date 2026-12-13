@@ -93,15 +93,16 @@ impl Scope {
         if let Some((result, history)) = result {
             let count = self.read_count(&result)?;
             let (_, skipped) = match &counter { Some(counter) => self.t.note_ink_overflows(counter), None => (0, 0) };
-            history.store(if count == 0 { core_exec::INK_SUBSTEPS_OVERFLOW } else { count as u32 }, Relaxed);
             if std::env::var_os("RAYS_INK_SUBSTEPS").is_some() {
                 eprintln!("ink-courant: {count} substeps");
             }
             self.s.borrow_mut().ink_schedule_result = None;
             if skipped != 0 {
-                // a non-finite rate or flux: the device copied the seed, so the step kept its input dye
+                // a non-finite rate or flux: the device copied the seed, so the step kept its input dye. Not a retry.
                 return Err(value::fail("E_NONFINITE", "Ink transport read a non-finite rate or flux; that step kept its input dye."));
             }
+            // count 0 without a skip is a step needing more substeps than the slots: the host retries it exactly
+            history.store(if count == 0 { core_exec::INK_SUBSTEPS_OVERFLOW } else { count as u32 }, Relaxed);
         } else if pending {
             // A declined packed kernel cannot evaluate with unwritten device parameters.
             self.s.borrow_mut().ink_transport = None;
