@@ -133,6 +133,18 @@ pub mod volume {
                 fl("octave_falloff", "Octave falloff", "Look", 0.5, 0., 1., Some(0.), Some(1.)),
                 int("light_resolution", "Light grid resolution", "Quality", rvolume::LIGHT_RESOLUTION_MAX, 16, 256, Some(2), Some(rvolume::MAX_LIGHT_RESOLUTION)),
             ]);
+            // :dye0_absorption [r g b] .. :dye2_absorption: the RGB absorption of each channel of the vec3 dye grid
+            fields.extend([
+                ("dye0_absorption_r", "Dye 1 absorption R"),
+                ("dye0_absorption_g", "Dye 1 absorption G"),
+                ("dye0_absorption_b", "Dye 1 absorption B"),
+                ("dye1_absorption_r", "Dye 2 absorption R"),
+                ("dye1_absorption_g", "Dye 2 absorption G"),
+                ("dye1_absorption_b", "Dye 2 absorption B"),
+                ("dye2_absorption_r", "Dye 3 absorption R"),
+                ("dye2_absorption_g", "Dye 3 absorption G"),
+                ("dye2_absorption_b", "Dye 3 absorption B"),
+            ].map(|(n, l)| fl(n, l, "Dyes", 0., 0., 20., Some(0.), None)));
             schema_of(fields)
         })
         .clone()
@@ -145,7 +157,7 @@ pub mod volume {
         kind_make(
             "volume",
             "Volume",
-            "Place a cooked volume in the scene. Requires a scalar density grid; emission uses an optional scalar temperature grid.",
+            "Place a cooked volume in the scene. Requires a scalar density grid; emission uses an optional scalar temperature grid. Dye absorption colours each channel of an optional vec3 dye grid (the ink solver's) for the path tracer.",
             &["Object"],
             &parameters_schema(),
         )
@@ -184,6 +196,7 @@ pub mod volume {
             flow_frequency: r.f("flow_frequency"),
             flow_phase: r.f("flow_phase"),
             flow_per_sample: r.b("flow_per_sample"),
+            dye_absorption: [0, 1, 2].map(|i| vec3::create(r.f(&format!("dye{i}_absorption_r")), r.f(&format!("dye{i}_absorption_g")), r.f(&format!("dye{i}_absorption_b")))),
             ..medium
         })
     }

@@ -125,6 +125,7 @@ pub fn table_types(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
         ("volmajorants", array_of(Ty::Float)),
     ]).into_iter().flatten()).chain((f.volume && f.volume_emission).then(|| ("voltemperature", array_of(Ty::Float))))
     .chain((f.volume && f.volume_flow).then(|| ("volflow", array_of(Ty::Float))))
+    .chain((f.volume && f.volume_dye).then(|| [("voldye", array_of(Ty::Float)), ("voldyemajorants", array_of(Ty::Float))]).into_iter().flatten())
 }
 
 fn inputs(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
@@ -142,7 +143,8 @@ fn inputs(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
     .chain((f.volume && f.volume_dual).then_some([("volgback", Ty::Float), ("volmix", Ty::Float)]).into_iter().flatten())
 }
 
-fn scene_ops(f: &Facts) -> Vec<Op> {
+/// The placeholder ops of a specialization's uniforms and tables (tests bind volume tables through them).
+pub fn scene_ops(f: &Facts) -> Vec<Op> {
     inputs(f).map(|(name, ty)| placeholder_op(name, ty)).collect()
 }
 
@@ -219,6 +221,8 @@ pub struct Facts {
     pub volume_hardware: bool,
     pub volume_blackbody: bool,
     pub volume_dual: bool,
+    /// per-voxel RGB dye absorption (`volume::Volume::dye_absorption`)
+    pub volume_dye: bool,
 }
 
 /// The kernels, in two sets checked apart: an accumulation frame's, and a preview's (when the camera moves).
@@ -266,7 +270,8 @@ fn text_set(f: &Facts, preview_set: bool, wave: bool) -> Result<String, String> 
         let (gback, mix) = if f.volume_dual { ("volgback", "volmix") } else { ("0.", "0.") };
         let look = format!("{{:hardware {} :cubic {} :remap {} :floor {floor} :gamma {gamma} :blackbody {blackbody} :kelvin {kelvin} :dual {} :g2 {gback} :mix {mix}}}", f.volume_hardware, f.volume_cubic, f.volume_remap, f.volume_dual);
         let flow = if f.volume_flow { "{:active true :offsets volflow :size volflowsize :frequency volflowfreq :phase volflowphase :strength volflowstrength}" } else { "(medium-plain-flow voldensity)" };
-        format!(" :medium {{:shape (volume_shape volres volorigin volsize) :density voldensity :majorants volmajorants :absorption volabsorption :scattering volscattering :spectral {} :g volg :emits {} :temperature {temperature} :emission {emission} :threshold {threshold} :emit-direct {direct} :flow {flow} :look {look}}}", f.volume_spectral, f.volume_emission)
+        let dye = if f.volume_dye { "{:active true :absorb voldye :majorants voldyemajorants}" } else { "{:active false :absorb voldensity :majorants voldensity}" };
+        format!(" :medium {{:shape (volume_shape volres volorigin volsize) :density voldensity :majorants volmajorants :absorption volabsorption :scattering volscattering :spectral {} :g volg :emits {} :temperature {temperature} :emission {emission} :threshold {threshold} :emit-direct {direct} :dye {dye} :flow {flow} :look {look}}}", f.volume_spectral, f.volume_emission)
     } else {
         String::new()
     };
@@ -543,6 +548,7 @@ fn check_sketch_here() -> Result<(), String> {
         volume_hardware: false,
         volume_blackbody: false,
         volume_dual: false,
+        volume_dye: false,
     };
     let forms = syntax::parse(&text(&f, false)).map_err(|d| rays_diagnostic::to_string(&d))?;
     match w::check(&ops(), false, true, None, &catalog(), &forms) {
@@ -603,7 +609,17 @@ fn front(job: &mut FrontJob, name: &str) -> Result<FrontResult, String> {
     let residual = deferred(name, bound, &inputs, result)?;
     let term = e::residual::residual_view(residual).map_err(|d| rays_diagnostic::to_string(&d))?.term;
     let template = packed::compile_template(&packed::CompileOptions::default(), residual, &term).ok_or_else(|| format!("path tracer kernel {name} has no device template"))?;
+    let slots: Vec<Option<(String, Ty)>> = phost::uniform_shapes(&template)
+        .iter()
+        .map(|shape| match shape {
+            phost::Shape::Value(v) => job.values.iter().find(|(_, (_, p))| same_placeholder(p, v)).map(|(n, (ty, _))| (n.clone(), ty.clone())),
+            _ => None,
+        })
+        .collect();
+    // the dye table is binary16 on the device (`volume::Dye::table` rounds the host values alike)
+    let half_tables = slots.iter().enumerate().filter(|(_, s)| s.as_ref().is_some_and(|(n, _)| n == "voldye")).map(|(i, _)| i as i64).collect();
     let options = emit::Options {
+        half_tables,
         spirv: job.vulkan,
         fast: true,
         instanced: job.facts.instanced,
@@ -617,13 +633,6 @@ fn front(job: &mut FrontJob, name: &str) -> Result<FrontResult, String> {
     };
     let msl = emit::kernel(&options, &template).map_err(|d| format!("{name}: {}", rays_diagnostic::to_string(&d)))?;
     let base = phost::prepare(&template, &phost::PrepareOptions { fast: true, ..Default::default() }, &input::at_time(0.)).map_err(|d| format!("{name}: {}", rays_diagnostic::to_string(&d)))?;
-    let slots = phost::uniform_shapes(&template)
-        .iter()
-        .map(|shape| match shape {
-            phost::Shape::Value(v) => job.values.iter().find(|(_, (_, p))| same_placeholder(p, v)).map(|(n, (ty, _))| (n.clone(), ty.clone())),
-            _ => None,
-        })
-        .collect();
     if std::env::var_os("RAYS_PT_TIME").is_some() {
         eprintln!("pt front {name}: check+static {:.2}s total {:.2}s", check_done.as_secs_f64(), started.elapsed().as_secs_f64());
     }

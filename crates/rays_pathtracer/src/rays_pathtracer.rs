@@ -153,7 +153,7 @@ pub enum Queued {
     Move(Mesh),
 }
 
-pub use crate::volume::{SceneVolume, Temperature, Volume};
+pub use crate::volume::{Dye, SceneVolume, Temperature, Volume};
 
 struct VolumeTables {
     description: Volume,
@@ -162,6 +162,8 @@ struct VolumeTables {
     temperature: Option<Buffer>,
     flow: Option<Buffer>,
     sampled_density: Option<crate::volume_prepare::SampledDensity>,
+    /// the binary16 dye absorption table and its brick bounds
+    dye: Option<(Buffer, Buffer)>,
     // Keeps a borrowed solver temperature buffer alive through the last trace.
     source: Option<rays::volume::Volume>,
 }
@@ -172,6 +174,7 @@ impl VolumeTables {
         let _ = b::destroy_buffer(&self.majorants);
         if self.source.is_none() && let Some(t) = &self.temperature { let _ = b::destroy_buffer(t); }
         if let Some(flow) = &self.flow { let _ = b::destroy_buffer(flow); }
+        if let Some((dye, bounds)) = &self.dye { let _ = b::destroy_buffer(dye); let _ = b::destroy_buffer(bounds); }
     }
 }
 
@@ -1468,6 +1471,7 @@ fn lisp_facts(t: &PathTracer) -> lisp_kernel::Facts {
         volume_remap: t.volume.as_ref().is_some_and(|v| v.description.look.remaps()),
         volume_blackbody: t.volume.as_ref().is_some_and(|v| v.description.look.ramp == rays::volume::Ramp::Blackbody),
         volume_dual: t.volume.as_ref().is_some_and(|v| v.description.look.phase_mix > 0.),
+        volume_dye: t.volume.as_ref().is_some_and(|v| v.dye.is_some()),
     }
 }
 
@@ -1638,6 +1642,10 @@ fn lisp_table(t: &PathTracer, tables: &crate::mesh_build::Tables, geo: &Buffer, 
         "cols" => (t.gpu.colors.clone(), count(&t.gpu.colors, 12)),
         "uvs" => (tables.uv.clone(), count(&tables.uv, 8)),
         "texels" => (tables.textures.clone(), count(&tables.textures, 4)),
+        "voldye" | "voldyemajorants" => {
+            let (dye, bounds) = t.volume.as_ref().and_then(|v| v.dye.as_ref()).expect("dye table");
+            if name == "voldye" { (dye.clone(), count(dye, 2)) } else { (bounds.clone(), count(bounds, 4)) }
+        }
         "voldensity" | "volmajorants" | "voltemperature" | "volflow" => {
             let v = t.volume.as_ref().expect("volume table");
             let table = match name {
@@ -2010,7 +2018,7 @@ pub fn set_volume(t: &mut PathTracer, volume: Option<&Volume>) -> Result<(), Str
         let flow = match upload_volume_flow(&t.device, v) {
             Ok(buffer) => buffer,
             Err(error) => {
-                VolumeTables { description: v.clone(), density: Some(density), majorants, temperature, flow: None, sampled_density: None, source: None }.destroy();
+                VolumeTables { description: v.clone(), density: Some(density), majorants, temperature, flow: None, sampled_density: None, dye: None, source: None }.destroy();
                 return Err(error);
             }
         };
@@ -2023,7 +2031,9 @@ pub fn set_volume(t: &mut PathTracer, volume: Option<&Volume>) -> Result<(), Str
         } else {
             Some(density)
         };
-        Some(VolumeTables { description: v.clone(), density, majorants, temperature, flow, sampled_density, source: None })
+        let mut tables = VolumeTables { description: v.clone(), density, majorants, temperature, flow, sampled_density, dye: None, source: None };
+        upload_dye(&t.device, &mut tables)?;
+        Some(tables)
     } else if t.volume.is_some() {
         None
     } else {
@@ -2038,6 +2048,24 @@ fn upload_volume_values(device: &b::Device, label: &str, values: &[f64]) -> Resu
     bytes.try_reserve_exact(values.len() * 4).map_err(|_| "path tracer volume upload allocation failed")?;
     for &value in values { add_f32(&mut bytes, value); }
     shared(device, label, &bytes)
+}
+
+/// The dye tables of a dyed medium; on failure the tables are destroyed.
+fn upload_dye(device: &b::Device, tables: &mut VolumeTables) -> Result<(), String> {
+    let uploaded = tables.description.dye_tables().and_then(|dye| dye.map(|(table, bounds)| {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(table.len() * 2).map_err(|_| "path tracer dye upload allocation failed")?;
+        for &value in &table { bytes.extend_from_slice(&rays::volume::half_of_float(value).to_le_bytes()); }
+        let dye = shared(device, "pathtracer-dye", &bytes)?;
+        match upload_volume_values(device, "pathtracer-dye-majorants", &bounds) {
+            Ok(bounds) => Ok((dye, bounds)),
+            Err(error) => { let _ = b::destroy_buffer(&dye); Err(error) }
+        }
+    }).transpose());
+    match uploaded {
+        Ok(dye) => { tables.dye = dye; Ok(()) }
+        Err(error) => { tables.destroy(); Err(error) }
+    }
 }
 
 fn upload_volume_flow(device: &b::Device, volume: &Volume) -> Result<Option<Buffer>, String> {
@@ -2081,9 +2109,12 @@ pub fn set_scene_volume(t: &mut PathTracer, volume: Option<&SceneVolume>) -> Res
         volume.description.flow = None;
         let (density, majorants) = t.volume_prepare.as_ref().unwrap().prepare(&t.device, &t.queue, &volume, &baked.density)?;
         let temperature = volume.description.temperature.as_ref().and_then(|_| baked.temperature.take());
-        install_volume(t, Some(VolumeTables {
-            description: volume.description, density: Some(density), majorants, temperature, flow: None, sampled_density: None, source: None,
-        }));
+        volume.description.dye = volume.dye();
+        let mut tables = VolumeTables {
+            description: volume.description, density: Some(density), majorants, temperature, flow: None, sampled_density: None, dye: None, source: None,
+        };
+        upload_dye(&t.device, &mut tables)?;
+        install_volume(t, Some(tables));
         return Ok(());
     }
     let buffers = rays::volume::device(&volume.source)
@@ -2129,8 +2160,11 @@ pub fn set_scene_volume(t: &mut PathTracer, volume: Option<&SceneVolume>) -> Res
         temperature,
         flow: None,
         sampled_density: None,
+        dye: None,
         source: Some(volume.source.clone()),
     };
+    tables.description.dye = volume.dye();
+    upload_dye(&t.device, &mut tables)?;
     tables.flow = match upload_volume_flow(&t.device, &tables.description) {
         Ok(flow) => flow,
         Err(error) => { tables.destroy(); return Err(error); }
@@ -2318,8 +2352,13 @@ pub mod private {
             let ty = &types.iter().find(|(k, _)| *k == name).expect("table").1;
             let (buffer, count) = lisp_table(t, &t.gpu.tables, &film_accum, &film_accum, &film_accum, name);
             let length = (count * lisp_kernel::width(ty)) as usize;
-            let bytes = b::read_buffer(&buffer, 0, 4 * length as i64).expect("table read");
-            let a: Vec<f64> = (0..length).map(|i| f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap()) as f64).collect();
+            let a: Vec<f64> = if name == "voldye" {
+                let bytes = b::read_buffer(&buffer, 0, 2 * length as i64).expect("table read");
+                bytes.chunks_exact(2).map(|h| rays::volume::float_of_half(u16::from_le_bytes([h[0], h[1]]))).collect()
+            } else {
+                let bytes = b::read_buffer(&buffer, 0, 4 * length as i64).expect("table read");
+                (0..length).map(|i| f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap()) as f64).collect()
+            };
             match ty {
                 flow_syntax::ty::Ty::Array(inner) if **inner == flow_syntax::ty::Ty::Vec4 => Value::Floats(4, std::sync::Arc::new(a)),
                 flow_syntax::ty::Ty::Array(inner) if **inner == flow_syntax::ty::Ty::Vec2 => Value::Floats(2, std::sync::Arc::new(a)),

@@ -3356,19 +3356,19 @@ pub fn transaction<T>(state: &State, f: &mut dyn FnMut() -> Result<T, Diagnostic
 }
 
 /// Execute a top-level transaction and keep its lazy savepoint until an external verdict.
-pub fn transaction_pending<T>(state: &State, f: &mut dyn FnMut() -> Result<T, Diagnostic>) -> Result<(T, PendingState), Diagnostic> {
+pub fn transaction_pending(state: &State, f: &mut dyn FnMut() -> Result<(), Diagnostic>) -> Result<PendingState, Diagnostic> {
     let mut transaction = begin_transaction(state, true)?;
-    let value = f()?;
+    f()?;
     let saved = {
         let mut data = state.inner.lock().unwrap();
         data.savepoints.first_mut().map(std::mem::take).unwrap_or_default()
     };
     transaction.committed = true;
     state.inner.lock().unwrap().pending += 1;
-    Ok((value, PendingState { state: state.clone(), saved: Some(saved), counted: true }))
+    Ok(PendingState { state: state.clone(), saved: Some(saved), counted: true })
 }
 
-fn begin_transaction(state: &State, top_level: bool) -> Result<StateTransaction<'_>, Diagnostic> {
+fn begin_transaction(state: &State, top_level: bool) -> Result<StateTransaction, Diagnostic> {
     let mut data = state.inner.lock().unwrap();
     let owner = std::thread::current().id();
     if data.transaction_owner.is_some_and(|active| active != owner) {
@@ -3379,7 +3379,7 @@ fn begin_transaction(state: &State, top_level: bool) -> Result<StateTransaction<
     }
     data.transaction_depth += 1;
     data.transaction_owner = Some(owner);
-    Ok(StateTransaction { state, committed: false })
+    Ok(StateTransaction { state: state.clone(), committed: false })
 }
 
 /// The owner must resolve speculative transactions newest first when rolling back.
@@ -3425,12 +3425,13 @@ impl Drop for PendingState {
             saved.restore(source, frame, epoch, before, next, host);
         }
     }
-}struct StateTransaction<'a> {
-    state: &'a State,
+}
+struct StateTransaction {
+    state: State,
     committed: bool,
 }
 
-impl Drop for StateTransaction<'_> {
+impl Drop for StateTransaction {
     fn drop(&mut self) {
         let mut data = self.state.inner.lock().unwrap_or_else(|error| error.into_inner());
         data.transaction_depth -= 1;
@@ -4615,7 +4616,7 @@ fn text_clones_and_parameter_reads_share_binary_payloads() {
     fn a_pending_transaction_refuses_capture() {
         let state = create_state();
         state.inner.lock().unwrap().frame = Some(4);
-        let (_, pending) = transaction_pending(&state, &mut || Ok(())).unwrap();
+        let pending = transaction_pending(&state, &mut || Ok(())).unwrap();
         assert!(capture_writes(&state).is_none());
         drop(pending);
         assert!(capture_writes(&state).is_some());

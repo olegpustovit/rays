@@ -17,11 +17,16 @@ use rays_pathtracer::{lisp_kernel, volume::majorant_grid};
 use std::{process::Command, sync::Arc};
 
 fn template(body: &str, resolution: [usize; 3], density: Vec<f64>, samples: i64) -> packed::T {
+    template_dyed(body, resolution, density, samples, None)
+}
+
+/// As `template`, with `dye` and `dye-bounds` bound to a dye table and its brick bounds.
+fn template_dyed(body: &str, resolution: [usize; 3], density: Vec<f64>, samples: i64, dye: Option<(Vec<f64>, Vec<f64>)>) -> packed::T {
     let [nx, ny, nz] = resolution;
     let majorants = majorant_grid(resolution, &density).unwrap();
     let text = format!(
         "(workspace pt {} {} (graph g :context value
-           (let* [density (pt/texels) majorants (pt/cdf)
+           (let* [density (pt/texels) majorants (pt/cdf) dye (pt/voldye) dye-bounds (pt/voldyemajorants)
                   sample (fn [(pixel : int)]
                     (let* [s {{:nx {nx} :ny {ny} :nz {nz} :origin [0. 0. 0.] :size [2. 1. 1.]}}
                            rng (pixel-seed pixel 12)] {body}))]
@@ -34,7 +39,10 @@ fn template(body: &str, resolution: [usize; 3], density: Vec<f64>, samples: i64)
         version: 1,
         kinds: vec![],
     };
-    let (ws, errors) = workspace::check(&lisp_kernel::ops(), false, true, None, &catalog, &forms);
+    let mut dyed = facts();
+    dyed.volume = true;
+    dyed.volume_dye = true;
+    let (ws, errors) = workspace::check(&lisp_kernel::scene_ops(&dyed), false, true, None, &catalog, &forms);
     assert!(
         errors.is_empty(),
         "{}",
@@ -55,9 +63,13 @@ fn template(body: &str, resolution: [usize; 3], density: Vec<f64>, samples: i64)
     };
     let density = Value::Floats(1, Arc::new(density));
     let majorants = Value::Floats(1, Arc::new(majorants));
+    let (dye, dye_bounds) = dye.unwrap_or_else(|| (vec![0.; 3], vec![0.]));
+    let (dye, dye_bounds) = (Value::Floats(1, Arc::new(dye)), Value::Floats(1, Arc::new(dye_bounds)));
     let bound = eval::bind_captures(f, &|v| match v {
         Value::Source(s) if s.name == "pt/texels" => density.clone(),
         Value::Source(s) if s.name == "pt/cdf" => majorants.clone(),
+        Value::Source(s) if s.name == "pt/voldye" => dye.clone(),
+        Value::Source(s) if s.name == "pt/voldyemajorants" => dye_bounds.clone(),
         _ => v.clone(),
     });
     let signature = FnSignature {
@@ -141,6 +153,7 @@ fn prefilter_suppresses_two_cell_power_on_tilted_sheet() {
         f64::from((2. ..4.).contains(&from_sheet))
     })).collect();
     let mut volume = rays_pathtracer::volume::Volume {
+        dye: None,
         resolution: [nx, ny, nz], origin: [0.; 3], size: [32., 24., 1.],
         density: Arc::new(density), absorption: [1.; 3], scattering: [0.; 3],
         spectral: false, flow: None, anisotropy: 0., temperature: None,
@@ -191,7 +204,7 @@ fn spectral_slab() {
                absorption (medium-packet [0.25 0.6 1.2] hero.w)
                scattering (medium-packet [0.7 0.25 0.05] hero.w)
                tr (medium-track-packet s density majorants absorption scattering true false density [0. 0. 0.] 0. false
-                       (medium-plain-look) (medium-plain-flow density) [-1. 0.5 0.5] [1. 0. 0.] 3. hero.next)]
+                       (medium-plain-look) (medium-plain-flow density) (medium-plain-dye density) [-1. 0.5 0.5] [1. 0. 0.] 3. hero.next)]
           (if tr.hit [0. 0. 0. tr.tr.z] [tr.tr.x tr.tr.y tr.tr.z 0.]))"#,
         [17, 1, 1], vec![1.; 17], n);
     let samples = cpu(&program);
@@ -300,6 +313,7 @@ fn look_transport() {
     assert!((avg(3) - mean_cos).abs() < 0.03, "dual-lobe mean cosine {} vs {mean_cos}", avg(3));
     // remapped majorants bound the remapped density
     let mut volume = rays_pathtracer::volume::Volume {
+        dye: None,
         look: rays::volume::Look { density_floor: 0.5, density_gamma: 2., ..Default::default() },
         resolution: [17, 1, 1],
         origin: [0.; 3],
@@ -353,6 +367,7 @@ fn majorant_includes_halo() {
     density[8] = 0.;
     density[9] = 2.;
     let mut volume = rays_pathtracer::volume::Volume {
+        dye: None,
         resolution: [17, 1, 1], origin: [0.; 3], size: [1.; 3], density: Arc::new(density),
         absorption: [1.; 3], scattering: [0.; 3], anisotropy: 0., spectral: false,
         temperature: None, flow: None, look: Default::default(),
@@ -376,6 +391,71 @@ const FURNACE: &str = r#"
                radiance (if path.left env [0. 0. 0.])]
           [radiance.x radiance.y radiance.z (float path.scatters)])
         "#;
+
+/// Two dyes in a uniform slab: cell absorption is the concentration-weighted sum of each dye's RGB
+/// coefficient, so ratio tracking (no scattering) and decomposition tracking (grey scattering, a
+/// scattering event counted as not transmitted) both converge to exp(-tau_rgb) per channel.
+fn two_dye_slab() -> (rays_pathtracer::volume::Volume, [f64; 3], [f64; 3]) {
+    let cells = 17;
+    let dye = Arc::new((0..cells).flat_map(|_| [0.6, 0.4, 0.]).collect::<Vec<_>>());
+    let volume = rays_pathtracer::volume::Volume {
+        resolution: [cells, 1, 1], origin: [0.; 3], size: [2., 1., 1.], density: Arc::new(vec![1.; cells]),
+        absorption: [0.1; 3], scattering: [0.7; 3], spectral: false, flow: None, anisotropy: 0.999, temperature: None,
+        look: Default::default(),
+        dye: Some(rays_pathtracer::volume::Dye { grid: dye, absorption: [[0.2, 1.0, 1.5], [1.2, 0.3, 0.1], [9., 9., 9.]] }),
+    };
+    // per unit length: global absorption + 0.6 * dye 0 + 0.4 * dye 1 (dye 2 has no concentration)
+    let absorb = [0.1 + 0.6 * 0.2 + 0.4 * 1.2, 0.1 + 0.6 * 1.0 + 0.4 * 0.3, 0.1 + 0.6 * 1.5 + 0.4 * 0.1];
+    (volume, absorb, [0.7; 3])
+}
+
+fn dye_slab_matches_beer_lambert() {
+    let n = 16384;
+    let (volume, absorb, scatter) = two_dye_slab();
+    let run = |scattering: f64| {
+        let body = format!(r#"
+            (let* [w (medium-track-packet s density majorants [0.1 0.1 0.1] [{scattering} {scattering} {scattering}] false false density [0. 0. 0.] 0. false
+                       (medium-plain-look) (medium-plain-flow density) {{:active true :absorb dye :majorants dye-bounds}} [-1. 0.5 0.5] [1. 0. 0.] 3. rng)
+                   kept (if w.hit [0. 0. 0.] w.tr)]
+              [kept.x kept.y kept.z (if w.hit 1. 0.)])"#);
+        cpu(&template_dyed(&body, volume.resolution, volume.density.to_vec(), n, volume.dye_tables().unwrap()))
+    };
+    // A sample lies in [0, 1], so 5 standard errors stay under 5 * sqrt(0.25 / n).
+    let tolerance = 5. * (0.25 / n as f64).sqrt();
+    let mean = |samples: &[f64], c: usize| samples.chunks_exact(4).map(|p| p[c]).sum::<f64>() / n as f64;
+    let (ratio, decomposition) = (run(0.), run(scatter[0]));
+    for c in 0..3 {
+        let tau = 2. * absorb[c];
+        for (samples, expected) in [(&ratio, (-tau).exp()), (&decomposition, (-(tau + 2. * scatter[c])).exp())] {
+            let avg = mean(samples, c);
+            assert!((avg - expected).abs() < tolerance, "channel {c}: {avg} vs {expected}");
+        }
+    }
+    // Dyes only absorb: a grey scattering event ends the walk with probability 1 - exp(-2 sigma_s).
+    let expected = 1. - (-2. * scatter[0]).exp();
+    assert!((mean(&decomposition, 3) - expected).abs() < tolerance, "scattering {} vs {expected}", mean(&decomposition, 3));
+    assert_eq!(mean(&ratio, 3), 0.);
+}
+
+/// The dye tables: binary16-exact absorption per cell and brick bounds over the largest channel.
+fn dye_tables_bound_and_validate() {
+    let (mut volume, absorb, _) = two_dye_slab();
+    let (table, bounds) = volume.dye_tables().unwrap().unwrap();
+    assert_eq!(table.len(), 3 * 17);
+    for (got, want) in table[..3].iter().zip(absorb.map(|a| a - 0.1)) {
+        assert!((got - want).abs() < want * 1e-3, "{got} vs {want}");
+        assert_eq!(*got, rays::volume::float_of_half(rays::volume::half_of_float(*got)));
+    }
+    assert!(bounds.len() == 3 && bounds.iter().all(|&b| b >= table[0].max(table[1]).max(table[2])));
+    volume.spectral = true;
+    volume.absorption = [0.1, 0.2, 0.3];
+    assert!(volume.majorants().unwrap_err().contains("E_VOLUME_DYE"));
+    volume.spectral = false;
+    if let Some(dye) = &mut volume.dye { dye.grid = Arc::new(vec![1.; 6]); }
+    assert!(volume.dye_tables().unwrap_err().contains("E_VOLUME_DYE"));
+    if let Some(dye) = &mut volume.dye { dye.grid = Arc::new(vec![1.; 51]); dye.absorption[0][0] = 70000.; }
+    assert!(volume.dye_tables().unwrap_err().contains("binary16"));
+}
 
 fn white_furnace() {
     let n = 512;
@@ -456,6 +536,7 @@ fn facts() -> lisp_kernel::Facts {
         volume_hardware: false,
         volume_blackbody: false,
         volume_dual: false,
+        volume_dye: false,
     }
 }
 
@@ -483,6 +564,23 @@ fn volume_free_kernel_bytes() {
     }
 }
 
+/// A medium without dyes compiles to the kernels it had before dyes existed (the dye record's
+/// `:active false` folds every dye branch away).
+fn dyeless_volume_kernel_bytes() {
+    let mut scene = facts();
+    scene.volume = true;
+    scene.world = true;
+    scene.bounces = 4;
+    scene.volume_dual = true;
+    let t = lisp_kernel::compile(&scene).unwrap();
+    let hash = |bytes: &[u8]| bytes.iter().fold(0xcbf29ce484222325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+    // Captured at 5cd9651c9, before the tracer had dyes.
+    for (name, expected) in [("trace", 0x44382c72573d526e), ("wf-volume-pass", 0xfc3a242b1b1bc1f9)] {
+        let (kernel, _, _) = lisp_kernel::print_kernel(&t, name).unwrap();
+        assert_eq!(hash(kernel.source.as_bytes()), expected, "{name} MSL");
+    }
+}
+
 fn volume_binding_inputs() {
     let mut scene = facts();
     let names = |f: &lisp_kernel::Facts| {
@@ -496,6 +594,7 @@ fn volume_binding_inputs() {
     let source = lisp_kernel::text(&scene, false);
     assert!(source.contains("voldensity (pt/voldensity) volmajorants (pt/volmajorants)"));
     let mut volume = rays_pathtracer::volume::Volume {
+        dye: None,
         look: Default::default(),
         resolution: [9, 1, 1],
         origin: [0.; 3],
@@ -579,6 +678,7 @@ fn trace_box_frames(
         ]);
     }
     let bounds = Arc::new(v.majorants().unwrap());
+    let dye = v.dye_tables().unwrap().map(|(table, bounds)| (Arc::new(table), Arc::new(bounds)));
     let mut values: Vec<_> = lisp_kernel::table_types(scene)
         .map(|(name, ty)| {
             let value = match name {
@@ -590,6 +690,8 @@ fn trace_box_frames(
                 "nrm" => Value::Floats(3, Arc::new(vec![1., 0., 0., 1., 0., 0., 1., 0., 0.])),
                 "voldensity" => Value::Floats(1, v.density.clone()),
                 "volmajorants" => Value::Floats(1, bounds.clone()),
+                "voldye" => Value::Floats(1, dye.as_ref().unwrap().0.clone()),
+                "voldyemajorants" => Value::Floats(1, dye.as_ref().unwrap().1.clone()),
                 "voltemperature" => Value::Floats(1, v.temperature.as_ref().unwrap().grid.clone()),
                 "accum" => Value::Floats(4, Arc::new(vec![0.; 4 * n as usize])),
                 _ => lisp_kernel::placeholder(&ty),
@@ -632,6 +734,7 @@ fn traced_medium() {
     scene.lights = 0;
     scene.bounces = 24;
     let mut volume = rays_pathtracer::volume::Volume {
+        dye: None,
         look: Default::default(),
         resolution: [17, 1, 1],
         origin: [0.; 3],
@@ -688,6 +791,7 @@ fn traced_absorbing_scatter() {
     scene.lights = 0;
     scene.bounces = 32;
     let volume = rays_pathtracer::volume::Volume {
+        dye: None,
         look: Default::default(),
         resolution: [17, 1, 1],
         origin: [0.; 3],
@@ -738,6 +842,7 @@ fn traced_medium_shadow() {
     scene.volume = true;
     scene.bounces = 1;
     let mut volume = rays_pathtracer::volume::Volume {
+        dye: None,
         look: Default::default(),
         resolution: [9, 1, 1],
         origin: [-2., 0., 0.],
@@ -788,6 +893,7 @@ fn traced_crossing_matches_nee() {
     scene.volume = true;
     scene.bounces = 2;
     let volume = rays_pathtracer::volume::Volume {
+        dye: None,
         look: Default::default(),
         resolution: [9, 1, 1],
         origin: [-2., -50., -50.],
@@ -825,6 +931,7 @@ fn traced_temperature_emission() {
     scene.bounces = 1;
     let tint = [1., 0.5, 0.25];
     let mut volume = rays_pathtracer::volume::Volume {
+        dye: None,
         look: Default::default(),
         resolution: [9, 1, 1],
         origin: [0.; 3],
@@ -1018,6 +1125,41 @@ fn volume_trace_shader() {
     validate_spirv(&kernel, "trace", "vulkan1.1spv1.4");
 }
 
+/// The whole tracer with a two-dye slab and a forward-peaked grey scatter: each channel sees exp(-tau_rgb)
+/// of the dyes' absorption however often it scatters.
+fn traced_two_dye_slab() {
+    use flow_check::ray_host;
+    ray_host::register(1, Arc::new(|_| ray_host::MISS));
+    let mut scene = facts();
+    scene.volume = true;
+    scene.volume_dye = true;
+    scene.lights = 0;
+    scene.bounces = 32;
+    let (volume, absorb, _) = two_dye_slab();
+    let n = 8192;
+    let film = trace_box(&scene, &volume, [-1., 0.5, 0.5], n, [1.; 3]);
+    for (channel, sigma) in absorb.into_iter().enumerate() {
+        let avg = film.chunks_exact(4).map(|p| p[channel]).sum::<f64>() / n as f64;
+        let expected = (-2. * sigma).exp();
+        assert!((avg - expected).abs() < 0.015, "channel {channel}: {avg} vs {expected}");
+    }
+}
+
+fn volume_dye_shader() {
+    let mut scene = facts();
+    scene.volume = true;
+    scene.volume_dye = true;
+    let t = lisp_kernel::compile(&scene).unwrap();
+    // the walk with dyes (trace) and the wavefront medium pass; the shading passes reuse medium-shadow
+    for name in ["trace", "wf-volume-pass"] {
+        let (kernel, _, slots) = lisp_kernel::print_kernel(&t, name).unwrap();
+        for expected in ["voldye", "voldyemajorants"] {
+            assert!(slots.iter().flatten().any(|(n, _)| n == expected), "{name} binds {expected}");
+        }
+        validate_spirv(&kernel, name, "vulkan1.1spv1.4");
+    }
+}
+
 fn scene_volume_adapter() {
     use rays::{scene3, volume as source};
     use rays_math::{mat4, vec3};
@@ -1092,8 +1234,13 @@ fn main() {
             ("flow_detail_resets", flow_detail_resets),
             ("sparse_brick_crossing", sparse_brick_crossing),
             ("white_furnace", white_furnace),
+            ("dye_slab_matches_beer_lambert", dye_slab_matches_beer_lambert),
+            ("dye_tables_bound_and_validate", dye_tables_bound_and_validate),
+            ("traced_two_dye_slab", traced_two_dye_slab),
+            ("volume_dye_shader", volume_dye_shader),
             ("device_kernels", device_kernels),
             ("volume_free_kernel_bytes", volume_free_kernel_bytes),
+            ("dyeless_volume_kernel_bytes", dyeless_volume_kernel_bytes),
             ("volume_binding_inputs", volume_binding_inputs),
             ("scene_volume_adapter", scene_volume_adapter),
             ("traced_medium", traced_medium),

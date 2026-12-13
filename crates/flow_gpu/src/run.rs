@@ -535,13 +535,15 @@ struct DispatchBuffers {
     gathers: Vec<Buffer>,
 }
 
-struct DispatchScratch<'a>(std::cell::RefMut<'a, DispatchBuffers>);
+/// The runner's buffers, taken for one dispatch: dropping it clears them and hands them back.
+struct DispatchScratch(DispatchBuffers, Rc<RefCell<DispatchBuffers>>);
 
-impl Drop for DispatchScratch<'_> {
+impl Drop for DispatchScratch {
     fn drop(&mut self) {
         self.0.inputs.clear();
         self.0.outputs.clear();
         self.0.gathers.clear();
+        std::mem::swap(&mut self.0, &mut *self.1.borrow_mut());
     }
 }
 
@@ -559,7 +561,7 @@ struct Data {
     materialised: Arc<AtomicI64>,
     materialised_bytes: Arc<AtomicI64>,
     state: RefCell<State>,
-    dispatch_buffers: RefCell<DispatchBuffers>,
+    dispatch_buffers: Rc<RefCell<DispatchBuffers>>,
 }
 
 #[derive(Clone)]
@@ -741,7 +743,7 @@ pub fn create_owned(pool_: Option<&Pool>, device: &Device, queue: &Queue, pipeli
         own_pool,
         materialised: Arc::new(AtomicI64::new(0)),
         materialised_bytes: Arc::new(AtomicI64::new(0)),
-        dispatch_buffers: RefCell::new(DispatchBuffers::default()),
+        dispatch_buffers: Rc::new(RefCell::new(DispatchBuffers::default())),
         state: RefCell::new(State {
             inputs: kernel.input_widths.iter().map(|_| slot()).collect(),
             outputs: kernel.output_widths.iter().map(|_| slot()).collect(),
@@ -1083,8 +1085,8 @@ pub fn dispatch(t: &T, o: &Options, explicit_input: Bound, explicit_table: Bound
     if o.commands.is_none() && st.last_epoch > b::completed_epoch(&d.queue) {
         gpu(b::complete_through(&d.queue, st.last_epoch))?;
     }
-    let mut scratch = DispatchScratch(d.dispatch_buffers.borrow_mut());
-    let DispatchBuffers { inputs: buffers, outputs, gathers } = &mut *scratch.0;
+    let mut scratch = DispatchScratch(std::mem::take(&mut *d.dispatch_buffers.borrow_mut()), Rc::clone(&d.dispatch_buffers));
+    let DispatchBuffers { inputs: buffers, outputs, gathers } = &mut scratch.0;
     for index in 0..n_inputs {
         if index_input(index) { continue; }
         match bound(index as i64) {

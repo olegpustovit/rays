@@ -338,12 +338,6 @@ struct Reused {
     graph: node::T,
 }
 
-/// Where a node keeps its built graph, and whether this cook may reuse it.
-struct GraphReuse<'a> {
-    slot: &'a Mutex<Option<Reused>>,
-    reusable: bool,
-}
-
 /// Whether a body's graph can depend on what a cook reads from its context (the node's cook dependencies). Such
 /// a body is built again every cook; a context-free one keeps its graph while its body and inputs are unchanged.
 fn reads_context(deps: dependencies::T) -> bool {
@@ -356,9 +350,11 @@ fn reads_context(deps: dependencies::T) -> bool {
     .any(|fact| dependencies::mem(fact, deps))
 }
 
+/// `kept` is where the node keeps its built graph; `reusable` whether this cook may reuse it.
 fn cook_body(
     body: &Body,
-    reuse: GraphReuse<'_>,
+    kept: &Mutex<Option<Reused>>,
+    reusable: bool,
     node_id: i64,
     context: &context::T,
     payloads: &[payload::T],
@@ -373,8 +369,8 @@ fn cook_body(
     // `body(context)` makes a new graph with new node ids every call. A context-free body with no live slot this
     // cook keeps the graph it built (same body, same inputs); anything else is built again.
     let graph = {
-        let mut slot = reuse.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let fits = reuse.reusable
+        let mut slot = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fits = reusable
             && slot.as_ref().is_some_and(|built| {
                 Arc::ptr_eq(&built.body, body) && built.inputs.iter().copied().eq(payloads.iter().map(payload::data_id))
             });
@@ -382,7 +378,7 @@ fn cook_body(
             slot.as_ref().map(|built| built.graph.clone()).expect("fits")
         } else {
             let graph = body(context)?;
-            if reuse.reusable {
+            if reusable {
                 *slot = Some(Reused {
                     body: Arc::clone(body),
                     inputs: payloads.iter().map(payload::data_id).collect(),
@@ -527,17 +523,17 @@ pub fn node(options: &NodeOptions, build_body: BuildFn, inputs: &[node::T]) -> R
             None,
             Arc::new(move |node_id, context, payloads| {
                 let evaluator = Arc::clone(&evaluator_slot);
-                let graph_owned = Arc::clone(&graph_slot);
-                let owner_flag = Arc::clone(&released);
-                let owned_evaluator = Arc::clone(&evaluator_slot);
-                mem::session_hooks::register_once(&owner_flag, move || {
-                    let closed = owned_evaluator.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-                    if let Some(mut closed) = closed {
-                        session::close(&mut closed);
-                    }
-                    *graph_owned.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                mem::session_hooks::register_once(&released, &mut || {
+                    let (owned_evaluator, graph_owned) = (Arc::clone(&evaluator_slot), Arc::clone(&graph_slot));
+                    Box::new(move || {
+                        let closed = owned_evaluator.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                        if let Some(mut closed) = closed {
+                            session::close(&mut closed);
+                        }
+                        *graph_owned.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    })
                 });
-                let graph = GraphReuse { slot: &graph_slot, reusable: graph_reusable && slots.is_empty() };
+                let reusable = graph_reusable && slots.is_empty();
                 let _scope = argument_scope(kind.clone(), slots.clone(), arguments_owned.clone(), cache.clone());
                 let wrong = geometry_inputs
                     .iter()
@@ -567,7 +563,7 @@ pub fn node(options: &NodeOptions, build_body: BuildFn, inputs: &[node::T]) -> R
                         Err(message) => return Err(port::error("E_PARAM", &message)),
                     }
                 };
-                cook_body(&body, graph, node_id, context, payloads, &evaluator)
+                cook_body(&body, &graph_slot, reusable, node_id, context, payloads, &evaluator)
             }),
         );
         Ok(build::with_facts(facts, &made))

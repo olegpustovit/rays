@@ -33,11 +33,16 @@ fn pending_state_journal_rolls_back_speculative_frames() {
     let state = create_state();
     let cook = |frame| force(&value, &at(0., frame, frame), Some(&state));
 
-    let (first, verified) = transaction_pending(&state, &mut || cook(1)).unwrap();
+    let pending = |frame| {
+        let mut value = None;
+        let pending = transaction_pending(&state, &mut || { value = Some(cook(frame)?); Ok(()) }).unwrap();
+        (value.unwrap(), pending)
+    };
+    let (first, verified) = pending(1);
     assert_eq!(first, Value::Int(1));
-    let (second, failed) = transaction_pending(&state, &mut || cook(2)).unwrap();
+    let (second, failed) = pending(2);
     assert_eq!(second, Value::Int(2));
-    let (third, dependent) = transaction_pending(&state, &mut || cook(3)).unwrap();
+    let (third, dependent) = pending(3);
     assert_eq!(third, Value::Int(3));
     verified.commit();
     drop(dependent);
