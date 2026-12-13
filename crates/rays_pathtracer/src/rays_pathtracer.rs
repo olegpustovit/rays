@@ -2361,7 +2361,22 @@ pub mod private {
         let values = lisp_words(t, camera, fov, 0, n);
         let types: Vec<(&str, flow_syntax::ty::Ty)> = lisp_kernel::table_types(&facts).collect();
         let film_accum = live_film(t).accum.clone();
+        // A sampled texture replaces the GPU density buffer. The array-based
+        // walker must use the same host samples (including prefiltering) and
+        // float32 upload rounding when it traces that medium.
+        let sampled_density = t.volume.as_ref().filter(|v| v.density.is_none()).map(|v| {
+            if v.source.is_some() {
+                return Err("path tracer CPU oracle requires host density for a sampled volume".to_owned());
+            }
+            let volume = &v.description;
+            let filtered = volume.look.prefilter_density.then(|| volume.prefiltered_density());
+            let samples = filtered.as_deref().unwrap_or(&volume.density);
+            Ok(Value::Floats(1, std::sync::Arc::new(samples.iter().map(|&rho| f64::from(rho as f32)).collect())))
+        }).transpose()?;
         let value = |name: &str| -> Value {
+            if name == "voldensity" && let Some(density) = &sampled_density {
+                return density.clone();
+            }
             if name == "accum" {
                 return Value::Floats(4, std::sync::Arc::new(accum.to_vec()));
             }

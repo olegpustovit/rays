@@ -200,7 +200,7 @@ fn cubic_slab_transmission() {
     v.density = Arc::new((0..17).map(|i| f64::from(i == 7 || i == 8)).collect());
     v.look.cubic_density = true;
     let s = scene(vec![hidden()], vec![], environment([1.; 3], [1.; 3]), vec![]);
-    let r = run("cubic slab", &s, Some(&v), &looking([-3., 0., 0.], [0.; 3], 0.05), (32, 32), 4, 2, 4);
+    let r = run("cubic slab", &s, Some(&v), &looking([-3., 0., 0.], [0.; 3], 0.05), (24, 24), 4, 2, 4);
     for (c, sigma) in absorption.into_iter().enumerate() {
         let (got, expected) = (mean(&r.accum, c), (-sigma * 4. / 17.).exp());
         assert!((got - expected).abs() < 0.015, "channel {c}: {got} vs {expected}");

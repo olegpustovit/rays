@@ -969,3 +969,23 @@ These three `flow_native` cases hang on Windows and exceed the 60 s per-test lim
   fetch per event. That loosens exact CPU/GPU parity to a tolerance (hardware filter weights) and needs
   Metal sampled-texture plumbing (today the sampled density path is Vulkan-only). Upgrade when dyed
   interactive or preview renders need the speed; +47% is accepted for offline hero renders (2026-12-13).
+
+### Vulkan path tracer cubic parity
+
+- Fixed the CPU oracle's density binding for host-backed media using
+  Vulkan's sampled cubic density texture. Vulkan drops the redundant
+  dense GPU array once the texture exists. The array-based oracle was
+  then handed the brick majorants as if they were per-cell density.
+  It now reconstructs the uploaded f32 samples from the host volume,
+  with the same optional prefilter, without retaining a second GPU copy.
+- Both cubic_slab_transmission and prefilter_tilted_sheet reproduced
+  E_ARRAY_RANGE on 5cd9651c9 before multi-dye and on 9692e3534.
+  Fallback tracing printed no preceding device error. The two
+  existing walker/device comparisons now pass with their original
+  assertions. The cubic slab uses a 24x24 film for case-cap margin.
+- RTX 2080 Ti Vulkan cargo t -p rays_pathtracer results were 84/86
+  at 5cd9651c9 (44.894 s), 91/93 at 9692e3534 (59.146 s), and
+  93/93 after the fix (43.086 s). The volume wavefront selector passed
+  all three runs. The coordinator's Metal baseline was 93/93.
+- The private CPU walker needs host-accessible volume tables. Native
+  device-resident scene rendering continues to run its own parity case.
