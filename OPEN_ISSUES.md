@@ -941,3 +941,15 @@ These five failures reproduce on pre-volume `afe0b4b8c` with the atlas cases run
 ## Heavy ink
 
 - Heavy ink (volumetrics): E_VOLUME_SCATTERING requires the same scattering coefficient in every channel, so the renderer only takes grey scattering. Per-channel absorption works, but an inky material cannot get a per-channel albedo, so its blue hue has to come from absorption alone. Chromatic scattering would be the proper renderer fix. ponytail: revisit when the volume path accepts a per-channel scattering vector (trigger: an ink look that needs a saturated steel-blue albedo).
+
+## Path-traced dye: what vol-multidye left (`1af65c9d5`..`b9c47ddae`)
+
+- **ponytail: the dye lookup costs +47% on the trace pass.** Measured on an M1 with Metal at 640x360,
+  median of an 8-spp batch, same optics: 44.4 ms with dyes, 30.3 ms with one global colour. With the
+  lookup removed the batch drops to 28-34 ms, so the lookup itself costs about 14 ms per 8-spp batch:
+  8 trilinear taps of the binary16 RGB table next to the 8 density taps. Storing dye and density together
+  as one 4-wide binary16 table did not help (44.0 vs 30.0 ms), because each sample still does about
+  32 loads. Upgrade path: sample the dye (and density) from an RGBA16F 3D texture, one hardware trilinear
+  fetch per event. That loosens exact CPU/GPU parity to a tolerance (hardware filter weights) and needs
+  Metal sampled-texture plumbing (today the sampled density path is Vulkan-only). Upgrade when dyed
+  interactive or preview renders need the speed; +47% is accepted for offline hero renders (2026-12-13).
