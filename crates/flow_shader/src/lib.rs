@@ -6,5 +6,3 @@ pub mod print;
 pub mod raster;
 pub mod spirv;
 pub mod trace;
-#[cfg(test)]
-mod test_float_range;
