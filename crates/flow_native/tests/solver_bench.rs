@@ -897,7 +897,8 @@ fn ink_replay_courant_ramp() {
     host::close(&host);
     for (frame, ((replay_dispatches, replay_bits), (eval_dispatches, eval_bits))) in replayed.iter().zip(&evaluated).enumerate() {
         assert_eq!(replay_dispatches, eval_dispatches, "frame {frame}: replayed and evaluated dispatch counts");
-        assert!(replay_bits == eval_bits, "frame {frame}: a replayed frame changed dye");
+        let first = replay_bits.iter().zip(eval_bits).position(|(x, y)| x != y);
+        assert!(replay_bits == eval_bits, "frame {frame}: a replayed frame changed dye: first cell {first:?} replay {:?} evaluated {:?}, {} cells differ", first.map(|i| f64::from_bits(replay_bits[i])), first.map(|i| f64::from_bits(eval_bits[i])), replay_bits.iter().zip(eval_bits).filter(|(x, y)| x != y).count());
     }
     assert_ne!(evaluated.first().map(|frame| &frame.1), evaluated.last().map(|frame| &frame.1), "the flow must move dye over the run");
 }
