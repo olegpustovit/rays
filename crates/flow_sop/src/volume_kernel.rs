@@ -404,6 +404,16 @@ pub fn disable_replay() {
     REPLAY_FORCED.store(2, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Set by `force_ink_replay`: ink steps publish their replay entries too.
+static INK_REPLAY_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test support: publish ink steps for replay as well. Ink never replays otherwise (its substep count is not recorded),
+/// so a test of the replay cache must force it, and must switch it back off.
+#[doc(hidden)]
+pub fn force_ink_replay(on: bool) {
+    INK_REPLAY_FORCED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn replay_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match REPLAY_FORCED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -752,7 +762,7 @@ pub fn node(
             }
             let ink_step = flow_ir::core_exec::ink_plans() != plans_before;
             if let (Some(scope), Ok(step)) = (&scope, &result) {
-                if replay_enabled() && !ink_step {
+                if replay_enabled() && (!ink_step || INK_REPLAY_FORCED.load(std::sync::atomic::Ordering::Relaxed)) {
                     if let Some(writes) = E::capture_writes(&cooked.state) {
                         scope.solver_publish(Arc::new(ReplayEntry { payload: step.payload.clone(), writes, owner: cooked.owner, revision: cooked.revision }));
                     }

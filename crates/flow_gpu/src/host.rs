@@ -1770,7 +1770,10 @@ impl Scope {
                     let holders = arena.slots.lease_count(destination).saturating_sub(1 + arena.current.lease.is_some() as usize);
                     let dispatches = self.s.borrow().dispatched;
                     if let Some(last) = self.s.borrow().ink_last.clone() { arena.ink_last = Some(last); }
-                    arena.slots.cache(destination, Arc::new(Published { reads, entry, dispatches, failed: Arc::new(AtomicBool::new(false)) }), holders);
+                    // The replay writes the recorded output buffers, so the cached payload must hold exactly those: the ring's.
+                    let ring = arena.current.latest.iter().all(|(id, &index)| !arena.current.outputs[index].published
+                        || arena.slots.storage(destination).iter().flatten().any(|buffer| b::buffer_id(buffer) == *id));
+                    arena.slots.cache(destination, Arc::new(Published { reads, entry, dispatches, failed: Arc::new(AtomicBool::new(false)), ring }), holders);
                 }
             }
             for (current, previous) in arena.current.outputs.iter_mut().zip(&arena.previous.outputs) {
@@ -2694,7 +2697,7 @@ impl Scope {
         let buffers_phase = flow_syntax::cook_profile::enter(flow_syntax::cook_profile::Phase::OutputBuffers);
         self.scratch_begin(packed, bound_arrays, bound_tables, &count);
         let exact = self.resolve.is_some() && self.t.0.direct_binding.get() && steps == 0 && count.is_none()
-            && length == n && sparse_tiles.is_none() && self.s.borrow().ink_transport.is_none();
+            && length == n && sparse_tiles.is_none();
         let mut scratch = self.t.0.resident_outputs.try_borrow_mut().ok();
         let mut nested = Vec::new();
         let made = scratch.as_deref_mut().unwrap_or(&mut nested);
@@ -4532,6 +4535,26 @@ pub fn ink_non_finite_count(t: &T) -> u64 {
     t.0.ink_non_finite.get()
 }
 
+/// Test support: the solver replays so far, and the cached steps with their count and how many reference buffers outside
+/// the publication ring (a replay of such a step writes a buffer its cached payload does not return).
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn ring_census(t: &T) -> (u64, usize, usize) {
+    let replays = t.0.solver_replays.get();
+    let saved = t.0.solver_scratch.borrow();
+    let Some(arena) = saved.as_ref() else { return (replays, 0, 0) };
+    let (mut cached, mut off_ring) = (0, 0);
+    for slot in 0..arena.slots.len() {
+        if let Some(entry) = arena.slots.cached(slot) {
+            if let Some(step) = flow_ir::flow_ir::gpu::Replay::as_any(entry.as_ref()).downcast_ref::<Published>() {
+                cached += 1;
+                off_ring += usize::from(!step.ring);
+            }
+        }
+    }
+    (replays, cached, off_ring)
+}
+
 /// Test support: write one float of a resident grid through an upload buffer and a device copy. The next cook reads it.
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
@@ -4710,6 +4733,8 @@ struct Published {
     dispatches: i64,
     /// set when a replay of this step found a non-finite rate or flux: it is not replayed again
     failed: Arc<AtomicBool>,
+    /// every published output of the step is a buffer of the destination's ring
+    ring: bool,
 }
 
 impl flow_ir::flow_ir::gpu::Replay for Published {

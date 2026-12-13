@@ -905,6 +905,62 @@ fn ink_replay_courant_ramp() {
     assert_ne!(evaluated.first().map(|frame| &frame.1), evaluated.last().map(|frame| &frame.1), "the flow must move dye over the run");
 }
 
+/// The replay cache of an ink step must hold the ring's buffers: a replay writes the buffers its recording bound, and
+/// returns the cached payload, so an output outside the ring would be written where the payload does not read.
+/// Ink never replays by default, so this forces it to publish, replays a constant-source run and checks every cached
+/// step is ring-backed.
+fn ink_replay_cache_references_ring() {
+    const FRAMES: i64 = 8;
+    let (host, _, config) = native();
+    use context::dependencies::{self as deps, Fact};
+    let mut factories = lisp_sop::factories();
+    let size = [8, 8, 4];
+    use flow_syntax::{ty::Ty, value::Value};
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    let grid = |value| solver_fixture::constant_grid(resident.as_ref(), 256, Ty::Vec3, value);
+    let dye = grid(Value::Vec3(1.0, 0.5, 0.25));
+    factories.push(solver_fixture::volume_factory("ramp_seed", size, [1.0; 3], vec![("dye".into(), dye)]));
+    let flux = grid(Value::Vec3(14.0, 0.0, 0.0));
+    let sources = vec![ok(volume::create_device(size, [0.0; 3], [1.0; 3], vec![("velocity".into(), flux)]))];
+    resident.close();
+    drop(scope);
+    let name = "ramp_source";
+    let args = node::build::Args { dependencies: deps::one(Fact::Frame), ..node::build::args(name) };
+    let source_node = node::build::make(args, None, Arc::new(move |_, _, _| {
+        let volume = sources[0].clone();
+        Ok(node::Cooked { payload: payload::T::Volume(volume), instances: None })
+    }));
+    let factory = sop::edit_graph::factory(sop::edit_graph::factory_args(name, name, &["Benchmark"]), 0,
+        Arc::new(move |_| Ok(source_node.clone())));
+    factories.push(sop::edit_graph::with_output(factory, "volume"));
+    let source = r#"(workspace ramp_transport
+      (defnode sop/transport_probe :output volume [(seed : volume) (flow : volume)]
+        (let* [s (volume_shape [8 8 4] [0 0 0] [1 1 1])
+               dye (sop/volume_grid seed "dye" :type "vec3")
+               velocity (sop/volume_grid flow "velocity" :type "vec3")
+               faces (fluid_faces s (array/float 256 0.0))
+               flux (exact (fluid_at_faces s velocity faces))]
+          (sop/volume_pack (state [previous (assoc s :dye dye)]
+            (assoc s :dye (ink_transport s previous.dye flux 0.05))))))
+      (graph simulation :context sop (sop/transport_probe (sop/ramp_seed) (sop/ramp_source))))"#;
+    let checked = check_solver(source, &factories);
+    let root = lower_solver(&checked, factories, config);
+    flow_sop::volume_kernel::force_ink_replay(true);
+    flow_sop::volume_kernel::enable_replay();
+    let mut session = session::create(8, 24 << 20).unwrap();
+    for frame in 0..FRAMES {
+        let ctx = context::create(context::Options { frame: Some(frame), state_epoch: Some(1), ..Default::default() }).unwrap();
+        ok(session::cook(&mut session, None, &ctx, &root));
+    }
+    let (replays, cached, off_ring) = host::ring_census(&host);
+    session::close(&mut session);
+    flow_sop::volume_kernel::force_ink_replay(false);
+    host::close(&host);
+    assert!(replays > 0 && cached > 0, "the forced ink run replayed no step ({replays} replays, {cached} cached)");
+    assert_eq!(off_ring, 0, "{off_ring} of {cached} cached ink steps hold buffers outside the publication ring");
+}
+
 /// A step that exceeds the device slots is counted and retried with its exact host-counted schedule.
 /// With replay enabled or disabled, the dye must agree bit for bit on every frame.
 fn ink_replay_overflow_detected() {
@@ -1984,6 +2040,7 @@ fn main() {
         // Regression: evaluated, frame 14 retries its Courant schedule on the host and frame 15 binds what it published.
         ("gpu_ink_256_a_evaluated", || { flow_sop::volume_kernel::disable_replay(); workload("ink", [256; 3], false) }),
         ("ink_replay_courant_ramp", ink_replay_courant_ramp),
+        ("ink_replay_cache_references_ring", ink_replay_cache_references_ring),
         ("ink_replay_overflow_detected", ink_replay_overflow_detected),
         ("ink_nonfinite_flux_nan_raises", || ink_nonfinite_flux_raises(f32::NAN)),
         ("ink_nonfinite_flux_inf_raises", || ink_nonfinite_flux_raises(f32::INFINITY)),
