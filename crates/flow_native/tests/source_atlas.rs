@@ -378,17 +378,17 @@ fn adopted_table_uploads_once() {
 // integer array past 2^24 is E_GPU_FLOAT_RANGE, never a rounded word, and one within it is the
 // host's own evaluation. The loop carries an array of `start + i + steps`, read on the host afterwards.
 fn loop_integer_array_is_exact() {
-    loop_ints(1000, false);
-    loop_ints(16777216, true);
+    loop_ints(1000, false, 4, 4096);
+    loop_ints(16777216, true, 4, 4096);
 }
 
-fn loop_ints(start: i64, refused: bool) {
+fn loop_ints(start: i64, refused: bool, frames: i64, count: i64) {
     if !common::gpu() { return; }
     let source = format!(r##"(workspace loop_ints
   (graph view :context host (state [old {{:zoom 1.0}}] {{:zoom (+ old.zoom 0.01)}}))
   (graph picture :context draw
     (let* [view (ref view)
-           ids (array/range 4096 :type int)
+           ids (array/range {count} :type int)
            start (map (fn [(i : int)] (int/add {start} i)) ids)
            carried (fold [a start] [d (range (int (* view.zoom 3.0)))] (map (fn [(v : int)] (int/add v 1)) a))
            digits (map (fn [(i : int)] (int/mod (array/nth carried i) 10)) ids)]
@@ -405,7 +405,7 @@ fn loop_ints(start: i64, refused: bool) {
     let (c, expected) = (canvas::create(size.0, size.1).unwrap(), canvas::create(size.0, size.1).unwrap());
     let live = |k: i64| input::Frame { size, frame: k, tick: k, dt: 1. / 60., ..input::at_time(k as f64 / 60.) };
     let mut refusals = 0;
-    for k in 1..=4 {
+    for k in 1..=frames {
         wg::with_backend(&ws, true, &mut |gpu| {
             match drawing::render_prepared(&prepared, &live(k), size, &drawing::RenderOptions { state: Some(state.clone()), gpu: Some(wg::marks(&ws)), resident: wg::resident(gpu, &ws), ..Default::default() }) {
                 Ok(scene) => canvas::render(None, &c, &scene).unwrap(),
@@ -517,6 +517,33 @@ fn exit_within_cap_after_bare_panic() {
     if !child_enabled() { exits_within_cap("child_bare_panic", 101); }
 }
 
+fn child_loop_then_return() {
+    if child_enabled() { loop_ints(1000, false, 1, 256); }
+}
+
+fn child_loop_then_panic() {
+    if child_enabled() {
+        loop_ints(1000, false, 1, 256);
+        panic!("deliberate panic after a complete GPU case");
+    }
+}
+
+fn child_failed_cook() {
+    if child_enabled() { int_intermediate_is_exact(); }
+}
+
+fn exit_within_cap_after_normal_return() {
+    if !child_enabled() { exits_within_cap("child_loop_then_return", 0); }
+}
+
+fn exit_within_cap_after_gpu_panic() {
+    if !child_enabled() { exits_within_cap("child_loop_then_panic", 101); }
+}
+
+fn exit_within_cap_after_failed_cook() {
+    if !child_enabled() { exits_within_cap("child_failed_cook", 101); }
+}
+
 fn main() {
     let mut cases: Vec<(&str, fn())> = vec![
                                              ("source_atlas_fixture_overview", || view("overview", None, 1.0)),
@@ -540,7 +567,13 @@ fn main() {
                                              ("child_panic_inside_backend", child_panic_inside_backend),
                                              ("child_ws_then_return", child_ws_then_return),
                                              ("child_ws_then_panic", child_ws_then_panic),
-                                             ("child_bare_panic", child_bare_panic)];
+                                             ("child_bare_panic", child_bare_panic),
+                                             ("exit_within_cap_after_normal_return", exit_within_cap_after_normal_return),
+                                             ("exit_within_cap_after_gpu_panic", exit_within_cap_after_gpu_panic),
+                                             ("exit_within_cap_after_failed_cook", exit_within_cap_after_failed_cook),
+                                             ("child_loop_then_return", child_loop_then_return),
+                                             ("child_loop_then_panic", child_loop_then_panic),
+                                             ("child_failed_cook", child_failed_cook)];
     if std::env::var("RAYS_SLOW").as_deref() == Ok("1") { cases.push(("source_atlas_full_table_budget", full_table_budget)); }
     common::window::run(&cases);
 }
