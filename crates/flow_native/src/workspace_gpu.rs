@@ -929,6 +929,11 @@ impl Drop for PumpOnDrop<'_> {
     fn drop(&mut self) {
         // Runs on every exit of with_backend, including an unwind from a failed assertion: traced so a hang here shows.
         let unwinding = std::thread::panicking();
+        // experiment: skip the unwind's pump (RAYS_EXPERIMENT_NO_UNWIND_PUMP) to test whether it causes the exit hang
+        if unwinding && std::env::var_os("RAYS_EXPERIMENT_NO_UNWIND_PUMP").is_some() {
+            if wg_trace() { wg_trace_line("WG PumpOnDrop skipped during unwind (experiment)"); }
+            return;
+        }
         if wg_trace() { wg_trace_line(&format!("WG PumpOnDrop pump start (unwinding={unwinding})")); }
         pump(self.0, true);
         if wg_trace() { wg_trace_line("WG PumpOnDrop pump done"); }

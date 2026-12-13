@@ -491,10 +491,15 @@ fn child_enabled() -> bool {
 }
 
 fn exits_within_cap(case: &str, expected_code: i32) {
+    exits_within_cap_with(case, expected_code, &[]);
+}
+
+fn exits_within_cap_with(case: &str, expected_code: i32, extra: &[(&str, &str)]) {
     let exe = std::env::current_exe().expect("this test binary");
-    let mut child = std::process::Command::new(exe)
-        .arg(case)
-        .env("RAYS_EXIT_CHILD", "1")
+    let mut command = std::process::Command::new(exe);
+    command.arg(case).env("RAYS_EXIT_CHILD", "1");
+    for (key, value) in extra { command.env(key, value); }
+    let mut child = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -550,6 +555,11 @@ fn exit_within_cap_after_panic_inside_backend() {
     if !child_enabled() { exits_within_cap("child_panic_inside_backend", 101); }
 }
 
+/// Experiment: the same panic with the unwind's pump skipped (RAYS_EXPERIMENT_NO_UNWIND_PUMP).
+fn exit_within_cap_after_panic_inside_backend_no_unwind_pump() {
+    if !child_enabled() { exits_within_cap_with("child_panic_inside_backend", 101, &[("RAYS_EXPERIMENT_NO_UNWIND_PUMP", "1")]); }
+}
+
 fn exit_within_cap_after_failed_cook() {
     if !child_enabled() { exits_within_cap("child_failed_cook", 101); }
 }
@@ -577,7 +587,8 @@ fn main() {
                                              ("child_loop_then_panic", child_loop_then_panic),
                                              ("child_failed_cook", child_failed_cook),
                                              ("exit_within_cap_after_panic_inside_backend", exit_within_cap_after_panic_inside_backend),
-                                             ("child_panic_inside_backend", child_panic_inside_backend)];
+                                             ("child_panic_inside_backend", child_panic_inside_backend),
+                                             ("exit_within_cap_after_panic_inside_backend_no_unwind_pump", exit_within_cap_after_panic_inside_backend_no_unwind_pump)];
     if std::env::var("RAYS_SLOW").as_deref() == Ok("1") { cases.push(("source_atlas_full_table_budget", full_table_budget)); }
     common::window::run(&cases);
 }
