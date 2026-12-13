@@ -826,7 +826,8 @@ fn ink_nonfinite_flux_raises(poison: f32) {
     let counted = host::ink_non_finite_count(&host);
     host::close(&host);
     let raised = |frames: &[Result<Vec<u64>, String>], frame: usize| matches!(&frames[frame], Err(code) if code == "E_NONFINITE");
-    assert!(replayed[POISON_AT - 1].is_ok() && evaluated[POISON_AT - 1].is_ok(), "frames before the poison must cook");
+    let outcomes = |frames: &[Result<Vec<u64>, String>]| frames.iter().map(|frame| match frame { Ok(_) => "ok".to_owned(), Err(code) => code.clone() }).collect::<Vec<_>>().join(" ");
+    assert!(replayed[POISON_AT - 1].is_ok() && evaluated[POISON_AT - 1].is_ok(), "frames before the poison must cook: replayed [{}], evaluated [{}]", outcomes(&replayed), outcomes(&evaluated));
     assert!(raised(&evaluated, POISON_AT), "an evaluated non-finite step raises in its own frame: {:?}", evaluated[POISON_AT]);
     assert!(!raised(&replayed, POISON_AT), "the replayed step is served before its counter is read");
     assert_eq!(replayed[POISON_AT], Ok(replayed[POISON_AT - 1].clone().unwrap()), "a skipped step keeps its input dye (the seed copy)");
