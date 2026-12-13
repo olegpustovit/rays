@@ -1110,6 +1110,10 @@ impl SopDeviceVolume {
     }
 }
 
+fn vec3_dye(types: &[(String, usize)]) -> bool {
+    types.iter().any(|(n, c)| n == "dye" && *c == 3)
+}
+
 impl rays::volume::DeviceVolume for SopDeviceVolume {
     fn has_temperature(&self) -> bool {
         self.grid("temperature").is_some()
@@ -1128,6 +1132,14 @@ impl rays::volume::DeviceVolume for SopDeviceVolume {
             None => None,
         };
         Some(Box::new((density, temperature)))
+    }
+    fn has_dye(&self) -> bool {
+        vec3_dye(&sop::volume::grid_types(&self.0))
+    }
+    // shortcut: a dyed medium reads the resident dye back once per cooked frame; bind the device dye buffer when hero animation needs it.
+    fn read_dye(&self) -> Result<Arc<Vec<f64>>, String> {
+        let grids = sop::volume::materialise(&self.0).map_err(|d| rays_diagnostic::error_to_string(&d))?;
+        grids.iter().find(|(n, g)| n == "dye" && g.components == 3).map(|(_, g)| g.values.clone()).ok_or_else(|| "scene/volume has no vec3 dye grid".to_owned())
     }
 }
 
@@ -1163,6 +1175,8 @@ pub fn volume_of_sop(v: &sop::volume::T) -> Result<rays::volume::Volume, String>
         Some(_) => return Err("scene/volume requires a vec3 flow_map grid when present".to_owned()),
         None => None,
     };
+    // the path tracer reads the dye only for a dyed medium; another grid shape named dye is not ink
+    let dye = grid("dye").filter(|g| g.components == 3).map(|g| g.values.clone());
     rays::volume::create_with_flow_map(
         sop::volume::resolution(v),
         vec3::create(ox, oy, oz),
@@ -1170,6 +1184,7 @@ pub fn volume_of_sop(v: &sop::volume::T) -> Result<rays::volume::Volume, String>
         density.values.clone(),
         temperature,
         flow_map,
+        dye,
     )
 }
 

@@ -159,6 +159,9 @@ pub struct Medium {
     pub steps: i64,
     pub light_steps: i64,
     pub look: Look,
+    /// Linear RGB absorption per unit concentration of each channel of the volume's vec3 `dye` grid.
+    /// Any nonzero entry makes the path tracer add the dyes' per-voxel absorption to `absorption` * density.
+    pub dye_absorption: [vec3::T; 3],
 }
 
 /// The emitted radiance per unit length of a sample at `heat` = max(0, temperature - threshold).
@@ -176,6 +179,9 @@ pub trait DeviceVolume: Send + Sync {
     fn has_temperature(&self) -> bool;
     fn read(&self) -> Result<(Arc<Vec<f64>>, Option<Arc<Vec<f64>>>), String>;
     fn buffers(&self) -> Option<Box<dyn std::any::Any>>;
+    /// Whether the device also holds a vec3 dye grid, and its host copy (read on first use).
+    fn has_dye(&self) -> bool { false }
+    fn read_dye(&self) -> Result<Arc<Vec<f64>>, String> { Err("this device volume has no dye grid".into()) }
 }
 
 struct VolumeData {
@@ -186,6 +192,8 @@ struct VolumeData {
     host: OnceLock<(Arc<Vec<f64>>, Option<Arc<Vec<f64>>>)>,
     device: Option<Arc<dyn DeviceVolume>>,
     flow_map: Option<Arc<Vec<f64>>>,
+    /// three values per cell, given at creation or read once from `device` (empty if that read failed)
+    dye: OnceLock<Option<Arc<Vec<f64>>>>,
 }
 
 impl VolumeData {
@@ -252,6 +260,7 @@ pub fn default_medium() -> Medium {
         steps: DEFAULT_STEPS,
         light_steps: DEFAULT_LIGHT_STEPS,
         look: Look::default(),
+        dye_absorption: [vec3::zero(); 3],
     }
 }
 
@@ -292,7 +301,7 @@ pub fn medium(
     if !(1..=MAX_LIGHT_STEPS).contains(&light_steps) {
         return Err(format!("Volume.medium: light_steps must be in 1..={MAX_LIGHT_STEPS}"));
     }
-    Ok(Medium { absorption, scattering, spectral: false, flow_strength: 0., flow_frequency: 100., flow_phase: 0., flow_per_sample: false, phase_g, emission: emission_, density_scale, steps, light_steps, look: Look::default() })
+    Ok(Medium { absorption, scattering, spectral: false, flow_strength: 0., flow_frequency: 100., flow_phase: 0., flow_per_sample: false, phase_g, emission: emission_, density_scale, steps, light_steps, look: Look::default(), dye_absorption: [vec3::zero(); 3] })
 }
 
 pub fn smoke(scattering: f64, absorption: f64, phase_g: f64) -> Result<Medium, String> {
@@ -326,7 +335,7 @@ pub fn create(
     density: Arc<Vec<f64>>,
     temperature: Option<Arc<Vec<f64>>>,
 ) -> Result<Volume, String> {
-    create_with_flow_map(resolution, origin, size, density, temperature, None)
+    create_with_flow_map(resolution, origin, size, density, temperature, None, None)
 }
 
 pub fn create_with_flow_map(
@@ -336,6 +345,7 @@ pub fn create_with_flow_map(
     density: Arc<Vec<f64>>,
     temperature: Option<Arc<Vec<f64>>>,
     flow_map: Option<Arc<Vec<f64>>>,
+    dye: Option<Arc<Vec<f64>>>,
 ) -> Result<Volume, String> {
     if resolution.iter().any(|&n| n <= 0) {
         return Err("Volume.create: resolution must be positive on every axis".to_owned());
@@ -366,7 +376,12 @@ pub fn create_with_flow_map(
     {
         return Err("Volume.create: flow_map must have three finite float32 values per cell".to_owned());
     }
-    Ok(Volume(Arc::new(VolumeData { resolution, origin, size, host: OnceLock::from((density, temperature)), device: None, flow_map })))
+    if let Some(dye) = &dye
+        && (cells.checked_mul(3) != Some(dye.len()) || dye.iter().any(|v| !v.is_finite()))
+    {
+        return Err("Volume.create: dye must have three finite values per cell".to_owned());
+    }
+    Ok(Volume(Arc::new(VolumeData { resolution, origin, size, host: OnceLock::from((density, temperature)), device: None, flow_map, dye: OnceLock::from(dye) })))
 }
 
 /// A volume whose grids a device holds: shape and identity need no read; `density` and
@@ -378,7 +393,7 @@ pub fn create_device(resolution: [i64; 3], origin: vec3::T, size: vec3::T, devic
     if !finite_vec3(origin) || !finite_vec3(size) || size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0 {
         return Err("Volume.create: origin must be finite and size finite and positive".to_owned());
     }
-    Ok(Volume(Arc::new(VolumeData { resolution, origin, size, host: OnceLock::new(), device: Some(device), flow_map: None })))
+    Ok(Volume(Arc::new(VolumeData { resolution, origin, size, host: OnceLock::new(), device: Some(device), flow_map: None, dye: OnceLock::new() })))
 }
 
 /// The device storage of a volume not yet read to the host.
@@ -417,6 +432,20 @@ pub fn density(v: &Volume) -> &Arc<Vec<f64>> {
 
 pub fn temperature(v: &Volume) -> Option<&Arc<Vec<f64>>> {
     v.0.host().1.as_ref()
+}
+
+/// Whether the volume has a vec3 dye grid, without reading a device volume.
+pub fn has_dye(v: &Volume) -> bool {
+    match (v.0.dye.get(), &v.0.device) {
+        (Some(d), _) => d.is_some(),
+        (None, Some(d)) => d.has_dye(),
+        (None, None) => false,
+    }
+}
+
+/// The vec3 dye grid, three values per cell; a device volume's is read once (empty if that read failed).
+pub fn dye(v: &Volume) -> Option<&Arc<Vec<f64>>> {
+    v.0.dye.get_or_init(|| v.0.device.as_ref().filter(|d| d.has_dye()).map(|d| d.read_dye().unwrap_or_default())).as_ref()
 }
 
 pub fn flow_map(v: &Volume) -> Option<&Arc<Vec<f64>>> {

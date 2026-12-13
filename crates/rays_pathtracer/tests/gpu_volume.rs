@@ -90,6 +90,7 @@ fn assert_parity(r: &Run, fraction: f64) {
 
 fn uniform(resolution: [usize; 3], origin: [f64; 3], size: [f64; 3], absorption: [f64; 3], scattering: f64) -> p::Volume {
     p::Volume {
+        dye: None,
         look: Default::default(),
         resolution,
         origin,
@@ -117,6 +118,7 @@ pub fn smoke_sphere(n: usize, origin: [f64; 3]) -> p::Volume {
         }
     }
     p::Volume {
+        dye: None,
         look: Default::default(),
         resolution: [n; 3],
         origin,
@@ -150,6 +152,43 @@ fn transmission() {
         assert!((got - expected).abs() < 0.015, "channel {c}: {got} vs {expected}");
     }
     assert_parity(&r, 0.01);
+}
+
+/// Two dyes in a uniform slab (0.6 of dye 0, 0.4 of dye 1 per cell, a third dye with none): the walker
+/// sees exp(-tau_rgb) of the summed per-voxel absorption and the device's binary16 dye table follows it.
+fn dye_transmission() {
+    if !common::gpu() {
+        return;
+    }
+    let mut v = uniform([17, 9, 9], [-1., -2., -2.], [2., 5., 5.], [0.1; 3], 0.);
+    let cells: usize = v.resolution.iter().product();
+    v.dye = Some(p::Dye { grid: Arc::new((0..cells).flat_map(|_| [0.6, 0.4, 0.]).collect()), absorption: [[0.2, 1.0, 1.5], [1.2, 0.3, 0.1], [9.; 3]] });
+    let s = scene(vec![hidden()], vec![], environment([1.; 3], [1.; 3]), vec![]);
+    let r = run("dye transmission", &s, Some(&v), &looking([-3., 0.5, 0.5], [0., 0.5, 0.5], 0.05), (32, 32), 4, 2, 4);
+    for (c, sigma) in [0.1_f64 + 0.6 * 0.2 + 0.4 * 1.2, 0.1 + 0.6 * 1.0 + 0.4 * 0.3, 0.1 + 0.6 * 1.5 + 0.4 * 0.1].into_iter().enumerate() {
+        let (got, expected) = (mean(&r.accum, c), (-2. * sigma).exp());
+        println!("dye transmission channel {c}: walker {got:.4} vs Beer-Lambert {expected:.4}");
+        assert!((got - expected).abs() < 0.015, "channel {c}: {got} vs {expected}");
+    }
+    assert_parity(&r, 0.01);
+}
+
+/// The smoke sphere with two dyes meeting in its middle (dye 0 on -x, dye 1 on +x): scattering stays grey,
+/// absorption follows the dye, shadows and NEE included.
+fn dye_smoke() {
+    if !common::gpu() {
+        return;
+    }
+    let (s, mut v, camera) = smoke_scene();
+    let n = v.resolution[0];
+    let grid = v.density.iter().enumerate().flat_map(|(i, rho)| {
+        let x = (i % n) as f64 / (n - 1) as f64;
+        [rho * (1. - x), rho * x, 0.]
+    }).collect();
+    v.absorption = [0.; 3];
+    v.dye = Some(p::Dye { grid: Arc::new(grid), absorption: [[3., 0.4, 0.2], [0.3, 3., 0.6], [0.; 3]] });
+    let r = run("dye smoke", &s, Some(&v), &camera, (24, 18), 2, 6, 2);
+    assert_parity(&r, 0.03);
 }
 
 fn cubic_slab_transmission() {
@@ -341,7 +380,7 @@ fn baked_flow_fused_wavefront() {
     let size = vec3::create(2., 2., 1.);
     let density = Arc::new(vec![0.8; cells]);
     let offsets = Arc::new([0.19, 0.13, -0.08].repeat(cells));
-    let grid = volume::create_with_flow_map(resolution, origin, size, density, None, Some(offsets)).unwrap();
+    let grid = volume::create_with_flow_map(resolution, origin, size, density, None, Some(offsets), None).unwrap();
     let mut medium = volume::ink(vec3::create(1.6, 0.9, 0.5), 0.).unwrap();
     medium.density_scale = 1.25;
     medium.look.density_floor = 0.14;
@@ -542,6 +581,8 @@ fn moving_camera_volume_preview() {
 pub const CASES: &[(&str, fn())] = &[
     ("moving_camera_volume_preview", moving_camera_volume_preview),
     ("medium_transmission", transmission),
+    ("dye_transmission", dye_transmission),
+    ("dye_smoke", dye_smoke),
     ("cubic_slab_transmission", cubic_slab_transmission),
     ("prefilter_tilted_sheet", prefilter_tilted_sheet),
     ("medium_furnace", furnace),

@@ -153,7 +153,7 @@
    (look : {:hardware bool :cubic bool :remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float})
    (o : vec3) (d : vec3) (limit : float) (rng : int)]
   (medium-track-packet s density majorants sigma [scatter scatter scatter] false emits temperature emission
-                       threshold emit-direct look (medium-plain-flow density) o d limit rng))
+                       threshold emit-direct look (medium-plain-flow density) (medium-plain-dye density) o d limit rng))
 
 ; Periodic two-phase reset. The half-cycle offset lets each advection reset
 ; at zero weight. Subtract the unadvected pattern so stagnant cells stay exact.
@@ -184,12 +184,19 @@
 (defn medium-plain-flow :context value [(density : (array float))]
   {:active false :offsets density :size [1. 1. 1.] :frequency 0. :phase 0. :strength 0.})
 
+; Per-voxel dye absorption (rays_pathtracer::volume::Volume::dye_absorption): the RGB coefficient of
+; each cell, three floats x fastest, already summed over the dyes, plus one bound per brick. Absorptions
+; add, so it joins the density-driven extinction; its bound joins the brick rate. :active is a kernel fact.
+(defn medium-plain-dye :context value [(density : (array float))]
+  {:active false :absorb density :majorants density})
+
 (defn medium-track-packet :context value
   [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (density : (array float))
    (majorants : (array float)) (sigma : vec3) (scatter : vec3) (spectral : bool)
    (emits : bool) (temperature : (array float)) (emission : vec3) (threshold : float) (emit-direct : bool)
    (look : {:hardware bool :cubic bool :remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float})
    (flow : {:active bool :offsets (array float) :size vec3 :frequency float :phase float :strength float})
+   (dye : {:active bool :absorb (array float) :majorants (array float)})
    (o : vec3) (d : vec3) (limit : float) (rng : int)]
   (let* [n [(float s.nx) (float s.ny) (float s.nz)]
          q (* (/ (- o s.origin) s.size) n) v (* (/ d s.size) n)
@@ -202,7 +209,8 @@
          extinction (+ scatter-max (max sigma.x (max sigma.y sigma.z)))
          ; Emission also needs events in transparent gas. A unit coefficient keeps their rate
          ; proportional to the density bound even when the absorption coefficient is zero.
-         proposal (if emits (max extinction 1.) extinction)
+         ; A dyed medium absorbs without density extinction: a tiny floor keeps its walk running.
+         proposal (if emits (max extinction 1.) (if dye.active (max extinction 0.000001) extinction))
          scatters (> scatter-max 0.)
          ; Balance MIS over the three hero strategies. At each tentative event,
          ; choosing a uniform strategy and drawing its Bernoulli is equivalent
@@ -227,7 +235,8 @@
                         ; ponytail: direct temperature emission uses a unit floor on every brick.
                         ; Build a temperature occupancy table if empty emissive bricks dominate the walk.
                         bound (if (and emits emit-direct) (max 1. density-bound) density-bound)
-                        rate (* bound proposal)
+                        dye-bound (if dye.active (array/nth dye.majorants brick) 0.)
+                        rate (if dye.active (+ (* bound proposal) dye-bound) (* bound proposal))
                         active (and (> rate 0.) (< a.t end))
                         r (draw a.rng)
                         ; PCG yields 24-bit values in [0,1). Keep the logarithm strictly finite.
@@ -245,17 +254,22 @@
                                                 flow.phase flow.strength))
                                   base-rho)
                             fraction (min 1. (/ rho bound)) accept (draw r.next)
-                            real (/ (* scatter-proposal fraction) proposal)
+                            ; with dyes, each coefficient is per unit rate: rho (clipped to its bound) / rate
+                            dyed (if dye.active
+                                   {:rho (/ (min rho bound) rate)
+                                    :absorb (/ (min (medium-flow-offset sample-shape dye.absorb pos) [dye-bound dye-bound dye-bound]) rate)}
+                                   {:rho 0. :absorb zero})
+                            real (if dye.active (* scatter-proposal dyed.rho) (/ (* scatter-proposal fraction) proposal))
                             hit (and scatters (< accept.v real))
                             ; Poisson event estimator of Tr * j / rate, before this event updates Tr.
                             light (if emits
                                     (let* [heat (max 0. (- (medium-grid sample-shape temperature pos) threshold))
-                                           weight (if emit-direct (/ 1. rate) (/ fraction proposal))]
+                                           weight (if emit-direct (/ 1. rate) (if dye.active dyed.rho (/ fraction proposal)))]
                                       (+ a.light (* (* a.tr weight)
                                                      (if look.blackbody (* emission (medium-blackbody (* heat look.kelvin))) (* emission heat)))))
                                     a.light)
-                            kept (- white (* sigma (/ fraction proposal)))
-                            null (- kept (* scatter (/ fraction proposal)))
+                            kept (if dye.active (- white (+ (* sigma dyed.rho) dyed.absorb)) (- white (* sigma (/ fraction proposal))))
+                            null (if dye.active (- kept (* scatter dyed.rho)) (- kept (* scatter (/ fraction proposal))))
                             tr (* a.tr (if spectral
                                          (if hit (/ scatter scatter-proposal)
                                            (/ [(max 0. null.x) (max 0. null.y) (max 0. null.z)] (- 1. real)))
@@ -303,10 +317,11 @@
   [(m : {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float)
          :majorants (array float)
          :flow {:active bool :offsets (array float) :size vec3 :frequency float :phase float :strength float}
+         :dye {:active bool :absorb (array float) :majorants (array float)}
          :look {:hardware bool :cubic bool :remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}})
    (sigma : vec3) (visible : bool) (o : vec3) (d : vec3) (limit : float) (rng : int)]
   (if visible
-    (let* [trans (medium-track-packet m.shape m.density m.majorants sigma [0. 0. 0.] false false m.density [0. 0. 0.] 0. false m.look m.flow o d limit rng)]
+    (let* [trans (medium-track-packet m.shape m.density m.majorants sigma [0. 0. 0.] false false m.density [0. 0. 0.] 0. false m.look m.flow m.dye o d limit rng)]
       {:tr trans.tr :rng trans.rng})
     {:tr [1. 1. 1.] :rng rng}))
 

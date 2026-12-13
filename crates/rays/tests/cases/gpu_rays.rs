@@ -513,7 +513,7 @@ fn gpu_rays_baked_flow_matches_grid() {
     let raw = Arc::new(vec![0.8; cells]);
     let offset = vec3::create(0.19, 0.13, -0.08);
     let offsets = Arc::new([offset.x, offset.y, offset.z].repeat(cells));
-    let flow = volume::create_with_flow_map(resolution, origin, size, raw, None, Some(offsets)).unwrap();
+    let flow = volume::create_with_flow_map(resolution, origin, size, raw, None, Some(offsets), None).unwrap();
     let mut medium = volume::smoke(1.0, 0.4, 0.).unwrap();
     medium.emission = volume::emission(vec3::create(0.3, 0.2, 0.1), 0.4, 0.1).unwrap();
     medium.density_scale = 1.25;

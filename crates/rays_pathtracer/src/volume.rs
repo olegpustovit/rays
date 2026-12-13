@@ -76,6 +76,41 @@ pub struct FlowMap {
     pub strength: f64,
 }
 
+/// Per-voxel dye: `grid` holds N = 3 concentrations per cell (the ink solver's vec3 dye, x fastest);
+/// dye i absorbs `absorption[i]` (linear RGB, per unit concentration and world unit, density scale included).
+/// Absorptions add (Beer–Lambert), so cell absorption is the sum over dyes; scattering stays grey and density-driven.
+#[derive(Clone, Debug)]
+pub struct Dye {
+    pub grid: std::sync::Arc<Vec<f64>>,
+    pub absorption: [[f64; 3]; 3],
+}
+
+impl Dye {
+    /// The traced RGB absorption per cell, rounded to the binary16 the device table stores, so the
+    /// CPU oracle, the device and the brick bounds see the same values.
+    pub fn table(&self) -> Result<Vec<f64>, String> {
+        let a = self.absorption;
+        if a.iter().flatten().any(|&c| !(c >= 0. && c.is_finite())) {
+            return Err("path tracer dye absorption must be finite and nonnegative".into());
+        }
+        let mut table = Vec::new();
+        table.try_reserve_exact(self.grid.len()).map_err(|_| "path tracer dye allocation failed")?;
+        for cell in self.grid.chunks_exact(3) {
+            let [d0, d1, d2] = [cell[0], cell[1], cell[2]].map(|d| if d > 0. { d } else { 0. });
+            for c in 0..3 {
+                let value = d0 * a[0][c] + d1 * a[1][c] + d2 * a[2][c];
+                if !(value <= HALF_MAX) {
+                    return Err("E_VOLUME_DYE: Dye absorption exceeds the binary16 range (65504) of the dye table.".into());
+                }
+                table.push(rays::volume::float_of_half(rays::volume::half_of_float(value)));
+            }
+        }
+        Ok(table)
+    }
+}
+
+const HALF_MAX: f64 = 65504.;
+
 /// One V0-shaped density grid. Coefficients multiply density to give extinction per world unit.
 #[derive(Clone, Debug)]
 pub struct Volume {
@@ -92,9 +127,24 @@ pub struct Volume {
     /// The scene's look (`rays::volume::Look`): density remap, blackbody ramp and dual-lobe phase.
     /// The default traces as before looks existed; octaves and the light grid are raster-only.
     pub look: rays::volume::Look,
+    /// Per-voxel dye absorption added to `absorption` * density; None traces one global colour.
+    pub dye: Option<Dye>,
 }
 
 impl Volume {
+    /// The dye table (three binary16-exact floats per cell) and one bound per brick for its largest
+    /// channel. Trilinear weights are nonnegative, so a one-cell halo bounds every channel's gather.
+    pub fn dye_tables(&self) -> Result<Option<(Vec<f64>, Vec<f64>)>, String> {
+        let Some(dye) = &self.dye else { return Ok(None) };
+        let cells = self.resolution.into_iter().try_fold(1usize, usize::checked_mul);
+        if cells.and_then(|n| n.checked_mul(3)) != Some(dye.grid.len()) {
+            return Err("E_VOLUME_DYE: The dye grid needs three values per density cell.".into());
+        }
+        let table = dye.table()?;
+        let cells: Vec<f64> = table.chunks_exact(3).map(|c| c[0].max(c[1]).max(c[2])).collect();
+        Ok(Some((table, majorant_grid(self.resolution, &cells)?)))
+    }
+
     pub fn tracks_spectrally(&self) -> bool {
         self.spectral && [self.absorption, self.scattering].iter().any(|c| c[0] != c[1] || c[0] != c[2])
     }
@@ -121,6 +171,10 @@ impl Volume {
         }
         if !self.spectral && self.scattering != [self.scattering[0]; 3] {
             return Err(SceneVolumeError::SpectralScattering.to_string());
+        }
+        // shortcut: dye absorption is traced in RGB; hero-wavelength packets of the dye table would lift this.
+        if self.dye.is_some() && self.tracks_spectrally() {
+            return Err(SceneVolumeError::SpectralDye.to_string());
         }
         if !((self.max_extinction() as f32).is_finite()
             && self.absorption.iter().chain(&self.scattering).all(|&c| c >= 0. && c.is_finite())
@@ -225,6 +279,8 @@ pub enum SceneVolumeError {
     Transform,
     Multiple,
     SpectralScattering,
+    SpectralDye,
+    Dye,
 }
 
 impl std::fmt::Display for SceneVolumeError {
@@ -233,6 +289,8 @@ impl std::fmt::Display for SceneVolumeError {
             Self::Transform => "E_VOLUME_TRANSFORM: Path tracing needs a translated or positively scaled volume box.",
             Self::Multiple => "E_VOLUME_COUNT: Path tracing supports one volume per scene.",
             Self::SpectralScattering => "E_VOLUME_SCATTERING: Path tracing needs the same scattering coefficient in each channel.",
+            Self::SpectralDye => "E_VOLUME_DYE: Dye absorption is traced in RGB; turn spectral tracking off.",
+            Self::Dye => "E_VOLUME_DYE: Dye absorption needs a vec3 dye grid on the volume.",
         })
     }
 }
@@ -247,6 +305,8 @@ pub struct SceneVolume {
     pub(crate) source: rays::volume::Volume,
     pub(crate) density_scale: f64,
     pub(crate) flow_bake: Option<renderer::volume_flow_bake::Input>,
+    /// each dye's absorption with the density scale applied; None without dyes
+    pub(crate) dyes: Option<[[f64; 3]; 3]>,
 }
 
 /// Resolve the box and coefficients without materializing device grids.
@@ -269,6 +329,10 @@ pub fn scene_volume(scene: &rays::scene3::Scene3) -> Result<Option<SceneVolume>,
     let Some(node) = drawing else { return Ok(None) };
     let v = &node.volume;
     let m = node.medium;
+    let dyed = m.dye_absorption.iter().any(|c| c.x != 0. || c.y != 0. || c.z != 0.);
+    if dyed && !source::has_dye(v) {
+        return Err(SceneVolumeError::Dye);
+    }
     let rgb = |v: rays_math::vec3::T| [v.x, v.y, v.z];
     let [sx, sy, sz] = rgb(m.scattering);
     if !m.spectral && (sx != sy || sx != sz) {
@@ -316,12 +380,20 @@ pub fn scene_volume(scene: &rays::scene3::Scene3) -> Result<Option<SceneVolume>,
         anisotropy: m.phase_g,
         temperature,
         look: m.look,
+        dye: None,
     };
     let flow_bake = if m.flow_per_sample || m.look.cubic_density || m.look.prefilter_density { None } else { renderer::volume_flow_bake::Input::new(v, m) };
-    Ok(Some(SceneVolume { description, source: v.clone(), density_scale: m.density_scale, flow_bake }))
+    let dyes = dyed.then(|| m.dye_absorption.map(|c| [c.x, c.y, c.z].map(|a| a * m.density_scale)));
+    Ok(Some(SceneVolume { description, source: v.clone(), density_scale: m.density_scale, flow_bake, dyes }))
 }
 
 impl SceneVolume {
+    /// The dye of a dyed medium. Reads a device volume's dye grid once (empty if that read failed,
+    /// which the dye tables then refuse).
+    pub(crate) fn dye(&self) -> Option<Dye> {
+        self.dyes.map(|absorption| Dye { grid: rays::volume::dye(&self.source).cloned().unwrap_or_default(), absorption })
+    }
+
     pub(crate) fn materialize(&self) -> Volume {
         use rays::volume as source;
         use std::sync::Arc;
@@ -336,6 +408,7 @@ impl SceneVolume {
         if let Some(t) = &mut v.temperature {
             t.grid = source::temperature(&self.source).unwrap_or(&v.density).clone();
         }
+        v.dye = self.dye();
         v
     }
 }
