@@ -916,6 +916,14 @@ These five failures reproduce on pre-volume `afe0b4b8c` with the atlas cases run
 - `source_netwerk_fixture_overview` and `source_netwerk_fixture_zoom` each
   dispatch four extra regions across the still-camera frames. The expected count is zero.
 
+## Windows/Vulkan inherited hangs
+
+These three `flow_native` cases hang on Windows and exceed the 60 s per-test limit when run alone with `RAYS_SLOW=1`, including the retry. The same hang occurs on the Windows-compilable base `5cd9651c9` (checked 2026-12-13 05:4x, locked run, base and branch both 60 s per attempt), so they are inherited, not introduced by the ink work. Each process blocks with almost no CPU time.
+
+- `int_intermediate_is_exact`
+- `loop_integer_array_is_exact`
+- `resident_int_map_is_reused`
+
 ## Resident solver validation
 
 - ponytail: ink transport steps never replay; they always evaluate (`volume_kernel`: a step that ran ink plans
