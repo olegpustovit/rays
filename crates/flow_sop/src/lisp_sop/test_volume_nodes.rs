@@ -674,6 +674,45 @@ fn tier_b_ink_limited_dye_and_confinement_lower_to_kernels() {
 }
 
 #[test]
+fn ink_particles_preserve_three_dyes_and_repeat_seeded_steps() {
+    let node = lisp_sop::workspace_node(&[], r#"(workspace particles
+      (graph ink :context sop
+        (let* [shape (volume_shape [1 1 1] [0 0 0] [1 1 1])
+               flow (sop/volume_pack (assoc shape :velocity (array/vec3 1 [0.125 0 0])))
+               rate (sop/volume_pack (assoc shape :dye (array/vec3 1 [1 2 4])))
+               particles (sop/ink_particles flow rate :dt 0.125 :emit 16 :history 2 :seed 5)]
+          (sop/ink_particle_volume particles :origin [0 0 0] :size [2 2 2] :resolution [16 8 8]))))"#);
+    let run = |domains| {
+        let mut session = new_session(8, 1 << 20);
+        let mut frames = Vec::new();
+        for frame in 0..3 {
+            let ctx = sop::context::create(sop::context::Options {
+                domains: Some(domains), grain: Some(1), frame: Some(frame), ..Default::default()
+            }).unwrap();
+            let cooked = sop::session::cook(&mut session, None, &ctx, &node)
+                .unwrap_or_else(|d| panic!("{}", rays_diagnostic::to_string(&d)));
+            let v = payload::volume(&cooked.payload).unwrap();
+            let dye = volume::find(&v, "dye").unwrap().values.clone();
+            let density = volume::find(&v, "density").unwrap().values.clone();
+            let mut integrated = [0.0; 3];
+            for (dyes, &rho) in dye.chunks_exact(3).zip(density.iter()) {
+                assert_eq!(rho, dyes.iter().sum::<f64>());
+                for (total, &d) in integrated.iter_mut().zip(dyes) {
+                    *total += d / 128.0;
+                }
+            }
+            let births = if frame == 0 { 1.0 } else { 2.0 };
+            assert_eq!(integrated, [0.125, 0.25, 0.5].map(|d| d * births));
+            frames.push(dye);
+        }
+        sop::session::close(&mut session);
+        assert_ne!(frames[1], frames[2]);
+        frames
+    };
+    assert_eq!(run(1), run(8));
+}
+
+#[test]
 fn refined_ink_node_projects_and_cooks_both_output_grids() {
     let source = r#"(workspace refined_ink
       (defn seed_flow :context value []

@@ -10,6 +10,7 @@ use flow_syntax::ty;
 use flow_syntax::value::{self as V, Value};
 use rays_diagnostic::Diagnostic;
 use rays_math::text_array::TextArray;
+use rdk_ops::volume_raster::{self, GridBox};
 use sop::context;
 use sop::node::{self, build, CookMode, Cooked};
 use sop::payload;
@@ -196,7 +197,7 @@ pub fn op_label(operation: &str) -> &'static str {
     }
 }
 
-fn pack_record(fields: &V::Record) -> Result<volume::T, Diagnostic> {
+fn record_box(fields: &V::Record) -> Result<GridBox, Diagnostic> {
     let int_field = |name: &str| -> Result<i64, Diagnostic> {
         match fields.get_str(name) {
             Some(Value::Int(n)) => Ok(*n),
@@ -209,9 +210,15 @@ fn pack_record(fields: &V::Record) -> Result<volume::T, Diagnostic> {
             _ => err("E_VOLUME", &format!("Volume record needs vec3 :{name}.")),
         }
     };
-    let resolution = [int_field("nx")?, int_field("ny")?, int_field("nz")?];
-    let origin = vec3_field("origin")?;
-    let size = vec3_field("size")?;
+    Ok(GridBox {
+        resolution: [int_field("nx")?, int_field("ny")?, int_field("nz")?],
+        origin: vec3_field("origin")?,
+        size: vec3_field("size")?,
+    })
+}
+
+fn pack_record(fields: &V::Record) -> Result<volume::T, Diagnostic> {
+    let GridBox { resolution, origin, size } = record_box(fields)?;
     let on_device = fields.iter().any(|(_, val)| E::device::held_by_device(val));
     if on_device {
         let cells = volume::cell_count(resolution)?;
@@ -259,36 +266,71 @@ pub(crate) fn point_binner(gpu: gpu::Config) -> sop::volume_raster_nodes::Device
             let Some(weights) = ak::resident_point_weights(geometry, attribute) else { return Ok(None) };
             Some(weights)
         };
-        let [nx, ny, nz] = bounds.resolution;
-        if bounds.resolution.iter().any(|&n| u32::try_from(n).is_err())
-            || matches!(name, "nx" | "ny" | "nz" | "origin" | "size")
-        {
+        if matches!(name, "nx" | "ny" | "nz" | "origin" | "size") {
             return Ok(None);
         }
-        let grid = gpu::PointBinGrid {
-            resolution: [nx as u32, ny as u32, nz as u32],
-            origin: bounds.origin.map(|x| x as f32),
-            size: bounds.size.map(|x| x as f32),
-        };
-        let Some(scope) = gpu.backend.as_ref().and_then(|b| b.residency(true)) else { return Ok(None) };
-        let executor = scope.executor();
-        let cooked = (|| {
-            let points = Value::Floats(3, points);
-            let count = rdk_core::geometry::point_count(geometry);
-            let Some(values) = scope.point_bins(grid, &points, count, weights.as_ref())? else { return Ok(None) };
-            let Some(held) = executor.keep(&values)?.filter(E::device::held_by_device) else { return Ok(None) };
-            let vec3 = |[x, y, z]: [f64; 3]| Value::Vec3(x, y, z);
-            let fields = vec![
-                ("nx".into(), Value::Int(nx)), ("ny".into(), Value::Int(ny)), ("nz".into(), Value::Int(nz)),
-                ("origin".into(), vec3(bounds.origin)), ("size".into(), vec3(bounds.size)), (name.into(), held),
-            ];
-            pack_record(&fields.into()).map(Some)
-        })();
-        executor.close();
-        cooked
+        bin_point_grid(&gpu, bounds, &Value::Floats(3, points),
+                       rdk_core::geometry::point_count(geometry), weights.as_ref(), name)
     })
 }
 
+fn bin_point_grid(
+    gpu: &gpu::Config, bounds: GridBox, points: &Value, count: i64, weights: Option<&Value>, name: &str,
+) -> Result<Option<volume::T>, Diagnostic> {
+    let [nx, ny, nz] = bounds.resolution;
+    if bounds.resolution.iter().any(|&n| u32::try_from(n).is_err()) {
+        return Ok(None);
+    }
+    let grid = gpu::PointBinGrid {
+        resolution: [nx as u32, ny as u32, nz as u32],
+        origin: bounds.origin.map(|x| x as f32),
+        size: bounds.size.map(|x| x as f32),
+    };
+    let Some(scope) = gpu.backend.as_ref().and_then(|b| b.residency(true)) else { return Ok(None) };
+    let executor = scope.executor();
+    let result = (|| {
+        let Some(values) = scope.point_bins(grid, points, count, weights)? else { return Ok(None) };
+        let Some(held) = executor.keep(&values)?.filter(E::device::held_by_device) else { return Ok(None) };
+        let vec3 = |[x, y, z]: [f64; 3]| Value::Vec3(x, y, z);
+        let fields = vec![
+            ("nx".into(), Value::Int(nx)), ("ny".into(), Value::Int(ny)), ("nz".into(), Value::Int(nz)),
+            ("origin".into(), vec3(bounds.origin)), ("size".into(), vec3(bounds.size)), (name.into(), held),
+        ];
+        pack_record(&fields.into()).map(Some)
+    })();
+    executor.close();
+    result
+}
+
+fn bin_dye(
+    fields: &V::Record, count: i64, gpu: Option<&gpu::Config>, ctx: &context::T,
+) -> Result<volume::T, Diagnostic> {
+    let bounds = record_box(fields)?;
+    let (Some(points @ Value::Floats(3, _)), Some(weights @ Value::Floats(3, _))) =
+        (fields.get_str("position"), fields.get_str("dye"))
+    else {
+        return err("E_VOLUME", "Particle bins need position and dye vec3 arrays.");
+    };
+    if let Some(gpu) = gpu
+        && let Some(binned) = bin_point_grid(gpu, bounds, points, count, Some(weights), "dye")?
+    {
+        return Ok(binned);
+    }
+    let points = E::device::try_thaw(points)?;
+    let weights = E::device::try_thaw(weights)?;
+    let empty = Value::IntArray(Arc::new(vec![]));
+    let mesh = crate::topology_kernel::mesh(&[
+        ("points".into(), points), ("vertex_points".into(), empty.clone()),
+        ("primitive_offsets".into(), Value::IntArray(Arc::new(vec![0]))), ("kinds".into(), empty),
+    ])?;
+    if rdk_core::geometry::point_count(&mesh) != count {
+        return err("E_VOLUME", "Particle bin count does not match the positions array.");
+    }
+    let weighted = ak::write(context::grain(ctx), rdk_core::attribute::Owner::Point, "vec3", "dye", &weights, &mesh)?;
+    let (_, values) = volume_raster::from_points(&weighted, bounds, "dye", Some(context::cancel_token(ctx)))
+        .map_err(|error| sop::support::structured_rdk_error(&error))?;
+    volume::create(bounds.resolution, bounds.origin, bounds.size, vec![("dye".into(), volume::grid(3, values)?)])
+}
 fn with_grid(base: &volume::T, name: &str, values: &Value) -> Result<volume::T, Diagnostic> {
     let new_grid = match values {
         Value::Floats(1, xs) => volume::grid(1, (**xs).clone())?,
@@ -311,11 +353,18 @@ pub fn cook_op(
     forced: &V::Record,
     volumes: &VolumeLookup,
     ctx: &context::T,
+    gpu: Option<&gpu::Config>,
 ) -> Result<Cooked, Diagnostic> {
     match operation {
         "sop/volume_pack" => match forced.get_str("record") {
             Some(Value::Record(fields)) => Ok(Cooked { payload: payload::T::Volume(pack_record(fields)?), instances: None }),
             _ => err("E_VOLUME", "sop/volume_pack needs a volume record."),
+        },
+        "sop/volume_bin_dye" => match (forced.get_str("record"), forced.get_str("count")) {
+            (Some(Value::Record(fields)), Some(Value::Int(count))) => {
+                Ok(Cooked { payload: payload::T::Volume(bin_dye(fields, *count, gpu, ctx)?), instances: None })
+            }
+            _ => err("E_VOLUME", "Particle bins need a volume shape with position and dye arrays and a point count."),
         },
         "sop/volume_with_grid" => {
             let Some(id) = args.iter().find(|(k, _)| k == "volume").and_then(|(_, v)| volume_id(v)) else {
@@ -659,12 +708,13 @@ pub fn node(
                 // CPU consumer asks); anything else is packed from its host copy while the state keeps
                 // its executor-owned grids.
                 let value = match &options.resident {
-                    Some(resident) if op_owned == "sop/volume_pack" => resident_record(resident.as_ref(), &value)?,
+                    Some(resident) if matches!(op_owned.as_str(), "sop/volume_pack" | "sop/volume_bin_dye") =>
+                        resident_record(resident.as_ref(), &value)?,
                     Some(resident) => flow_ir::core_exec::host_value(resident.as_ref(), &value)?,
                     None => value,
                 };
                 match value {
-                    Value::Record(fields) => cook_op(&op_owned, &args_owned, &fields, &vols, ctx),
+                    Value::Record(fields) => cook_op(&op_owned, &args_owned, &fields, &vols, ctx, options.resident.as_ref().map(|_| &gpu)),
                     _ => err("E_VOLUME", "Volume kernel data must be a record."),
                 }
             };
@@ -673,7 +723,7 @@ pub fn node(
             let new_scope = |options: &mut executor::ForceOptions| {
                 options.resolve = Some(base_resolve.clone());
                 options.resident = None;
-                if !gpu.fast || reference || (!cooked_state && op_owned != "sop/volume_pack") { return None; }
+                if !gpu.fast || reference || (!cooked_state && !matches!(op_owned.as_str(), "sop/volume_pack" | "sop/volume_bin_dye")) { return None; }
                 let fallback = base_resolve.clone();
                 let vols = vols.clone();
                 let resolve: flow_ir::core_exec::ResolveFn = Arc::new(move |value| {

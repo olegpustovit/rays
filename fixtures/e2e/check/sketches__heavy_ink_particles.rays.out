@@ -1,0 +1,9 @@
+exit 0
+File "sketches/heavy_ink_particles.rays", line 175, characters 56-72:
+Warning [W_SOFT_RANGE]: :dye0_absorption 35 is outside the slider range 0–20. Allowed, but check it
+File "sketches/heavy_ink_particles.rays", line 175, characters 91-107:
+Warning [W_SOFT_RANGE]: :dye1_absorption 35 is outside the slider range 0–20. Allowed, but check it
+File "sketches/heavy_ink_particles.rays", line 175, characters 126-142:
+Warning [W_SOFT_RANGE]: :dye2_absorption 26 is outside the slider range 0–20. Allowed, but check it
+File "sketches/heavy_ink_particles.rays", line 176, characters 30-41:
+Warning [W_SOFT_RANGE]: :scattering 38 is outside the slider range 0–10. Allowed, but check it

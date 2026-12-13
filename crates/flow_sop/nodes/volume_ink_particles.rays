@@ -1,0 +1,91 @@
+; A particle's slot fixes the random stream and the output order, independently of dispatch order.
+(defn ink_particle_jitter :context value [(seed : int) (frame : int) (slot : int)]
+  (let* [key (int/add (int/mul slot 3) (int/mul frame 103687))]
+    [(rand/at seed key) (rand/at seed (int/add key 1)) (rand/at seed (int/add key 2))]))
+
+(defn ink_particle_position_step :context value
+  [(shape : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (velocity : (array vec3)) (p : vec3) (dt : float)]
+  (min (+ shape.origin shape.size)
+       (max shape.origin (vol_rk2_step shape velocity dt (* 0.5 dt) p))))
+
+(defnode sop/ink_particles :label "Ink Particles" :category ["Volume" "Solver"] :output volume
+  :validate (and (and (int/ge emit 1) (int/ge history 1))
+                 (and (int/le emit (int/div 8000000 (max 1 history)))
+                      (and (vol_finite dt) (>= dt 0.0))))
+  :code "E_PARAM" :message "Ink Particles needs a finite nonnegative time step and between 1 and 8000000 particle slots."
+  :description "Emit dyed particles from a volume of dye rates and advect them through a velocity volume using midpoint RK2. The output holds position and mass grids for Ink Particle Volume. History is the number of sub-steps a particle lives before its slot is reused."
+  [(flow : volume :label "Velocity")
+   (source : volume :label "Dye Source")
+   (dt : float 0.04 :unit "s" :label "Time step" :min 0 :max 1 :hard_min 0 :primary true)
+   (emit : int 1024 :label "Particles per sub-step" :min 1 :max 16384 :hard_min 1 :primary true)
+   (history : int 256 :label "History" :unit "sub-steps" :min 1 :max 2048 :hard_min 1)
+   (seed : int 0 :label "Seed" :min 0 :max 65535)]
+  (let* [v (sop/volume_shape flow) s (sop/volume_shape source)
+         velocity (sop/volume_grid flow "velocity" :type "vec3")
+         rates (sop/volume_grid source "dye" :type "vec3")
+         capacity (int/mul emit history)
+         slots (volume_shape [(float capacity) 1 1] [0 0 0] [1 1 1])
+         zero [0.0 0.0 0.0]
+         blank (array/vec3 capacity zero)
+         initial {:volume (assoc (assoc slots :position blank) :mass blank) :tick 0}
+         ids (array/range capacity :type int)
+         step (state [previous initial]
+                (if (and (ink_refined_bounds_valid v) (ink_refined_bounds_valid s))
+                  (let* [frame previous.tick
+                         first (int/mul emit (int/mod frame history))
+                         last (int/add first emit)
+                         live_cells (array/compact (exact (map (fn [(rate : vec3)]
+                                      (if (> (dot (max zero rate) [1 1 1]) 0.0) 1 0)) rates)))
+                         cells (array/count live_cells)
+                         h (fluid_spacing s)
+                         scale (/ (* dt (* h.x (* h.y h.z))) (float emit))
+                         fresh_cell (fn [(slot : int)]
+                                      (let* [jitter (ink_particle_jitter seed frame slot)
+                                             sample (* (+ (float (int/sub slot first)) jitter.x) (float cells))]
+                                        (array/nth live_cells (min (int/sub cells 1) (floor (/ sample (float emit)))))))
+                         born (fn [(slot : int)] (and (int/ge slot first) (int/lt slot last)))
+                         mass (map (fn [(slot : int) (old : vec3)]
+                                       (if (born slot)
+                                         (if (int/eq cells 0) zero
+                                           (* (* scale (float cells)) (max zero (array/nth rates (fresh_cell slot)))))
+                                         old)) ids previous.volume.mass)
+                         position (map (fn [(slot : int) (p : vec3) (m : vec3)]
+                                        (if (> (dot m [1 1 1]) 0.0)
+                                          (let* [p0 (if (born slot)
+                                                      (+ (grid_position s (fresh_cell slot))
+                                                         (* h (- (ink_particle_jitter (int/xor seed 64037) frame slot)
+                                                                 [0.5 0.5 0.5])))
+                                                      p)]
+                                            (ink_particle_position_step v velocity p0 dt))
+                                          zero)) ids previous.volume.position mass)]
+                    {:volume (assoc (assoc slots :position position) :mass mass)
+                     :tick (int/add frame 1)})
+                  (error "E_VOLUME" "Ink Particles needs finite positive source and velocity bounds.")))]
+    (sop/volume_pack (exact step.volume))))
+
+(defnode sop/ink_particle_volume :label "Ink Particle Volume" :category ["Volume"] :output volume
+  :validate (and (and (volume_finite origin) (volume_finite size))
+                 (and (volume_finite resolution)
+                      (and (and (> size.x 0.0) (and (> size.y 0.0) (> size.z 0.0)))
+                           (and (and (>= resolution.x 1.0) (>= resolution.y 1.0)) (>= resolution.z 1.0)))))
+  :code "E_PARAM" :message "Ink Particle Volume needs a finite positive grid box."
+  :description "Deposit three-channel particle mass into a cropped volume. The cell volume converts accumulated mass to concentration. Set bounds to enclose the ink and choose a finer resolution than the simulation's dye grid."
+  [(particles : volume :label "Ink Particles")
+   (resolution : vec3 [128 128 128] :label "Resolution" :min 1 :max 1024 :hard_min 1 :primary true)
+   (origin : vec3 [-0.5 -0.5 -0.5] :label "Origin" :min -10 :max 10)
+   (size : vec3 [1 1 1] :label "Size" :min 0 :max 10)]
+  (let* [s (volume_shape resolution origin size)
+         h (fluid_spacing s)
+         inv_cell_volume (/ 1.0 (* h.x (* h.y h.z)))
+         position (sop/volume_grid particles "position" :type "vec3")
+         mass (sop/volume_grid particles "mass" :type "vec3")
+         outside (- origin size)
+         positions (exact (map (fn [(p : vec3) (m : vec3)]
+                                  (if (> (dot m [1 1 1]) 0.0) p outside)) position mass))
+         weights (exact (map (fn [(m : vec3)] (* inv_cell_volume m)) mass))
+         binned (sop/volume_bin_dye (assoc (assoc s :position positions) :dye weights)
+                  (grid_count (sop/volume_shape particles)))
+         dye (sop/volume_grid binned "dye" :type "vec3")
+         density (map (fn [(d : vec3)] (dot d [1 1 1])) dye)]
+    (sop/volume_pack (exact (assoc (assoc s :dye dye) :density density)))))

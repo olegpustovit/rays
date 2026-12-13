@@ -1368,6 +1368,15 @@ fn volume_with_grid_op() -> Op {
     }
 }
 
+fn volume_bin_dye_op() -> Op {
+    Op {
+        name: "sop/volume_bin_dye".into(),
+        signature: sig(&[("record", Ty::Any), ("count", Ty::Int)], &[]),
+        body: node_body("sop/volume_bin_dye"),
+        ..volume_pack_op()
+    }
+}
+
 fn volume_slice_image_op() -> Op {
     Op {
         doc: "".into(), example: "".into(),
@@ -1440,6 +1449,7 @@ static ALL: LazyLock<Vec<Op>> = LazyLock::new(|| {
         volume_grid_type_op(),
         volume_grid_names_op(),
         volume_pack_op(),
+        volume_bin_dye_op(),
         volume_with_grid_op(),
         volume_slice_image_op(),
     ];
@@ -1481,7 +1491,7 @@ pub fn lowering(name: &str) -> Option<Lowering> {
         "sop/curve" => Some(Lowering::Curve),
         "zone/points" | "zone/pieces" => Some(Lowering::Zone),
         "image/load" | "image/render" | "image/map" | "exact" => Some(Lowering::Resource),
-        "sop/volume_pack" | "sop/volume_with_grid" | "sop/volume_slice_image" => Some(Lowering::Volume),
+        "sop/volume_pack" | "sop/volume_bin_dye" | "sop/volume_with_grid" | "sop/volume_slice_image" => Some(Lowering::Volume),
         _ => None,
     }
 }

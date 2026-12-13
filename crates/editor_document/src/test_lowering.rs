@@ -389,6 +389,32 @@ fn volume_flow_map_and_spectral_controls_are_editable() {
 }
 
 #[test]
+fn ink_particle_nodes_project_and_edit() {
+    let ws = ws_of_text(r#"(workspace ink_particles
+      (graph ink :context sop
+        (let* [box (volume_shape [1 1 1] [0 0 0] [1 1 1])
+               flow (sop/volume_pack (assoc box :velocity (array/vec3 1)))
+               dye (sop/volume_pack (assoc box :dye (array/vec3 1 [1 2 3])))
+               particles (sop/ink_particles flow dye :emit 16 :history 8)
+               fog (sop/ink_particle_volume particles :resolution [4 4 4])]
+          fog)))"#);
+    let cat = catalog();
+    let projection = flow_graph::projection::of_graph(&cat, &ws.checked, "ink").unwrap();
+    let mut doc = lower(None, &ws);
+    for (binding, head, key, value) in [
+        ("particles", "sop/ink_particles", "seed", "5"),
+        ("fog", "sop/ink_particle_volume", "resolution", "[8 12 16]"),
+    ] {
+        let card = projection.nodes.iter().find(|node| node.head == head).unwrap();
+        assert!(card.rows.iter().any(|row| row.key == ArgKey::Kw(key.into())));
+        let op = Op::SetArg { node: names(&["ink", binding]), key: ArgKey::Kw(key.into()), sub: vec![], value: parse1(value) };
+        let ws = workspace_doc::edit(&cat, &doc.workspace.ws, &op).unwrap();
+        doc = lower(Some(&doc), &ws);
+        assert!(source(&doc).contains(&format!(":{key} {value}")));
+    }
+}
+
+#[test]
 fn refined_ink_controls_are_editable() {
     let ws = ws_of_text(r#"(workspace refined_ink
       (graph dye :context sop
