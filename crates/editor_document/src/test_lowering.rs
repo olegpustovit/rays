@@ -427,7 +427,8 @@ fn scene_volume_lowers_with_medium_and_matches_manifest() {
     (scene/merge
       (scene/volume (ref smoke) :name "plume" :translate [1 2 3]
         :absorption [0.1 0.2 0.3] :scattering [0.8 0.7 0.6]
-        :phase 0.35 :emission [1.0 0.5 0.1] :density_scale 2.5 :steps 48 :interpolation "Cubic" :prefilter 1)
+        :phase 0.35 :emission [1.0 0.5 0.1] :density_scale 2.5 :steps 48 :interpolation "Cubic" :prefilter 1
+        :dye1_absorption [0.5 1.5 2.5])
       (scene/camera :name "cam"))))"#;
     let ws = ws_of_text(text);
     let scope = flow_graph::projection::of_graph(&catalog(), &ws.checked, "scene").unwrap();
@@ -447,6 +448,9 @@ fn scene_volume_lowers_with_medium_and_matches_manifest() {
     assert!(m.look.cubic_density);
     assert!(m.look.prefilter_density);
     assert!(card.rows.iter().any(|row| row.key == flow_graph::flow_edit::ArgKey::Kw("prefilter".into())));
+    // each dye's colour is a vec3 keyword on the card, read into the medium in dye order
+    assert!(card.rows.iter().any(|row| row.key == flow_graph::flow_edit::ArgKey::Kw("dye1_absorption".into())));
+    assert_eq!(m.dye_absorption, [rays_math::vec3::zero(), rays_math::vec3::create(0.5, 1.5, 2.5), rays_math::vec3::zero()]);
     assert_eq!(m.absorption, rays_math::vec3::create(0.1, 0.2, 0.3));
     assert_eq!(m.scattering, rays_math::vec3::create(0.8, 0.7, 0.6));
     assert!((m.phase_g - 0.35).abs() < 1e-12);
