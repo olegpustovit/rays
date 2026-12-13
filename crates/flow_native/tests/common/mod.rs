@@ -10,6 +10,7 @@ thread_local! {
 }
 
 pub fn release_keepalive() {
+    flow_native::workspace_gpu::close_owned_services();
     flow_gpu::host::clear_thread_state();
     if let Some(lease) = KEEP.with(|k| k.borrow_mut().take()) {
         ::renderer::renderer::release_gpu(&lease);

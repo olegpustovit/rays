@@ -1343,6 +1343,20 @@ pub fn image_stats(t_: &WorkspaceGpu) -> (h::Stats, i64, i64, i64, i64) {
     (host, stats.created, stats.closed, buffers, textures)
 }
 
+/// Closes every workspace this thread still owns, then drops its resident scopes. A handle dropped
+/// without `close` (a failed case, or one that never closed) would otherwise keep its GPU owner in this
+/// thread's service table until thread-local teardown at process exit, where the device's driver teardown
+/// runs after the C++ runtime has destroyed its statics and throws (Windows/Vulkan: OPEN_ISSUES.md).
+pub fn close_owned_services() {
+    let owned: Vec<Rc<Data>> = SERVICES.with(|s| s.borrow().values().cloned().collect());
+    for data in owned {
+        if on_owner(&data) {
+            close(&WorkspaceGpu(data));
+        }
+    }
+    SCOPES.with(|s| s.borrow_mut().clear());
+}
+
 pub fn close(t_: &WorkspaceGpu) {
     let d = &*t_.0;
     if !on_owner(d) {
