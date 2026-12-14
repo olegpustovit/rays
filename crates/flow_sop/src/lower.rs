@@ -636,8 +636,12 @@ fn geometry_arrays_label(kind: &str) -> &'static str {
         _ => "Mesh",
     }
 }
-fn geometry_arrays_data(args: &[(Symbol, Value)]) -> Value {
-    Value::Record(args.iter().filter(|(n, _)| !["source", "target", "sources", "geometry"].contains(&n.as_str())).cloned().collect::<Vec<_>>().into())
+fn geometry_arrays_data<'a>(args: impl IntoIterator<Item = &'a (Symbol, Value)>) -> Value {
+    Value::Record(args.into_iter().filter(|(n, _)| !["source", "target", "sources", "geometry"].contains(&n.as_str()))
+        .map(|(name, value)| {
+            let name = if name == "sphere_colors" { "$attr:Cd:vec3".into() } else { *name };
+            (name, value.clone())
+        }).collect::<Vec<_>>().into())
 }
 
 /// Forward the caller's CPU-consumer fact to a kernel's retained inner node.
@@ -1044,7 +1048,7 @@ pub fn geometry_arrays_node(env: &KernelEnv, opts: &NodeOpts, operation: &str, a
 fn geometry_arrays_node_in(env: &KernelEnv, opts: &NodeOpts, operation: &str, args: &flow_syntax::value::Record, sources: &[i64], inputs: &[node::T]) -> R<node::T> {
     let _phase = flow_syntax::phase_timer::measure("lower.geometry_programs");
     let check = opts.check.unwrap_or(true);
-    let data = Value::Record(args.iter().filter(|(n, _)| !["source", "target", "sources", "geometry"].contains(&n.as_str())).cloned().collect::<Vec<_>>().into());
+    let data = geometry_arrays_data(args);
     let prepare = {
         let (env, sources, inputs) = (env.clone(), sources.to_vec(), inputs.to_vec());
         move |data: &Value| ak::prepare(Some(env.profile.clone()), env.strict_body, Some(env.approx.clone()), Some(Sink::SopInput), &sources, &inputs, data)
@@ -1143,8 +1147,11 @@ fn mesh_cook(
 ) -> R<node::Cooked> {
     let cancelled = || sctx::cancelled(context);
     let error = || Err(fail("E_CANCELLED", "Mesh kernel cancelled."));
+    let sphere_points = args.get_str("sphere_radius").is_some();
     let eligible = !env.reference && env.gpu.fast && matches!(operation, "sop/mesh" | "sop/mesh_planes");
-    let placed = if eligible {
+    let placed = if eligible && sphere_points {
+        chain::unplaced(chain::Route::Device)
+    } else if eligible {
         chain::place(
             &env.gpu,
             &env.profile,
@@ -1166,7 +1173,7 @@ fn mesh_cook(
         // keyed by its vertices' value: the same while the node's arguments are, across a
         // stateful node's per-frame rebuilds too
         let topology_key = args.get_str("vertex_points").cloned().unwrap_or_else(|| data.clone());
-        let cached = static_topology && device && tki::static_cached(&topology_key);
+        let cached = static_topology && !sphere_points && device && tki::static_cached(&topology_key);
         let program: executor::Program = if cached { points_program.get().cloned().unwrap_or_else(|| program.clone())? } else { program.clone()? };
         let force = |resident: Option<Arc<dyn flow_ir::core_exec::Resident>>| -> R<Value> {
             let host = Arc::new(OnceLock::<Arc<HostRun>>::new());
@@ -1202,6 +1209,16 @@ fn mesh_cook(
                     }
                 }))
             });
+            let resolve = if resident.is_some() && sphere_points {
+                let volumes = crate::volume_kernel::lookup(payloads, sources);
+                let fallback = resolve;
+                Arc::new(move |value: &Value| {
+                    match crate::volume_kernel::resident_grid(&volumes, value) {
+                        Some((held, _)) => Ok(held),
+                        None => fallback(value),
+                    }
+                })
+            } else { resolve };
             let options = executor::ForceOptions { resident, state: opts.state.clone(), elems: opts.elems.clone(), resolve: Some(resolve), reference: env.reference, strict: env.strict_body };
             // Core and evaluator loops must observe the cook's cancellation, including a first cook.
             let cancel = sctx::cancel_token(context).clone();
@@ -1220,17 +1237,63 @@ fn mesh_cook(
                             if cancelled() {
                                 return error();
                             }
-                            let static_key = if static_topology { Some(&topology_key) } else { None };
-                            let result = match tki::mesh_resident_with(static_key, &*scope, &|name| fields.get_str(name)) {
-                                Some(r) => r,
-                                None => {
-                                    let host: R<Vec<(Symbol, Value)>> =
-                                        fields.iter().map(|(k, v)| Ok((k.clone(), flow_ir::core_exec::host_value(scope.executor().as_ref(), v)?))).collect();
-                                    tk::mesh(&host?)
+                            let sphere_radius = match fields.get_str("sphere_radius") {
+                                Some(Value::Float(r)) if r.is_finite() && *r >= 0.0 => *r,
+                                None => 0.0,
+                                _ => return Err(fail("E_SPHERE_RADIUS", "Sphere radius must be finite and nonnegative.")),
+                            };
+                            if sphere_radius > 0.0 {
+                                let color_count = match fields.get_str("$attr:Cd:vec3") {
+                                    Some(colors) => scope.executor().count(colors)?,
+                                    None => None,
+                                };
+                                let point_count = match fields.get_str("points") {
+                                    Some(points) => scope.executor().count(points)?,
+                                    None => None,
+                                };
+                                if color_count.is_none() || color_count != point_count {
+                                    return Err(fail("E_SPHERE_POINTS", &format!(
+                                        "Particle spheres need resident positions and colours of equal length (positions {point_count:?}, colours {color_count:?})."
+                                    )));
+                                }
+                            }
+                            let result = if sphere_radius > 0.0 {
+                                for (name, expected) in [("vertex_points", 0), ("primitive_offsets", 1), ("kinds", 0)] {
+                                    let Some(value) = fields.get_str(name) else {
+                                        return Err(fail("E_SPHERE_POINTS", "Particle spheres need point-only topology."));
+                                    };
+                                    let found = scope.executor().count(value)?.or_else(||
+                                        flow_syntax::value::array_length(value).ok().and_then(|n| i64::try_from(n).ok()));
+                                    if found != Some(expected) {
+                                        return Err(fail("E_SPHERE_POINTS", "Particle spheres need point-only topology."));
+                                    }
+                                }
+                                let empty = Value::IntArray(Arc::new(Vec::new()));
+                                let zero_offset = Value::IntArray(Arc::new(vec![0]));
+                                let topology = |name: &str| match name {
+                                    "vertex_points" | "kinds" => Some(&empty),
+                                    "primitive_offsets" => Some(&zero_offset),
+                                    _ => fields.get_str(name),
+                                };
+                                tki::mesh_resident_with(None, &*scope, &topology)
+                                    .unwrap_or_else(|| Err(fail("E_SPHERE_POINTS", "Particle spheres need resident point positions.")))
+                            } else {
+                                let static_key = static_topology.then_some(&topology_key);
+                                match tki::mesh_resident_with(static_key, &*scope, &|name| fields.get_str(name)) {
+                                    Some(result) => result,
+                                    None => {
+                                        let host: R<Vec<(Symbol, Value)>> =
+                                            fields.iter().map(|(k, v)| Ok((k.clone(), flow_ir::core_exec::host_value(scope.executor().as_ref(), v)?))).collect();
+                                        tk::mesh(&host?)
+                                    }
                                 }
                             };
                             let result = result.and_then(|g| mesh_resident_attributes(sctx::grain(context), &*scope, &fields, g));
                             result.and_then(|geometry| {
+                                let geometry = if sphere_radius > 0.0 {
+                                    let radius = Value::Floats(1, Arc::new(vec![sphere_radius]));
+                                    ak::write(sctx::grain(context), rdk_core::attribute::Owner::Detail, "float", "sphere_radius", &radius, &geometry)?
+                                } else { geometry };
                                 if cancelled() {
                                     for (_, release) in rdk_core::geometry::releasers(&geometry) {
                                         release(false);
@@ -1251,6 +1314,9 @@ fn mesh_cook(
                 Value::Record(fields) => {
                     if cancelled() {
                         return error();
+                    }
+                    if matches!(fields.get_str("sphere_radius"), Some(Value::Float(r)) if *r > 0.0) {
+                        return Err(fail("E_SPHERE_POINTS", "Particle spheres need a device cook."));
                     }
                     let result = if operation == "sop/with_planes" {
                         match args.get_str("geometry") {
@@ -5331,11 +5397,11 @@ pub fn counts(lowered: &T) -> (i64, i64) {
     (live, lowered.compiled.len() as i64 - live)
 }
 
-/// The viewport header `t N live · M cached · frame cook X ms`; `None` when nothing is live.
+/// The viewport header `t N live · M cached · frame cook X ms`. Returns `None` when nothing is live.
 pub fn status(lowered: &T, seconds: f64) -> Option<String> {
     match counts(lowered) {
         (0, _) => None,
-        (live, cached) => Some(format!("t {live} live · {cached} cached · frame cook {} ms", cfmt::f(seconds * 1000.0, 1))),
+        (live, cached) => Some(format!("t {live} live \u{b7} {cached} cached \u{b7} frame cook {} ms", cfmt::f(seconds * 1000.0, 1))),
     }
 }
 

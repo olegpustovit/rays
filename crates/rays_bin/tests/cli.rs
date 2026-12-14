@@ -432,3 +432,43 @@ fn gpu_cli_mem_keeps_warm_ink_particles_resident() {
         assert!(dispatches >= 2, "{field} needs a cold and a warm device dispatch: {ledger}");
     }
 }
+
+#[test]
+fn gpu_cli_traces_resident_sphere_points_without_readback() {
+    let dir = std::env::temp_dir().join(format!("rays-cli-spheres-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("spheres.rays");
+    std::fs::write(&source, r#"(workspace spheres
+      (graph points :context sop
+        (let* [shape (volume_shape [64 16 1] [-1.28 -0.32 -0.01] [2.56 0.64 0.02])
+               offset (* 0.001 (float (frame/index)))
+               p0 (exact (grid_map shape (fn [(p : vec3)] (+ p [0.0 offset 0.0]))))
+               cd0 (exact (grid_map shape (fn [(p : vec3)] [(+ 0.5 (* p.x 0.25)) (+ 0.3 offset) 0.7])))
+               staged (sop/volume_pack (exact (assoc (assoc shape :position p0) :color cd0)))
+               p (sop/volume_grid staged "position" :type "vec3")
+               cd (sop/volume_grid staged "color" :type "vec3")
+               mesh (sop/mesh :points p :vertex_points (array/int 0)
+                    :primitive_offsets (array/int 1) :kinds (array/int 0)
+                    :sphere_radius 0.06 :sphere_colors cd)]
+          mesh))
+      (graph scene :context scene
+        (let* [camera (scene/camera :name "main" :eye [0 0 3] :target [0 0 0])
+               beads (scene/geometry (ref points))]
+          (scene/root (scene/merge beads camera) :camera camera :renderer "Path traced"
+            :width 16 :height 12 :max_spp 1 :bounces 1))))"#).unwrap();
+    let png = dir.join("spheres.png");
+    let result = Command::new(env!("CARGO_BIN_EXE_rays"))
+        .current_dir(root()).arg("render").arg(&source)
+        .args(["--camera", "main", "--samples", "1", "-o"]).arg(&png)
+        .env("RAYS_PT_WAVEFRONT", "0").env("RAYS_RENDER_PROFILE", "volumes")
+        .env("RAYS_BENCH_BUFFER_LEDGER", "1").output().unwrap();
+    let profile = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{profile}");
+    assert!(profile.contains("pass=pack_spheres sphere_count=1024"), "{profile}");
+    assert!(profile.contains("payload_readback_bytes=0"), "{profile}");
+    for map in ["\tpoints/p0#", "\tpoints/cd0#"] {
+        assert!(profile.lines().any(|line| line.starts_with("resident-dispatch\t") && line.contains(map)), "{map}: {profile}");
+    }
+    assert!(std::fs::read(&png).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

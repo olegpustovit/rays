@@ -389,6 +389,27 @@ fn volume_flow_map_and_spectral_controls_are_editable() {
 }
 
 #[test]
+fn particle_sphere_radius_projects_and_edits() {
+    let ws = ws_of_text(r#"(workspace beads
+      (graph ink :context sop
+        (let* [beads (sop/mesh :points (array/vec3 1 [0 0 0])
+                         :vertex_points (array/int 0) :primitive_offsets (array/int 1)
+                         :kinds (array/int 0) :sphere_radius 0.0026
+                         :sphere_colors (array/vec3 1 [1 0.25 0.5]))]
+          beads)))"#);
+    let cat = catalog();
+    let projection = flow_graph::projection::of_graph(&cat, &ws.checked, "ink").unwrap();
+    let card = projection.nodes.iter().find(|node| node.head == "sop/mesh").unwrap();
+    let key = ArgKey::Kw("sphere_radius".into());
+    assert!(card.rows.iter().any(|row| row.key == key));
+    assert!(card.rows.iter().any(|row| row.key == ArgKey::Kw("sphere_colors".into())));
+    let doc = lower(None, &ws);
+    let op = Op::SetArg { node: names(&["ink", "beads"]), key, sub: vec![], value: parse1("0.004") };
+    let ws = workspace_doc::edit(&cat, &doc.workspace.ws, &op).unwrap();
+    assert!(source(&lower(Some(&doc), &ws)).contains(":sphere_radius 0.004"));
+}
+
+#[test]
 fn ink_particle_transport_projects_and_edits() {
     let ws = ws_of_text(r#"(workspace ink_particles
       (graph ink :context sop

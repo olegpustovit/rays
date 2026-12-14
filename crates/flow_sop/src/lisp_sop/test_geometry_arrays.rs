@@ -272,7 +272,11 @@ fn cards(planes:bool){
     let checker=|c:&flow_check::catalog::Catalog,fs:&[flow_syntax::syntax::Syntax]|catalog::check_workspace(operators::all(),true,None,c,fs);
     let(w,ds)=checker(&cat,&forms);assert!(ds.is_empty(),"{ds:?}");let checked=w.unwrap();
     let scope=p::of_graph(&cat,&checked,"g").unwrap();let path=vec!["g".into(),"mesh".into()];let card=p::find(&scope,&path).unwrap();
-    assert_eq!(card.rows.iter().map(|r|r.label.as_str()).collect::<Vec<_>>(),vec!["points","vertex_points","primitive_offsets","kinds"]);
+    let mut expected = vec!["points", "vertex_points", "primitive_offsets", "kinds"];
+    if !planes {
+        expected.extend(["sphere_radius", "sphere_colors"]);
+    }
+    assert_eq!(card.rows.iter().map(|r|r.label.as_str()).collect::<Vec<_>>(), expected);
     let apply=|op|e::apply_checked_with(operators::all(),true,Some(&checker),&cat,&forms,&op);
     let set=|key:&str,sub:Vec<i64>,value:&str|Op::SetArg{node:path.clone(),key:ArgKey::Kw(key.into()),sub,value:parse(value).remove(0)};
     if planes {

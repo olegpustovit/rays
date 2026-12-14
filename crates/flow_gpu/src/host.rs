@@ -3736,7 +3736,10 @@ impl Scope {
         if let Some((_, holder)) = self.s.borrow().floats.iter().find(|(k, _)| *k == key) {
             return Some(share_planes(holder));
         }
-        let p = self.find(value_).filter(|p| !p.uint32 && p.kind > 0 && !self.s.borrow().durables.contains(&p.key) && !self.s.borrow().adopted.contains(&p.key))?;
+        let p = self.find(value_).filter(|p| !p.uint32 && p.kind > 0 && !self.s.borrow().adopted.contains(&p.key))?;
+        if self.s.borrow().durables.contains(&p.key) {
+            return run::share_retained_float(value_);
+        }
         if b::is_storage_range(&p.buffer.0) { return None; }
         self.settle_inner().ok()?;
         let aliases: Vec<Rc<Placeholder>> = self.s.borrow().table.iter().rev().filter(|a| !a.dead.get() && same_buffer(&a.buffer.0, &p.buffer.0)).cloned().collect();
@@ -4211,12 +4214,30 @@ pub fn validate_topology(t: &T, vertices: (&Buffer, i64), offsets: (&Buffer, i64
     run::validate_topology(&move |bytes| t2.0.validation_bytes.set(t2.0.validation_bytes.get() + bytes), &queue_of(t), &t.0.pipelines, vertices, offsets, kinds, &status, point_count, max_polygon_size)
 }
 
-/// Release reusable solver scratch after a cook has settled. Published
-/// outputs and replay storage stay resident. The return value counts released
-/// buffer capacity because driver totals can lag.
-pub fn trim_resident_scratch(t: &T) -> i64 {
+/// Release reusable scratch after a cook. A still can also discard the arena
+/// and its recordings. Published buffers keep their leases.
+pub fn trim_resident_scratch(t: &T, still: bool) -> i64 {
     assert!(live(t), "Host.trim_resident_scratch: open creating domain required");
     let mut released = 0;
+    if still {
+        let queue = queue_of(t);
+        let last = t.0.flight.borrow().last().copied().unwrap_or(0);
+        if last <= b::completed_epoch(&queue) || b::complete_through(&queue, last).is_ok() {
+            drain_scope_retirements(t, &queue);
+            let mut scratch = t.0.solver_scratch.borrow_mut();
+            if let Some(arena) = scratch.as_mut().filter(|arena| arena.current.scope.is_none()) {
+                arena.slots.clear_recordings();
+                arena.parked.clear_recordings();
+                for slots in &mut arena.retired_slots {
+                    slots.clear_recordings();
+                }
+                arena.ready = false;
+                released += arena.storage.as_ref().map_or(0, b::buffer_size);
+                arena.release();
+            }
+        }
+        released += purge(&t.0.range_slot) + purge(&t.0.adopt_slot);
+    }
     for (_, site) in t.0.sites.borrow().iter() {
         for slot in site.slots.borrow().iter() {
             released += purge(slot);

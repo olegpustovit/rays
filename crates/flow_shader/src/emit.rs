@@ -331,6 +331,21 @@ fn comparison(operation: Comparison, a: &str, b: &str) -> String {
     format!("({a}{op}{b}?1.0f:0.0f)")
 }
 
+const SPHERE_INTERSECTION_MSL: &str = r#"
+inline bool rays_sphere_intersect(float3 origin, float3 direction, float tmin, float tmax,
+                                  float4 sphere, thread float &distance) {
+    float3 to_center = sphere.xyz - origin;
+    float projected = dot(to_center, direction);
+    float3 across = to_center - projected * direction;
+    float disc = sphere.w * sphere.w - dot(across, across);
+    if (disc < 0.0f) return false;
+    float root = sqrt(disc);
+    float near = projected - root;
+    distance = near >= tmin ? near : projected + root;
+    return distance >= tmin && distance <= tmax;
+}
+"#;
+
 pub const CURVE_CAPSULE_MSL: &str = concat!(
     "inline float rays_curve_nearer(float best,float value,bool valid,float tmin,float tmax) {\n",
     "  return valid && value>=tmin && value<=tmax && value<best ? value : best;\n",
@@ -477,6 +492,7 @@ struct Gen {
     moving: bool,
     native: bool,
     triangle_strands: bool,
+    sphere_strands: bool,
     tiled: bool,
     input_uint32: Vec<bool>,
     index_inputs: Vec<bool>,
@@ -789,9 +805,14 @@ impl Gen {
                     } else {
                         "q.commit_bounding_box_intersection(t);if(t<best){best=t;best_parameter=u;}".to_owned()
                     };
+                    let test = if self.sphere_strands {
+                        format!("float t,u=0.0f;if(rays_sphere_intersect(r.origin,r.direction,{a6},min({a7},best),scene_strands[k],t))")
+                    } else {
+                        format!("float t,u;if(rays_curve_intersect(r.origin,r.direction,{a6},min({a7},best),scene_strands[2u*k],scene_strands[2u*k+1u],t,u))")
+                    };
                     let body = format!(
-                        "{{{query_count}ray r(float3({},{},{}),float3({},{},{}),{},{});intersection_params params;intersection_query<> q(r,scene_curves,params);float best=INFINITY;float best_parameter=0.0f;while(q.next()){{if(q.get_candidate_intersection_type()==intersection_type::bounding_box){{{candidate_count}uint k=q.get_candidate_primitive_id();float t,u;if(rays_curve_intersect(r.origin,r.direction,{},min({},best),scene_strands[2u*k],scene_strands[2u*k+1u],t,u)){{{accept}}}}}}}{}}}",
-                        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a6, a7, tail
+                        "{{{query_count}ray r(float3({},{},{}),float3({},{},{}),{},{});intersection_params params;intersection_query<> q(r,scene_curves,params);float best=INFINITY;float best_parameter=0.0f;while(q.next()){{if(q.get_candidate_intersection_type()==intersection_type::bounding_box){{{candidate_count}uint k=q.get_candidate_primitive_id();{test}{{{accept}}}}}}}{tail}}}",
+                        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]
                     );
                     let scope = self.current();
                     if any {
@@ -1597,6 +1618,7 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
         moving: layout.scene_motion,
         native,
         triangle_strands,
+        sphere_strands: o.curves == Some(Curves::Spheres),
         tiled: o.tiled,
         input_uint32: input_uint32.clone(),
         index_inputs: index_inputs.clone(),
@@ -1738,7 +1760,11 @@ fn generate(o: &Options, raster: Option<Raster>, program: &packed::T) -> Result<
                 Some(Curves::Mixed) => "#define RAYS_RIBBON_ONLY 0\n#define RAYS_CYLINDER_ONLY 0\n",
                 _ => "#define RAYS_TUBE_ONLY 1\n",
             };
-            format!("{mode}{CURVE_CAPSULE_MSL}\n")
+            if o.curves == Some(Curves::Spheres) {
+                SPHERE_INTERSECTION_MSL.to_owned()
+            } else {
+                format!("{mode}{CURVE_CAPSULE_MSL}\n")
+            }
         } else { String::new() },
         if body.contains("rays_mod(") { RAYS_MOD_MSL } else { "" },
         if body.contains("rays_int(") { RAYS_INT_MSL } else { "" }

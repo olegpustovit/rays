@@ -1,0 +1,13 @@
+    uint i = gid.x + 65536u * gid.y;
+    if (i >= count) return;
+    uint source = 3u * i;
+    PackVec3 center = PackVec3(positions[source], positions[source + 1u], positions[source + 2u]);
+    float r = radius + 1e-5;
+    spheres[i] = PackVec4(center, radius);
+    uint dst = 6u * i;
+    bounds[dst] = center.x - r;
+    bounds[dst + 1u] = center.y - r;
+    bounds[dst + 2u] = center.z - r;
+    bounds[dst + 3u] = center.x + r;
+    bounds[dst + 4u] = center.y + r;
+    bounds[dst + 5u] = center.z + r;

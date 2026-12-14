@@ -306,13 +306,15 @@
       (let* [hitp (+ o (* d hit.t)) v (- zero d)
              ; a sphere hit's prim is -2 - k, a strand's instance -2 (its prim the segment, whose material follows
              ; the triangles' ids); an instance's triangles start at its table row's first triangle
-             sphere (int/lt hit.prim 0) strand (int/eq hit.instance -2) analytic (or sphere strand)
+             sphere (int/lt hit.prim 0) strand (int/eq hit.instance -2) bead (int/eq hit.instance -3)
+             analytic (or bead (or sphere strand))
              row (int/mul (max hit.instance 0) u.inst-rows) ib (array/nth inst row)
              ; an analytic hit reads triangle 0 (unused): a select, not a max, so the index math stays 32-bit
              tri (if analytic 0 (if u.instanced (int/add hit.prim (int ib.x)) hit.prim))
-             mid (if sphere (int/sub (int/sub u.sphere-base 2) hit.prim)
-                   (if strand (array/nth ids (int/add u.strand-base hit.prim))
-                     (if (and u.instanced (>= ib.y 0.)) (int ib.y) (array/nth ids (if u.lone 0 tri)))))
+             mid (cond bead 0
+                       sphere (int/sub (int/sub u.sphere-base 2) hit.prim)
+                       strand (array/nth ids (int/add u.strand-base hit.prim))
+                       :else (if (and u.instanced (>= ib.y 0.)) (int ib.y) (array/nth ids (if u.lone 0 tri))))
              ; the material loads after the bevel probes, whose loop then keeps fewer values live
              corner (array/nth mats (int/add (int/mul mid 3) 2))
              ng0 hit.normal base (int/mul tri 3)
@@ -341,11 +343,12 @@
              ns (if (<= (dot bevel.n v) 0.) ng bevel.n)
              mat (material-at mats mid)
              ; Barycentric vertex colour tints triangle albedo.
-             tint (if (and u.colored (not analytic))
-                    (+ (* (array/nth cols base) (- (- 1. hit.u) hit.v))
-                       (+ (* (array/nth cols (int/add base 1)) hit.u)
-                          (* (array/nth cols (int/add base 2)) hit.v)))
-                    [1. 1. 1.])
+             tint (cond bead (array/nth cols (int/add hit.prim (int/mul (int hit.u) 16777216)))
+                        (and u.colored (not analytic))
+                        (+ (* (array/nth cols base) (- (- 1. hit.u) hit.v))
+                           (+ (* (array/nth cols (int/add base 1)) hit.u)
+                              (* (array/nth cols (int/add base 2)) hit.v)))
+                        :else [1. 1. 1.])
              tex (if (and u.textured (not analytic)) (image-at texels uvs mid base hit.u hit.v) [1. 1. 1.])
              albedo (* (* mat.albedo tint) tex)
              cov (if (and use-map at-eye) (+ st.cov 1.) st.cov)

@@ -520,10 +520,11 @@ fn requires_all(op: &'static str, fields: Vec<Symbol>) -> Check {
 }
 
 fn mesh() -> Op {
-    let fields = mesh_fields();
+    let mut fields = mesh_fields();
     let names: Vec<Symbol> = fields.iter().map(|(n, _)| symbol::intern(n)).collect();
+    fields.extend([("sphere_radius", Ty::Float), ("sphere_colors", ar(Ty::Vec3))]);
     Op {
-        doc: "".into(), example: "".into(),
+        doc: "Build topology from arrays. A positive sphere_radius traces one untransformed point drawing as resident Vulkan spheres. Provide a matching sphere_colors array in scene-linear RGB.".into(), example: "".into(),
         name: "sop/mesh".into(),
         signature: sig(&[], &fields),
         out: constant(ty::geometry()),
