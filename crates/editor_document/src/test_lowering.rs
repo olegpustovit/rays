@@ -389,6 +389,30 @@ fn volume_flow_map_and_spectral_controls_are_editable() {
 }
 
 #[test]
+fn camera_eye_projects_edits_and_resolves_at_time() {
+    let ws = ws_of_text(r#"(workspace camera_move
+      (graph scene :context scene
+        (let* [camera (scene/camera :name "main" :eye [0.5 0.2 2.8] :target [0 0 0])]
+          (scene/root camera :camera camera))))"#);
+    let cat = catalog();
+    let scope = flow_graph::projection::of_graph(&cat, &ws.checked, "scene").unwrap();
+    let card = scope.nodes.iter().find(|node| node.head == "scene/camera").unwrap();
+    assert!(card.rows.iter().any(|row| row.key == ArgKey::Kw("eye".into())));
+
+    let doc = lower(None, &ws);
+    let ws = workspace_doc::edit(&cat, &doc.workspace.ws, &Op::SetArg {
+        node: names(&["scene", "camera"]), key: ArgKey::Kw("eye".into()), sub: vec![],
+        value: parse1("[(+ 0.5 t) 0.2 2.8]"),
+    }).unwrap();
+    let doc = lower(Some(&doc), &ws);
+    let (scene, errors) = lowering::resolve_scene(None, None, None, &doc, 0.25);
+    assert!(errors.is_empty(), "{errors:?}");
+    let id = crate::objects::ids("camera", &scene).next().unwrap();
+    let (camera, _) = crate::objects::camera::of_node(&kg::find(&scene, id).unwrap()).unwrap();
+    assert_eq!(scene_core::camera::position(&camera), rays_math::vec3::create(0.75, 0.2, 2.8));
+}
+
+#[test]
 fn particle_sphere_radius_projects_and_edits() {
     let ws = ws_of_text(r#"(workspace beads
       (graph ink :context sop
