@@ -104,7 +104,7 @@
       (sop/volume_pack (assoc s :velocity (exact (grid_map s (fn [(p : vec3)] (* amp (curl_v p 0.02)))))))))
 
   ; Keep the velocity solve and particle advection in the same carried state.
-  (graph particles :context sop
+  (graph particles :context sop [(finish_frame : int 1000)]
     (let* [res [334 302 148] coarse (* 0.5 res)
            origin [-1.105 -1.400 -0.495] size [2.210 2.000 0.990]
            flow (ambient_flow coarse origin size 0.5)
@@ -113,14 +113,18 @@
            s (volume_shape [250 28 98] [-0.81 0.30 -0.33] [1.64 0.19 0.65])
            initial_flow (assoc v :velocity (sop/volume_grid flow "velocity" :type "vec3"))
            initial_dye (assoc (assoc d :dye (array/vec3 (grid_count d))) :density (array/float (grid_count d)))
-           dt 0.005500 emit 2048 history 1024 seed 7
+           dt 0.005500 emit 24576 history 256 seed 7
            capacity (int/mul emit history)
-           slots (volume_shape [(float capacity) 1 1] [0 0 0] [1 1 1])
+           slots (volume_shape [(float capacity) 1 1] origin size)
            zero [0 0 0]
            blank (array/vec3 capacity zero)
            ids (array/range capacity :type int)
+           idle_shape (volume_shape [1 1 1] origin size)
+           idle (assoc (assoc (assoc idle_shape :position (array/vec3 1))
+                                  :mass (array/vec3 1)) :dye (array/vec3 1))
            init {:fluid {:flow initial_flow :volume initial_dye}
-                 :particles (assoc (assoc slots :position blank) :mass blank) :tick 0}
+                 :particles (assoc (assoc slots :position blank) :mass blank)
+                 :draw idle :tick 0 :batch 0}
            next (state [previous init]
                   (let* [frame previous.tick
                          moment (float frame)
@@ -133,7 +137,7 @@
                          fluid (ink_refined_step previous.fluid.flow previous.fluid.volume source dt 1.0 8 true 8.0
                                  "maccormack" 0.00060 0.0 0.0 {:strength 0.0 :scale 7.0 :seed 1})
                          velocity fluid.flow.velocity
-                         first (int/mul emit (int/mod frame history))
+                         first (int/mul emit previous.batch)
                          last (int/add first emit)
                          live_cells (array/compact (exact (map (fn [(rate : vec3)]
                                       (if (> (dot (max zero rate) [1 1 1]) 0.0) 1 0)) rates)))
@@ -144,11 +148,11 @@
                                       (let* [jitter (ink_particle_jitter seed frame slot)
                                              sample (* (+ (float (int/sub slot first)) jitter.x) (float cells))]
                                         (array/nth live_cells (min (int/sub cells 1) (floor (/ sample (float emit)))))))
-                         born (fn [(slot : int)] (and (int/ge slot first) (int/lt slot last)))
+                         has_ink (int/gt cells 0)
+                         born (fn [(slot : int)] (and has_ink (and (int/ge slot first) (int/lt slot last))))
                          mass (map (fn [(slot : int) (old : vec3)]
                                        (if (born slot)
-                                         (if (int/eq cells 0) zero
-                                           (* (* scale (float cells)) (max zero (array/nth rates (fresh_cell slot)))))
+                                         (* (* scale (float cells)) (max zero (array/nth rates (fresh_cell slot))))
                                          old)) ids previous.particles.mass)
                          position (map (fn [(slot : int) (p : vec3) (m : vec3)]
                                         (if (> (dot m [1 1 1]) 0.0)
@@ -158,15 +162,27 @@
                                                                  [0.5 0.5 0.5])))
                                                       p)]
                                             (ink_particle_position_step v velocity p0 dt))
-                                          zero)) ids previous.particles.position mass)]
-                    {:fluid fluid
-                     :particles (assoc (assoc slots :position position) :mass mass)
-                     :tick (int/add frame 1)}))]
-      (sop/volume_pack (exact next.particles))))
+                                          zero)) ids previous.particles.position mass)
+                         particles (assoc (assoc slots :position position) :mass mass)
+                         draw (if (int/ge frame finish_frame)
+                                (let* [pad (array/vec3 (int/sub (grid_count d) capacity))]
+                                  (assoc (assoc (assoc d :dye fluid.volume.dye)
+                                           :position (array/concat position pad))
+                                    :mass (array/concat mass pad)))
+                                idle)]
+                    {:fluid fluid :particles particles :draw draw
+                     :tick (int/add frame 1)
+                     :batch (if has_ink (int/mod (int/add previous.batch 1) history) previous.batch)}))]
+      (sop/volume_pack (exact next.draw))))
 
-  (graph ink :context sop [(resolution : vec3 [64 64 32])]
-    (sop/ink_particle_volume (ref particles)
-      :origin [-0.90 -1.40 -0.495] :size [1.86 1.94 0.99] :resolution resolution))
+  (graph ink :context sop [(finish_frame : int 1000) (pure : bool false)]
+    (let* [h (/ [2.210 2.000 0.990] [334 302 148])
+           offset [31 0 0]
+           extent [282 294 148]
+           ready (int/ge (frame/index) finish_frame)]
+      (sop/ink_particle_sheet (ref particles :finish_frame finish_frame) :offset offset :pure pure
+        :nx (if ready 564 4) :ny (if ready 588 4) :nz (if ready 296 4)
+        :origin (+ [-1.105 -1.400 -0.495] (* h offset)) :size (* h extent))))
 
   (graph scene :context scene
     (let* [extinction_gain 7.0

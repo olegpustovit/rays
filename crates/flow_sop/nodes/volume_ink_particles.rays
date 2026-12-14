@@ -89,3 +89,119 @@
          dye (sop/volume_grid binned "dye" :type "vec3")
          density (map (fn [(d : vec3)] (dot d [1 1 1])) dye)]
     (sop/volume_pack (exact (assoc (assoc s :dye dye) :density density)))))
+
+; [1/4, 1/2, 1/4] along one axis. Repeated edge samples retain integrated dye.
+(defn ink_tent_axis :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (dye : (array vec3))
+   (dx : int) (dy : int) (dz : int)]
+  (map (fn [(i : int)]
+    (let* [x (int/mod i s.nx)
+           y (int/mod (int/div i s.nx) s.ny)
+           z (int/div i (int/mul s.nx s.ny))
+           lo (grid_index s (int/sub x dx) (int/sub y dy) (int/sub z dz))
+           hi (grid_index s (int/add x dx) (int/add y dy) (int/add z dz))]
+      (+ (* 0.5 (array/nth dye i))
+         (* 0.25 (+ (array/nth dye lo) (array/nth dye hi))))))
+    (array/range (grid_count s) :type int)))
+
+(defn ink_tent_signal_axis :context value
+  [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (dye : (array float))
+   (dx : int) (dy : int) (dz : int)]
+  (map (fn [(i : int)]
+    (let* [x (int/mod i s.nx)
+           y (int/mod (int/div i s.nx) s.ny)
+           z (int/div i (int/mul s.nx s.ny))
+           lo (grid_index s (int/sub x dx) (int/sub y dy) (int/sub z dz))
+           hi (grid_index s (int/add x dx) (int/add y dy) (int/add z dz))]
+      (+ (* 0.5 (array/nth dye i))
+         (* 0.25 (+ (array/nth dye lo) (array/nth dye hi))))))
+    (array/range (grid_count s) :type int)))
+
+(defn ink_sheet_dye_at :context value
+  [(shape : {:nx int :ny int :nz int :origin vec3 :size vec3}) (grid : (array vec3))
+   (x : int) (y : int) (z : int)]
+  (max [0 0 0] (array/nth grid (grid_index shape x y z))))
+
+(defn ink_sheet_signal_at :context value
+  [(shape : {:nx int :ny int :nz int :origin vec3 :size vec3}) (signal : (array float))
+   (x : int) (y : int) (z : int)]
+  (array/nth signal (grid_index shape x y z)))
+
+(defn ink_sheet_signal :context value [(p : float) (mean : float)]
+  (if (> mean 0.0) (/ p (+ p mean)) 0.0))
+
+(defnode sop/ink_particle_sheet :label "Ink Particle Sheet" :category ["Volume"] :output volume
+  :validate (and (and (vol_finite detail) (and (>= detail 0.0) (<= detail 0.25)))
+                 (and (and (int/eq (int/mod nx 2) 0) (int/eq (int/mod ny 2) 0)) (int/eq (int/mod nz 2) 0)))
+  :code "E_PARAM" :message "Ink Particle Sheet needs even fine dimensions and detail between 0 and 0.25."
+  :description "Reconstruct a dyed grid at twice its resolution. A tent-filtered particle field adds detail with zero mean within each original dye cell. The grid retains its integrated dye in each channel. Pure mode displays the filtered particles alone."
+  [(state_volume : volume :label "Ink state")
+   (offset : vec3 [0 0 0] :label "Crop offset" :unit "cells" :min 0 :max 1024)
+   (nx : int 2 :label "Fine cells X" :min 2 :max 1024 :hard_min 2)
+   (ny : int 2 :label "Fine cells Y" :min 2 :max 1024 :hard_min 2)
+   (nz : int 2 :label "Fine cells Z" :min 2 :max 1024 :hard_min 2)
+   (origin : vec3 [0 0 0] :label "Crop origin")
+   (size : vec3 [1 1 1] :label "Crop size")
+   (detail : float 0.20 :label "Particle detail" :min 0 :max 0.25 :hard_min 0 :hard_max 0.25 :primary true)
+   (pure : bool false :label "Pure particles")]
+  (let* [g (sop/volume_shape state_volume)
+         start offset
+         output {:nx nx :ny ny :nz nz :origin origin :size size}
+         h (fluid_spacing output)
+         p (sop/volume_grid state_volume "position" :type "vec3")
+         mass (sop/volume_grid state_volume "mass" :type "vec3")
+         outside (- origin size)
+         positions (exact (map (fn [(q : vec3) (w : vec3)]
+                                  (if (> (dot w [1 1 1]) 0.0) q outside)) p mass))
+         weights (exact (map (fn [(w : vec3)] (* (/ 1.0 (* h.x (* h.y h.z))) w)) mass))
+         binned (sop/volume_bin_dye (assoc (assoc output :position positions) :dye weights) (grid_count g))
+         fine (sop/volume_shape binned)
+         bins (sop/volume_grid binned "dye" :type "vec3")
+         splat (ink_tent_axis fine (ink_tent_axis fine (ink_tent_axis fine bins 1 0 0) 0 1 0) 0 0 1)
+         binned_signal (map (fn [(v : vec3)] (dot v [1 1 1])) bins)
+         filtered (ink_tent_signal_axis fine
+                  (ink_tent_signal_axis fine (ink_tent_signal_axis fine binned_signal 1 0 0) 0 1 0) 0 0 1)
+         filtered_volume (sop/volume_pack (exact (assoc fine :signal filtered)))
+         signal (sop/volume_grid filtered_volume "signal" :type "float")
+         grid (sop/volume_grid state_volume "dye" :type "vec3")
+         ; Centre the bounded particle response over the eight fine cells of each parent.
+         high_pass (map (fn [(i : int)]
+                     (let* [ix (int/mod i fine.nx)
+                            iy (int/mod (int/div i fine.nx) fine.ny)
+                            iz (int/div i (int/mul fine.nx fine.ny))
+                            x (int/mul 2 (int/div ix 2))
+                            y (int/mul 2 (int/div iy 2))
+                            z (int/mul 2 (int/div iz 2))
+                            xp (int/add x 1) yp (int/add y 1) zp (int/add z 1)
+                            low [(ink_sheet_signal_at fine signal x y z)
+                                 (ink_sheet_signal_at fine signal xp y z)
+                                 (ink_sheet_signal_at fine signal x yp z)
+                                 (ink_sheet_signal_at fine signal xp yp z)]
+                            high [(ink_sheet_signal_at fine signal x y zp)
+                                  (ink_sheet_signal_at fine signal xp y zp)
+                                  (ink_sheet_signal_at fine signal x yp zp)
+                                  (ink_sheet_signal_at fine signal xp yp zp)]
+                            pbar (* 0.125 (+ (+ (+ low.x low.y) (+ low.z low.w)) (+ (+ high.x high.y) (+ high.z high.w))))
+                            response (fn [(v : vec4)]
+                                       (+ (+ (ink_sheet_signal v.x pbar) (ink_sheet_signal v.y pbar))
+                                          (+ (ink_sheet_signal v.z pbar) (ink_sheet_signal v.w pbar))))
+                            bias (* 0.125 (+ (response low) (response high)))
+                            local (ink_sheet_signal_at fine signal ix iy iz)]
+                       (* detail (- (ink_sheet_signal local pbar) bias))))
+                    (array/range (grid_count fine) :type int))
+         detail_volume (sop/volume_pack (exact (assoc fine :detail high_pass)))
+         perturbation (sop/volume_grid detail_volume "detail" :type "float")
+         grid_base (map (fn [(i : int)]
+                       (let* [ix (int/mod i fine.nx)
+                              iy (int/mod (int/div i fine.nx) fine.ny)
+                              iz (int/div i (int/mul fine.nx fine.ny))
+                              gx (int/add (int/div ix 2) (int start.x))
+                              gy (int/add (int/div iy 2) (int start.y))
+                              gz (int/add (int/div iz 2) (int start.z))]
+                         (ink_sheet_dye_at g grid gx gy gz)))
+                     (array/range (grid_count fine) :type int))
+         base_volume (sop/volume_pack (exact (assoc fine :dye grid_base)))
+         base (sop/volume_grid base_volume "dye" :type "vec3")
+         dye (if pure splat (map (fn [(c : vec3) (high : float)] (* (+ 1.0 high) c)) base perturbation))
+         density (map (fn [(d : vec3)] (dot d [1 1 1])) dye)]
+    (sop/volume_pack (exact (assoc (assoc fine :dye dye) :density density)))))

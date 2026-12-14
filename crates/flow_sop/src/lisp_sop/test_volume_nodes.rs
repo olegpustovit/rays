@@ -674,6 +674,36 @@ fn tier_b_ink_limited_dye_and_confinement_lower_to_kernels() {
 }
 
 #[test]
+fn ink_particle_sheet_conserves_each_parent_dye() {
+    let node = lisp_sop::workspace_node(&[], r#"(workspace ink_sheet
+      (graph ink :context sop
+        (let* [shape (volume_shape [2 1 1] [0 0 0] [2 1 1])
+               dye (exact (map (fn [(i : int)]
+                        (if (int/eq i 0) [1 2 4] [3 1 2])) (array/range 2 :type int)))
+               positions (exact (map (fn [(i : int)]
+                              (if (int/eq i 0) [0.25 0.25 0.25] [1.75 0.75 0.75]))
+                            (array/range 2 :type int)))
+               state_volume (sop/volume_pack (assoc (assoc (assoc shape :dye dye)
+                              :position positions) :mass (array/vec3 2 [2 5 1])))]
+          (sop/ink_particle_sheet state_volume :nx 4 :size [2 1 1] :detail 0.25))))"#);
+    let sequential = cook_volume(1, &node);
+    let parallel = cook_volume(8, &node);
+    let values = &volume::find(&sequential, "dye").unwrap().values;
+    assert_eq!(values, &volume::find(&parallel, "dye").unwrap().values);
+    let mut totals = [[0.0; 3]; 2];
+    for (i, dye) in values.chunks_exact(3).enumerate() {
+        assert!(dye.iter().all(|&channel| channel >= 0.0));
+        for (total, &channel) in totals[(i % 4) / 2].iter_mut().zip(dye) {
+            *total += channel;
+        }
+    }
+    for (actual, expected) in totals.into_iter().zip([[8., 16., 32.], [24., 8., 16.]]) {
+        assert!(actual.into_iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-12));
+    }
+    assert_ne!(&values[0..3], &values[3..6], "the particle detail must vary within a cell");
+}
+
+#[test]
 fn ink_particles_preserve_three_dyes_and_repeat_seeded_steps() {
     let node = lisp_sop::workspace_node(&[], r#"(workspace particles
       (graph ink :context sop

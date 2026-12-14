@@ -396,14 +396,18 @@ fn ink_particle_nodes_project_and_edit() {
                flow (sop/volume_pack (assoc box :velocity (array/vec3 1)))
                dye (sop/volume_pack (assoc box :dye (array/vec3 1 [1 2 3])))
                particles (sop/ink_particles flow dye :emit 16 :history 8)
-               fog (sop/ink_particle_volume particles :resolution [4 4 4])]
-          fog)))"#);
+               fog (sop/ink_particle_volume particles :resolution [4 4 4])
+               with_positions (sop/volume_with_grid fog "position" (array/vec3 64))
+               carrier (sop/volume_with_grid with_positions "mass" (array/vec3 64))
+               sheet (sop/ink_particle_sheet carrier :detail 0.1)]
+          sheet)))"#);
     let cat = catalog();
     let projection = flow_graph::projection::of_graph(&cat, &ws.checked, "ink").unwrap();
     let mut doc = lower(None, &ws);
     for (binding, head, key, value) in [
         ("particles", "sop/ink_particles", "seed", "5"),
         ("fog", "sop/ink_particle_volume", "resolution", "[8 12 16]"),
+        ("sheet", "sop/ink_particle_sheet", "detail", "0.25"),
     ] {
         let card = projection.nodes.iter().find(|node| node.head == head).unwrap();
         assert!(card.rows.iter().any(|row| row.key == ArgKey::Kw(key.into())));
