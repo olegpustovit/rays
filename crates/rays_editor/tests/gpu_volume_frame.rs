@@ -99,8 +99,8 @@ fn gpu_refined_ink_trace_host_footprint() {
     let readback = host::stats(&rig.host).payload_readback_bytes;
     let cooked = cook(&mut rig, 0);
     let output_is_resident = !volume::device(&cooked).is_empty() && !volume::on_host(&cooked);
-    let scratch_released = host::trim_resident_scratch(&rig.host);
-    assert_eq!(host::trim_resident_scratch(&rig.host), 0);
+    let scratch_released = host::trim_resident_scratch(&rig.host, true);
+    assert_eq!(host::trim_resident_scratch(&rig.host, true), 0);
     let vol = rays_editor::cook::volume_of_sop(&cooked).unwrap();
     let medium = rays::volume::Medium {
         look: rays::volume::Look { cubic_density: true, ..Default::default() },
