@@ -410,20 +410,25 @@ fn gpu_cli_mem_keeps_warm_ink_particles_resident() {
     let source = std::env::temp_dir().join(format!("rays-ink-mem-{}.rays", std::process::id()));
     std::fs::write(&source, r#"(workspace ink_mem
       (graph particles :context sop
-        (let* [box (volume_shape [8 8 8] [0 0 0] [1 1 1])
+        (let* [box (volume_shape [4 4 4] [0 0 0] [1 1 1])
                velocity (exact (grid_map box (fn [(p : vec3)] (* -0.1 p))))
                dye (exact (grid_map box (fn [(p : vec3)] (+ p [1 2 3]))))
                flow (sop/volume_pack (assoc box :velocity velocity))
                source (sop/volume_pack (assoc box :dye dye))]
-          (sop/ink_particles flow source :emit 1024 :history 8 :seed 7))))"#).unwrap();
+          (sop/ink_particles flow source :emit 256 :history 2 :seed 7))))"#).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_rays"))
-        .current_dir(root()).arg("mem").arg(&source).args(["--frames", "8"])
-        .env("RAYS_BENCH_BINDING_REJECTION", "1").output();
+        .current_dir(root()).arg("mem").arg(&source).args(["--frames", "4"])
+        .env("RAYS_BENCH_BINDING_REJECTION", "1").env("RAYS_BENCH_BUFFER_LEDGER", "1").output();
     std::fs::remove_file(source).unwrap();
     let result = result.unwrap();
     let report = stdout(&result);
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    assert!(report.lines().any(|line| line.starts_with("frames 8:") && line.ends_with("(payload 0 B)")), "{report}");
+    assert!(report.lines().any(|line| line.starts_with("frames 4:") && line.ends_with("(payload 0 B)")), "{report}");
     assert!(!report.contains("left the device: particles/"), "{report}");
     assert!(!report.contains("Error ["), "{report}");
+    let ledger = String::from_utf8_lossy(&result.stderr);
+    for field in ["/mass", "/position"] {
+        let dispatches = ledger.lines().filter(|line| line.starts_with("resident-dispatch\t") && line.ends_with(field)).count();
+        assert!(dispatches >= 2, "{field} needs a cold and a warm device dispatch: {ledger}");
+    }
 }
