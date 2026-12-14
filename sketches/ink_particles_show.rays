@@ -3,6 +3,7 @@
 ; The hero frames are 174, 188, and 195. Use camera main for the wide and detail for the macro.
 ; For a 180-frame moving shot enable show_motion and set show_shot_start to the first frame.
 ; Enable show_ion_clip for the oblique Ion Ring camera and softer violet used in its clip.
+; Disable show_cinder_perspective to reproduce the side-on Cinder Wake clip.
 ; Set show_first_frame to suppress sphere draws while replaying the simulation before a shot.
 ^:allow-warnings
 (workspace ink_particles_show
@@ -112,6 +113,7 @@
   (defn show_first_frame :context value [] 160)
   (defn show_motion :context value [] false)
   (defn show_ion_clip :context value [] false)
+  (defn show_cinder_perspective :context value [] true)
   (defn show_shot_start :context value [] 160)
   (defn show_emit_count :context value [] 131072)
 
@@ -247,13 +249,14 @@
     (let* [take (show_take) lighting (show_lighting)
            tank (scene/geometry (ref beads)
                   :material (ref glaze) :name "Ink spheres")
-           eye (cond (int/eq take 0) [0.13 0.24 2.68] (int/eq take 1) (if (show_ion_clip) [-0.43 0.33 2.46] [-0.11 0.13 2.68]) :else [0.16 0.11 2.76])
-           target (cond (int/eq take 0) [0.0 0.0 0.05] (int/eq take 1) [0.0 0.018 -0.03] :else [-0.025 -0.035 0.03])
+           cinder_angle (and (int/eq take 2) (show_cinder_perspective))
+           eye (cond (int/eq take 0) [0.13 0.24 2.68] (int/eq take 1) (if (show_ion_clip) [-0.43 0.33 2.46] [-0.11 0.13 2.68]) :else (if cinder_angle [-1.78 0.57 1.42] [0.16 0.11 2.76]))
+           target (cond (int/eq take 0) [0.0 0.0 0.05] (int/eq take 1) [0.0 0.018 -0.03] :else (if cinder_angle [-0.27 0.34 0.02] [-0.025 -0.035 0.03]))
            macro_target (cond (int/eq take 0) [0.20 0.09 0.18] (int/eq take 1) [0.46 0.27 0.03] :else [0.41 0.24 0.10])
            progress (if (show_motion)
                         (min 1.0 (max 0.0 (/ (- (float (frame/index)) (float (show_shot_start))) 179.0)))
                         0.0)
-           main_fov (cond (int/eq take 0) 0.84 (int/eq take 1) (if (show_ion_clip) 0.83 0.82) :else 0.85)
+           main_fov (cond (int/eq take 0) 0.84 (int/eq take 1) (if (show_ion_clip) 0.83 0.82) :else (if cinder_angle 0.74 0.85))
            camera (scene/camera :name "main" :eye (show_camera_eye eye target progress)
                                :target target :fov main_fov :aperture 0.0)
            detail (scene/camera :name "detail" :eye (+ macro_target [0.21 0.14 1.67]) :target macro_target :fov (if (int/eq take 2) 0.28 0.36) :aperture 0.0)
