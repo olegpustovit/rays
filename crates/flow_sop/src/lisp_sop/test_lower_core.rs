@@ -57,7 +57,7 @@ fn a_live_curve_is_pending_and_volatile() {
     assert!(lower::is_volatile(&l)(root), "a node with a live argument is volatile");
     let (live, cached) = lower::counts(&l);
     assert_eq!((live, cached), (1, 0));
-    assert!(lower::status(&l, 0.0125).unwrap().starts_with("t 1 live · 0 cached · frame cook 12.5 ms"));
+    assert_eq!(lower::status(&l, 0.0125).as_deref(), Some("t 1 live · 0 cached · frame cook 12.5 ms"));
     assert!(l.graphs[0].network.drives.values().len() == 1);
     // a static graph has nothing pending and no status
     let s = lowered("(workspace w (graph g :context sop (sop/curve (list [0.0 0.0 0.0] [1.0 0.0 0.0]))))");
