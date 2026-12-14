@@ -743,23 +743,25 @@
 
                    (graph scene :context scene
                      (let* [extinction_gain 7.0
-                            tank (scene/volume (ref ink)
-                                               :name "ink"
-                                               :absorption [0.0 0.0 0.0]
-                                               :dye0_absorption [35.0 4.5 2.0]
-                                               :dye1_absorption [2.5 35.0 6.0]
-                                               :dye2_absorption [1.5 4.5 26.0]
-                                               :scattering [38.0 38.0 38.0]
-                                               :phase 0.23
-                                               :density_scale 10.0
-                                               :density_floor 0.6
-                                               :density_gamma 0.7
-                                               :interpolation "Cubic"
-                                               :prefilter 1
-                                               :scatter_octaves 3
-                                               :light_resolution 128
-                                               :steps 160
-                                               :light_steps 96)
+                            tank (scene/volume
+                                   (ref ink)
+                                   :name "ink"
+                                   :absorption [0.0 0.0 0.0]
+                                   :dye0_absorption [35.0 4.5 2.0]
+                                   :dye1_absorption [2.5 35.0 6.0]
+                                   :dye2_absorption [1.5 4.5 26.0]
+                                   :scattering [38.0 38.0 38.0]
+                                   :phase 0.23
+                                   :density_scale 10.0
+                                   :density_floor 0.6
+                                   :density_gamma 0.7
+                                   :interpolation "Cubic"
+                                   ; Particle deposition already applies a tent on this grid.
+                                   :prefilter 0
+                                   :scatter_octaves 3
+                                   :light_resolution 128
+                                   :steps 160
+                                   :light_steps 96)
                             camera (scene/camera :name "main"
                                                  :eye [0.65 -0.35 2.32]
                                                  :target [0.22 -0.33 0.0]

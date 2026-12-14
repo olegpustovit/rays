@@ -207,7 +207,8 @@
                               :density_floor 0.60
                               :density_gamma 0.7
                               :interpolation "Cubic"
-                              :prefilter 1
+                              ; Particle deposition already applies a tent on this grid.
+                              :prefilter 0
                               :scatter_octaves 3
                               :light_resolution 128
                               :steps 160
