@@ -109,7 +109,9 @@
   (defn ink2_emit :context value [] 157696)
   (defn ink2_history :context value [] 128)
   (defn ink2_size :context value [] 1.0)
+  ; For a moving clip, set ink2_motion and use the push camera.
   (defn ink2_shot_first :context value [] 1000)
+  (defn ink2_push_frames :context value [] 162)
   (defn ink2_motion :context value [] false)
 
   (defn ink2_birth_cell :context value [(cell_ids : (array int)) (count : int) (seed : int) (frame : int)
@@ -257,18 +259,17 @@
       (sop/mesh :points p :vertex_points (array/int 0) :primitive_offsets (array/int 1)
                 :kinds (array/int 0) :sphere_colors cd :sphere_radii radii)))
 
-  (defn ink2_camera_eye :context value [(target : vec3) (offset : vec3) (u : float)]
-    (let* [a (* 0.085 u) c (cos a) s (sin a)
-           moved [(+ (* c offset.x) (* s offset.z)) offset.y
-                  (- (* c offset.z) (* s offset.x))]]
-      (+ target (* (- 1.0 (* 0.055 u)) moved))))
+  (defn ink2_lerp :context value [(start : vec3) (finish : vec3) (u : float)]
+    (+ (* (- 1.0 u) start) (* u finish)))
 
   (graph scene :context scene
     (let* [take (ink2_take)
            beads (scene/geometry (ref beads) :material (ref glaze) :name "Ink beads")
-           u (if (ink2_motion)
-               (min 1.0 (max 0.0 (/ (- (float (frame/index)) (float (ink2_shot_first))) 180.0)))
-               0.0)
+           progress (if (ink2_motion)
+                       (min 1.0 (max 0.0 (/ (- (float (frame/index)) (float (ink2_shot_first)))
+                                           (float (max 1 (ink2_push_frames))))))
+                       0.0)
+           u (* (* progress progress) (- 3.0 (* 2.0 progress)))
            aim (cond (int/eq take 0) [-0.77 -0.19 0.0]
                      (int/eq take 1) [0.48 -0.23 0.0]
                      (int/eq take 2) [0.58 -0.54 0.0]
@@ -281,10 +282,16 @@
                               (int/eq take 1) [-0.58 0.31 4.62]
                               (int/eq take 2) [0.85 -0.18 4.78]
                               :else [-0.92 0.06 4.73])
-           tele (scene/camera :name "tele" :eye (ink2_camera_eye aim tele_offset u)
-                   :target aim :fov 0.205 :aperture 0.018)
-           medium (scene/camera :name "medium" :eye (ink2_camera_eye medium_aim [0.57 0.045 3.86] u)
-                   :target medium_aim :fov (if (int/eq take 1) 0.54 0.58) :aperture 0.0)
+           tele_eye (+ aim tele_offset)
+           medium_eye (+ medium_aim [0.57 0.045 3.86])
+           medium_fov (if (int/eq take 1) 0.54 0.58)
+           tele (scene/camera :name "tele" :eye tele_eye :target aim :fov 0.205 :aperture 0.018)
+           medium (scene/camera :name "medium" :eye medium_eye :target medium_aim
+                   :fov medium_fov :aperture 0.0)
+           push (scene/camera :name "push" :eye (ink2_lerp medium_eye tele_eye u)
+                  :target (ink2_lerp medium_aim aim u)
+                  :fov (* medium_fov (exp (* u (log (/ 0.205 medium_fov)))))
+                  :aperture (* 0.018 (* u u)))
            key (scene/light :name "Hard key" :shape "Area" :translate [1.75 1.10 1.98]
                   :target [0.0 -0.45 0.0] :width 0.18 :height 0.12 :color "#fff2e0" :intensity 26.0)
            rim (scene/light :name "Rim" :shape "Area" :translate [-5.65 2.45 -3.10]
@@ -293,8 +300,8 @@
                   :target [0.0 -0.4 0.0] :width 1.4 :height 1.2 :color "#c1d9ff" :intensity 0.50)
            sky (scene/world (ref world) :name "Dark chamber" :background "Color"
                   :background_color [0.0014 0.00155 0.0019])]
-      (scene/root (scene/merge beads tele medium key rim fill sky)
-        :camera tele :film (ref film) :renderer "Path traced" :bounces 4
+      (scene/root (scene/merge beads tele medium push key rim fill sky)
+        :camera (if (ink2_motion) push tele) :film (ref film) :renderer "Path traced" :bounces 4
         :width 1920 :height 1080 :max_spp 256)))
 
   (graph glaze :context material
