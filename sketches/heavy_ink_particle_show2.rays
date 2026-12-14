@@ -1,0 +1,309 @@
+; An opaque-sphere interpretation of heavy_ink_turb_longlo_cmy5_black.rays (63335bc42).
+^:allow-warnings
+(workspace heavy_ink_particle_show2
+
+  ; The inlet positions, radii, start times, durations and velocities are from the hero sketch.
+  ; The inlets only contribute inside their ellipsoids. A zero duration disables an inlet.
+  (defn release :context value [(p : vec3) (frame : float) (center : vec3) (radii : vec3) (start : float) (dur : float)]
+    (let* [q (- p center)
+           local [(/ q.x radii.x) (/ q.y radii.y) (/ q.z radii.z)]
+           on (if (and (>= frame start) (< frame (+ start dur))) 1.0 0.0)
+           ramp (min 1.0 (max 0.0 (/ (- frame start) 4.00)))
+           w (max 0.0 (- 1.0 (dot local local)))]
+      (* (* (* on ramp) (min 1.0 (max 0.0 (/ (- (+ start dur) frame) 6.00)))) (* w w))))
+
+  (defn hero_dye_rate :context value [(p : vec3) (frame : float)]
+    (let* [d0 (* 0.909 (release p frame [-0.531 0.396 0.061] [0.044 0.046 0.042] 573.358 12.0))
+                        d1 (* 0.786 (release p frame [0.267 0.421 0.153] [0.029 0.032 0.028] 63.985 0.0))
+                        d2 (* 1.006 (release p frame [0.493 0.432 0.257] [0.024 0.026 0.023] 361.328 28.0))
+                        d3 (* 1.101 (release p frame [0.709 0.379 -0.074] [0.047 0.059 0.045] 488.044 0.0))
+                        d4 (* 0.771 (release p frame [0.610 0.432 0.115] [0.048 0.060 0.046] 392.694 20.0))
+                        d5 (* 0.856 (release p frame [-0.270 0.396 0.138] [0.050 0.060 0.048] 509.373 0.0))
+                        d6 (* 1.026 (release p frame [0.568 0.426 0.047] [0.021 0.023 0.020] 668.708 12.0))
+                        d7 (* 1.264 (release p frame [-0.253 0.397 0.064] [0.038 0.045 0.036] 583.395 0.0))
+                        d8 (* 1.223 (release p frame [-0.554 0.375 -0.081] [0.044 0.057 0.042] 169.373 28.0))
+                        d9 (* 1.015 (release p frame [0.474 0.362 0.007] [0.020 0.023 0.019] 52.694 0.0))
+                        d10 (* 1.090 (release p frame [0.430 0.409 0.007] [0.024 0.026 0.023] 116.679 20.0))
+                        d11 (* 1.030 (release p frame [0.149 0.436 0.199] [0.018 0.023 0.017] 488.044 0.0))
+                        d12 (* 0.869 (release p frame [-0.507 0.361 0.238] [0.027 0.029 0.025] 233.358 12.0))
+                        d13 (* 0.905 (release p frame [-0.493 0.367 0.028] [0.045 0.053 0.043] 328.708 0.0))
+                        d14 (* 0.748 (release p frame [0.044 0.409 -0.157] [0.027 0.035 0.026] 223.321 28.0))
+                        d15 (* 0.728 (release p frame [0.210 0.360 0.006] [0.051 0.060 0.048] 328.708 0.0))
+                        d16 (* 0.581 (release p frame [0.168 0.364 0.128] [0.042 0.045 0.040] 403.985 20.0))
+                        d17 (* 0.984 (release p frame [0.103 0.428 0.133] [0.044 0.057 0.042] 21.328 0.0))
+                        d18 (* 0.737 (release p frame [-0.381 0.439 0.256] [0.053 0.060 0.051] 583.395 12.0))
+                        d19 (* 0.870 (release p frame [-0.341 0.434 -0.218] [0.048 0.057 0.045] 424.059 0.0))
+                        d20 (* 0.875 (release p frame [-0.476 0.396 0.147] [0.033 0.037 0.032] 647.380 28.0))
+                        d21 (* 1.039 (release p frame [-0.173 0.433 0.053] [0.017 0.020 0.016] 52.694 0.0))
+                        d22 (* 0.945 (release p frame [0.526 0.376 -0.256] [0.046 0.058 0.044] 637.343 20.0))
+                        d23 (* 0.721 (release p frame [-0.562 0.397 -0.254] [0.044 0.048 0.042] 286.052 0.0))
+                        d24 (* 1.056 (release p frame [-0.627 0.417 -0.124] [0.024 0.032 0.023] 488.044 12.0))
+                        d25 (* 1.111 (release p frame [0.737 0.391 -0.237] [0.036 0.039 0.035] 509.373 0.0))
+                        d26 (* 0.714 (release p frame [0.069 0.395 0.185] [0.050 0.064 0.048] 169.373 28.0))
+                        d27 (* 0.758 (release p frame [0.754 0.408 -0.214] [0.022 0.027 0.021] 680.000 0.0))
+                        d28 (* 0.789 (release p frame [0.509 0.407 -0.117] [0.021 0.025 0.020] 180.664 20.0))
+                        d29 (* 0.700 (release p frame [-0.192 0.376 -0.180] [0.023 0.029 0.022] 520.664 0.0))
+                        d30 (* 0.808 (release p frame [0.438 0.376 -0.077] [0.021 0.025 0.020] 254.686 12.0))
+                        d31 (* 0.613 (release p frame [-0.707 0.393 -0.032] [0.034 0.044 0.033] 573.358 0.0)) ]
+                   [(* 240.0 (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ d0 d3) d6) d9) d12) d15) d18) d21) d24) d27) d30)) (* 240.0 (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ d1 d4) d7) d10) d13) d16) d19) d22) d25) d28) d31)) (* 240.0 (+ (+ (+ (+ (+ (+ (+ (+ (+ d2 d5) d8) d11) d14) d17) d20) d23) d26) d29))]))
+
+  (defn hero_velocity_rate :context value [(p : vec3) (frame : float)]
+    (let* [w0 (* 0.92 (release p frame [-0.531 0.396 0.061] [0.044 0.046 0.042] 573.358 12.0))
+                          w1 (* 0.90 (release p frame [0.267 0.421 0.153] [0.029 0.032 0.028] 63.985 0.0))
+                          w2 (* 1.28 (release p frame [0.493 0.432 0.257] [0.024 0.026 0.023] 361.328 28.0))
+                          w3 (* 1.10 (release p frame [0.709 0.379 -0.074] [0.047 0.059 0.045] 488.044 0.0))
+                          w4 (* 0.78 (release p frame [0.610 0.432 0.115] [0.048 0.060 0.046] 392.694 20.0))
+                          w5 (* 0.92 (release p frame [-0.270 0.396 0.138] [0.050 0.060 0.048] 509.373 0.0))
+                          w6 (* 1.15 (release p frame [0.568 0.426 0.047] [0.021 0.023 0.020] 668.708 12.0))
+                          w7 (* 1.30 (release p frame [-0.253 0.397 0.064] [0.038 0.045 0.036] 583.395 0.0))
+                          w8 (* 1.24 (release p frame [-0.554 0.375 -0.081] [0.044 0.057 0.042] 169.373 28.0))
+                          w9 (* 1.22 (release p frame [0.474 0.362 0.007] [0.020 0.023 0.019] 52.694 0.0))
+                          w10 (* 1.17 (release p frame [0.430 0.409 0.007] [0.024 0.026 0.023] 116.679 20.0))
+                          w11 (* 1.18 (release p frame [0.149 0.436 0.199] [0.018 0.023 0.017] 488.044 0.0))
+                          w12 (* 0.93 (release p frame [-0.507 0.361 0.238] [0.027 0.029 0.025] 233.358 12.0))
+                          w13 (* 0.96 (release p frame [-0.493 0.367 0.028] [0.045 0.053 0.043] 328.708 0.0))
+                          w14 (* 0.91 (release p frame [0.044 0.409 -0.157] [0.027 0.035 0.026] 223.321 28.0))
+                          w15 (* 0.84 (release p frame [0.210 0.360 0.006] [0.051 0.060 0.048] 328.708 0.0))
+                          w16 (* 0.72 (release p frame [0.168 0.364 0.128] [0.042 0.045 0.040] 403.985 20.0))
+                          w17 (* 1.21 (release p frame [0.103 0.428 0.133] [0.044 0.057 0.042] 21.328 0.0))
+                          w18 (* 0.93 (release p frame [-0.381 0.439 0.256] [0.053 0.060 0.051] 583.395 12.0))
+                          w19 (* 1.24 (release p frame [-0.341 0.434 -0.218] [0.048 0.057 0.045] 424.059 0.0))
+                          w20 (* 0.88 (release p frame [-0.476 0.396 0.147] [0.033 0.037 0.032] 647.380 28.0))
+                          w21 (* 1.08 (release p frame [-0.173 0.433 0.053] [0.017 0.020 0.016] 52.694 0.0))
+                          w22 (* 1.01 (release p frame [0.526 0.376 -0.256] [0.046 0.058 0.044] 637.343 20.0))
+                          w23 (* 1.03 (release p frame [-0.562 0.397 -0.254] [0.044 0.048 0.042] 286.052 0.0))
+                          w24 (* 1.16 (release p frame [-0.627 0.417 -0.124] [0.024 0.032 0.023] 488.044 12.0))
+                          w25 (* 1.17 (release p frame [0.737 0.391 -0.237] [0.036 0.039 0.035] 509.373 0.0))
+                          w26 (* 0.84 (release p frame [0.069 0.395 0.185] [0.050 0.064 0.048] 169.373 28.0))
+                          w27 (* 0.89 (release p frame [0.754 0.408 -0.214] [0.022 0.027 0.021] 680.000 0.0))
+                          w28 (* 1.13 (release p frame [0.509 0.407 -0.117] [0.021 0.025 0.020] 180.664 20.0))
+                          w29 (* 0.79 (release p frame [-0.192 0.376 -0.180] [0.023 0.029 0.022] 520.664 0.0))
+                          w30 (* 0.94 (release p frame [0.438 0.376 -0.077] [0.021 0.025 0.020] 254.686 12.0))
+                          w31 (* 0.78 (release p frame [-0.707 0.393 -0.032] [0.034 0.044 0.033] 573.358 0.0))]
+                     (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (* w0 [0.051 -1.000 -0.025]) (* w1 [-0.037 -1.000 -0.175])) (* w2 [0.346 -1.000 -0.144])) (* w3 [-0.151 -1.000 -0.013])) (* w4 [0.360 -1.000 -0.251])) (* w5 [-0.333 -1.000 0.170])) (* w6 [0.019 -1.000 -0.004])) (* w7 [0.016 -1.000 -0.025])) (* w8 [-0.238 -1.000 -0.358])) (* w9 [0.073 -1.000 -0.291])) (* w10 [0.187 -1.000 0.274])) (* w11 [-0.216 -1.000 -0.142])) (* w12 [-0.229 -1.000 -0.178])) (* w13 [-0.015 -1.000 -0.038])) (* w14 [0.275 -1.000 0.211])) (* w15 [0.049 -1.000 0.080])) (* w16 [0.128 -1.000 -0.278])) (* w17 [-0.068 -1.000 0.292])) (* w18 [-0.083 -1.000 0.112])) (* w19 [0.377 -1.000 -0.247])) (* w20 [0.201 -1.000 -0.122])) (* w21 [-0.129 -1.000 -0.093])) (* w22 [-0.111 -1.000 0.072])) (* w23 [0.325 -1.000 0.209])) (* w24 [-0.174 -1.000 0.353])) (* w25 [-0.203 -1.000 0.245])) (* w26 [0.272 -1.000 -0.285])) (* w27 [-0.334 -1.000 -0.115])) (* w28 [-0.214 -1.000 -0.157])) (* w29 [-0.059 -1.000 -0.001])) (* w30 [-0.433 -1.000 -0.172])) (* w31 [-0.055 -1.000 0.065]))))
+
+  ; The fine dye grid has twice as many cells per axis as the velocity grid.
+  ; Ambient tank motion: divergence-free curl of seeded noise, used only as the coarse velocity seed.
+  (defn pot_x :context value [(p : vec3) (seed : int)] (- (noise3 p :seed (int/add 11 seed) :octaves 2 :lacunarity 2.0 :gain 0.5) 0.5))
+  (defn pot_y :context value [(p : vec3) (seed : int)] (- (noise3 p :seed (int/add 23 seed) :octaves 2 :lacunarity 2.0 :gain 0.5) 0.5))
+  (defn pot_z :context value [(p : vec3) (seed : int)] (- (noise3 p :seed (int/add 37 seed) :octaves 2 :lacunarity 2.0 :gain 0.5) 0.5))
+  (defn curl_v :context value [(p : vec3) (h : float) (seed : int)]
+    (let* [cx (- (/ (- (pot_z [p.x (+ p.y h) p.z] seed) (pot_z [p.x (- p.y h) p.z] seed)) (* 2.0 h))
+                 (/ (- (pot_y [p.x p.y (+ p.z h)] seed) (pot_y [p.x p.y (- p.z h)] seed)) (* 2.0 h)))
+           cy (- (/ (- (pot_x [p.x p.y (+ p.z h)] seed) (pot_x [p.x p.y (- p.z h)] seed)) (* 2.0 h))
+                 (/ (- (pot_z [(+ p.x h) p.y p.z] seed) (pot_z [(- p.x h) p.y p.z] seed)) (* 2.0 h)))
+           cz (- (/ (- (pot_y [(+ p.x h) p.y p.z] seed) (pot_y [(- p.x h) p.y p.z] seed)) (* 2.0 h))
+                 (/ (- (pot_x [p.x (+ p.y h) p.z] seed) (pot_x [p.x (- p.y h) p.z] seed)) (* 2.0 h)))]
+      [cx cy cz]))
+  (defn ambient_flow :context sop [(res : vec3) (origin : vec3) (size : vec3) (amp : float) (seed : int)]
+    (let* [s (volume_shape res origin size)]
+      (sop/volume_pack (assoc s :velocity (exact (grid_map s (fn [(p : vec3)] (* amp (curl_v p 0.02 seed)))))))))
+
+  ; The take changes the ambient noise seed and the bead palette. The solver parameters match
+  ; the original. The first shot frame only enables the draw; the fluid evolves throughout.
+  ; Takes 0 through 3 are Verdigris, Ultraviolet, Ember and White Gold.
+  ; Preview at sub-states 1000, 1040, 964 and 1088 with tele and medium.
+  (defn ink2_take :context value [] 0)
+  (defn ink2_draw_first :context value [] 1000)
+  (defn ink2_birth_first :context value [] 820)
+  (defn ink2_emit :context value [] 157696)
+  (defn ink2_history :context value [] 128)
+  (defn ink2_size :context value [] 1.0)
+  (defn ink2_shot_first :context value [] 1000)
+  (defn ink2_motion :context value [] false)
+
+  (defn ink2_birth_cell :context value [(cell_ids : (array int)) (count : int) (seed : int) (frame : int)
+                                      (slot : int) (emit : int)]
+    (if (int/gt count 0)
+      (let* [jitter (ink_particle_jitter seed frame slot)
+             stratum (/ (+ (float slot) jitter.x) (float emit))
+             pick (min (int/sub count 1) (floor (* (float count) stratum)))]
+        (array/nth cell_ids pick))
+      -1))
+
+  (graph particles :context sop
+    (let* [take (ink2_take)
+           ambient_seed (cond (int/eq take 0) 0 (int/eq take 1) 139 (int/eq take 2) 53 :else 233)
+           particle_seed (int/add 29317 (int/mul take 3919))
+           res [334 302 148] coarse (* 0.5 res)
+           origin [-1.105 -1.400 -0.495] size [2.210 2.000 0.990]
+           flow (ambient_flow coarse origin size 0.5000 ambient_seed)
+           v (sop/volume_shape flow)
+           d (volume_shape res origin size)
+           fine_count (grid_count d)
+           h (fluid_spacing d)
+           initial_flow (assoc v :velocity (sop/volume_grid flow "velocity" :type "vec3"))
+           initial_dye (assoc (assoc d :dye (array/vec3 fine_count)) :density (array/float fine_count))
+           dt 0.005500
+           emit (ink2_emit)
+           history (ink2_history)
+           capacity (int/mul emit history)
+           slots {:nx capacity :ny 1 :nz 1 :origin origin :size size}
+           draw_first (ink2_draw_first)
+           birth_first (ink2_birth_first)
+           zero [0 0 0]
+           offscreen [0 0 -12]
+           idle_shape (volume_shape [1 1 1] origin size)
+           idle (assoc (assoc idle_shape :position (array/vec3 1)) :mass (array/vec3 1))
+           blank (assoc (assoc slots :position (array/vec3 capacity offscreen)) :mass (array/vec3 capacity))
+           ids (array/range capacity :type int)
+           cells (array/range fine_count :type int)
+           births (array/range emit :type int)
+           init {:fluid {:flow initial_flow :volume initial_dye}
+                 :particles blank :draw idle :tick 0}
+           next (state [previous init]
+                  (let* [frame previous.tick
+                         moment (float frame)
+                         emitting (and (> moment 21.3) (< moment 681.0))
+                         dye-src (fn [(p : vec3)] (hero_dye_rate p moment))
+                         flow-src (fn [(p : vec3)] (* 60.0 (hero_velocity_rate p moment)))
+                         source {:velocity (if emitting (grid_map v flow-src) (array/vec3 (grid_count v)))
+                                 :dye (if emitting (grid_map d dye-src) (array/vec3 fine_count))}
+                         ; This is the step inside sop/ink_solve_refined, shared by both phases here.
+                         fluid (ink_refined_step previous.fluid.flow previous.fluid.volume source dt 1.000 8 true 8.00
+                                 "maccormack" 0.00060 0.0 0.0 {:strength 0.0 :scale 7.0 :seed 1})
+                         particles
+                           (if (int/lt frame birth_first) previous.particles
+                             (let* [velocity fluid.flow.velocity
+                                    dye fluid.volume.dye
+                                    ; One deterministic Bernoulli trial per cell and step, drawn in
+                                    ; proportion to dye density. Compact the accepted cells on the GPU
+                                    ; and stratify each fresh batch over that list.
+                                    salt (int/add particle_seed (int/mul frame 103687))
+                                    mask (exact (map (fn [(i : int) (q : vec3)]
+                                                   (let* [rho (max 0.0 (- (dot q [1 1 1]) 0.002))
+                                                          accept (min 1.0 (/ rho 1.25))
+                                                          u (ink_particle_hash (int/and (int/xor i salt) 2147483647))]
+                                                     (if (< u accept) 1 0))) cells dye))
+                                    cell_ids (array/compact mask)
+                                    count (array/count cell_ids)
+                                    fresh (exact (map (fn [(slot : int)]
+                                                       (ink2_birth_cell cell_ids count particle_seed frame slot emit)) births))
+                                    start (int/mul emit (int/mod (int/sub frame birth_first) history))
+                                    end (int/add start emit)
+                                    born (fn [(i : int)] (and (int/ge i start) (int/lt i end)))
+                                    position (map (fn [(i : int) (p : vec3)]
+                                                    (if (born i)
+                                                      (let* [slot (int/sub i start)
+                                                             cell (array/nth fresh slot)]
+                                                        (if (int/ge cell 0)
+                                                          (+ (grid_position d (max 0 cell))
+                                                             (* h (- (ink_particle_jitter (int/xor particle_seed 64037) frame slot)
+                                                                     [0.5 0.5 0.5])))
+                                                          offscreen))
+                                                      (if (> p.z -1.0)
+                                                        (ink_particle_position_step v velocity p dt)
+                                                        offscreen)))
+                                                  ids previous.particles.position)
+                                    mass (map (fn [(i : int) (q : vec3)]
+                                               (if (born i)
+                                                 (let* [cell (array/nth fresh (int/sub i start))]
+                                                   (if (int/ge cell 0) (array/nth dye (max 0 cell)) zero))
+                                                 q))
+                                             ids previous.particles.mass)]
+                               (assoc (assoc slots :position position) :mass mass)))
+                         draw (if (int/ge frame draw_first) particles idle)]
+                    {:fluid fluid :particles particles :draw draw :tick (int/add frame 1)}))]
+      (sop/volume_pack (exact next.draw))))
+
+  (defn ink2_rgb :context value [(dye : vec3) (take : int)]
+    (let* [mix (/ (max dye [0 0 0]) (max 1e-10 (dot dye [1 1 1])))
+           sigma (cond
+                  (int/eq take 0)
+                    (+ (+ (* mix.x [3.7 0.67 1.17]) (* mix.y [0.58 1.84 3.40])) (* mix.z [0.49 0.67 1.04]))
+                  (int/eq take 1)
+                    (+ (+ (* mix.x [1.55 2.55 0.91]) (* mix.y [1.05 0.10 4.61])) (* mix.z [2.20 1.68 0.75]))
+                  (int/eq take 2)
+                    (+ (+ (* mix.x [0.22 1.15 3.68]) (* mix.y [0.38 3.50 4.65])) (* mix.z [0.39 2.18 4.16]))
+                  :else [0.22 0.41 0.78])
+           a (* -1.0 sigma)]
+      [(exp a.x) (exp a.y) (exp a.z)]))
+
+  (defn ink2_radius :context value
+    [(slot : int) (p : vec3) (dye : vec3) (seed : int) (scale : float) (origin : vec3) (size : vec3)]
+    (let* [rho (max 0.0 (dot dye [1 1 1]))
+           u (ink_particle_hash (int/and (int/xor slot seed) 2147483647))
+           u2 (* u u) u4 (* u2 u2) u8 (* u4 u4) u16 (* u8 u8)
+           tail (* u16 u16)
+           fade (+ 0.57 (* 0.43 (sqrt (min 1.0 (/ rho 0.12)))))
+           local (- p origin)
+           distance (min local (- size local))
+           wall (/ distance [0.07 0.10 0.07])
+           edge (min 1.0 (max 0.0 (min wall.x (min wall.y wall.z))))
+           wall_fade (* (* edge edge) (- 3.0 (* 2.0 edge)))]
+      (if (> rho 0.0) (* (* (* scale fade) wall_fade) (+ 0.00052 (* 0.0030 tail))) 0.0)))
+
+  (graph bead_fields :context sop
+    (let* [carrier (ref particles)
+           take (ink2_take)
+           scale (ink2_size)
+           shape (sop/volume_shape carrier)
+           p (sop/volume_grid carrier "position" :type "vec3")
+           dye (sop/volume_grid carrier "mass" :type "vec3")
+           ids (array/range (grid_count shape) :type int)
+           seed (int/add 11791 (int/mul take 4523))
+           cd (exact (map (fn [(q : vec3)] (ink2_rgb q take)) dye))
+           radii (exact (map (fn [(i : int) (position : vec3) (q : vec3)]
+                               (ink2_radius i position q seed scale shape.origin shape.size))
+                             ids p dye))]
+      (sop/volume_pack (exact (assoc (assoc (assoc shape :position p) :color cd) :radius radii)))))
+
+  (graph beads :context sop
+    (let* [fields (ref bead_fields)
+           p (sop/volume_grid fields "position" :type "vec3")
+           cd (sop/volume_grid fields "color" :type "vec3")
+           ready (int/gt (grid_count (sop/volume_shape fields)) 1)
+           radii (if ready (sop/volume_grid fields "radius" :type "float") (array/float 0))]
+      (sop/mesh :points p :vertex_points (array/int 0) :primitive_offsets (array/int 1)
+                :kinds (array/int 0) :sphere_colors cd :sphere_radii radii)))
+
+  (defn ink2_camera_eye :context value [(target : vec3) (offset : vec3) (u : float)]
+    (let* [a (* 0.085 u) c (cos a) s (sin a)
+           moved [(+ (* c offset.x) (* s offset.z)) offset.y
+                  (- (* c offset.z) (* s offset.x))]]
+      (+ target (* (- 1.0 (* 0.055 u)) moved))))
+
+  (graph scene :context scene
+    (let* [take (ink2_take)
+           beads (scene/geometry (ref beads) :material (ref glaze) :name "Ink beads")
+           u (if (ink2_motion)
+               (min 1.0 (max 0.0 (/ (- (float (frame/index)) (float (ink2_shot_first))) 180.0)))
+               0.0)
+           aim (cond (int/eq take 0) [-0.31 -0.24 0.0]
+                     (int/eq take 1) [0.26 -0.16 0.0]
+                     (int/eq take 2) [0.10 -0.55 0.0]
+                     :else [-0.17 -0.32 0.0])
+           medium_aim (cond (int/eq take 0) [0.13 -0.39 0.0]
+                            (int/eq take 1) [0.06 -0.39 0.0]
+                            (int/eq take 2) [0.17 -0.41 0.0]
+                            :else [0.01 -0.41 0.0])
+           tele_offset (cond (int/eq take 0) [0.62 0.06 4.68]
+                              (int/eq take 1) [-0.58 0.31 4.62]
+                              (int/eq take 2) [0.85 -0.18 4.78]
+                              :else [-0.92 0.06 4.73])
+           tele (scene/camera :name "tele" :eye (ink2_camera_eye aim tele_offset u)
+                   :target aim :fov 0.205 :aperture 0.018)
+           medium (scene/camera :name "medium" :eye (ink2_camera_eye medium_aim [0.57 0.045 3.86] u)
+                   :target medium_aim :fov 0.58 :aperture 0.0)
+           key (scene/light :name "Hard key" :shape "Area" :translate [1.75 1.10 1.98]
+                  :target [0.0 -0.45 0.0] :width 0.18 :height 0.12 :color "#fff2e0" :intensity 26.0)
+           rim (scene/light :name "Rim" :shape "Area" :translate [-5.65 2.45 -3.10]
+                  :target [0.0 -0.42 0.0] :width 0.88 :height 0.29 :color "#e5f1ff" :intensity 82.0)
+           fill (scene/light :name "Fill" :shape "Area" :translate [-1.8 -1.0 1.4]
+                  :target [0.0 -0.4 0.0] :width 1.4 :height 1.2 :color "#c1d9ff" :intensity 0.50)
+           sky (scene/world (ref world) :name "Dark chamber" :background "Color"
+                  :background_color [0.0014 0.00155 0.0019])]
+      (scene/root (scene/merge beads tele medium key rim fill sky)
+        :camera tele :film (ref film) :renderer "Path traced" :bounces 4
+        :width 1920 :height 1080 :max_spp 256)))
+
+  (graph glaze :context material
+    (material/standard :name "Dyed ink glaze" :color "#ffffff" :roughness 0.155))
+  (graph film :context material
+    (material/film :saturation 0.91))
+  (graph world :context world
+    (world/gradient :name "Dark chamber"
+      :zenith [0.004 0.005 0.006] :horizon [0.003 0.0035 0.0045]
+      :nadir [0.0015 0.0017 0.0022] :sharpness 1))
+  (graph settings :context settings
+    (settings/config :title "Turbulent ink particles" :width 1920 :height 1080)))
