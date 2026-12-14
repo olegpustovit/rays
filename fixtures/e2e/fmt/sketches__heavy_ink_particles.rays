@@ -571,7 +571,7 @@
                                                                           (fn [(p : vec3)] (* amp (curl_v p 0.02)))))))))
 
                    ; Keep the velocity solve and particle advection in the same carried state.
-                   (graph particles :context sop [(finish_frame : int 1000)]
+                   (graph particles :context sop [(finish_frame : int 1000) (emit : int 16384)]
                      (let* [res [334 302 148]
                             coarse (* 0.5 res)
                             origin [-1.105 -1.4 -0.495]
@@ -589,7 +589,6 @@
                             initial_dye (assoc (assoc d :dye (array/vec3 (grid_count d)))
                                                :density (array/float (grid_count d)))
                             dt 0.0055
-                            emit 24576
                             history 256
                             seed 7
                             capacity (int/mul emit history)
@@ -703,13 +702,13 @@
                                                       previous.batch)}))]
                        (sop/volume_pack (exact next.draw))))
 
-                   (graph ink :context sop [(finish_frame : int 1000) (pure : bool false)]
+                   (graph ink :context sop [(finish_frame : int 1000) (emit : int 16384) (pure : bool false)]
                      (let* [h (/ [2.21 2.0 0.99] [334 302 148])
                             offset [31 0 0]
                             extent [282 294 148]
                             ready (int/ge (frame/index) finish_frame)]
                        (sop/ink_particle_sheet
-                           (ref particles :finish_frame finish_frame)
+                           (ref particles :finish_frame finish_frame :emit emit)
                            :offset offset
                            :pure pure
                            :nx (if ready 564 4)
