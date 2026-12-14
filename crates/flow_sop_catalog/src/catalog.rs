@@ -153,7 +153,7 @@ fn size(form: &Syntax) -> i64 {
 }
 
 
-const NODE_FILES: [(&str, &str); 143] = [
+const NODE_FILES: [(&str, &str); 144] = [
     ("attr_from_image.rays", include_str!("../../flow_sop/nodes/attr_from_image.rays")),
     ("attribute_blur.rays", include_str!("../../flow_sop/nodes/attribute_blur.rays")),
     ("attribute_composite.rays", include_str!("../../flow_sop/nodes/attribute_composite.rays")),
@@ -298,6 +298,7 @@ const NODE_FILES: [(&str, &str); 143] = [
     ("solvers/fluid.rays", include_str!("../../flow_sop/solvers/fluid.rays")),
     ("solvers/ink.rays", include_str!("../../flow_sop/solvers/ink.rays")),
     ("solvers/smoke.rays", include_str!("../../flow_sop/solvers/smoke.rays")),
+    ("volume_ink_particles.rays", include_str!("../../flow_sop/nodes/volume_ink_particles.rays")),
 ];
 
 struct Library {

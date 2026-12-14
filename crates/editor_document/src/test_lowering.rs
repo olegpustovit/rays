@@ -389,6 +389,26 @@ fn volume_flow_map_and_spectral_controls_are_editable() {
 }
 
 #[test]
+fn ink_particle_transport_projects_and_edits() {
+    let ws = ws_of_text(r#"(workspace ink_particles
+      (graph ink :context sop
+        (let* [box (volume_shape [1 1 1] [0 0 0] [1 1 1])
+               flow (sop/volume_pack (assoc box :velocity (array/vec3 1)))
+               dye (sop/volume_pack (assoc box :dye (array/vec3 1 [1 2 3])))
+               particles (sop/ink_particles flow dye :emit 16 :history 8)]
+          particles)))"#);
+    let cat = catalog();
+    let projection = flow_graph::projection::of_graph(&cat, &ws.checked, "ink").unwrap();
+    let card = projection.nodes.iter().find(|node| node.head == "sop/ink_particles").unwrap();
+    let key = ArgKey::Kw("seed".into());
+    assert!(card.rows.iter().any(|row| row.key == key));
+    let doc = lower(None, &ws);
+    let op = Op::SetArg { node: names(&["ink", "particles"]), key, sub: vec![], value: parse1("5") };
+    let ws = workspace_doc::edit(&cat, &doc.workspace.ws, &op).unwrap();
+    assert!(source(&lower(Some(&doc), &ws)).contains(":seed 5"));
+}
+
+#[test]
 fn refined_ink_controls_are_editable() {
     let ws = ws_of_text(r#"(workspace refined_ink
       (graph dye :context sop

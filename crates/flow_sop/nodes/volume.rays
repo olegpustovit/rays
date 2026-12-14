@@ -53,16 +53,17 @@
            y1 (lerp (lerp (at c.i c.j c.k1) (at c.i1 c.j c.k1) c.tx) (lerp (at c.i c.j1 c.k1) (at c.i1 c.j1 c.k1) c.tx) c.ty)]
       (lerp y0 y1 c.tz))
     NaN))
+(defn volume_sample_vec3_finite :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array vec3)) (p : vec3)]
+  (let* [c (volume_corners s p)
+         at (fn [(i : int) (j : int) (k : int)] (array/nth g (int/add i (int/mul s.nx (int/add j (int/mul s.ny k))))))
+         lerp (fn [(a : vec3) (b : vec3) (w : float)] (+ a (* w (- b a))))
+         y0 (lerp (lerp (at c.i c.j c.k) (at c.i1 c.j c.k) c.tx) (lerp (at c.i c.j1 c.k) (at c.i1 c.j1 c.k) c.tx) c.ty)
+         y1 (lerp (lerp (at c.i c.j c.k1) (at c.i1 c.j c.k1) c.tx) (lerp (at c.i c.j1 c.k1) (at c.i1 c.j1 c.k1) c.tx) c.ty)]
+    (lerp y0 y1 c.tz)))
+
 ; The same for a vec3 grid such as :velocity; NaN components at a position that is not finite.
 (defn volume_sample_vec3 :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array vec3)) (p : vec3)]
-  (if (volume_finite p)
-    (let* [c (volume_corners s p)
-           at (fn [(i : int) (j : int) (k : int)] (array/nth g (int/add i (int/mul s.nx (int/add j (int/mul s.ny k))))))
-           lerp (fn [(a : vec3) (b : vec3) (w : float)] (+ a (* w (- b a))))
-           y0 (lerp (lerp (at c.i c.j c.k) (at c.i1 c.j c.k) c.tx) (lerp (at c.i c.j1 c.k) (at c.i1 c.j1 c.k) c.tx) c.ty)
-           y1 (lerp (lerp (at c.i c.j c.k1) (at c.i1 c.j c.k1) c.tx) (lerp (at c.i c.j1 c.k1) (at c.i1 c.j1 c.k1) c.tx) c.ty)]
-      (lerp y0 y1 c.tz))
-    [NaN NaN NaN]))
+  (if (volume_finite p) (volume_sample_vec3_finite s g p) [NaN NaN NaN]))
 ; The gradient of a float grid at p: central differences of volume_sample one cell apart on each axis.
 ; Within half a cell of the border the clamped samples halve it; outside the box it is zero.
 (defn volume_gradient :context value [(s : {:nx int :ny int :nz int :origin vec3 :size vec3}) (g : (array float)) (p : vec3)]

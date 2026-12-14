@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "1a24317914f3710099868eb3086934a9")
+  (digest "fcb718b001e7354669f527d3fb58b7f5")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -3962,6 +3962,21 @@
         (field "turbulence" "Turbulence" (folder) (float (soft 0 25) (hard 0 nil)) (float 0) (primary false) (vec3))
         (field "turbulence_scale" "Turbulence scale" (folder) (float (soft 0.02 2) (hard 0.0001 nil)) (float 0.4) (primary false) (vec3))
         (field "sparse_threshold" "Sparse threshold" (folder) (float (soft -1 1) (hard -1 nil)) (float -1) (primary false) (vec3) (description "Negative values disable sparse stepping. A nonnegative cutoff activates tiles where the previous density, dye or velocity magnitude exceeds it.")))
+      (outputs (output "vol" volume))
+      (body lisp)
+      (calls))
+    (kind "sop/ink_particles"
+      (key "ink_particles")
+      (operation "ink_particles")
+      (label "Ink Particles")
+      (description "Emit dyed particles from a volume of dye rates and advect them through a velocity volume using midpoint RK2. The output holds resident position and dye mass fields for downstream volume operators. History is the number of sub-steps a particle lives before its slot is reused.")
+      (category "Volume" "Solver")
+      (slots (slot "flow" required volume) (slot "source" required volume))
+      (fields
+        (field "dt" "Time step" (folder) (float (soft 0 1) (hard 0 nil)) (float 0.04) (primary true) (vec3) (unit "s"))
+        (field "emit" "Particles per sub-step" (folder) (int (soft 1 16384) (hard 1 nil)) (int 1024) (primary true) (vec3))
+        (field "history" "History" (folder) (int (soft 1 2048) (hard 1 nil)) (int 256) (primary false) (vec3) (unit "sub-steps"))
+        (field "seed" "Seed" (folder) (int (soft 0 65535) (hard nil nil)) (int 0) (primary false) (vec3)))
       (outputs (output "vol" volume))
       (body lisp)
       (calls))

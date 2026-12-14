@@ -1,0 +1,91 @@
+; A particle's slot fixes the random stream and the output order, independently of dispatch order.
+; Mix 31-bit keys and convert only 24 bits so jitter is exact in binary32.
+; The mask keeps the same product bits on the CPU and shader integer targets.
+(defn ink_particle_hash :context value [(key : int)]
+  (let* [mask 2147483647
+         a (int/and (int/mul (int/xor key (int/shr key 16)) 73244475) mask)
+         b (int/and (int/mul (int/xor a (int/shr a 16)) 73244475) mask)]
+    (* (float (int/shr (int/xor b (int/shr b 16)) 7)) 0.000000059604644775390625)))
+
+(defn ink_particle_jitter :context value [(seed : int) (frame : int) (slot : int)]
+  (let* [mask 2147483647
+         key (int/add (int/mul slot 3) (int/mul frame 103687))
+         x (int/and (int/xor seed key) mask)
+         y (int/and (int/xor seed (int/add key 1)) mask)
+         z (int/and (int/xor seed (int/add key 2)) mask)]
+    [(ink_particle_hash x) (ink_particle_hash y) (ink_particle_hash z)]))
+
+(defn ink_particle_position_step :context value
+  [(shape : {:nx int :ny int :nz int :origin vec3 :size vec3})
+   (velocity : (array vec3)) (p : vec3) (dt : float)]
+  (let* [v1 (volume_sample_vec3_finite shape velocity p)
+         mid (+ p (* (* 0.5 dt) v1))
+         v2 (volume_sample_vec3_finite shape velocity mid)]
+    (min (+ shape.origin shape.size) (max shape.origin (+ p (* dt v2))))))
+
+; An aligned render carrier leases the state fields directly. A larger carrier
+; pads only the fields that do not already fill its volume shape.
+(defn ink_particle_carrier :context value
+  [(shape : {:nx int :ny int :nz int :origin vec3 :size vec3}) (capacity : int)
+   (position : (array vec3)) (mass : (array vec3))]
+  (let* [remaining (int/sub (grid_count shape) capacity)]
+    (if (int/eq remaining 0)
+      (assoc (assoc shape :position position) :mass mass)
+      (let* [pad (array/vec3 remaining)]
+        (assoc (assoc shape :position (array/concat position pad))
+               :mass (array/concat mass pad))))))
+
+(defnode sop/ink_particles :label "Ink Particles" :category ["Volume" "Solver"] :output volume
+  :validate (and (and (int/ge emit 1) (int/ge history 1))
+                 (and (int/le emit (int/div 8000000 (max 1 history)))
+                      (and (vol_finite dt) (>= dt 0.0))))
+  :code "E_PARAM" :message "Ink Particles needs a finite nonnegative time step and between 1 and 8000000 particle slots."
+  :description "Emit dyed particles from a volume of dye rates and advect them through a velocity volume using midpoint RK2. The output holds resident position and dye mass fields for downstream volume operators. History is the number of sub-steps a particle lives before its slot is reused."
+  [(flow : volume :label "Velocity")
+   (source : volume :label "Dye Source")
+   (dt : float 0.04 :unit "s" :label "Time step" :min 0 :max 1 :hard_min 0 :primary true)
+   (emit : int 1024 :label "Particles per sub-step" :min 1 :max 16384 :hard_min 1 :primary true)
+   (history : int 256 :label "History" :unit "sub-steps" :min 1 :max 2048 :hard_min 1)
+   (seed : int 0 :label "Seed" :min 0 :max 65535)]
+  (let* [v (sop/volume_shape flow) s (sop/volume_shape source)
+         velocity (sop/volume_grid flow "velocity" :type "vec3")
+         rates (sop/volume_grid source "dye" :type "vec3")
+         capacity (int/mul emit history)
+         slots (volume_shape [(float capacity) 1 1] [0 0 0] [1 1 1])
+         zero [0.0 0.0 0.0]
+         blank (array/vec3 capacity zero)
+         initial {:volume (ink_particle_carrier slots capacity blank blank) :tick 0}
+         ids (array/range capacity :type int)
+         step (state [previous initial]
+                (if (and (ink_refined_bounds_valid v) (ink_refined_bounds_valid s))
+                  (let* [frame previous.tick
+                         first (int/mul emit (int/mod frame history))
+                         last (int/add first emit)
+                         live_cells (array/compact (exact (map (fn [(rate : vec3)]
+                                      (if (> (dot (max zero rate) [1 1 1]) 0.0) 1 0)) rates)))
+                         cells (array/count live_cells)
+                         h (fluid_spacing s)
+                         scale (/ (* dt (* h.x (* h.y h.z))) (float emit))
+                         fresh_cell (fn [(slot : int)]
+                                      (let* [jitter (ink_particle_jitter seed frame slot)
+                                             sample (* (+ (float (int/sub slot first)) jitter.x) (float cells))]
+                                        (array/nth live_cells (min (int/sub cells 1) (floor (/ sample (float emit)))))))
+                         born (fn [(slot : int)] (and (int/ge slot first) (int/lt slot last)))
+                         mass (map (fn [(slot : int) (old : vec3)]
+                                       (if (born slot)
+                                         (if (int/eq cells 0) zero
+                                           (* (* scale (float cells)) (max zero (array/nth rates (fresh_cell slot)))))
+                                         old)) ids previous.volume.mass)
+                         position (map (fn [(slot : int) (p : vec3) (m : vec3)]
+                                        (if (> (dot m [1 1 1]) 0.0)
+                                          (let* [p0 (if (born slot)
+                                                      (+ (grid_position s (fresh_cell slot))
+                                                         (* h (- (ink_particle_jitter (int/xor seed 64037) frame slot)
+                                                                 [0.5 0.5 0.5])))
+                                                      p)]
+                                            (ink_particle_position_step v velocity p0 dt))
+                                          zero)) ids previous.volume.position mass)]
+                    {:volume (ink_particle_carrier slots capacity position mass)
+                     :tick (int/add frame 1)})
+                  (error "E_VOLUME" "Ink Particles needs finite positive source and velocity bounds.")))]
+    (sop/volume_pack (exact step.volume))))
