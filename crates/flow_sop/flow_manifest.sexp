@@ -1,6 +1,6 @@
 (flow_manifest
   (version 202609)
-  (digest "deac588e65b3a0b04eecd0e131054d43")
+  (digest "412a5a56b955647f5201943e82b267b8")
   (kinds
     (kind "sop/switch"
       (key "switch")
@@ -4021,6 +4021,7 @@
         (field "size_y" "Crop size Y" (folder) (float (soft 0 1) (hard nil nil)) (float 1) (primary false) (vec3 "size" 1))
         (field "size_z" "Crop size Z" (folder) (float (soft 0 1) (hard nil nil)) (float 1) (primary false) (vec3 "size" 2))
         (field "detail" "Particle detail" (folder) (float (soft 0 0.25) (hard 0 0.25)) (float 0.2) (primary true) (vec3))
+        (field "gain" "Detail gain" (folder) (float (soft 0 3) (hard 0 3)) (float 1) (primary false) (vec3))
         (field "pure" "Pure particles" (folder) (bool) (bool false) (primary false) (vec3)))
       (outputs (output "vol" volume))
       (body lisp)

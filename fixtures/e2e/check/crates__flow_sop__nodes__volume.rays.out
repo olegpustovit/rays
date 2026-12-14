@@ -19,7 +19,9 @@ File "crates/flow_sop/nodes/volume.rays", line 44, characters 0-47:
 Error [E_NAME]: Invalid, reserved or duplicate name: volume_finite.
 File "crates/flow_sop/nodes/volume.rays", line 47, characters 0-123:
 Error [E_NAME]: Invalid, reserved or duplicate name: volume_sample.
-File "crates/flow_sop/nodes/volume.rays", line 57, characters 0-127:
+File "crates/flow_sop/nodes/volume.rays", line 56, characters 0-134:
+Error [E_NAME]: Invalid, reserved or duplicate name: volume_sample_vec3_finite.
+File "crates/flow_sop/nodes/volume.rays", line 65, characters 0-127:
 Error [E_NAME]: Invalid, reserved or duplicate name: volume_sample_vec3.
-File "crates/flow_sop/nodes/volume.rays", line 68, characters 0-125:
+File "crates/flow_sop/nodes/volume.rays", line 69, characters 0-125:
 Error [E_NAME]: Invalid, reserved or duplicate name: volume_gradient.

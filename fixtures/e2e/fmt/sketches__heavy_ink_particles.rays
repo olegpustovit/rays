@@ -571,7 +571,7 @@
                                                                           (fn [(p : vec3)] (* amp (curl_v p 0.02)))))))))
 
                    ; Keep the velocity solve and particle advection in the same carried state.
-                   (graph particles :context sop [(finish_frame : int 1000) (emit : int 16384)]
+                   (graph particles :context sop [(finish_frame : int 1000) (emit : int 90112)]
                      (let* [res [334 302 148]
                             coarse (* 0.5 res)
                             origin [-1.105 -1.4 -0.495]
@@ -589,10 +589,25 @@
                             initial_dye (assoc (assoc d :dye (array/vec3 (grid_count d)))
                                                :density (array/float (grid_count d)))
                             dt 0.0055
-                            history 256
+                            history 228
                             seed 7
-                            capacity (int/mul emit history)
-                            slots (volume_shape [(float capacity) 1 1] origin size)
+                            ring_capacity (int/mul emit history)
+                            dye_cells (grid_count d)
+                            plane (int/mul d.nx d.ny)
+                            carrier_nz (max d.nz
+                                            (int/div (int/add ring_capacity (int/sub plane 1))
+                                                     plane))
+                            carrier (assoc d :nz carrier_nz)
+                            carrier_cells (grid_count carrier)
+                            ; Large rings fill the carrier directly, sharing position and mass with the draw.
+                            capacity (if (int/ge ring_capacity dye_cells)
+                                         carrier_cells
+                                         ring_capacity)
+                            slots {:nx capacity
+                                   :ny 1
+                                   :nz 1
+                                   :origin origin
+                                   :size size}
                             zero [0 0 0]
                             blank (array/vec3 capacity zero)
                             ids (array/range capacity :type int)
@@ -688,10 +703,18 @@
                                                particles (assoc (assoc slots :position position)
                                                                 :mass mass)
                                                draw (if (int/ge frame finish_frame)
-                                                        (let* [pad (array/vec3 (int/sub (grid_count d) capacity))]
-                                                          (assoc (assoc (assoc d :dye fluid.volume.dye)
-                                                                        :position (array/concat position pad))
-                                                                 :mass (array/concat mass pad)))
+                                                        (let* [dye (if (int/gt carrier_cells dye_cells)
+                                                                       (array/concat fluid.volume.dye
+                                                                                     (array/vec3 (int/sub carrier_cells dye_cells)))
+                                                                       fluid.volume.dye)
+                                                               carrier_fields (assoc carrier :dye dye)]
+                                                          (if (int/eq capacity carrier_cells)
+                                                              (assoc (assoc carrier_fields :position position)
+                                                                     :mass mass)
+                                                              (let* [pad (array/vec3 (int/sub carrier_cells capacity))]
+                                                                (assoc (assoc carrier_fields
+                                                                              :position (array/concat position pad))
+                                                                       :mass (array/concat mass pad)))))
                                                         idle)]
                                           {:fluid fluid
                                            :particles particles
@@ -702,7 +725,7 @@
                                                       previous.batch)}))]
                        (sop/volume_pack (exact next.draw))))
 
-                   (graph ink :context sop [(finish_frame : int 1000) (emit : int 16384) (pure : bool false)]
+                   (graph ink :context sop [(finish_frame : int 1000) (emit : int 90112) (gain : float 1.0) (pure : bool false)]
                      (let* [h (/ [2.21 2.0 0.99] [334 302 148])
                             offset [31 0 0]
                             extent [282 294 148]
@@ -710,6 +733,7 @@
                        (sop/ink_particle_sheet
                            (ref particles :finish_frame finish_frame :emit emit)
                            :offset offset
+                           :gain gain
                            :pure pure
                            :nx (if ready 564 4)
                            :ny (if ready 588 4)

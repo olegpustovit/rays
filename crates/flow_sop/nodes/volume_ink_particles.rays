@@ -1,13 +1,27 @@
 ; A particle's slot fixes the random stream and the output order, independently of dispatch order.
+; Mix 31-bit keys and convert only 24 bits so jitter is exact in binary32.
+; The mask keeps the same product bits on the CPU and shader integer targets.
+(defn ink_particle_hash :context value [(key : int)]
+  (let* [mask 2147483647
+         a (int/and (int/mul (int/xor key (int/shr key 16)) 73244475) mask)
+         b (int/and (int/mul (int/xor a (int/shr a 16)) 73244475) mask)]
+    (* (float (int/shr (int/xor b (int/shr b 16)) 7)) 0.000000059604644775390625)))
+
 (defn ink_particle_jitter :context value [(seed : int) (frame : int) (slot : int)]
-  (let* [key (int/add (int/mul slot 3) (int/mul frame 103687))]
-    [(rand/at seed key) (rand/at seed (int/add key 1)) (rand/at seed (int/add key 2))]))
+  (let* [mask 2147483647
+         key (int/add (int/mul slot 3) (int/mul frame 103687))
+         x (int/and (int/xor seed key) mask)
+         y (int/and (int/xor seed (int/add key 1)) mask)
+         z (int/and (int/xor seed (int/add key 2)) mask)]
+    [(ink_particle_hash x) (ink_particle_hash y) (ink_particle_hash z)]))
 
 (defn ink_particle_position_step :context value
   [(shape : {:nx int :ny int :nz int :origin vec3 :size vec3})
    (velocity : (array vec3)) (p : vec3) (dt : float)]
-  (min (+ shape.origin shape.size)
-       (max shape.origin (vol_rk2_step shape velocity dt (* 0.5 dt) p))))
+  (let* [v1 (volume_sample_vec3_finite shape velocity p)
+         mid (+ p (* (* 0.5 dt) v1))
+         v2 (volume_sample_vec3_finite shape velocity mid)]
+    (min (+ shape.origin shape.size) (max shape.origin (+ p (* dt v2))))))
 
 (defnode sop/ink_particles :label "Ink Particles" :category ["Volume" "Solver"] :output volume
   :validate (and (and (int/ge emit 1) (int/ge history 1))
@@ -128,12 +142,13 @@
   (array/nth signal (grid_index shape x y z)))
 
 (defn ink_sheet_signal :context value [(p : float) (mean : float)]
-  (if (> mean 0.0) (/ p (+ p mean)) 0.0))
+  (if (> mean 0.0) (min 4.0 (/ p mean)) 0.0))
 
 (defnode sop/ink_particle_sheet :label "Ink Particle Sheet" :category ["Volume"] :output volume
   :validate (and (and (vol_finite detail) (and (>= detail 0.0) (<= detail 0.25)))
-                 (and (and (int/eq (int/mod nx 2) 0) (int/eq (int/mod ny 2) 0)) (int/eq (int/mod nz 2) 0)))
-  :code "E_PARAM" :message "Ink Particle Sheet needs even fine dimensions and detail between 0 and 0.25."
+                 (and (and (vol_finite gain) (and (>= gain 0.0) (<= gain 3.0)))
+                      (and (and (int/eq (int/mod nx 2) 0) (int/eq (int/mod ny 2) 0)) (int/eq (int/mod nz 2) 0))))
+  :code "E_PARAM" :message "Ink Particle Sheet needs even fine dimensions, detail between 0 and 0.25 and gain between 0 and 3."
   :description "Reconstruct a dyed grid at twice its resolution. A tent-filtered particle field adds detail with zero mean within each original dye cell. The grid retains its integrated dye in each channel. Pure mode displays the filtered particles alone."
   [(state_volume : volume :label "Ink state")
    (offset : vec3 [0 0 0] :label "Crop offset" :unit "cells" :min 0 :max 1024)
@@ -143,6 +158,7 @@
    (origin : vec3 [0 0 0] :label "Crop origin")
    (size : vec3 [1 1 1] :label "Crop size")
    (detail : float 0.20 :label "Particle detail" :min 0 :max 0.25 :hard_min 0 :hard_max 0.25 :primary true)
+   (gain : float 1.0 :label "Detail gain" :min 0 :max 3 :hard_min 0 :hard_max 3)
    (pure : bool false :label "Pure particles")]
   (let* [g (sop/volume_shape state_volume)
          start offset
@@ -153,18 +169,21 @@
          outside (- origin size)
          positions (exact (map (fn [(q : vec3) (w : vec3)]
                                   (if (> (dot w [1 1 1]) 0.0) q outside)) p mass))
-         weights (exact (map (fn [(w : vec3)] (* (/ 1.0 (* h.x (* h.y h.z))) w)) mass))
-         binned (sop/volume_bin_dye (assoc (assoc output :position positions) :dye weights) (grid_count g))
+         scale (/ 1.0 (* h.x (* h.y h.z)))
+         points (assoc output :position positions)
+         dye_weights (if pure (exact (map (fn [(w : vec3)] (* scale w)) mass)) (array/vec3 0))
+         scalar_weights (if pure (array/float 0) (exact (map (fn [(w : vec3)] (* scale (dot w [1 1 1]))) mass)))
+         weighted (assoc (assoc points :dye dye_weights) :density scalar_weights)
+         binned (sop/volume_bin_dye weighted (grid_count g) :scalar (not pure))
          fine (sop/volume_shape binned)
-         bins (sop/volume_grid binned "dye" :type "vec3")
-         splat (ink_tent_axis fine (ink_tent_axis fine (ink_tent_axis fine bins 1 0 0) 0 1 0) 0 0 1)
-         binned_signal (map (fn [(v : vec3)] (dot v [1 1 1])) bins)
+         binned_signal (sop/volume_grid binned "density" :type "float")
          filtered (ink_tent_signal_axis fine
                   (ink_tent_signal_axis fine (ink_tent_signal_axis fine binned_signal 1 0 0) 0 1 0) 0 0 1)
          filtered_volume (sop/volume_pack (exact (assoc fine :signal filtered)))
          signal (sop/volume_grid filtered_volume "signal" :type "float")
          grid (sop/volume_grid state_volume "dye" :type "vec3")
-         ; Centre the bounded particle response over the eight fine cells of each parent.
+         ; Centre the clipped local particle ratios over the eight fine cells of each parent.
+         ; Their mean is at most one, so detail * gain below one preserves nonnegative dye.
          high_pass (map (fn [(i : int)]
                      (let* [ix (int/mod i fine.nx)
                             iy (int/mod (int/div i fine.nx) fine.ny)
@@ -202,6 +221,9 @@
                      (array/range (grid_count fine) :type int))
          base_volume (sop/volume_pack (exact (assoc fine :dye grid_base)))
          base (sop/volume_grid base_volume "dye" :type "vec3")
-         dye (if pure splat (map (fn [(c : vec3) (high : float)] (* (+ 1.0 high) c)) base perturbation))
+         dye (if pure
+               (let* [bins (sop/volume_grid binned "dye" :type "vec3")]
+                 (ink_tent_axis fine (ink_tent_axis fine (ink_tent_axis fine bins 1 0 0) 0 1 0) 0 0 1))
+               (map (fn [(c : vec3) (high : float)] (* (+ 1.0 (* gain high)) c)) base perturbation))
          density (map (fn [(d : vec3)] (dot d [1 1 1])) dye)]
     (sop/volume_pack (exact (assoc (assoc fine :dye dye) :density density)))))

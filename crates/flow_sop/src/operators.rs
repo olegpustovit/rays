@@ -1371,7 +1371,7 @@ fn volume_with_grid_op() -> Op {
 fn volume_bin_dye_op() -> Op {
     Op {
         name: "sop/volume_bin_dye".into(),
-        signature: sig(&[("record", Ty::Any), ("count", Ty::Int)], &[]),
+        signature: sig(&[("record", Ty::Any), ("count", Ty::Int)], &[("scalar", Ty::Bool)]),
         body: node_body("sop/volume_bin_dye"),
         ..volume_pack_op()
     }

@@ -675,7 +675,7 @@ fn tier_b_ink_limited_dye_and_confinement_lower_to_kernels() {
 
 #[test]
 fn ink_particle_sheet_conserves_each_parent_dye() {
-    let node = lisp_sop::workspace_node(&[], r#"(workspace ink_sheet
+    let source = r#"(workspace ink_sheet
       (graph ink :context sop
         (let* [shape (volume_shape [2 1 1] [0 0 0] [2 1 1])
                dye (exact (map (fn [(i : int)]
@@ -685,22 +685,40 @@ fn ink_particle_sheet_conserves_each_parent_dye() {
                             (array/range 2 :type int)))
                state_volume (sop/volume_pack (assoc (assoc (assoc shape :dye dye)
                               :position positions) :mass (array/vec3 2 [2 5 1])))]
-          (sop/ink_particle_sheet state_volume :nx 4 :size [2 1 1] :detail 0.25))))"#);
-    let sequential = cook_volume(1, &node);
-    let parallel = cook_volume(8, &node);
-    let values = &volume::find(&sequential, "dye").unwrap().values;
-    assert_eq!(values, &volume::find(&parallel, "dye").unwrap().values);
-    let mut totals = [[0.0; 3]; 2];
-    for (i, dye) in values.chunks_exact(3).enumerate() {
-        assert!(dye.iter().all(|&channel| channel >= 0.0));
-        for (total, &channel) in totals[(i % 4) / 2].iter_mut().zip(dye) {
-            *total += channel;
+          (sop/ink_particle_sheet state_volume :nx 4 :size [2 1 1] :detail 0.25 :gain GAIN))))"#;
+    let mut previous_response = 0.0;
+    for gain in ["1.0", "2.0", "3.0"] {
+        let node = lisp_sop::workspace_node(&[], &source.replace("GAIN", gain));
+        let sequential = cook_volume(1, &node);
+        let parallel = cook_volume(8, &node);
+        let values = &volume::find(&sequential, "dye").unwrap().values;
+        assert_eq!(values, &volume::find(&parallel, "dye").unwrap().values);
+        let mut totals = [[0.0; 3]; 2];
+        for (i, dye) in values.chunks_exact(3).enumerate() {
+            assert!(dye.iter().all(|&channel| channel >= 0.0));
+            for (total, &channel) in totals[(i % 4) / 2].iter_mut().zip(dye) {
+                *total += channel;
+            }
+        }
+        for (actual, expected) in totals.into_iter().zip([[8., 16., 32.], [24., 8., 16.]]) {
+            assert!(actual.into_iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-12));
+        }
+        let response = (values[0] - values[3]).abs();
+        assert!(response > previous_response, "gain {gain} must increase within-cell detail");
+        previous_response = response;
+    }
+
+    let pure = lisp_sop::workspace_node(&[], &source.replace("GAIN", "1.0 :pure true"));
+    let volume = cook_volume(8, &pure);
+    let dye = &volume::find(&volume, "dye").unwrap().values;
+    let mut total = [0.0; 3];
+    for cell in dye.chunks_exact(3) {
+        for (sum, &channel) in total.iter_mut().zip(cell) {
+            *sum += channel;
         }
     }
-    for (actual, expected) in totals.into_iter().zip([[8., 16., 32.], [24., 8., 16.]]) {
-        assert!(actual.into_iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-12));
-    }
-    assert_ne!(&values[0..3], &values[3..6], "the particle detail must vary within a cell");
+    assert_eq!(total, [32.0, 80.0, 16.0]);
+    assert!(dye.chunks_exact(3).filter(|cell| cell[0] > 0.0).count() > 2);
 }
 
 #[test]

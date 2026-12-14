@@ -408,6 +408,7 @@ fn ink_particle_nodes_project_and_edit() {
         ("particles", "sop/ink_particles", "seed", "5"),
         ("fog", "sop/ink_particle_volume", "resolution", "[8 12 16]"),
         ("sheet", "sop/ink_particle_sheet", "detail", "0.25"),
+        ("sheet", "sop/ink_particle_sheet", "gain", "2.0"),
     ] {
         let card = projection.nodes.iter().find(|node| node.head == head).unwrap();
         assert!(card.rows.iter().any(|row| row.key == ArgKey::Kw(key.into())));

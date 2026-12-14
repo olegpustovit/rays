@@ -104,7 +104,7 @@
       (sop/volume_pack (assoc s :velocity (exact (grid_map s (fn [(p : vec3)] (* amp (curl_v p 0.02)))))))))
 
   ; Keep the velocity solve and particle advection in the same carried state.
-  (graph particles :context sop [(finish_frame : int 1000) (emit : int 16384)]
+  (graph particles :context sop [(finish_frame : int 1000) (emit : int 90112)]
     (let* [res [334 302 148] coarse (* 0.5 res)
            origin [-1.105 -1.400 -0.495] size [2.210 2.000 0.990]
            flow (ambient_flow coarse origin size 0.5)
@@ -113,9 +113,16 @@
            s (volume_shape [250 28 98] [-0.81 0.30 -0.33] [1.64 0.19 0.65])
            initial_flow (assoc v :velocity (sop/volume_grid flow "velocity" :type "vec3"))
            initial_dye (assoc (assoc d :dye (array/vec3 (grid_count d))) :density (array/float (grid_count d)))
-           dt 0.005500 history 256 seed 7
-           capacity (int/mul emit history)
-           slots (volume_shape [(float capacity) 1 1] origin size)
+           dt 0.005500 history 228 seed 7
+           ring_capacity (int/mul emit history)
+           dye_cells (grid_count d)
+           plane (int/mul d.nx d.ny)
+           carrier_nz (max d.nz (int/div (int/add ring_capacity (int/sub plane 1)) plane))
+           carrier (assoc d :nz carrier_nz)
+           carrier_cells (grid_count carrier)
+           ; Large rings fill the carrier directly, sharing position and mass with the draw.
+           capacity (if (int/ge ring_capacity dye_cells) carrier_cells ring_capacity)
+           slots {:nx capacity :ny 1 :nz 1 :origin origin :size size}
            zero [0 0 0]
            blank (array/vec3 capacity zero)
            ids (array/range capacity :type int)
@@ -165,22 +172,27 @@
                                           zero)) ids previous.particles.position mass)
                          particles (assoc (assoc slots :position position) :mass mass)
                          draw (if (int/ge frame finish_frame)
-                                (let* [pad (array/vec3 (int/sub (grid_count d) capacity))]
-                                  (assoc (assoc (assoc d :dye fluid.volume.dye)
-                                           :position (array/concat position pad))
-                                    :mass (array/concat mass pad)))
+                                (let* [dye (if (int/gt carrier_cells dye_cells)
+                                             (array/concat fluid.volume.dye (array/vec3 (int/sub carrier_cells dye_cells)))
+                                             fluid.volume.dye)
+                                       carrier_fields (assoc carrier :dye dye)]
+                                  (if (int/eq capacity carrier_cells)
+                                    (assoc (assoc carrier_fields :position position) :mass mass)
+                                    (let* [pad (array/vec3 (int/sub carrier_cells capacity))]
+                                      (assoc (assoc carrier_fields :position (array/concat position pad))
+                                        :mass (array/concat mass pad)))))
                                 idle)]
                     {:fluid fluid :particles particles :draw draw
                      :tick (int/add frame 1)
                      :batch (if has_ink (int/mod (int/add previous.batch 1) history) previous.batch)}))]
       (sop/volume_pack (exact next.draw))))
 
-  (graph ink :context sop [(finish_frame : int 1000) (emit : int 16384) (pure : bool false)]
+  (graph ink :context sop [(finish_frame : int 1000) (emit : int 90112) (gain : float 1.0) (pure : bool false)]
     (let* [h (/ [2.210 2.000 0.990] [334 302 148])
            offset [31 0 0]
            extent [282 294 148]
            ready (int/ge (frame/index) finish_frame)]
-      (sop/ink_particle_sheet (ref particles :finish_frame finish_frame :emit emit) :offset offset :pure pure
+      (sop/ink_particle_sheet (ref particles :finish_frame finish_frame :emit emit) :offset offset :gain gain :pure pure
         :nx (if ready 564 4) :ny (if ready 588 4) :nz (if ready 296 4)
         :origin (+ [-1.105 -1.400 -0.495] (* h offset)) :size (* h extent))))
 

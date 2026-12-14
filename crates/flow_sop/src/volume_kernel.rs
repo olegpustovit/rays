@@ -303,16 +303,22 @@ fn bin_point_grid(
 }
 
 fn bin_dye(
-    fields: &V::Record, count: i64, gpu: Option<&gpu::Config>, ctx: &context::T,
+    fields: &V::Record, count: i64, scalar: bool, gpu: Option<&gpu::Config>, ctx: &context::T,
 ) -> Result<volume::T, Diagnostic> {
     let bounds = record_box(fields)?;
-    let (Some(points @ Value::Floats(3, _)), Some(weights @ Value::Floats(3, _))) =
-        (fields.get_str("position"), fields.get_str("dye"))
-    else {
-        return err("E_VOLUME", "Particle bins need position and dye vec3 arrays.");
+    let Some(points @ Value::Floats(3, _)) = fields.get_str("position") else {
+        return err("E_VOLUME", "Particle bins need a position vec3 array.");
     };
+
+    let (name, ty, components) = if scalar { ("density", "float", 1) } else { ("dye", "vec3", 3) };
+    let Some(weights @ Value::Floats(width, _)) = fields.get_str(name) else {
+        return err("E_VOLUME", "Particle bins need dye vec3 or density float weights.");
+    };
+    if *width != components {
+        return err("E_VOLUME", "Particle bin weights have the wrong number of components.");
+    }
     if let Some(gpu) = gpu
-        && let Some(binned) = bin_point_grid(gpu, bounds, points, count, Some(weights), "dye")?
+        && let Some(binned) = bin_point_grid(gpu, bounds, points, count, Some(weights), name)?
     {
         return Ok(binned);
     }
@@ -326,10 +332,10 @@ fn bin_dye(
     if rdk_core::geometry::point_count(&mesh) != count {
         return err("E_VOLUME", "Particle bin count does not match the positions array.");
     }
-    let weighted = ak::write(context::grain(ctx), rdk_core::attribute::Owner::Point, "vec3", "dye", &weights, &mesh)?;
-    let (_, values) = volume_raster::from_points(&weighted, bounds, "dye", Some(context::cancel_token(ctx)))
+    let weighted = ak::write(context::grain(ctx), rdk_core::attribute::Owner::Point, ty, name, &weights, &mesh)?;
+    let (components, values) = volume_raster::from_points(&weighted, bounds, name, Some(context::cancel_token(ctx)))
         .map_err(|error| sop::support::structured_rdk_error(&error))?;
-    volume::create(bounds.resolution, bounds.origin, bounds.size, vec![("dye".into(), volume::grid(3, values)?)])
+    volume::create(bounds.resolution, bounds.origin, bounds.size, vec![(name.into(), volume::grid(components, values)?)])
 }
 fn with_grid(base: &volume::T, name: &str, values: &Value) -> Result<volume::T, Diagnostic> {
     let new_grid = match values {
@@ -362,9 +368,10 @@ pub fn cook_op(
         },
         "sop/volume_bin_dye" => match (forced.get_str("record"), forced.get_str("count")) {
             (Some(Value::Record(fields)), Some(Value::Int(count))) => {
-                Ok(Cooked { payload: payload::T::Volume(bin_dye(fields, *count, gpu, ctx)?), instances: None })
+                let scalar = matches!(forced.get_str("scalar"), Some(Value::Bool(true)));
+                Ok(Cooked { payload: payload::T::Volume(bin_dye(fields, *count, scalar, gpu, ctx)?), instances: None })
             }
-            _ => err("E_VOLUME", "Particle bins need a volume shape with position and dye arrays and a point count."),
+            _ => err("E_VOLUME", "Particle bins need a volume shape, position and weight arrays and a point count."),
         },
         "sop/volume_with_grid" => {
             let Some(id) = args.iter().find(|(k, _)| k == "volume").and_then(|(_, v)| volume_id(v)) else {
