@@ -648,6 +648,22 @@ pub fn strand_pack_pipeline(device: &Device) -> Result<(b::Library, b::Pipeline)
     }
 }
 
+// The GLSL entry point includes the same body when regenerating device_spheres.spv.
+const SPHERE_PACK: &str = concat!(r#"
+#include <metal_stdlib>
+using namespace metal;
+#define PackVec3 float3
+#define PackVec4 float4
+struct SphereParams { uint count; float radius; };
+kernel void pack_spheres(device const float* positions [[buffer(0)]],
+                         device float4* spheres [[buffer(1)]],
+                         device float* bounds [[buffer(2)]],
+                         constant SphereParams& params [[buffer(3)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    uint count = params.count;
+    float radius = params.radius;
+"#, include_str!("device_spheres.inc"), "}\n");
+
 pub fn sphere_pack_pipeline(device: &Device) -> Result<(b::Library, b::Pipeline), String> {
     use ogpu_core::shader::{self, Binding, BindingKind, EntryPoint, Stage};
     let bindings: Vec<_> = (0..4).map(|binding| Binding {
@@ -656,10 +672,13 @@ pub fn sphere_pack_pipeline(device: &Device) -> Result<(b::Library, b::Pipeline)
         kind: if binding == 3 { BindingKind::UniformBuffer } else { BindingKind::StorageBuffer },
         visibility: vec![Stage::Compute],
     }).collect();
+    let backend = ogpu_core::impl_::backend().map_err(gpu_err)?;
+    let source = if backend == "metal" { SPHERE_PACK.as_bytes() }
+                 else { include_bytes!("device_spheres.spv") };
     let shader = shader::create(shader::Descriptor {
-        backend: "vulkan".to_owned(),
+        backend,
         label: Some("pathtracer-pack-spheres".to_owned()),
-        bytes: include_bytes!("device_spheres.spv").to_vec(),
+        bytes: source.to_vec(),
         entry_points: vec![EntryPoint { name: "pack_spheres".to_owned(), stage: Stage::Compute }],
         bindings: bindings.clone(),
     }).map_err(gpu_err)?;

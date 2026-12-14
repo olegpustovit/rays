@@ -450,13 +450,13 @@ pub fn with_strands(mut mesh: Mesh, strands: &[Strand]) -> Result<Mesh, String> 
 
 /// A single resident point drawing with one glossy material and GPU float3 Cd.
 pub fn with_device_spheres(bootstrap: &rays::mesh::Mesh, source: &rays::mesh::Mesh, material: Material) -> Result<Mesh, String> {
-    if ogpu_core::impl_::backend().as_deref() != Ok("vulkan")
+    if !matches!(ogpu_core::impl_::backend().as_deref(), Ok("metal" | "vulkan"))
         || rays::mesh::mode(source) != rays::mesh::Mode::Points
         || rays::mesh::view::sphere_radius(source).is_none()
         || rays::mesh::view::device(source).is_none()
         || rays::mesh::view::device_color_width(source) != 3
     {
-        return Err("Particle spheres require resident Vulkan point positions, float3 Cd and a sphere radius".to_owned());
+        return Err("Particle spheres require resident point positions, float3 Cd and a sphere radius on Metal or Vulkan".to_owned());
     }
     let mut mesh = mesh(None, None, &[(bootstrap.clone(), material)])?;
     mesh.extras.device_spheres = Some(source.clone());
