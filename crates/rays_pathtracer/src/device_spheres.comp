@@ -7,7 +7,8 @@ layout(local_size_x = 64) in;
 layout(set = 0, binding = 0, std430) readonly buffer Positions { float positions[]; };
 layout(set = 0, binding = 1, std430) writeonly buffer SphereRecords { vec4 spheres[]; };
 layout(set = 0, binding = 2, std430) writeonly buffer Boxes { float bounds[]; };
-layout(set = 0, binding = 3, std140) uniform Params { uint count; float radius; };
+layout(set = 0, binding = 3, std140) uniform Params { uint count; float radius; uint per_point; };
+layout(set = 0, binding = 4, std430) readonly buffer Radii { float radii[]; };
 
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;

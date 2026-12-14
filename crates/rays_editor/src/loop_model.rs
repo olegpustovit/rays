@@ -786,7 +786,7 @@ pub fn compose(value: &LoopModel, core: &m::EditorModel, live: &Input, changed: 
                 } else {
                     let display = {
                         let gpu = host_gpu.clone();
-                        let d: cook::Display = Rc::new(move |g| workspace_gpu::display(&gpu, g).map(|(k, n, i, w, keep)| (k, n, i, w, Rc::from(keep))));
+                        let d: cook::Display = Rc::new(move |g| workspace_gpu::display(&gpu, g).map(|(k, n, i, w, radii, keep)| (k, n, i, w, radii, Rc::from(keep))));
                         d
                     };
                     let mut produced: Option<Result<d3::Scene3, ConversionError>> = None;

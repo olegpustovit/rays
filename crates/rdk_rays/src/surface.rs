@@ -43,8 +43,14 @@ pub struct T {
 }
 
 /// What a successful device borrow reports: the key, whether N is bound, the device triangle index
-/// count if any, the colour component width (0, 3 or 4), and what the mesh keeps.
-pub type DeviceBinding = (String, bool, Option<i64>, i64, Rc<dyn Fn()>);
+/// count if any, the colour component width (0, 3 or 4), optional resident sphere sizes,
+/// and the binding the mesh keeps alive.
+pub type DeviceBinding = (String, bool, Option<i64>, i64, Option<mesh::SphereSizes>, Rc<dyn Fn()>);
+
+fn has_sphere_sizes(g: &geometry::T) -> bool {
+    geometry::find_attribute(Owner::Detail, "sphere_radius", g).is_some()
+        || geometry::find_attribute(Owner::Point, "sphere_radii", g).is_some()
+}
 
 fn text(e: error::T) -> String {
     error::to_string(&e)
@@ -123,7 +129,7 @@ pub fn of_geometry(instances: Option<Vec<mat4::T>>, g: &geometry::T) -> Result<T
             device_copy: RefCell::new(None),
             host_copy: RefCell::new(None),
         }),
-        Some(reason) if geometry::find_attribute(Owner::Detail, "sphere_radius", g).is_some() =>
+        Some(reason) if has_sphere_sizes(g) =>
             Err(format!("Particle spheres need resident point geometry: {reason}")),
         Some(reason) => of_host(instances, reason, g),
     }
@@ -359,7 +365,7 @@ pub fn scene3_result(
             };
             let mode = if lines.is_some() { mesh::Mode::Lines } else if geometry::primitive_count(g) == 0 { mesh::Mode::Points } else { mesh::Mode::Triangles };
             match device.and_then(|device| device(g)) {
-                Some((key, normals, device_index_count, device_color_width, keep)) => {
+                Some((key, normals, device_index_count, device_color_width, sphere_sizes, keep)) => {
                     let indices = match lines {
                         Some((indices, _)) => Some(indices.clone()),
                         None if mode == mesh::Mode::Triangles && device_index_count.is_none() => {
@@ -400,12 +406,17 @@ pub fn scene3_result(
                                 m
                             };
                             let m = if mode == mesh::Mode::Points {
-                                match geometry::find_attribute(Owner::Detail, "sphere_radius", g) {
-                                    None => m,
-                                    Some(a) => match attribute::view::storage(&a) {
-                                        Ok(Storage::Float(values)) if values.len() == 1 => mesh::view::with_sphere_radius(m, values[0])?,
-                                        _ => return Err("sphere_radius must be a detail float".to_owned()),
-                                    },
+                                if let Some(sizes) = sphere_sizes {
+                                    mesh::view::with_sphere_sizes(m, sizes)?
+                                } else {
+                                    match geometry::find_attribute(Owner::Detail, "sphere_radius", g) {
+                                        None => m,
+                                        Some(a) => match attribute::view::storage(&a) {
+                                            Ok(Storage::Float(values)) if values.len() == 1 =>
+                                                mesh::view::with_sphere_radius(m, values[0])?,
+                                            _ => return Err("sphere_radius must be a detail float".to_owned()),
+                                        },
+                                    }
                                 }
                             } else { m };
                             *surface.device_copy.borrow_mut() = Some((key, m.clone()));
@@ -415,7 +426,7 @@ pub fn scene3_result(
                 }
                 // no device to bind (another renderer, a closed runner): the host copy
                 None => {
-                    if geometry::find_attribute(Owner::Detail, "sphere_radius", g).is_some() {
+                    if has_sphere_sizes(g) {
                         return Err("Particle spheres need a registered point stream".to_owned());
                     }
                     if device.is_none() {

@@ -678,7 +678,7 @@ fn gpu_strand_display_stays_resident(trace_display: bool) {
         let geometry = payload::geometry(&output.payload).unwrap();
         let before = wg::image_stats(&gpu).0.readback_bytes;
         let surface = surface::of_geometry(None, &geometry).unwrap();
-        let bind = |g: &rdk_core::geometry::T| wg::display(&gpu, g).map(|(key, n, indices, width, keep)| (key, n, indices, width, Rc::from(keep)));
+        let bind = |g: &rdk_core::geometry::T| wg::display(&gpu, g).map(|(key, n, indices, width, radii, keep)| (key, n, indices, width, radii, Rc::from(keep)));
         let device = surface::scene3_result(None, Some(&bind), &surface).unwrap();
         rays::scene3::walk::iter_batches(&mut |d, _| assert!(rays::mesh::view::device(&d.mesh).is_some()), &device);
         let camera = camera::perspective(None, None, None, vec3::create(0., 0., 2.), vec3::zero()).unwrap();

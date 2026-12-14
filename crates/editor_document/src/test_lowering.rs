@@ -431,6 +431,11 @@ fn particle_sphere_radius_projects_and_edits() {
     let op = Op::SetArg { node: names(&["ink", "beads"]), key, sub: vec![], value: parse1("0.004") };
     let ws = workspace_doc::edit(&cat, &doc.workspace.ws, &op).unwrap();
     assert!(source(&lower(Some(&doc), &ws)).contains(":sphere_radius 0.004"));
+    let key = ArgKey::Kw("sphere_radii".into());
+    assert!(card.rows.iter().any(|row| row.key == key && row.socket));
+    let op = Op::SetArg { node: names(&["ink", "beads"]), key, sub: vec![], value: parse1("(array/float 1 0.008)") };
+    let ws = workspace_doc::edit(&cat, &doc.workspace.ws, &op).unwrap();
+    assert!(source(&lower(Some(&doc), &ws)).contains(":sphere_radii (array/float 1 0.008)"));
 }
 
 #[test]

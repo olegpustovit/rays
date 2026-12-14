@@ -1148,6 +1148,8 @@ fn sphere_cloud_intersection(e: &mut Emitter, ray: &[i64], center: [i64; 3], rad
     let before_end = e.compare(188, distance, ray[7]);
     let in_range = e.result(e.boolean, 167, &[after_start, before_end]);
     let hit = e.result(e.boolean, 167, &[real, in_range]);
+    let enabled = e.compare(186, radius, zero);
+    let hit = e.result(e.boolean, 167, &[enabled, hit]);
     (hit, distance, zero)
 }
 

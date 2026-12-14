@@ -654,19 +654,21 @@ const SPHERE_PACK: &str = concat!(r#"
 using namespace metal;
 #define PackVec3 float3
 #define PackVec4 float4
-struct SphereParams { uint count; float radius; };
+struct SphereParams { uint count; float radius; uint per_point; };
 kernel void pack_spheres(device const float* positions [[buffer(0)]],
                          device float4* spheres [[buffer(1)]],
                          device float* bounds [[buffer(2)]],
                          constant SphereParams& params [[buffer(3)]],
+                         device const float* radii [[buffer(4)]],
                          uint2 gid [[thread_position_in_grid]]) {
     uint count = params.count;
     float radius = params.radius;
+    uint per_point = params.per_point;
 "#, include_str!("device_spheres.inc"), "}\n");
 
 pub fn sphere_pack_pipeline(device: &Device) -> Result<(b::Library, b::Pipeline), String> {
     use ogpu_core::shader::{self, Binding, BindingKind, EntryPoint, Stage};
-    let bindings: Vec<_> = (0..4).map(|binding| Binding {
+    let bindings: Vec<_> = (0..5).map(|binding| Binding {
         group: 0,
         binding,
         kind: if binding == 3 { BindingKind::UniformBuffer } else { BindingKind::StorageBuffer },
@@ -692,7 +694,13 @@ pub fn sphere_pack_pipeline(device: &Device) -> Result<(b::Library, b::Pipeline)
     }
 }
 
-fn sphere_pack_dispatch(queue: &Queue, pipeline: &b::Pipeline, buffers: [&Buffer; 3], count: i64, radius: f64) -> Result<Receipt, String> {
+fn sphere_pack_dispatch(queue: &Queue, pipeline: &b::Pipeline, buffers: [&Buffer; 3], count: i64,
+                        sizes: &rays::mesh::SphereSizes) -> Result<Receipt, String> {
+    use rays::mesh::SphereSizes;
+    let (radius, per_point, radii) = match sizes {
+        SphereSizes::Uniform(radius) => (*radius, 0, buffers[0]),
+        SphereSizes::PerPoint(radii) => (0.0, 1, radii),
+    };
     let command = b::begin_commands(queue).map_err(gpu_err)?;
     let result = (|| {
         let encoder = b::compute_encoder(&command)?;
@@ -700,10 +708,12 @@ fn sphere_pack_dispatch(queue: &Queue, pipeline: &b::Pipeline, buffers: [&Buffer
         for (slot, buffer) in buffers.into_iter().enumerate() {
             b::set_buffer(&encoder, slot as i64, buffer)?;
         }
-        let mut params = [0; 8];
+        let mut params = [0; 16];
         put_u32(&mut params, 0, count);
         put_f32(&mut params, 4, radius);
+        put_u32(&mut params, 8, per_point);
         b::set_bytes(&encoder, 3, &params)?;
+        b::set_buffer(&encoder, 4, radii)?;
         const ROW: i64 = 65_536;
         b::dispatch_threads(&encoder, (count.min(ROW), (count + ROW - 1) / ROW, 1), (64, 1, 1))?;
         b::end_compute(&encoder)?;
@@ -946,17 +956,17 @@ fn pack_device_strands(device: &Device, queue: &Queue, o: &mut OwnedResources, m
 #[derive(Clone, Copy)]
 pub(crate) enum DeviceExtra<'a> {
     Strands(&'a Buffer, &'a b::Pipeline, bool),
-    Spheres { positions: &'a Buffer, colors: &'a Buffer, pipeline: &'a b::Pipeline, radius: f64, profile: bool },
+    Spheres { positions: &'a Buffer, colors: &'a Buffer, pipeline: &'a b::Pipeline, sizes: &'a rays::mesh::SphereSizes, profile: bool },
 }
 
 fn pack_device_spheres(device: &Device, queue: &Queue, o: &mut OwnedResources, positions: &Buffer,
-                       pipeline: &b::Pipeline, count: i64, radius: f64, profile: bool) -> Result<(Accel, Vec<Buffer>), String> {
+                       pipeline: &b::Pipeline, count: i64, sizes: &rays::mesh::SphereSizes, profile: bool) -> Result<(Accel, Vec<Buffer>), String> {
     let local = |label, bytes| buffer(Memory::DeviceLocal, vec![BufferUsage::Storage], device, label, bytes);
     let records = local("pathtracer-sphere-records", count * 16)?;
     o.strand_table = Some(records.clone());
     let boxes = local("pathtracer-sphere-boxes", count * 24)?;
     o.buffers.push(boxes.clone());
-    let receipt = sphere_pack_dispatch(queue, pipeline, [positions, &records, &boxes], count, radius)?;
+    let receipt = sphere_pack_dispatch(queue, pipeline, [positions, &records, &boxes], count, sizes)?;
     wait(queue, receipt)?;
     let geometry = Geometry::BoundingBoxes {
         boxes: vec![b::Keyframe { buffer: boxes.clone(), offset: 0 }],
@@ -964,9 +974,10 @@ fn pack_device_spheres(device: &Device, queue: &Queue, o: &mut OwnedResources, p
     };
     let blas = accel(device, o, AccelDescriptor::Blas { geometries: vec![geometry] })?;
     if profile || std::env::var_os("RAYS_RENDER_PROFILE").is_some() {
-        let sizes = b::accel_sizes(&blas);
-        eprintln!("pathtracer pass=pack_spheres sphere_count={count} radius={radius:.6} aabb_bytes={} bvh_bytes={} scratch_bytes={} gpu_ms={:.4}",
-                  count * 24, sizes.structure_size, sizes.build_scratch_size,
+        let bytes = b::accel_sizes(&blas);
+        let per_point = matches!(sizes, rays::mesh::SphereSizes::PerPoint(_));
+        eprintln!("pathtracer pass=pack_spheres sphere_count={count} per_point={per_point} aabb_bytes={} bvh_bytes={} scratch_bytes={} gpu_ms={:.4}",
+                  count * 24, bytes.structure_size, bytes.build_scratch_size,
                   b::gpu_duration(queue, receipt).unwrap_or(0.0) * 1000.0);
     }
     Ok((blas, vec![boxes]))
@@ -1049,8 +1060,8 @@ fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: 
             let materials = owned(device, o, material_data, "pathtracer-materials")?;
             let curves = if !shape.curves {
                 None
-            } else if let Some(DeviceExtra::Spheres { positions, pipeline, radius, profile, .. }) = device_extra {
-                Some(pack_device_spheres(device, queue, o, positions, pipeline, extras.segments, radius, profile)?)
+            } else if let Some(DeviceExtra::Spheres { positions, pipeline, sizes, profile, .. }) = device_extra {
+                Some(pack_device_spheres(device, queue, o, positions, pipeline, extras.segments, sizes, profile)?)
             } else if let Some(DeviceExtra::Strands(source, pipeline, profile)) = device_extra {
                 let sides = if triangle_strands { strand_sides(mesh, 0) } else { 0 };
                 let (structure, inputs, prototypes, refit) = pack_device_strands(device, queue, o, mesh, material_data, source, pipeline, native_curves, sides, profile)?;

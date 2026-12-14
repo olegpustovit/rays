@@ -452,7 +452,7 @@ pub fn with_strands(mut mesh: Mesh, strands: &[Strand]) -> Result<Mesh, String> 
 pub fn with_device_spheres(bootstrap: &rays::mesh::Mesh, source: &rays::mesh::Mesh, material: Material) -> Result<Mesh, String> {
     if !matches!(ogpu_core::impl_::backend().as_deref(), Ok("metal" | "vulkan"))
         || rays::mesh::mode(source) != rays::mesh::Mode::Points
-        || rays::mesh::view::sphere_radius(source).is_none()
+        || rays::mesh::view::sphere_sizes(source).is_none()
         || rays::mesh::view::device(source).is_none()
         || rays::mesh::view::device_color_width(source) != 3
     {
@@ -1236,7 +1236,7 @@ fn build_async(t: &mut PathTracer, m: &Mesh) -> Result<Option<MeshBuild>, String
             }
             let packed = crate::mesh_build::DeviceExtra::Spheres {
                 positions: &positions, colors: &colors, pipeline: &t.sphere_pack.as_ref().unwrap().1,
-                radius: rays::mesh::view::sphere_radius(spheres).expect("sphere radius"), profile: t.profile,
+                sizes: rays::mesh::view::sphere_sizes(spheres).expect("sphere sizes"), profile: t.profile,
             };
             crate::mesh_build::upload_mesh_async(None, &material_bytes(&m.materials), &t.device, &t.queue, m, Some(packed)).map(Some)
         }

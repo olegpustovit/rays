@@ -334,6 +334,7 @@ fn comparison(operation: Comparison, a: &str, b: &str) -> String {
 const SPHERE_INTERSECTION_MSL: &str = r#"
 inline bool rays_sphere_intersect(float3 origin, float3 direction, float tmin, float tmax,
                                   float4 sphere, thread float &distance) {
+    if (sphere.w <= 0.0f) return false;
     float3 to_center = sphere.xyz - origin;
     float projected = dot(to_center, direction);
     float3 across = to_center - projected * direction;

@@ -2,8 +2,10 @@
     if (i >= count) return;
     uint source = 3u * i;
     PackVec3 center = PackVec3(positions[source], positions[source + 1u], positions[source + 2u]);
-    float r = radius + 1e-5;
-    spheres[i] = PackVec4(center, radius);
+    float supplied = per_point != 0u ? radii[i] : radius;
+    float size = supplied > 0.0 && supplied <= 3.402823e38f ? supplied : 0.0;
+    float r = size > 0.0 ? size + 1e-5f : 0.0;
+    spheres[i] = PackVec4(center, size);
     uint dst = 6u * i;
     bounds[dst] = center.x - r;
     bounds[dst + 1u] = center.y - r;

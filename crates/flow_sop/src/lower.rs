@@ -1147,7 +1147,7 @@ fn mesh_cook(
 ) -> R<node::Cooked> {
     let cancelled = || sctx::cancelled(context);
     let error = || Err(fail("E_CANCELLED", "Mesh kernel cancelled."));
-    let sphere_points = args.get_str("sphere_radius").is_some();
+    let sphere_points = args.get_str("sphere_radius").is_some() || args.get_str("sphere_radii").is_some();
     let eligible = !env.reference && env.gpu.fast && matches!(operation, "sop/mesh" | "sop/mesh_planes");
     let placed = if eligible && sphere_points {
         chain::unplaced(chain::Route::Device)
@@ -1242,7 +1242,19 @@ fn mesh_cook(
                                 None => 0.0,
                                 _ => return Err(fail("E_SPHERE_RADIUS", "Sphere radius must be finite and nonnegative.")),
                             };
-                            if sphere_radius > 0.0 {
+                            let sphere_radii = match fields.get_str("sphere_radii") {
+                                Some(radii) => {
+                                    let n = scope.executor().count(radii)?.or_else(||
+                                        flow_syntax::value::array_length(radii).ok().and_then(|n| i64::try_from(n).ok()));
+                                    if n == Some(0) { None } else {
+                                        Some(scope.retain_float(radii)
+                                            .ok_or_else(|| fail("E_SPHERE_RADIUS", "Sphere radii need one resident float per point."))?)
+                                    }
+                                }
+                                None => None,
+                            };
+                            let trace_spheres = sphere_radius > 0.0 || sphere_radii.is_some();
+                            if trace_spheres {
                                 let color_count = match fields.get_str("$attr:Cd:vec3") {
                                     Some(colors) => scope.executor().count(colors)?,
                                     None => None,
@@ -1257,7 +1269,7 @@ fn mesh_cook(
                                     )));
                                 }
                             }
-                            let result = if sphere_radius > 0.0 {
+                            let result = if trace_spheres {
                                 for (name, expected) in [("vertex_points", 0), ("primitive_offsets", 1), ("kinds", 0)] {
                                     let Some(value) = fields.get_str(name) else {
                                         return Err(fail("E_SPHERE_POINTS", "Particle spheres need point-only topology."));
@@ -1290,7 +1302,9 @@ fn mesh_cook(
                             };
                             let result = result.and_then(|g| mesh_resident_attributes(sctx::grain(context), &*scope, &fields, g));
                             result.and_then(|geometry| {
-                                let geometry = if sphere_radius > 0.0 {
+                                let geometry = if let Some(radii) = sphere_radii {
+                                    ak::install_deferred(rdk_core::attribute::Owner::Point, "float", "sphere_radii", &Arc::new(radii), &geometry)?
+                                } else if sphere_radius > 0.0 {
                                     let radius = Value::Floats(1, Arc::new(vec![sphere_radius]));
                                     ak::write(sctx::grain(context), rdk_core::attribute::Owner::Detail, "float", "sphere_radius", &radius, &geometry)?
                                 } else { geometry };
@@ -1315,7 +1329,9 @@ fn mesh_cook(
                     if cancelled() {
                         return error();
                     }
-                    if matches!(fields.get_str("sphere_radius"), Some(Value::Float(r)) if *r > 0.0) {
+                    if fields.get_str("sphere_radii").is_some_and(|radii| flow_syntax::value::array_length(radii).ok() != Some(0))
+                        || matches!(fields.get_str("sphere_radius"), Some(Value::Float(r)) if *r > 0.0)
+                    {
                         return Err(fail("E_SPHERE_POINTS", "Particle spheres need a device cook."));
                     }
                     let result = if operation == "sop/with_planes" {

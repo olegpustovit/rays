@@ -274,7 +274,7 @@ fn cards(planes:bool){
     let scope=p::of_graph(&cat,&checked,"g").unwrap();let path=vec!["g".into(),"mesh".into()];let card=p::find(&scope,&path).unwrap();
     let mut expected = vec!["points", "vertex_points", "primitive_offsets", "kinds"];
     if !planes {
-        expected.extend(["sphere_radius", "sphere_colors"]);
+        expected.extend(["sphere_radius", "sphere_colors", "sphere_radii"]);
     }
     assert_eq!(card.rows.iter().map(|r|r.label.as_str()).collect::<Vec<_>>(), expected);
     let apply=|op|e::apply_checked_with(operators::all(),true,Some(&checker),&cat,&forms,&op);

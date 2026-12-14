@@ -155,6 +155,7 @@ fn close_image(stats: &RefCell<ImageStats>, sink: image_sink::T) {
 /// What a display's mesh keeps alive: dropping it queues the display's key for release.
 struct DropToken {
     key: String,
+    sphere_sizes: Option<rays::mesh::SphereSizes>,
     dropped: Arc<Mutex<Vec<String>>>,
 }
 impl Drop for DropToken {
@@ -1127,9 +1128,9 @@ pub fn held_displays(t_: &WorkspaceGpu) -> i64 {
 /// A point cloud's or a triangle mesh's resident P (and N; a mesh without N takes normals made
 /// from P on the device) as the renderer's device positions: pinned in the pool and registered
 /// while the mesh that keeps the returned closure lives. Initial domain, after the cook settled.
-/// `(key, whether N is bound, device triangle index count if any, colour width, keep-alive)`;
+/// `(key, whether N is bound, triangle index count, colour width, sphere sizes, keep-alive)`;
 /// `None` (draw the host copy) otherwise.
-pub fn display(t_: &WorkspaceGpu, geometry: &rdk_core::geometry::T) -> Option<(String, bool, Option<i64>, i64, Box<dyn Fn()>)> {
+pub fn display(t_: &WorkspaceGpu, geometry: &rdk_core::geometry::T) -> Option<(String, bool, Option<i64>, i64, Option<rays::mesh::SphereSizes>, Box<dyn Fn()>)> {
     let d = &*t_.0;
     if !on_owner(d) {
         return None;
@@ -1144,10 +1145,11 @@ pub fn display(t_: &WorkspaceGpu, geometry: &rdk_core::geometry::T) -> Option<(S
         let shown = d.shown.borrow();
         match shown.get(&id) {
             Some((key, normals, indices, width, weak)) if d.bound.borrow().contains_key(key) => weak.upgrade().map(|token| {
+                let sphere_sizes = token.sphere_sizes.clone();
                 let keep: Box<dyn Fn()> = Box::new(move || {
                     let _ = &token;
                 });
-                (key.clone(), *normals, *indices, *width, keep)
+                (key.clone(), *normals, *indices, *width, sphere_sizes, keep)
             }),
             _ => None,
         }
@@ -1204,7 +1206,7 @@ pub fn display(t_: &WorkspaceGpu, geometry: &rdk_core::geometry::T) -> Option<(S
             !view.primitive_kinds.is_empty() && view.primitive_kinds.iter().all(|&kind| kind != 0)
         });
     let stamp = Cell::new(0u64);
-    let bound = (|| -> Result<(String, bool, Option<i64>, i64, Box<dyn Fn()>), String> {
+    let bound = (|| -> Result<_, String> {
         let buffer = pin(&positions)?;
         let normals = match rdk_core::geometry::find_attribute(rdk_core::attribute::Owner::Point, "N", geometry) {
             None if lines || rdk_core::geometry::primitive_count(geometry) == 0 => None,
@@ -1229,6 +1231,19 @@ pub fn display(t_: &WorkspaceGpu, geometry: &rdk_core::geometry::T) -> Option<(S
                 Some((value, width)) => Some((pin(&value)?, width as i64)),
                 None => return Err("Point colours are not an unread resident float3/float4 stream.".to_owned()),
             },
+        };
+        let sphere_sizes = if rdk_core::geometry::find_attribute(rdk_core::attribute::Owner::Point, "sphere_radii", geometry).is_some() {
+            if rdk_core::geometry::primitive_count(geometry) != 0 {
+                return Err("Sphere radii require point-only geometry.".to_owned());
+            }
+            let Some(flow_syntax::value::Value::Floats(1, radii)) =
+                flow_sop::attribute_kernel::resident_point_weights(geometry, "sphere_radii")
+            else {
+                return Err("Sphere radii need an unread resident float stream.".to_owned());
+            };
+            Some(rays::mesh::SphereSizes::PerPoint(pin(&radii)?))
+        } else {
+            None
         };
         let indices = if lines || rdk_core::geometry::primitive_count(geometry) == 0 {
             None
@@ -1295,13 +1310,13 @@ pub fn display(t_: &WorkspaceGpu, geometry: &rdk_core::geometry::T) -> Option<(S
                 }),
             ),
         );
-        let token = Rc::new(DropToken { key: key.clone(), dropped: d.dropped.clone() });
+        let token = Rc::new(DropToken { key: key.clone(), sphere_sizes: sphere_sizes.clone(), dropped: d.dropped.clone() });
         let width = colors.as_ref().map_or(0, |c| c.1);
         d.shown.borrow_mut().insert(id, (key.clone(), normals.is_some(), indices.as_ref().map(|i| i.1), width, Rc::downgrade(&token)));
         let keep: Box<dyn Fn()> = Box::new(move || {
             let _ = &token;
         });
-        Ok((key, normals.is_some(), indices.as_ref().map(|i| i.1), width, keep))
+        Ok((key, normals.is_some(), indices.as_ref().map(|i| i.1), width, sphere_sizes, keep))
     })();
     match bound {
         Ok(result) => Some(result),

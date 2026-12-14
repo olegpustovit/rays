@@ -1083,7 +1083,7 @@ pub fn resident_vec3(g: &geometry::T, name: &str) -> Option<Arc<Vec<f64>>> {
     }
 }
 
-pub(crate) fn resident_point_weights(g: &geometry::T, name: &str) -> Option<Value> {
+pub fn resident_point_weights(g: &geometry::T, name: &str) -> Option<Value> {
     let attr = geometry::find_attribute(Owner::Point, name, g)?;
     let (value, count) = resident_of(&attribute::holder(&attr)?)?;
     (count == geometry::point_count(g) && matches!(value, Value::Floats(1 | 3, _))).then_some(value)

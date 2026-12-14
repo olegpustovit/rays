@@ -324,7 +324,7 @@ fn same(a:&p::T,b:&p::T) {
     }
 }
 fn binding(gpu:&wg::WorkspaceGpu,geo:&g::T)->Option<rdk_rays::surface::DeviceBinding> {
-    wg::display(gpu,geo).map(|(key,n,indices,color,keep)|(key,n,indices,color,Rc::from(keep)))
+    wg::display(gpu,geo).map(|(key,n,indices,color,radii,keep)|(key,n,indices,color,radii,Rc::from(keep)))
 }
 fn resident(gpu:&wg::WorkspaceGpu,config:&gpu::Config,side:i64,times:&[f64],compare:bool,displayed:bool) {
     let text=text(side); let mut cpu=Vec::new();

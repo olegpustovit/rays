@@ -17,7 +17,7 @@ impl Animation {
     }
 }
 impl Drop for Animation {fn drop(&mut self){sop::session::close(&mut self.session);}}
-fn binding(gpu:&wg::WorkspaceGpu,g:&g::T)->Option<surface::DeviceBinding> {wg::display(gpu,g).map(|(k,n,i,c,f)|(k,n,i,c,Rc::from(f)))}
+fn binding(gpu:&wg::WorkspaceGpu,g:&g::T)->Option<surface::DeviceBinding> {wg::display(gpu,g).map(|(k,n,i,c,r,f)|(k,n,i,c,r,Rc::from(f)))}
 fn scene(g:&g::T,gpu:Option<&wg::WorkspaceGpu>)->rays::scene3::Scene3 {
     let surface=surface::of_geometry(None,g).unwrap();
     match gpu {Some(gpu)=>surface::scene3(None,Some(&|g|binding(gpu,g)),&surface).unwrap(),None=>surface::scene3(None,None,&surface).unwrap()}

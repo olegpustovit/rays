@@ -76,6 +76,24 @@ pub struct Device {
     device_bounds: Option<Rc<dyn Fn() -> Option<(vec3::T, vec3::T)>>>,
 }
 
+/// Radius in world units, constant across the draw or one float32 per resident point.
+#[derive(Clone)]
+pub enum SphereSizes {
+    Uniform(f64),
+    PerPoint(ogpu_core::backend::Buffer),
+}
+
+impl PartialEq for SphereSizes {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Uniform(a), Self::Uniform(b)) => a == b,
+            (Self::PerPoint(a), Self::PerPoint(b)) =>
+                ogpu_core::backend::buffer_id(a) == ogpu_core::backend::buffer_id(b),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Mesh {
     mode: Mode,
@@ -85,7 +103,7 @@ pub struct Mesh {
     colors: Option<Arc<Vec<color::T>>>,
     tex_coords: Option<Arc<Vec<vec2::T>>>,
     strand_widths: Option<Arc<Vec<f64>>>,
-    sphere_radius: Option<f64>,
+    sphere_sizes: Option<SphereSizes>,
     device: Option<Rc<Device>>,
 }
 
@@ -118,7 +136,7 @@ pub fn same(a: &Mesh, b: &Mesh) -> bool {
         }
         && same_colors(&a.colors, &b.colors)
         && same_uvs(&a.tex_coords, &b.tex_coords)
-        && a.sphere_radius == b.sphere_radius
+        && a.sphere_sizes == b.sphere_sizes
         && match (&a.strand_widths, &b.strand_widths) {
             (None, None) => true,
             (Some(x), Some(y)) => Arc::ptr_eq(x, y),
@@ -219,7 +237,7 @@ pub(crate) fn create_owned_full(
         colors,
         tex_coords,
         strand_widths: None,
-        sphere_radius: None,
+        sphere_sizes: None,
         device: None,
     })
 }
@@ -280,7 +298,7 @@ pub(crate) fn create_packed_arcs(
         colors,
         tex_coords,
         strand_widths: None,
-        sphere_radius: None,
+        sphere_sizes: None,
         device: None,
     })
 }
@@ -521,15 +539,32 @@ pub mod view {
         Ok(unread(&readable(mesh)?))
     }
 
-    pub fn sphere_radius(mesh: &Mesh) -> Option<f64> {
-        mesh.sphere_radius
+    pub fn sphere_sizes(mesh: &Mesh) -> Option<&SphereSizes> {
+        mesh.sphere_sizes.as_ref()
     }
 
-    pub fn with_sphere_radius(mut mesh: Mesh, radius: f64) -> Result<Mesh, String> {
-        if mesh.mode != Mode::Points || !((radius as f32).is_finite() && (radius as f32) > 0.0) {
-            return Err("Sphere radius requires point geometry and a positive finite float32 radius".to_owned());
+    pub fn sphere_radius(mesh: &Mesh) -> Option<f64> {
+        match sphere_sizes(mesh) {
+            Some(SphereSizes::Uniform(radius)) => Some(*radius),
+            _ => None,
         }
-        mesh.sphere_radius = Some(radius);
+    }
+
+    pub fn with_sphere_radius(mesh: Mesh, radius: f64) -> Result<Mesh, String> {
+        with_sphere_sizes(mesh, SphereSizes::Uniform(radius))
+            .map_err(|_| "Sphere radius requires point geometry and a positive finite float32 radius".to_owned())
+    }
+
+    pub fn with_sphere_sizes(mut mesh: Mesh, sizes: SphereSizes) -> Result<Mesh, String> {
+        let valid = match &sizes {
+            SphereSizes::Uniform(radius) => (*radius as f32).is_finite() && (*radius as f32) > 0.0,
+            SphereSizes::PerPoint(buffer) => mesh.device.as_ref().is_some_and(|device|
+                device.count.checked_mul(4).is_some_and(|bytes| ogpu_core::backend::buffer_size(buffer) >= bytes)),
+        };
+        if mesh.mode != Mode::Points || !valid {
+            return Err("Sphere sizes require point geometry and a positive radius or resident float32 radii".to_owned());
+        }
+        mesh.sphere_sizes = Some(sizes);
         Ok(mesh)
     }
 
@@ -673,7 +708,7 @@ pub mod view {
             colors,
             tex_coords,
             strand_widths: None,
-            sphere_radius: None,
+            sphere_sizes: None,
             device: Some(Rc::new(Device {
                 key,
                 count,
