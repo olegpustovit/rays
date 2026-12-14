@@ -269,12 +269,12 @@
            u (if (ink2_motion)
                (min 1.0 (max 0.0 (/ (- (float (frame/index)) (float (ink2_shot_first))) 180.0)))
                0.0)
-           aim (cond (int/eq take 0) [-0.31 -0.24 0.0]
-                     (int/eq take 1) [0.26 -0.16 0.0]
-                     (int/eq take 2) [0.10 -0.55 0.0]
-                     :else [-0.17 -0.32 0.0])
+           aim (cond (int/eq take 0) [-0.77 -0.19 0.0]
+                     (int/eq take 1) [0.48 -0.23 0.0]
+                     (int/eq take 2) [0.58 -0.54 0.0]
+                     :else [0.66 -0.15 0.0])
            medium_aim (cond (int/eq take 0) [0.13 -0.39 0.0]
-                            (int/eq take 1) [0.06 -0.39 0.0]
+                            (int/eq take 1) [0.03 -0.56 0.0]
                             (int/eq take 2) [0.17 -0.41 0.0]
                             :else [0.01 -0.41 0.0])
            tele_offset (cond (int/eq take 0) [0.62 0.06 4.68]
@@ -284,7 +284,7 @@
            tele (scene/camera :name "tele" :eye (ink2_camera_eye aim tele_offset u)
                    :target aim :fov 0.205 :aperture 0.018)
            medium (scene/camera :name "medium" :eye (ink2_camera_eye medium_aim [0.57 0.045 3.86] u)
-                   :target medium_aim :fov 0.58 :aperture 0.0)
+                   :target medium_aim :fov (if (int/eq take 1) 0.54 0.58) :aperture 0.0)
            key (scene/light :name "Hard key" :shape "Area" :translate [1.75 1.10 1.98]
                   :target [0.0 -0.45 0.0] :width 0.18 :height 0.12 :color "#fff2e0" :intensity 26.0)
            rim (scene/light :name "Rim" :shape "Area" :translate [-5.65 2.45 -3.10]
