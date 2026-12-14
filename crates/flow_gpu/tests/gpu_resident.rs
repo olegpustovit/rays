@@ -493,6 +493,64 @@ fn resident_value() {
     host::close(&h);
 }
 
+fn show2_weighted_birth_compaction_stays_resident() {
+    let Some(gpu) = start() else { return };
+    let prelude = include_str!("../../flow_sop/nodes/volume_ink_particles.rays");
+    let hash_and_jitter = prelude.split_once("(defn ink_particle_position_step").unwrap().0;
+    let sketch = include_str!("../../../sketches/heavy_ink_particle_show2.rays");
+    let birth_picker = sketch.split_once("(defn ink2_birth_cell").unwrap().1
+        .split_once("(graph particles").unwrap().0;
+    let birth_bindings = sketch.split_once("mask (exact (map").unwrap().1
+        .split_once("start (int/mul emit").unwrap().0;
+    let source = format!(r#"(workspace weighted_births
+      {hash_and_jitter}
+      (defn ink2_birth_cell{birth_picker}
+      (graph g :context value
+        (let* [tested (if (>= t 0.)
+          (let* [particle_seed 29317 frame (frame/index)
+                 salt (int/add particle_seed (int/mul frame 103687))
+                 cells (array/range 4096 :type int)
+                 dye (exact (map (fn [(i : int)]
+                         (cond (int/eq (int/mod i 4) 1) [2.0 0.0 0.0]
+                               (int/eq (int/mod i 4) 2) [0.5 0.0 0.0]
+                               :else [0.0 0.0 0.0])) cells))
+                 emit 256 births (array/range emit :type int)
+                 mask (exact (map{birth_bindings}
+                 invalid (array/compact (exact (map (fn [(i : int)]
+                             (if (or (int/lt i 0) (int/eq (int/mod i 4) 0)) 1
+                               (if (int/eq (int/mod i 4) 3) 1 0))) fresh)))]
+            {{:accepted count :invalid (array/count invalid) :fresh fresh}})
+          {{:accepted 0 :invalid 0 :fresh (array/int 0)}})] 0.0)))"#);
+    let workspace = tp::check_workspace(&source);
+    let evaluation = tp::ok(flow_eval::r#static(&workspace, true, None));
+    let records = &evaluation.records.iter().find(|(path, _)| path == &["g", "tested"]).unwrap().1;
+    let value = &records[0].1;
+    let program = core_lower::lower(None, None, true, None, None, tp::residual(value)).unwrap();
+    let prepared = tp::prepare(&program);
+    let live = tp::live_frame(1.0, 7);
+    let Value::Record(expected) = tp::ok(flow_eval::host::force_reference(value, &live, None, None, None)) else {
+        panic!("expected a birth record");
+    };
+    assert!(matches!(expected.get_str("accepted"), Some(Value::Int(n)) if *n > 1024 && *n < 2048));
+
+    let h = host::create(&|| 0.0, &gpu);
+    use flow_ir::flow_ir::gpu::Residency;
+    let scope = host::resident_exact(&h);
+    let resident = scope.executor();
+    let options = c::Options { strict: true, resident: Some(resident.clone()), ..Default::default() };
+    let Value::Record(actual) = tp::ok(c::execute(&prepared, &live, &options)) else {
+        panic!("expected resident births");
+    };
+    assert_eq!(actual.get_str("accepted"), expected.get_str("accepted"));
+    assert_eq!(actual.get_str("invalid"), Some(&Value::Int(0)));
+    assert_eq!(resident.capacity(actual.get_str("fresh").unwrap()), Some(256));
+    let stats = host::stats(&h);
+    assert!(stats.resident_dispatches > 0);
+    assert_eq!(stats.payload_readback_bytes, 0);
+    resident.close();
+    host::close(&h);
+}
+
 fn buffer(device: &b::Device, bytes: i64) -> b::Buffer {
     b::create_buffer(device, BufferDescriptor {
         label: Some("resident oracle".into()), size: bytes.max(4),
@@ -670,4 +728,4 @@ fn resident_scenarios() {
     common::release_keepalive();
     assert_eq!(ogpu_core::impl_::live_handles().expect("native handles"), baseline);
 }
-pub const CASES: &[(&str, fn())] = &[("resident_close_retires_at_completion_without_waiting", resident_close_retires_at_completion_without_waiting), ("resident_submissions_keep_independent_verdicts", resident_submissions_keep_independent_verdicts), ("resident_state", resident_state), ("resident_state_stencil", resident_state_stencil), ("resident_range_past_float32_limit", resident_range_past_float32_limit), ("volume_state_snapshot_keeps_its_gpu_buffer", volume_state_snapshot_keeps_its_gpu_buffer), ("warm_volume_state_reuses_device_buffers", warm_volume_state_reuses_device_buffers), ("resident_unfold", resident_unfold), ("resident_scenarios", resident_scenarios)];
+pub const CASES: &[(&str, fn())] = &[("show2_weighted_birth_compaction_stays_resident", show2_weighted_birth_compaction_stays_resident), ("resident_close_retires_at_completion_without_waiting", resident_close_retires_at_completion_without_waiting), ("resident_submissions_keep_independent_verdicts", resident_submissions_keep_independent_verdicts), ("resident_state", resident_state), ("resident_state_stencil", resident_state_stencil), ("resident_range_past_float32_limit", resident_range_past_float32_limit), ("volume_state_snapshot_keeps_its_gpu_buffer", volume_state_snapshot_keeps_its_gpu_buffer), ("warm_volume_state_reuses_device_buffers", warm_volume_state_reuses_device_buffers), ("resident_unfold", resident_unfold), ("resident_scenarios", resident_scenarios)];

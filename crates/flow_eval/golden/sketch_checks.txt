@@ -1187,6 +1187,39 @@ D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
 D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
 D W_SOFT_RANGE: :scattering 65.8 is outside the slider range 0–10. Allowed, but check it
 NONE
+FILE heavy_ink_particle_show2.rays
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “ink_particle_jitter”.
+D E_UNKNOWN_KIND: Unknown operator “ink_particle_hash”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “grid_count”.
+D E_UNKNOWN_KIND: Unknown operator “fluid_spacing”.
+D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “grid_map”.
+D E_UNKNOWN_KIND: Unknown operator “grid_count”.
+D E_UNKNOWN_KIND: Unknown operator “grid_map”.
+D E_UNKNOWN_KIND: Unknown operator “ink_refined_step”.
+D E_UNKNOWN_KIND: Unknown operator “ink_particle_hash”.
+D E_ARRAY_TYPE: A packed map combines packed arrays.
+D E_UNKNOWN_KIND: Unknown operator “grid_position”.
+D E_UNKNOWN_KIND: Unknown operator “ink_particle_jitter”.
+D E_UNKNOWN_KIND: Unknown operator “ink_particle_position_step”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_shape”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_grid”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_grid”.
+D E_UNKNOWN_KIND: Unknown operator “grid_count”.
+D E_ARRAY_TYPE: A packed map combines packed arrays.
+D E_ARRAY_TYPE: A packed map combines packed arrays.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_grid”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_grid”.
+D E_UNKNOWN_KIND: Unknown operator “grid_count”.
+D E_UNKNOWN_KIND: Unknown operator “sop/volume_grid”.
+D E_UNKNOWN_KIND: Unknown operator “sop/mesh”. Did you mean sop/remesh?
+NONE
 FILE heavy_ink_puff46.rays
 D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
 D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
