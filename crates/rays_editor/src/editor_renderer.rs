@@ -203,6 +203,7 @@ pub fn device_drawing(scene: &d3::Scene3) -> Option<walk::Drawing> {
                 && mesh::view::device(&drawing.mesh).is_some()
                 && match mesh::mode(&drawing.mesh) {
                     mesh::Mode::Triangles => !mesh::view::derived_normals(&drawing.mesh),
+                    mesh::Mode::Points => mesh::view::sphere_radius(&drawing.mesh).is_some(),
                     mesh::Mode::Lines => p::device_strand_method_supported(drawing.material.strand_method)
                         && mesh::view::strand_widths(&drawing.mesh).is_some_and(|widths| widths.iter().any(|&width| width > 0.0)),
                     _ => false,
@@ -233,6 +234,10 @@ pub fn traced_scene(meshes: &MeshCache, scene: &d3::Scene3) -> Result<Traced, St
         let (first, traced) = if mesh::mode(&drawing.mesh) == mesh::Mode::Lines {
             let first = empty()?;
             let traced = p::with_device_strands(p::mesh(None, None, std::slice::from_ref(&first))?, &drawing.mesh, material)?;
+            (first, traced)
+        } else if mesh::mode(&drawing.mesh) == mesh::Mode::Points {
+            let first = empty()?;
+            let traced = p::with_device_spheres(&first.0, &drawing.mesh, material)?;
             (first, traced)
         } else {
             let first = (drawing.mesh, material);

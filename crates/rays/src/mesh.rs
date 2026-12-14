@@ -85,6 +85,7 @@ pub struct Mesh {
     colors: Option<Arc<Vec<color::T>>>,
     tex_coords: Option<Arc<Vec<vec2::T>>>,
     strand_widths: Option<Arc<Vec<f64>>>,
+    sphere_radius: Option<f64>,
     device: Option<Rc<Device>>,
 }
 
@@ -117,6 +118,7 @@ pub fn same(a: &Mesh, b: &Mesh) -> bool {
         }
         && same_colors(&a.colors, &b.colors)
         && same_uvs(&a.tex_coords, &b.tex_coords)
+        && a.sphere_radius == b.sphere_radius
         && match (&a.strand_widths, &b.strand_widths) {
             (None, None) => true,
             (Some(x), Some(y)) => Arc::ptr_eq(x, y),
@@ -217,6 +219,7 @@ pub(crate) fn create_owned_full(
         colors,
         tex_coords,
         strand_widths: None,
+        sphere_radius: None,
         device: None,
     })
 }
@@ -277,6 +280,7 @@ pub(crate) fn create_packed_arcs(
         colors,
         tex_coords,
         strand_widths: None,
+        sphere_radius: None,
         device: None,
     })
 }
@@ -517,6 +521,18 @@ pub mod view {
         Ok(unread(&readable(mesh)?))
     }
 
+    pub fn sphere_radius(mesh: &Mesh) -> Option<f64> {
+        mesh.sphere_radius
+    }
+
+    pub fn with_sphere_radius(mut mesh: Mesh, radius: f64) -> Result<Mesh, String> {
+        if mesh.mode != Mode::Points || !((radius as f32).is_finite() && (radius as f32) > 0.0) {
+            return Err("Sphere radius requires point geometry and a positive finite float32 radius".to_owned());
+        }
+        mesh.sphere_radius = Some(radius);
+        Ok(mesh)
+    }
+
     /// World-space diameter per line index pair. A zero width omits that pair from tracing.
     pub fn strand_widths(mesh: &Mesh) -> Option<&[f64]> {
         mesh.strand_widths.as_deref().map(Vec::as_slice)
@@ -657,6 +673,7 @@ pub mod view {
             colors,
             tex_coords,
             strand_widths: None,
+            sphere_radius: None,
             device: Some(Rc::new(Device {
                 key,
                 count,

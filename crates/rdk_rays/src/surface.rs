@@ -123,6 +123,8 @@ pub fn of_geometry(instances: Option<Vec<mat4::T>>, g: &geometry::T) -> Result<T
             device_copy: RefCell::new(None),
             host_copy: RefCell::new(None),
         }),
+        Some(reason) if geometry::find_attribute(Owner::Detail, "sphere_radius", g).is_some() =>
+            Err(format!("Particle spheres need resident point geometry: {reason}")),
         Some(reason) => of_host(instances, reason, g),
     }
 }
@@ -397,6 +399,15 @@ pub fn scene3_result(
                             } else {
                                 m
                             };
+                            let m = if mode == mesh::Mode::Points {
+                                match geometry::find_attribute(Owner::Detail, "sphere_radius", g) {
+                                    None => m,
+                                    Some(a) => match attribute::view::storage(&a) {
+                                        Ok(Storage::Float(values)) if values.len() == 1 => mesh::view::with_sphere_radius(m, values[0])?,
+                                        _ => return Err("sphere_radius must be a detail float".to_owned()),
+                                    },
+                                }
+                            } else { m };
                             *surface.device_copy.borrow_mut() = Some((key, m.clone()));
                             m
                         }
@@ -404,6 +415,9 @@ pub fn scene3_result(
                 }
                 // no device to bind (another renderer, a closed runner): the host copy
                 None => {
+                    if geometry::find_attribute(Owner::Detail, "sphere_radius", g).is_some() {
+                        return Err("Particle spheres need a registered point stream".to_owned());
+                    }
                     if device.is_none() {
                         host(g)?
                     } else {

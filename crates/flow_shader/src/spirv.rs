@@ -1074,8 +1074,9 @@ fn moving_instances_query(e: &mut Emitter, scene: &Scene, ray: &[i64], any: bool
 }
 
 fn curve_intersection(e: &mut Emitter, ray: &[i64], primitive: i64) -> (i64, i64, i64) {
-    let c8 = e.u(8);
-    let base = e.result(e.uint, 132, &[primitive, c8]);
+    let spheres = e.strand_variant == Some(trace::Curves::Spheres);
+    let stride = e.u(if spheres { 4 } else { 8 });
+    let base = e.result(e.uint, 132, &[primitive, stride]);
     let table = e.strands.expect("strand segments");
     let strand = |e: &mut Emitter, component: i64| {
         let c = e.u(component);
@@ -1083,8 +1084,11 @@ fn curve_intersection(e: &mut Emitter, ray: &[i64], primitive: i64) -> (i64, i64
         e.load(table, word)
     };
     let a = [strand(e, 0), strand(e, 1), strand(e, 2)];
-    let b = [strand(e, 4), strand(e, 5), strand(e, 6)];
     let radius = strand(e, 3);
+    if spheres {
+        return sphere_cloud_intersection(e, ray, a, radius);
+    }
+    let b = [strand(e, 4), strand(e, 5), strand(e, 6)];
     let vec3 = e.scene.as_ref().expect("strand scene").vec3;
     match e.strand_variant {
         Some(trace::Curves::Ribbon) => return ribbon_intersection(e, ray, a, b, radius, vec3),
@@ -1118,6 +1122,33 @@ fn curve_intersection(e: &mut Emitter, ray: &[i64], primitive: i64) -> (i64, i64
     let t = e.result(e.float, 81, &[result, 1]);
     let u = e.result(e.float, 81, &[result, 2]);
     (hit, t, u)
+}
+
+fn sphere_cloud_intersection(e: &mut Emitter, ray: &[i64], center: [i64; 3], radius: i64) -> (i64, i64, i64) {
+    let v3 = e.scene.as_ref().expect("sphere scene").vec3;
+    let center = e.result(v3, 80, &center);
+    let origin = e.result(v3, 80, &ray[..3]);
+    let direction = e.result(v3, 80, &ray[3..6]);
+    let to_center = e.result(v3, 131, &[center, origin]);
+    let projected = e.floating(148, &[to_center, direction]);
+    let along = e.result(v3, 142, &[direction, projected]);
+    let across = e.result(v3, 131, &[to_center, along]);
+    let miss_squared = e.floating(148, &[across, across]);
+    let r2 = e.floating(133, &[radius, radius]);
+    let disc = e.floating(131, &[r2, miss_squared]);
+    let zero = e.f(0.0);
+    let clamped = e.ext(40, &[disc, zero]);
+    let root = e.ext(31, &[clamped]);
+    let near = e.floating(131, &[projected, root]);
+    let far = e.floating(129, &[projected, root]);
+    let near_in_range = e.compare(190, near, ray[6]);
+    let distance = e.select_f(near_in_range, near, far);
+    let real = e.compare(190, disc, zero);
+    let after_start = e.compare(190, distance, ray[6]);
+    let before_end = e.compare(188, distance, ray[7]);
+    let in_range = e.result(e.boolean, 167, &[after_start, before_end]);
+    let hit = e.result(e.boolean, 167, &[real, in_range]);
+    (hit, distance, zero)
 }
 
 fn cylinder_intersection(e: &mut Emitter, ray: &[i64], center: [i64; 3], row: [i64; 3], radius: i64, v3: i64) -> (i64, i64, i64) {

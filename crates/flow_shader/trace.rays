@@ -65,12 +65,22 @@
     {:t at :prim (float k)
      :u (if (and (int/eq kind 6) (and (> u 0.) (< u 1.))) (min 1. (max 0. (+ 0.5 (tdot off b)))) u)
      :v 0. :n n :hit true :inst -2.}))
+; Sphere clouds share the procedural query. Keep both pieces of the buffer
+; index exact in the float hit record, including indices above 2^24.
+(defn sphere-cloud-hit :context value [(o : vec3) (dn : vec3) (at : float) (k : int)]
+  (let* [s (gpu/scene_strand (int/div k 2) (int/mod k 2))]
+    {:t at :prim (float (int/and k 16777215)) :u (float (int/shr k 24)) :v 0.
+     :n (tunit (- (+ o (* dn at)) (txyz s))) :hit true :inst -3.}))
+
 ; A strand query uses its native curve or swept-AABB candidate structure.
 (defn strands :context value [(h : {:t float :prim float :u float :v float :n vec3 :hit bool :inst float})
                               (o : vec3) (dn : vec3) (tmin : float) (tmax : float) (kind : int)]
   (if (int/eq kind 0) h
     (let* [c (gpu/trace_curves o dn tmin (if h.hit h.t tmax))]
-      (if c.hit (strand-hit o dn c.t c.prim c.u kind) h))))
+      (if c.hit
+        (if (int/eq kind 7) (sphere-cloud-hit o dn c.t c.prim)
+          (strand-hit o dn c.t c.prim c.u kind))
+        h))))
 
 ; Sphere k (centre, radius) met in [tmin, tmax], the nearer root first.
 (defn sphere-t :context value [(o : vec3) (dn : vec3) (tmin : float) (k : int)]

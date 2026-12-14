@@ -60,6 +60,7 @@ pub struct DeviceStrands {
 #[derive(Clone)]
 pub struct Extras {
     pub device_strands: Option<DeviceStrands>,
+    pub device_spheres: Option<rays::mesh::Mesh>,
     pub sphere_bytes: Vec<u8>,
     pub sphere_material: i64,
     pub sphere_count: i64,
@@ -74,6 +75,7 @@ pub struct Extras {
 pub fn no_extras() -> Extras {
     Extras {
         device_strands: None,
+        device_spheres: None,
         sphere_bytes: vec![],
         sphere_material: 0,
         sphere_count: 0,

@@ -219,6 +219,7 @@ pub struct PathTracer {
     /// a device mesh's corner gather, made on first use
     pub gather: Option<lisp_kernel::Gather>,
     pub strand_pack: Option<(b::Library, b::Pipeline)>,
+    sphere_pack: Option<(b::Library, b::Pipeline)>,
     wavefront: Option<crate::wavefront::Scratch>,
     wavefront_mode: WavefrontMode,
     /// device mesh updates refit in place
@@ -356,6 +357,7 @@ pub fn prepare_extras(first_material: i64, spheres: &[Sphere], strands: &[Strand
     }
     Ok(mesh_data::Extras {
         device_strands: None,
+        device_spheres: None,
         sphere_bytes,
         sphere_material: first_material,
         sphere_count: spheres.len() as i64,
@@ -443,6 +445,22 @@ pub fn with_strands(mut mesh: Mesh, strands: &[Strand]) -> Result<Mesh, String> 
     }
     mesh.extras = prepare_extras(mesh.materials.len() as i64, &[], strands)?;
     mesh.materials.extend(strands.iter().map(|strand| strand.strand_material.clone()));
+    Ok(mesh)
+}
+
+/// A single resident point drawing with one glossy material and GPU float3 Cd.
+pub fn with_device_spheres(bootstrap: &rays::mesh::Mesh, source: &rays::mesh::Mesh, material: Material) -> Result<Mesh, String> {
+    if ogpu_core::impl_::backend().as_deref() != Ok("vulkan")
+        || rays::mesh::mode(source) != rays::mesh::Mode::Points
+        || rays::mesh::view::sphere_radius(source).is_none()
+        || rays::mesh::view::device(source).is_none()
+        || rays::mesh::view::device_color_width(source) != 3
+    {
+        return Err("Particle spheres require resident Vulkan point positions, float3 Cd and a sphere radius".to_owned());
+    }
+    let mut mesh = mesh(None, None, &[(bootstrap.clone(), material)])?;
+    mesh.extras.device_spheres = Some(source.clone());
+    mesh.extras.segments = rays::mesh::vertex_count(source);
     Ok(mesh)
 }
 
@@ -703,6 +721,7 @@ fn create_tracer(o: &CreateOptions, width: i64, height: i64, scene_: &Scene) -> 
             kernels: vec![],
             gather: None,
             strand_pack: None,
+            sphere_pack: None,
             wavefront: None,
             wavefront_mode: WavefrontMode::from_override(std::env::var("RAYS_PT_WAVEFRONT").ok().as_deref()),
             refits: 0,
@@ -1168,6 +1187,7 @@ fn device_build(t: &PathTracer, o: &mut DeviceOwned, m: &Mesh, d: &mesh_data::De
             positions: soup_positions,
             normals: soup_normals,
             colors: soup_colors,
+            sphere_colors: None,
             materials,
             curves: None,
             device_strand_refit: None,
@@ -1201,6 +1221,25 @@ fn device_build(t: &PathTracer, o: &mut DeviceOwned, m: &Mesh, d: &mesh_data::De
 fn build_async(t: &mut PathTracer, m: &Mesh) -> Result<Option<MeshBuild>, String> {
     match &m.device {
         Some(d) => device_async(t, m, d),
+        None if let Some(spheres) = &m.extras.device_spheres => {
+            let (key, _) = rays::mesh::view::device(spheres).expect("registered spheres");
+            let (positions, _, count) = renderer::renderer::gpu_positions(&t.lease, &key)
+                .filter(|(_, _, count)| *count == rays::mesh::vertex_count(spheres))
+                .ok_or("path tracer sphere positions are stale")?;
+            let (_, colors) = renderer::renderer::gpu_streams(&t.lease, &key).ok_or("path tracer sphere colours are stale")?;
+            let (colors, 3) = colors.ok_or("path tracer sphere colours need float3 Cd")? else {
+                return Err("path tracer sphere colours need float3 Cd".to_owned());
+            };
+            debug_assert!(count > 0);
+            if t.sphere_pack.is_none() {
+                t.sphere_pack = Some(crate::mesh_build::sphere_pack_pipeline(&t.device)?);
+            }
+            let packed = crate::mesh_build::DeviceExtra::Spheres {
+                positions: &positions, colors: &colors, pipeline: &t.sphere_pack.as_ref().unwrap().1,
+                radius: rays::mesh::view::sphere_radius(spheres).expect("sphere radius"), profile: t.profile,
+            };
+            crate::mesh_build::upload_mesh_async(None, &material_bytes(&m.materials), &t.device, &t.queue, m, Some(packed)).map(Some)
+        }
         None if let Some(strands) = &m.extras.device_strands => {
             let (key, _) = rays::mesh::view::device(&strands.source).expect("registered strands");
             let (positions, _, count) = renderer::renderer::gpu_positions(&t.lease, &key)
@@ -1217,7 +1256,7 @@ fn build_async(t: &mut PathTracer, m: &Mesh) -> Result<Option<MeshBuild>, String
                 edited(t);
                 Ok(None)
             } else {
-                let packed = (&positions, pipeline, t.profile);
+                let packed = crate::mesh_build::DeviceExtra::Strands(&positions, pipeline, t.profile);
                 crate::mesh_build::upload_mesh_async(None, &materials, &t.device, &t.queue, m, Some(packed)).map(Some)
             }
         }
@@ -1641,7 +1680,10 @@ fn lisp_table(t: &PathTracer, tables: &crate::mesh_build::Tables, geo: &Buffer, 
         "ids" => (tables.ids.clone(), tables.id_count),
         "inst" => (tables.inst.clone(), 4 * tables.instance_count),
         "nrm" => (t.gpu.normals.clone(), count(&t.gpu.normals, 12)),
-        "cols" => (t.gpu.colors.clone(), count(&t.gpu.colors, 12)),
+        "cols" => {
+            let buffer = t.gpu.sphere_colors.as_ref().map_or(&t.gpu.colors, |(colors, _)| colors);
+            (buffer.clone(), count(buffer, 12))
+        }
         "uvs" => (tables.uv.clone(), count(&tables.uv, 8)),
         "texels" => (tables.textures.clone(), count(&tables.textures, 4)),
         "voldye" | "voldyemajorants" => {
@@ -2270,6 +2312,10 @@ pub fn destroy(t: &mut PathTracer) {
     trace("kernels");
     if let Some(g) = &t.gather {
         lisp_kernel::close_gather(g);
+    }
+    if let Some((library, pack)) = t.sphere_pack.take() {
+        let _ = b::destroy_pipeline(&pack);
+        let _ = b::destroy_library(&library);
     }
     if let Some((library, pack)) = t.strand_pack.take() {
         let _ = b::destroy_pipeline(&pack);

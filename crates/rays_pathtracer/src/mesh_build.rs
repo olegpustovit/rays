@@ -82,6 +82,8 @@ pub struct GpuMesh {
     pub positions: Buffer,
     pub normals: Buffer,
     pub colors: Buffer,
+    /// Borrowed from the point drawing, which owns both the colour and its registration.
+    pub sphere_colors: Option<(Buffer, rays::mesh::Mesh)>,
     pub materials: Buffer,
     /// Strand acceleration, plus its geometry or instance buffers.
     pub curves: Option<(Accel, Vec<Buffer>)>,
@@ -313,7 +315,7 @@ pub fn mesh_shape(mesh: &mesh_data::MeshData) -> Shape {
     }
     Shape {
         instanced: mesh.instances.is_some(),
-        colored: !mesh.colors.is_empty() || mesh.device.as_ref().map(|d| d.colored).unwrap_or(false),
+        colored: mesh.extras.device_spheres.is_some() || !mesh.colors.is_empty() || mesh.device.as_ref().map(|d| d.colored).unwrap_or(false),
         lone: mesh.device.is_some(),
         motion: matches!(&mesh.instances, Some(i) if i.motion_transforms.is_some()),
         spheres: mesh.extras.sphere_count > 0,
@@ -321,7 +323,7 @@ pub fn mesh_shape(mesh: &mesh_data::MeshData) -> Shape {
         // A strand-only editor scene carries one zero-area triangle to allocate the bootstrap BVH.
         curves_only: mesh.extras.segments > 0 && (mesh.triangles == 0
             || (mesh.triangles == 1 && mesh.positions.as_slice() == [0; 36])),
-        curve_method: match strand_modes { 0 | 1 => Curves::Loop, 2 => Curves::Ribbon, 4 => Curves::Cylinder, _ => Curves::Mixed },
+        curve_method: if mesh.extras.device_spheres.is_some() { Curves::Spheres } else { match strand_modes { 0 | 1 => Curves::Loop, 2 => Curves::Ribbon, 4 => Curves::Cylinder, _ => Curves::Mixed } },
         scene: mesh.scene.is_some(),
     }
 }
@@ -646,6 +648,52 @@ pub fn strand_pack_pipeline(device: &Device) -> Result<(b::Library, b::Pipeline)
     }
 }
 
+pub fn sphere_pack_pipeline(device: &Device) -> Result<(b::Library, b::Pipeline), String> {
+    use ogpu_core::shader::{self, Binding, BindingKind, EntryPoint, Stage};
+    let bindings: Vec<_> = (0..4).map(|binding| Binding {
+        group: 0,
+        binding,
+        kind: if binding == 3 { BindingKind::UniformBuffer } else { BindingKind::StorageBuffer },
+        visibility: vec![Stage::Compute],
+    }).collect();
+    let shader = shader::create(shader::Descriptor {
+        backend: "vulkan".to_owned(),
+        label: Some("pathtracer-pack-spheres".to_owned()),
+        bytes: include_bytes!("device_spheres.spv").to_vec(),
+        entry_points: vec![EntryPoint { name: "pack_spheres".to_owned(), stage: Stage::Compute }],
+        bindings: bindings.clone(),
+    }).map_err(gpu_err)?;
+    let library = b::create_library(device, &shader).map_err(gpu_err)?;
+    match b::create_compute_pipeline_from(&library, "pack_spheres", None, &bindings) {
+        Ok(pipeline) => Ok((library, pipeline)),
+        Err(error) => {
+            let _ = b::destroy_library(&library);
+            Err(gpu_err(error))
+        }
+    }
+}
+
+fn sphere_pack_dispatch(queue: &Queue, pipeline: &b::Pipeline, buffers: [&Buffer; 3], count: i64, radius: f64) -> Result<Receipt, String> {
+    let command = b::begin_commands(queue).map_err(gpu_err)?;
+    let result = (|| {
+        let encoder = b::compute_encoder(&command)?;
+        b::set_pipeline(&encoder, pipeline)?;
+        for (slot, buffer) in buffers.into_iter().enumerate() {
+            b::set_buffer(&encoder, slot as i64, buffer)?;
+        }
+        let mut params = [0; 8];
+        put_u32(&mut params, 0, count);
+        put_f32(&mut params, 4, radius);
+        b::set_bytes(&encoder, 3, &params)?;
+        const ROW: i64 = 65_536;
+        b::dispatch_threads(&encoder, (count.min(ROW), (count + ROW - 1) / ROW, 1), (64, 1, 1))?;
+        b::end_compute(&encoder)?;
+        b::commit(&command)
+    })();
+    if result.is_err() { let _ = b::abandon(&command); }
+    result.map_err(gpu_err)
+}
+
 fn strand_pack_dispatch(queue: &Queue, pipeline: &b::Pipeline, buffers: [&Buffer; 4], count: i64, mode: u8, refit: Option<(&Accel, &DeviceStrandRefit)>) -> Result<Receipt, String> {
     let cmd = b::begin_commands(queue).map_err(gpu_err)?;
     let result = (|| {
@@ -876,9 +924,38 @@ fn pack_device_strands(device: &Device, queue: &Queue, o: &mut OwnedResources, m
 
 /// Stage one of a replacement build: upload the geometry, build the primitive structure, and write its
 /// compacted size, all without waiting. A reused prototype skips straight to the instance build.
-pub fn upload_mesh_async(reuse: Option<&GpuMesh>, material_data: &[u8], device: &Device, queue: &Queue, mesh: &mesh_data::MeshData, device_strands: Option<(&Buffer, &b::Pipeline, bool)>) -> Result<MeshBuild, String> {
+#[derive(Clone, Copy)]
+pub(crate) enum DeviceExtra<'a> {
+    Strands(&'a Buffer, &'a b::Pipeline, bool),
+    Spheres { positions: &'a Buffer, colors: &'a Buffer, pipeline: &'a b::Pipeline, radius: f64, profile: bool },
+}
+
+fn pack_device_spheres(device: &Device, queue: &Queue, o: &mut OwnedResources, positions: &Buffer,
+                       pipeline: &b::Pipeline, count: i64, radius: f64, profile: bool) -> Result<(Accel, Vec<Buffer>), String> {
+    let local = |label, bytes| buffer(Memory::DeviceLocal, vec![BufferUsage::Storage], device, label, bytes);
+    let records = local("pathtracer-sphere-records", count * 16)?;
+    o.strand_table = Some(records.clone());
+    let boxes = local("pathtracer-sphere-boxes", count * 24)?;
+    o.buffers.push(boxes.clone());
+    let receipt = sphere_pack_dispatch(queue, pipeline, [positions, &records, &boxes], count, radius)?;
+    wait(queue, receipt)?;
+    let geometry = Geometry::BoundingBoxes {
+        boxes: vec![b::Keyframe { buffer: boxes.clone(), offset: 0 }],
+        stride: 24, count, options: b::DEFAULT_GEOMETRY_OPTIONS,
+    };
+    let blas = accel(device, o, AccelDescriptor::Blas { geometries: vec![geometry] })?;
+    if profile || std::env::var_os("RAYS_RENDER_PROFILE").is_some() {
+        let sizes = b::accel_sizes(&blas);
+        eprintln!("pathtracer pass=pack_spheres sphere_count={count} radius={radius:.6} aabb_bytes={} bvh_bytes={} scratch_bytes={} gpu_ms={:.4}",
+                  count * 24, sizes.structure_size, sizes.build_scratch_size,
+                  b::gpu_duration(queue, receipt).unwrap_or(0.0) * 1000.0);
+    }
+    Ok((blas, vec![boxes]))
+}
+
+pub(crate) fn upload_mesh_async(reuse: Option<&GpuMesh>, material_data: &[u8], device: &Device, queue: &Queue, mesh: &mesh_data::MeshData, device_extra: Option<DeviceExtra<'_>>) -> Result<MeshBuild, String> {
     let mut o = OwnedResources { buffers: vec![], structures: vec![], scratch: None, commands: None, strand_table: None };
-    let result = upload_inner(&mut o, reuse, material_data, device, queue, mesh, device_strands);
+    let result = upload_inner(&mut o, reuse, material_data, device, queue, mesh, device_extra);
     match result {
         Ok(build) => Ok(build),
         Err(e) => {
@@ -899,7 +976,7 @@ pub fn upload_mesh_async(reuse: Option<&GpuMesh>, material_data: &[u8], device: 
     }
 }
 
-fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: &[u8], device: &Device, queue: &Queue, mesh: &mesh_data::MeshData, device_strands: Option<(&Buffer, &b::Pipeline, bool)>) -> Result<MeshBuild, String> {
+fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: &[u8], device: &Device, queue: &Queue, mesh: &mesh_data::MeshData, device_extra: Option<DeviceExtra<'_>>) -> Result<MeshBuild, String> {
     let midpoint;
     let mesh = if mesh_shape(mesh).motion && !b::capabilities(device).ray_tracing_motion {
         midpoint = mesh_data::shutter_midpoint(mesh)?;
@@ -953,7 +1030,9 @@ fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: 
             let materials = owned(device, o, material_data, "pathtracer-materials")?;
             let curves = if !shape.curves {
                 None
-            } else if let Some((source, pipeline, profile)) = device_strands {
+            } else if let Some(DeviceExtra::Spheres { positions, pipeline, radius, profile, .. }) = device_extra {
+                Some(pack_device_spheres(device, queue, o, positions, pipeline, extras.segments, radius, profile)?)
+            } else if let Some(DeviceExtra::Strands(source, pipeline, profile)) = device_extra {
                 let sides = if triangle_strands { strand_sides(mesh, 0) } else { 0 };
                 let (structure, inputs, prototypes, refit) = pack_device_strands(device, queue, o, mesh, material_data, source, pipeline, native_curves, sides, profile)?;
                 strand_blas = prototypes;
@@ -1095,6 +1174,11 @@ fn upload_inner(o: &mut OwnedResources, reuse: Option<&GpuMesh>, material_data: 
         positions,
         normals,
         colors,
+        sphere_colors: match device_extra {
+            Some(DeviceExtra::Spheres { colors, .. }) =>
+                mesh.extras.device_spheres.as_ref().map(|source| (colors.clone(), source.clone())),
+            _ => None,
+        },
         materials,
         curves: curves.clone(),
         device_strand_refit,

@@ -1,0 +1,23 @@
+#version 450
+// Regenerate: glslangValidator --target-env vulkan1.1 -V -Os --source-entrypoint main -e pack_spheres device_spheres.comp -o device_spheres.spv
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Positions { float positions[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer SphereRecords { vec4 spheres[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Boxes { float bounds[]; };
+layout(set = 0, binding = 3, std140) uniform Params { uint count; float radius; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + 65536u * gl_GlobalInvocationID.y;
+    if (i >= count) return;
+    uint source = 3u * i;
+    vec3 center = vec3(positions[source], positions[source + 1u], positions[source + 2u]);
+    float r = radius + 1e-5;
+    spheres[i] = vec4(center, radius);
+    uint dst = 6u * i;
+    bounds[dst] = center.x - r;
+    bounds[dst + 1u] = center.y - r;
+    bounds[dst + 2u] = center.z - r;
+    bounds[dst + 3u] = center.x + r;
+    bounds[dst + 4u] = center.y + r;
+    bounds[dst + 5u] = center.z + r;
+}

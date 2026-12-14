@@ -918,7 +918,7 @@ pub struct Options {
     pub into: Option<(Buffer, Buffer)>,
     /// with `into`, the buffers of the outputs past the first
     pub into_more: Vec<Buffer>,
-    /// An 8³ tile list and its indirect dispatch arguments for a sparse shader.
+    /// An 8Â³ tile list and its indirect dispatch arguments for a sparse shader.
     pub sparse_tiles: Option<(Buffer, Buffer)>,
     /// A scheduled transport pass. Its scratch outputs are cleared once before the schedule.
     pub indirect: Option<(Buffer, i64)>,
@@ -1868,7 +1868,7 @@ fn token_planes(token: &Token) -> Result<Arc<Vec<Vec<f64>>>, Diagnostic> {
 }
 
 /// A held output's planes: its token keeps the buffer alive, and every call reads the token's fate.
-struct Held(Arc<Token>);
+struct Held(Arc<Token>, bool);
 
 impl gpu::PlanesOps for Held {
     fn materialise(&self) -> Result<Vec<Vec<f64>>, Diagnostic> {
@@ -1893,7 +1893,9 @@ impl gpu::PlanesOps for Held {
         }
     }
     fn release(&self, held: bool) {
-        release_kept(&self.0.shared, &self.0.fate, self.0.id, Arc::downgrade(&self.0), held)
+        if self.1 {
+            release_kept(&self.0.shared, &self.0.fate, self.0.id, Arc::downgrade(&self.0), held);
+        }
     }
     fn bounds(&self) -> Option<Vec<f64>> {
         kept_of(self.0.id).and_then(|k| bounds_of(&k))
@@ -1934,7 +1936,7 @@ fn hold(t: &T, uint32: bool, half: bool, buffer: &Buffer, capacity: i64, count: 
     KEPT.with(|k| k.borrow_mut().insert(id, kept.clone()));
     BINDABLE.with(|b| b.borrow_mut().push((Arc::downgrade(&placeholder), weak.clone(), id, count * width)));
     let resident = Value::Floats(width as usize, placeholder);
-    let planes = gpu::Planes { count, width, resident: if uint32 { None } else { Some(resident) }, ops: Box::new(Held(token)) };
+    let planes = gpu::Planes { count, width, resident: if uint32 { None } else { Some(resident) }, ops: Box::new(Held(token, true)) };
     (planes, kept)
 }
 
@@ -2197,6 +2199,23 @@ fn adopt_storage(t: &T, uint32: bool, half: bool, buffer: &Buffer, count: i64, w
 pub fn adopt_uint32(t: &T, buffer: &Buffer, count: i64) -> Result<Uint32Holder, Diagnostic> {
     let (planes, kept) = adopt_storage(t, true, false, buffer, count, 1, None)?;
     Ok(integer_holder(t.0.domain, planes, Some(kept)))
+}
+
+/// Another consumer of a published float grid, with the original placeholder and
+/// token kept alive. Releasing this view never releases the producer's storage.
+pub(crate) fn share_retained_float(value: &Value) -> Option<gpu::Planes> {
+    let Value::Floats(width, data) = value else { return None };
+    bindable_live();
+    let (token, id) = BINDABLE.with(|b| {
+        b.borrow().iter().rev().find_map(|(p, token, id, _)| {
+            p.upgrade().filter(|p| Arc::ptr_eq(p, data)).and_then(|_| token.upgrade()).map(|token| (token, *id))
+        })
+    })?;
+    let kept = kept_of(id)?;
+    if kept.uint32 || kept.fate.half || kept.width != *width as i64 || kept.fate.destroyed() || kept.fate.planes().is_some() {
+        return None;
+    }
+    Some(gpu::Planes { count: kept.count, width: kept.width, resident: Some(value.clone()), ops: Box::new(Held(token, false)) })
 }
 
 /// Transfer a caller-owned, completed and status-validated buffer without copying or reading it.
@@ -2649,7 +2668,7 @@ pub fn encode_cell_order(
     encode_radix_order(encoder, &partition.pipeline, cell_count, keys, [sorted, scratch, blocks])
 }
 
-/// One word per 8³ tile in each of `flags` and `tiles`. `arguments` holds
+/// One word per 8Â³ tile in each of `flags` and `tiles`. `arguments` holds
 /// the three uint32 indirect group counts followed by the number of active tiles.
 pub struct ActiveVolumeTiles<'a> {
     pub flags: &'a Buffer,

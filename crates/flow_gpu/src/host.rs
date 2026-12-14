@@ -3736,7 +3736,10 @@ impl Scope {
         if let Some((_, holder)) = self.s.borrow().floats.iter().find(|(k, _)| *k == key) {
             return Some(share_planes(holder));
         }
-        let p = self.find(value_).filter(|p| !p.uint32 && p.kind > 0 && !self.s.borrow().durables.contains(&p.key) && !self.s.borrow().adopted.contains(&p.key))?;
+        let p = self.find(value_).filter(|p| !p.uint32 && p.kind > 0 && !self.s.borrow().adopted.contains(&p.key))?;
+        if self.s.borrow().durables.contains(&p.key) {
+            return run::share_retained_float(value_);
+        }
         if b::is_storage_range(&p.buffer.0) { return None; }
         self.settle_inner().ok()?;
         let aliases: Vec<Rc<Placeholder>> = self.s.borrow().table.iter().rev().filter(|a| !a.dead.get() && same_buffer(&a.buffer.0, &p.buffer.0)).cloned().collect();

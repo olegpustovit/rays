@@ -809,7 +809,7 @@ pub mod workspace {
                 continue;
             }
             let (_, mesh, first_object, volume) = crate::editor_renderer::traced_scene(&crate::editor_renderer::empty_meshes(), scene).map_err(fail)?;
-            if volume.is_some() {
+            if volume.is_some() || mesh.extras.device_spheres.is_some() {
                 let released = workspace_gpu::trim_resident_scratch(&editor.host.borrow().gpu, frames == 1);
                 if profiling.is_some() {
                     eprintln!("render frame={frame} released_solver_scratch_bytes={released}");
