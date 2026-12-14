@@ -72,7 +72,7 @@ fn label_arg(args: &Record) -> Option<String> {
 }
 
 fn live_scene_field(kind: &str, key: &str) -> bool {
-    matches!((kind, key), ("scene/light", "intensity" | "color") | ("scene/volume", "flow_phase") | ("scene/camera", "eye"))
+    matches!((kind, key), ("scene/light", "intensity" | "color") | ("scene/volume", "flow_phase") | ("scene/camera", "eye" | "target" | "fov" | "aperture"))
 }
 
 fn force0(value: &E) -> R<E> {

@@ -389,27 +389,44 @@ fn volume_flow_map_and_spectral_controls_are_editable() {
 }
 
 #[test]
-fn camera_eye_projects_edits_and_resolves_at_time() {
+fn camera_pose_and_lens_project_edit_and_resolve_at_time() {
     let ws = ws_of_text(r#"(workspace camera_move
       (graph scene :context scene
-        (let* [camera (scene/camera :name "main" :eye [0.5 0.2 2.8] :target [0 0 0])]
+        (let* [camera (scene/camera :name "main" :eye [0.5 0.2 2.8] :target [0 0 0]
+                          :fov 0.75 :aperture 0.0)]
           (scene/root camera :camera camera))))"#);
     let cat = catalog();
     let scope = flow_graph::projection::of_graph(&cat, &ws.checked, "scene").unwrap();
     let card = scope.nodes.iter().find(|node| node.head == "scene/camera").unwrap();
-    assert!(card.rows.iter().any(|row| row.key == ArgKey::Kw("eye".into())));
+    let mut doc = lower(None, &ws);
+    for (field, expression) in [
+        ("eye", "[(+ 0.5 t) 0.2 2.8]"),
+        ("target", "[(* 2 t) 0 0]"),
+        ("fov", "(- 0.75 (* 0.5 t))"),
+        ("aperture", "(* 0.125 t)"),
+    ] {
+        let key = ArgKey::Kw(field.into());
+        assert!(card.rows.iter().any(|row| row.key == key), "{field}");
+        let ws = workspace_doc::edit(&cat, &doc.workspace.ws, &Op::SetArg {
+            node: names(&["scene", "camera"]), key, sub: vec![], value: parse1(expression),
+        }).unwrap();
+        doc = lower(Some(&doc), &ws);
+    }
 
-    let doc = lower(None, &ws);
-    let ws = workspace_doc::edit(&cat, &doc.workspace.ws, &Op::SetArg {
-        node: names(&["scene", "camera"]), key: ArgKey::Kw("eye".into()), sub: vec![],
-        value: parse1("[(+ 0.5 t) 0.2 2.8]"),
-    }).unwrap();
-    let doc = lower(Some(&doc), &ws);
-    let (scene, errors) = lowering::resolve_scene(None, None, None, &doc, 0.25);
-    assert!(errors.is_empty(), "{errors:?}");
-    let id = crate::objects::ids("camera", &scene).next().unwrap();
-    let (camera, _) = crate::objects::camera::of_node(&kg::find(&scene, id).unwrap()).unwrap();
-    assert_eq!(scene_core::camera::position(&camera), rays_math::vec3::create(0.75, 0.2, 2.8));
+    for time in [0.25, 0.75] {
+        let (scene, errors) = lowering::resolve_scene(None, None, None, &doc, time);
+        assert!(errors.is_empty(), "{errors:?}");
+        let id = crate::objects::ids("camera", &scene).next().unwrap();
+        let (camera, _) = crate::objects::camera::of_node(&kg::find(&scene, id).unwrap()).unwrap();
+        use scene_core::camera;
+        assert_eq!(camera::position(&camera), rays_math::vec3::create(0.5 + time, 0.2, 2.8));
+        assert_eq!(camera::target(&camera), rays_math::vec3::create(2.0 * time, 0.0, 0.0));
+        let camera::Projection::Perspective { fov_y, .. } = camera::projection(&camera) else {
+            panic!("expected the authored perspective camera");
+        };
+        assert_eq!(fov_y, 0.75 - 0.5 * time);
+        assert_eq!(camera::lens(&camera).aperture, 0.125 * time);
+    }
 }
 
 #[test]

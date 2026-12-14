@@ -2123,9 +2123,9 @@ evaluated instance. Derived auxiliary objects are read-only; their inspector nam
 edit route, and shared reconciliation refuses write-back with the viewport identity. Editing
 reference overrides remains the authored route.
 
-The camera's `:eye`, the light's `:intensity` and `:color`, and the volume's `:flow_phase`
-retain residual expressions and resolve at the editor
-timeline's `t` during composition, including independent preview overrides. The saved document
+The camera's `:eye`, `:target`, `:fov` and `:aperture`, the light's `:intensity` and `:color`, and
+the volume's `:flow_phase` retain residual expressions and resolve at the editor timeline's `t`
+during composition, including independent preview overrides. The saved document
 stays at its checked source-derived state; object and panel identities, SOP networks and
 prepared geometry stay unchanged. Only recorded live fields are evaluated, using checked port
 descriptors. One resolved scene is cached by authored scene, drives and time. A failed or
