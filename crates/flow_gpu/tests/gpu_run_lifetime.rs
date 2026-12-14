@@ -310,6 +310,31 @@ fn pressure_trims_idle_pool_without_touching_held_outputs() {
     });
 }
 
+fn recycling_does_not_wait_for_pinned_outputs() {
+    with_fixture(|Fixture { device, queue, cache, kernel, values, .. }| {
+        let pool = run::pool();
+        let runner = run::create_owned(Some(&pool), device, queue, cache, kernel);
+        let held = settled(&runner, values);
+        let Some(Value::Floats(1, placeholder)) = held.resident.as_ref() else { panic!("no resident output"); };
+        let (buffer, _, valid, unpin) = run::pin(placeholder).expect("pin");
+        let length = b::buffer_size(&buffer);
+        let readbacks = run::private::readback_bytes(&runner);
+        drop(held);
+
+        for _ in 0..8 {
+            assert!(run::recycled(&pool, device, length).is_none());
+            assert!(valid());
+        }
+        assert_eq!(run::private::readback_bytes(&runner), readbacks);
+        unpin();
+        let (returned, _) = run::recycled(&pool, device, length).expect("recycle after unpin");
+        assert_eq!(b::buffer_id(&returned), b::buffer_id(&buffer));
+        b::destroy_buffer(&returned).unwrap();
+        run::close(&runner, true);
+        run::close_pool(&pool);
+    });
+}
+
 fn evicted_and_pinned_holders() {
     with_fixture(|Fixture { device, queue, cache, kernel, values, .. }| {
         let pool = run::pool();
@@ -395,6 +420,7 @@ pub const CASES: &[(&str, fn())] = &[
         ("clobber_and_idle_ageing", clobber_and_idle_ageing),
         ("native_free_budget_size_classes", native_free_budget_size_classes),
         ("pressure_trims_idle_pool_without_touching_held_outputs", pressure_trims_idle_pool_without_touching_held_outputs),
+        ("recycling_does_not_wait_for_pinned_outputs", recycling_does_not_wait_for_pinned_outputs),
         ("evicted_and_pinned_holders", evicted_and_pinned_holders),
         ("slot_shrink_hysteresis", slot_shrink_hysteresis),
         ("failed_table_upload_retries", failed_table_upload_retries),
