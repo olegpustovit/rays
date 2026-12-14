@@ -148,6 +148,7 @@ crates/flow_sop/nodes/volume_advect_points.rays	1	0
 crates/flow_sop/nodes/volume_attribute_from_volume.rays	1	0
 crates/flow_sop/nodes/volume_create.rays	1	0
 crates/flow_sop/nodes/volume_flow_map.rays	1	0
+crates/flow_sop/nodes/volume_ink_particles.rays	1	0
 crates/flow_sop/nodes/volume_map.rays	1	0
 crates/flow_sop/nodes/volume_mix.rays	1	0
 crates/flow_sop/nodes/volume_resample.rays	1	0
@@ -195,6 +196,7 @@ sketches/heavy_ink_puff46.rays	1	0
 sketches/hero_ui.rays	0	0
 sketches/ink_dark.rays	0	0
 sketches/ink_drop.rays	0	0
+sketches/ink_particles_show.rays	0	0
 sketches/ink_plume.rays	0	0
 sketches/ink_two_colour.rays	0	0
 sketches/isogrid.rays	0	0
