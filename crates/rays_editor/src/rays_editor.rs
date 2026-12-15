@@ -638,6 +638,10 @@ pub mod workspace {
     /// per frame), path traced or, with `raster`, through the viewport's raster renderer.
     #[allow(clippy::too_many_arguments)]
     pub fn render_scene_frames(camera: Option<&str>, size: Option<(i64, i64)>, width: Option<i64>, samples: Option<i64>, frame: i64, frames: i64, raster: bool, path: &str, doc: &workspace_doc::T) -> Result<(), Diagnostic> {
+        render_scene_frames_with_tiles(camera, size, width, samples, frame, frames, raster, None, path, doc)
+    }
+
+    pub fn render_scene_frames_with_tiles(camera: Option<&str>, size: Option<(i64, i64)>, width: Option<i64>, samples: Option<i64>, frame: i64, frames: i64, raster: bool, tile_size: Option<(i64, i64)>, path: &str, doc: &workspace_doc::T) -> Result<(), Diagnostic> {
         use editor_document::{kind_graph as kg, objects};
         use rays::scene3::walk;
         use rays_pathtracer::rays_pathtracer as trace;
@@ -691,10 +695,19 @@ pub mod workspace {
             if frame < 0 || width <= 0 || height <= 0 || samples <= 0 {
                 return Err(fail("Frame must be nonnegative. Dimensions and sample count must be positive.".into()));
             }
-            // The tiled film stores pixel indices as float32.
-            if width.checked_mul(height).is_none_or(|pixels| pixels > 1 << 24) {
-                return Err(fail("Path-traced film supports up to 16,777,216 pixels.".into()));
+            let oversized = width.checked_mul(height).is_none_or(|pixels| pixels > 1 << 24);
+            let tile_size = tile_size.or_else(|| (!raster && oversized).then_some((3840, 2160)));
+            if raster && (oversized || tile_size.is_some()) {
+                return Err(fail("Render tiles require a path-traced scene.".into()));
             }
+            if let Some((w, h)) = tile_size {
+                let whole = trace::FilmTile { full_width: width, full_height: height, x: 0, y: 0 };
+                if !whole.contains(w.min(width), h.min(height))
+                    || w.checked_mul(h).is_none_or(|pixels| pixels > 1 << 24) {
+                    return Err(fail("Invalid tile size or full-film extent.".into()));
+                }
+            }
+            let initial_extent = tile_size.map_or((width, height), |(w,h)| (w.min(width), h.min(height)));
             editor.extra.renderer = crate::editor_renderer::empty();
             editor.offline = true;
             // A seek does not step carried state, so cook every frame from 0 (a stateful solver steps once
@@ -718,7 +731,7 @@ pub mod workspace {
                 _ => return Err(fail("RAYS_RENDER_CHECKPOINT_EVERY requires one path-traced still and a positive sample count.".into())),
             };
             let batch = (1..=max_batch).rev().find(|n| samples % n == 0 && checkpoint_every.is_none_or(|step| step % n == 0));
-            let checkpoints = checkpoint_every.map(|interval| {
+            let checkpoints = checkpoint_every.filter(|_| tile_size.is_none()).map(|interval| {
                 let source = workspace_doc::to_text(doc)?;
                 let wavefront = std::env::var_os("RAYS_PT_WAVEFRONT");
                 let density_texture = std::env::var_os("RAYS_PT_VOLUME_TEXTURE");
@@ -815,6 +828,9 @@ pub mod workspace {
                     eprintln!("render frame={frame} released_solver_scratch_bytes={released}");
                 }
             }
+            if tile_size.is_some() && crate::film_grade::enabled(core.doc.root.film) {
+                return Err(fail("Film bloom and grain must be applied after assembling render tiles.".into()));
+            }
             let options = trace::CreateOptions {
                 spp: batch, bounces: Some(core.doc.root.bounces),
                 exposure: Some(2f64.powf(core.doc.root.film.exposure)),
@@ -830,7 +846,7 @@ pub mod workspace {
             // One tracer serves the sequence: creating it compiles its kernels, so each written frame
             // only installs its geometry, lights, World and medium and restarts accumulation.
             if tracer_slot.is_none() {
-                tracer_slot = Some(trace::create(&options, width, height, &scene_input).map_err(fail)?);
+                tracer_slot = Some(trace::create(&options, initial_extent.0, initial_extent.1, &scene_input).map_err(fail)?);
                 RENDER_TARGETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if profiling.is_some() {
                     eprintln!("render samples_per_batch={}", batch.unwrap_or(1));
@@ -842,36 +858,42 @@ pub mod workspace {
                 trace::replace_mesh(tracer, &mesh)?;
                 trace::set_lights(tracer, &scene_input.lights)?;
                 trace::set_world(tracer, walk::world(scene).as_ref())?;
+                if let Some((tile_width, tile_height)) = tile_size {
+                    let mut film = crate::offline_film::Rows::new(path, width, height)?;
+                    let started = std::time::Instant::now();
+                    let checkpoint_source = checkpoint_every.map(|_| {
+                        workspace_doc::to_text(doc).map_err(|e| rays_diagnostic::to_string(&e))
+                    }).transpose()?;
+                    for y in (0..height).step_by(tile_height as usize) {
+                        for x in (0..width).step_by(tile_width as usize) {
+                            let w = tile_width.min(width - x);
+                            let h = tile_height.min(height - y);
+                            let tile = trace::FilmTile { full_width: width, full_height: height, x, y };
+                            trace::set_film_tile(tracer, w, h, tile)?;
+                            let saved = checkpoint_every.zip(checkpoint_source.as_ref()).map(|(interval, source)| {
+                                let wavefront = std::env::var_os("RAYS_PT_WAVEFRONT");
+                                let density_texture = std::env::var_os("RAYS_PT_VOLUME_TEXTURE");
+                                crate::render_checkpoint::Checkpoints::new(std::path::Path::new(path), interval,
+                                    (source, &doc.import_sources, camera_id, w, h, samples, frame, batch, wavefront, density_texture, tile))
+                                    .map_err(|e| format!("prepare render checkpoint: {e}"))
+                            }).transpose()?;
+                            trace_offline_samples(tracer, &camera, samples, saved.as_ref())?;
+                            film.put(x, y, w, &rays::image::pixels(&trace::image(tracer))?)?;
+                            eprintln!("render frame={frame} tile={x},{y},{w},{h} samples={samples}");
+                        }
+                    }
+                    film.save_png(path)?;
+                    if profiling.is_some() {
+                        eprintln!("render frame={frame} samples={samples} trace_wall_ms={:.3}", started.elapsed().as_secs_f64() * 1000.);
+                    }
+                    if volume.is_some() && frame + 1 < first + frames {
+                        trace::set_scene_volume(tracer, None)?;
+                    }
+                    return Ok(());
+                }
                 trace::reset(tracer);
-                if let Some(checkpoints) = &checkpoints {
-                    trace::enable_checkpoints(tracer)?;
-                    if let Some((count, data)) = checkpoints.latest(samples).map_err(|e| format!("load render checkpoint: {e}"))? {
-                        trace::restore_checkpoint(tracer, &camera, count, &data)?;
-                        eprintln!("render resumed_samples={count}");
-                    }
-                }
                 let started = std::time::Instant::now();
-                let report = std::env::var_os("RAYS_RENDER_PROGRESS").is_some();
-                let mut progress = -1;
-                while trace::samples(tracer) < samples {
-                    trace::render(tracer, &camera)?;
-                    trace::flush(tracer)?;
-                    let count = trace::samples(tracer);
-                    if let Some(checkpoints) = &checkpoints {
-                        if count < samples && count % checkpoints.interval == 0 {
-                            checkpoints.save(count, &trace::checkpoint(tracer)?)
-                                .map_err(|e| format!("save render checkpoint: {e}"))?;
-                            eprintln!("render checkpoint_samples={count}");
-                        }
-                    }
-                    if report {
-                        let percent = 100 * count / samples;
-                        if percent / 5 != progress {
-                            progress = percent / 5;
-                            eprintln!("RAYS_PROGRESS {percent}");
-                        }
-                    }
-                }
+                trace_offline_samples(tracer, &camera, samples, checkpoints.as_ref())?;
                 if profiling.is_some() {
                     eprintln!("render frame={frame} samples={samples} trace_wall_ms={:.3}", started.elapsed().as_secs_f64() * 1000.);
                 }
@@ -923,6 +945,42 @@ pub mod workspace {
         })();
         editor_loop::close(&editor);
         result
+    }
+
+    fn trace_offline_samples(
+        tracer: &mut rays_pathtracer::rays_pathtracer::PathTracer, camera: &rays::camera::Camera,
+        samples: i64, checkpoints: Option<&crate::render_checkpoint::Checkpoints>,
+    ) -> Result<(), String> {
+        use rays_pathtracer::rays_pathtracer as trace;
+        if let Some(checkpoints) = checkpoints {
+            trace::enable_checkpoints(tracer)?;
+            if let Some((count, data)) = checkpoints.latest(samples).map_err(|e| format!("load render checkpoint: {e}"))? {
+                trace::restore_checkpoint(tracer, camera, count, &data)?;
+                eprintln!("render resumed_samples={count}");
+            }
+        }
+        let report = std::env::var_os("RAYS_RENDER_PROGRESS").is_some();
+        let mut progress = -1;
+        while trace::samples(tracer) < samples {
+            trace::render(tracer, camera)?;
+            trace::flush(tracer)?;
+            let count = trace::samples(tracer);
+            if let Some(checkpoints) = checkpoints {
+                if count < samples && count % checkpoints.interval == 0 {
+                    checkpoints.save(count, &trace::checkpoint(tracer)?)
+                        .map_err(|e| format!("save render checkpoint: {e}"))?;
+                    eprintln!("render checkpoint_samples={count}");
+                }
+            }
+            if report {
+                let percent = 100 * count / samples;
+                if percent / 5 != progress {
+                    progress = percent / 5;
+                    eprintln!("RAYS_PROGRESS {percent}");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Export a draw graph (the first by default) through `Sketch::export_state`. Each invocation

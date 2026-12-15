@@ -222,6 +222,7 @@ pub struct PathTracer {
     sphere_pack: Option<(b::Library, b::Pipeline)>,
     wavefront: Option<crate::wavefront::Scratch>,
     wavefront_mode: WavefrontMode,
+    film_tile: Option<FilmTile>,
     /// device mesh updates refit in place
     pub refits: i64,
     /// the last frame accumulated, so the film is a preview's history
@@ -680,6 +681,24 @@ pub struct CreateOptions {
     pub profile: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FilmTile {
+    pub full_width: i64,
+    pub full_height: i64,
+    pub x: i64,
+    pub y: i64,
+}
+
+impl FilmTile {
+    pub fn contains(self, width: i64, height: i64) -> bool {
+        self.x >= 0 && self.y >= 0
+            && width > 0 && height > 0
+            && self.x.checked_add(width).is_some_and(|right| right <= self.full_width)
+            && self.y.checked_add(height).is_some_and(|bottom| bottom <= self.full_height)
+            && self.full_width.checked_mul(self.full_height).is_some_and(|n| n <= i32::MAX as i64)
+    }
+}
+
 fn create_tracer(o: &CreateOptions, width: i64, height: i64, scene_: &Scene) -> Result<PathTracer, String> {
     if width <= 0 || height <= 0 {
         return Err("path tracer size must be positive".to_string());
@@ -723,6 +742,7 @@ fn create_tracer(o: &CreateOptions, width: i64, height: i64, scene_: &Scene) -> 
             strand_pack: None,
             sphere_pack: None,
             wavefront: None,
+            film_tile: None,
             wavefront_mode: WavefrontMode::from_override(std::env::var("RAYS_PT_WAVEFRONT").ok().as_deref()),
             refits: 0,
             from_accum: false,
@@ -1377,6 +1397,17 @@ pub fn resize(t: &mut PathTracer, width: i64, height: i64) -> Result<(), String>
     }
 }
 
+/// Start a different window of the offline film while keeping the installed scene and kernels.
+pub fn set_film_tile(t: &mut PathTracer, width: i64, height: i64, tile: FilmTile) -> Result<(), String> {
+    if !tile.contains(width, height) {
+        return Err("path tracer tile is outside the full film".into());
+    }
+    reset(t);
+    resize(t, width, height)?;
+    t.film_tile = Some(tile);
+    Ok(())
+}
+
 /// The editor can keep displaying a film while its last GPU band finishes.
 pub fn try_resize(t: &mut PathTracer, width: i64, height: i64) -> Result<bool, String> {
     if width <= 0 || height <= 0 {
@@ -1473,6 +1504,7 @@ fn lisp_facts(t: &PathTracer) -> lisp_kernel::Facts {
         None => 1,
     };
     lisp_kernel::Facts {
+        film_tile: t.film_tile.is_some(),
         spp: t.spp,
         bounces: t.bounces,
         round_samples: t.round_samples,
@@ -1541,7 +1573,9 @@ fn lisp_words(t: &PathTracer, camera: &Camera, fov: f64, lo: i64, hi: i64) -> Ve
     let v3 = |v: vec3::T| vec![v.x, v.y, v.z];
     let rgb = |c: &LinearColor| vec![c.r, c.g, c.b];
     let zero = vec![0., 0., 0.];
-    let aspect = t.width as f64 / t.height as f64;
+    let aspect = t.film_tile.map_or(t.width as f64 / t.height as f64, |tile| {
+        tile.full_width as f64 / tile.full_height as f64
+    });
     let (forward, right, up) = frame_data::axes(camera);
     let previous: Option<(Camera, f64)> = t.history_camera.as_ref().and_then(|p| camera_fov(p).ok().map(|f| (p.clone(), f)));
     let axis = |k: &dyn Fn((vec3::T, vec3::T, vec3::T)) -> vec3::T| match &previous {
@@ -1618,6 +1652,14 @@ fn lisp_words(t: &PathTracer, camera: &Camera, fov: f64, lo: i64, hi: i64) -> Ve
         ("width", vec![t.width as f64]),
         ("height", vec![t.height as f64]),
     ];
+    if let Some(tile) = t.film_tile {
+        result.extend([
+            ("filmw", vec![tile.full_width as f64]),
+            ("filmh", vec![tile.full_height as f64]),
+            ("filmx", vec![tile.x as f64]),
+            ("filmy", vec![tile.y as f64]),
+        ]);
+    }
     if let Some(volume) = &t.volume {
         let v = &volume.description;
         result.extend([

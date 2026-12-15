@@ -622,8 +622,8 @@ mod png {
         crc ^ 0xffff_ffff
     }
 
-    fn adler(data: &[u8]) -> u32 {
-        let (mut a, mut b) = (1u32, 0u32);
+    fn adler_update(checksum: u32, data: &[u8]) -> u32 {
+        let (mut a, mut b) = (checksum & 65535, checksum >> 16);
         // After 5552 bytes, even all 255s keep both unreduced sums within u32.
         for chunk in data.chunks(5552) {
             for &c in chunk {
@@ -665,7 +665,7 @@ mod png {
             z.extend_from_slice(&raw[p..p + n]);
             p += n;
         }
-        add_u32(&mut z, adler(&raw));
+        add_u32(&mut z, adler_update(1, &raw));
         let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
         let mut ihdr = Vec::new();
         add_u32(&mut ihdr, width as u32);
@@ -676,6 +676,65 @@ mod png {
         chunk(&mut out, "IEND", &[]);
         out
     }
+
+    pub fn encode_rows(
+        mut out: impl std::io::Write, width: u32, height: u32,
+        mut read: impl FnMut(&mut [u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let mut encoded = Vec::with_capacity(65555);
+        let mut row = vec![0; width as usize * 4 + 1];
+        let mut ihdr = Vec::new();
+        add_u32(&mut ihdr, width);
+        add_u32(&mut ihdr, height);
+        ihdr.extend_from_slice(b"\x08\x06\x00\x00\x00");
+        out.write_all(b"\x89PNG\r\n\x1a\n")?;
+        chunk(&mut encoded, "IHDR", &ihdr);
+        chunk(&mut encoded, "IDAT", &[0x78, 0x01]);
+        out.write_all(&encoded)?;
+        let mut checksum = 1;
+        let mut block = Vec::with_capacity(65544);
+        for y in 0..height {
+            read(&mut row[1..])?;
+            checksum = adler_update(checksum, &row);
+            let mut pieces = row.chunks(65535).peekable();
+            while let Some(bytes) = pieces.next() {
+                let last = y + 1 == height && pieces.peek().is_none();
+                block.clear();
+                block.push(u8::from(last));
+                let length = bytes.len() as u16;
+                block.extend_from_slice(&length.to_le_bytes());
+                block.extend_from_slice(&(!length).to_le_bytes());
+                block.extend_from_slice(bytes);
+                if last {
+                    add_u32(&mut block, checksum);
+                }
+                encoded.clear();
+                chunk(&mut encoded, "IDAT", &block);
+                out.write_all(&encoded)?;
+            }
+        }
+        encoded.clear();
+        chunk(&mut encoded, "IEND", &[]);
+        out.write_all(&encoded)
+    }
+
+}
+
+/// Save a full image from sequential RGBA8 rows with only a row and a PNG chunk in memory.
+pub fn save_png_rows(
+    path: &str, width: u32, height: u32, read: impl FnMut(&mut [u8]) -> std::io::Result<()>,
+) -> Result<(), String> {
+    use std::io::{BufWriter, Write};
+    if width == 0 || height == 0 || width > 0x7fff_ffff || height > 0x7fff_ffff {
+        return Err("Invalid PNG dimensions.".into());
+    }
+    let read = std::cell::RefCell::new(read);
+    write_atomic(path, &|temporary| {
+        let output = std::fs::File::create(temporary).map_err(|e| e.to_string())?;
+        let mut output = BufWriter::new(output);
+        png::encode_rows(&mut output, width, height, |row| (read.borrow_mut())(row))
+            .and_then(|_| output.flush()).map_err(|e| e.to_string())
+    })
 }
 
 // ---------------------------------------------------------------------------------------------

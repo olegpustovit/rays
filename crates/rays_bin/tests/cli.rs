@@ -313,6 +313,110 @@ fn gpu_cli_scene_checkpoint_matches_uninterrupted_render() {
 }
 
 #[test]
+fn gpu_cli_tile_matches_full_film_with_depth_of_field() {
+    let dir = std::env::temp_dir().join(format!("rays-cli-tile-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("tile.rays");
+    std::fs::write(&source, r#"(workspace tile
+      (graph mesh :context sop (sop/box))
+      (graph scene :context scene
+        (let* [camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0] :aperture 0.05)
+               box (scene/geometry (ref mesh))
+               key (scene/light :name "key" :translate [2.0 3.0 2.0])]
+          (scene/root (scene/merge box camera key) :camera camera :renderer "Path traced" :bounces 1))))"#).unwrap();
+    let render = |name, tiled| {
+        let png = dir.join(format!("{name}.png"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rays"));
+        command.current_dir(root()).arg("render").arg(&source)
+            .args(["--camera", "main", "--size", "32x32", "--samples", "2", "-o"]).arg(&png)
+            .env("RAYS_RENDER_MAX_BATCH", "1").env("RAYS_RENDER_CHECKPOINT_EVERY", "1")
+            .env("RAYS_PT_WAVEFRONT", "0");
+        if tiled { command.args(["--tile-size", "16x16"]); }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        std::fs::read_dir(&dir).unwrap().map(Result::unwrap).filter_map(|entry| {
+            let file = entry.file_name();
+            let file = file.to_string_lossy();
+            (file.starts_with(&format!("{name}.png.")) && file.ends_with(".1.accum"))
+                .then(|| std::fs::read(entry.path()).unwrap())
+        }).collect::<Vec<_>>()
+    };
+    let full = render("full", false);
+    let mut tiles = render("tiles", true);
+    let block = 16 * 16 * 16;
+    assert_eq!(full.len(), 1);
+    assert_eq!(full[0].len(), block * 4);
+    assert_eq!(tiles.len(), 4);
+    assert_ne!(&full[0][..block], &full[0][3 * block..]);
+    let mut expected = full[0].chunks_exact(block).map(<[u8]>::to_vec).collect::<Vec<_>>();
+    expected.sort();
+    tiles.sort();
+    assert!(tiles == expected, "cropped rays changed the tile's linear film");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn png_stored_scanlines(data: &[u8]) -> Vec<u8> {
+    let mut deflate = Vec::new();
+    let mut next = 8;
+    while next < data.len() {
+        let len = u32::from_be_bytes(data[next..next + 4].try_into().unwrap()) as usize;
+        if &data[next + 4..next + 8] == b"IDAT" {
+            deflate.extend_from_slice(&data[next + 8..next + 8 + len]);
+        }
+        next += len + 12;
+    }
+    let mut rows = Vec::new();
+    let mut at = 2;
+    loop {
+        let flag = deflate[at];
+        assert!(flag <= 1, "Rays PNG must use stored blocks");
+        let len = u16::from_le_bytes(deflate[at + 1..at + 3].try_into().unwrap());
+        let complement = u16::from_le_bytes(deflate[at + 3..at + 5].try_into().unwrap());
+        assert_eq!(len, !complement);
+        let end = at + 5 + len as usize;
+        rows.extend_from_slice(&deflate[at + 5..end]);
+        if flag == 1 { return rows; }
+        at = end;
+    }
+}
+
+#[test]
+fn gpu_cli_tile_assembles_partial_edges_without_changing_pixels() {
+    let dir = std::env::temp_dir().join(format!("rays-cli-buckets-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("buckets.rays");
+    std::fs::write(&source, r#"(workspace buckets
+      (graph mesh :context sop (sop/box))
+      (graph film :context material (material/film :vignette 0.3))
+      (graph scene :context scene
+        (let* [camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0] :aperture 0.05)
+               box (scene/geometry (ref mesh))]
+          (scene/root (scene/merge box camera) :camera camera :film (ref film) :renderer "Path traced"
+            :width 31 :height 23 :bounces 1))))"#).unwrap();
+    let render = |name, tile: bool| {
+        let png = dir.join(format!("{name}.png"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rays"));
+        command.current_dir(root()).arg("render").arg(&source).args(["--camera", "main", "--samples", "1", "-o"])
+            .arg(&png).env("RAYS_PT_WAVEFRONT", "0");
+        if tile { command.args(["--tile-size", "17x13"]); }
+        let out = command.output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        if tile {
+            assert_eq!(log.matches(" tile=").count(), 4, "{log}");
+        }
+        let data = std::fs::read(&png).unwrap();
+        assert_eq!(&data[16..24], &[0, 0, 0, 31, 0, 0, 0, 23]);
+        png_stored_scanlines(&data)
+    };
+    let full = render("full", false);
+    assert!(full[1..125].chunks_exact(4).any(|p| p != &full[1..5]));
+    assert!(full == render("buckets", true), "assembled render changes display pixels");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn gpu_cli_render_scene_sequence_raster_and_traced() {
     // --frames writes numbered PNGs from one cook session; --raster uses the viewport renderer.
     let dir = std::env::temp_dir().join(format!("rays-cli-seq-{}", std::process::id()));

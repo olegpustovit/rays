@@ -38,6 +38,7 @@ pub mod preset_viewport;
 pub mod rays_editor;
 pub mod editor_renderer;
 mod render_checkpoint;
+mod offline_film;
 pub mod schedule;
 pub mod selection;
 pub mod source_file;

@@ -129,7 +129,9 @@ pub fn table_types(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
 }
 
 fn inputs(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
-    uniforms().into_iter().chain(table_types(f)).chain(f.volume.then(|| [
+    uniforms().into_iter().chain(table_types(f))
+        .chain(f.film_tile.then_some([("filmw", Ty::Int), ("filmh", Ty::Int), ("filmx", Ty::Int), ("filmy", Ty::Int)]).into_iter().flatten())
+        .chain(f.volume.then(|| [
         ("volres", Ty::Vec3),
         ("volorigin", Ty::Vec3),
         ("volsize", Ty::Vec3),
@@ -190,6 +192,7 @@ pub fn width(ty: &Ty) -> i64 {
 /// The scene facts a kernel set is specialized on; equal facts share one compiled set.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Facts {
+    pub film_tile: bool,
     pub spp: i64,
     pub bounces: i64,
     pub round_samples: i64,
@@ -275,9 +278,14 @@ fn text_set(f: &Facts, preview_set: bool, wave: bool) -> Result<String, String> 
     } else {
         String::new()
     };
+    let (film_w, film_h, film_x, film_y) = if f.film_tile {
+        ("filmw", "filmh", "filmx", "filmy")
+    } else {
+        ("width", "height", "0", "0")
+    };
     let uniforms = |preview: bool, (metallic, emissive, round)| {
         format!(
-            "{{:eye eye :lens {} :fwd fwd :rgt rgt :up up :tan-half tanhalf :aspect aspect :focus focus :width width :height height :spp {} :bounces {} :frame frame :sky sky :ground ground :panels {} :lights {} :world {} :background {} :map-w {} :map-h {} :bg bg :sun-dir sundir :sun-cos suncos :sun-rad sunrad :sun-pdf {} :round-samples {} :preview {} :bsdf-only {} :instanced {} :colored {} :textured {} :lone {} :sphere-base spherebase :metallic {} :emissive {} :round {} :motion {} :inst-rows {} :strand-base strandbase{medium}}}",
+            "{{:eye eye :lens {} :fwd fwd :rgt rgt :up up :tan-half tanhalf :aspect aspect :focus focus :width width :height height :film-w {film_w} :film-h {film_h} :film-x {film_x} :film-y {film_y} :spp {} :bounces {} :frame frame :sky sky :ground ground :panels {} :lights {} :world {} :background {} :map-w {} :map-h {} :bg bg :sun-dir sundir :sun-cos suncos :sun-rad sunrad :sun-pdf {} :round-samples {} :preview {} :bsdf-only {} :instanced {} :colored {} :textured {} :lone {} :sphere-base spherebase :metallic {} :emissive {} :round {} :motion {} :inst-rows {} :strand-base strandbase{medium}}}",
             if preview { "0." } else { "lens" },
             if preview { 1 } else { f.spp },
             if preview { 1 } else { f.bounces },
@@ -359,7 +367,7 @@ fn text_set(f: &Facts, preview_set: bool, wave: bool) -> Result<String, String> 
         vec![
             kernel("(pixel : int) (slot : int)", "trace", format!("(accumulate-pixel u lo hi {clear} {args} accum slot pixel)")),
             kernel(default, "geometry", "(primary-geo u pixel)".to_string()),
-            kernel(default, "resolve", format!("(resolve-accum (array/nth accum (array/nth order pixel)) exposure {clear} count grade contrast saturation vignette tint pixel width height)")),
+            kernel(default, "resolve", format!("(resolve-accum (array/nth accum (array/nth order pixel)) exposure {clear} count grade contrast saturation vignette tint (film-pixel pixel width {film_w} {film_x} {film_y}) {film_w} {film_h})")),
         ]
     };
     let declarations: Vec<String> = inputs(f).chain(wave.then(wave_inputs).into_iter().flatten())
@@ -519,6 +527,7 @@ pub fn check_sketch() -> Result<(), String> {
 
 fn check_sketch_here() -> Result<(), String> {
     let f = Facts {
+        film_tile: false,
         spp: 1,
         bounces: 5,
         round_samples: 4,

@@ -23,7 +23,7 @@
 
 ; First sample starts at the original pixel seed. Later samples continue the prior path's PCG stream.
 (defn wf-generate :context value [(path : (array vec4)) (u : $uniform) (sample : int) (slot : int) (pixel : int)]
-  (let* [rng (if (int/eq sample 0) (pixel-seed pixel u.frame) (wf-read-rng path slot))
+  (let* [rng (if (int/eq sample 0) (pixel-seed (film-pixel pixel u.width u.film-w u.film-x u.film-y) u.frame) (wf-read-rng path slot))
          cam (sample-ray u rng (int/mod pixel u.width) (int/div pixel u.width))$hero-draw]
     (wf-pack {:rng $hero-rng :o cam.o :d cam.d :thr [1. 1. 1.] :rad [0. 0. 0.] :ind [0. 0. 0.]
               :cov 0. :last-pdf 0. :b 0 :alive true$phase-init} cam.time)))

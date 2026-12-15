@@ -55,6 +55,11 @@
 (defn world-dir :context value [(u : float) (v : float)]
   (let* [phi (* (- u 0.5) 6.28318530717959) theta (* v 3.14159265358979) s (sin theta)]
     [(* s (sin phi)) (cos theta) (- 0. (* s (cos phi)))]))
+(defn film-pixel :context value [(pixel : int) (stride : int) (full-width : int) (x : int) (y : int)]
+  (if (and (int/eq stride full-width) (and (int/eq x 0) (int/eq y 0)))
+    pixel
+    (int/add (int/mul (int/add (int/div pixel stride) y) full-width)
+             (int/add (int/mod pixel stride) x))))
 ; The per-pixel PCG state of trace_pixel: (pixel + 1) * 0x9E3779B9 ^ (frame + 1) * 0x85EBCA6B, then two discarded draws.
 (defn pixel-seed :context value [(pixel : int) (frame : int)]
   (let* [s (int/xor (int/and (int/mul (int/add pixel 1) 2654435769) 4294967295)

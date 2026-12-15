@@ -1,5 +1,6 @@
 //! Owned RGBA images: a sketch-level handle over `runtime_resources::Image`.
 use rays_math::color;
+pub use runtime_resources::save_png_rows;
 use runtime_resources::image as Resource;
 use std::cell::Cell;
 use std::rc::Rc;
