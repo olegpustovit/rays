@@ -557,7 +557,7 @@ const OFFLINE_ALLOCATION_SKETCH: &str = r#"(workspace allocation
       (graph mesh :context sop (sop/box))
       (graph lighting :context world (world/gradient))
       (graph settings :context settings
-        (settings/config :offline_host_mib 1 :offline_min_spp 4 :offline_noise_percent 0.001 :offline_checkpoint_spp CHECKPOINT_SPP :offline_allocation "pixel"))
+        (settings/config :offline_host_mib 1 :offline_min_spp 4 :offline_noise_percent 21.0 :offline_checkpoint_spp CHECKPOINT_SPP :offline_allocation "pixel"))
       (graph scene :context scene
         (let* [camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0])
                box (scene/geometry (ref mesh))
@@ -641,8 +641,8 @@ fn gpu_cli_offline_resume_recovers_noise_and_pixels_after_corruption() {
     };
     let prior = std::fs::read(checkpoint(".16.film")).unwrap();
     const PIXELS: usize = 24 * 20;
-    assert_eq!(prior.len(), 41 + PIXELS * 36);
-    let frozen = prior[41 + PIXELS * 32..].chunks_exact(4)
+    assert_eq!(prior.len(), 41 + PIXELS * 68);
+    let frozen = prior[41 + PIXELS * 32..41 + PIXELS * 36].chunks_exact(4)
         .filter(|bytes| f32::from_le_bytes((*bytes).try_into().unwrap()) > 0.).count();
     assert!(frozen > 0 && frozen < PIXELS, "{frozen} pixels frozen at the checkpoint");
     let complete = checkpoint(".24.complete.film");
