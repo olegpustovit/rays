@@ -89,10 +89,8 @@
    (solid : (array float)) (dt : float) (buoyancy : float) (confinement : float) (sweeps : int) (tier_b : bool) (cubic : bool)
    (open_top : bool) (cooling : float) (dissipation : float)
    (turbulence : float) (turbulence_scale : float) (time : float)]
-  (let* [masked (fluid_has_solids solid)
-         has_solid_grid (int/gt (array/count solid) 0)
-         velocity (smoke_solve_velocity v source solid dt buoyancy confinement sweeps tier_b cubic open_top turbulence turbulence_scale time masked has_solid_grid)]
-    (smoke_transport_f32 v source velocity solid masked has_solid_grid dt tier_b cubic open_top cooling dissipation)))
+  (smoke_solve_step_with_storage v source solid dt buoyancy confinement sweeps tier_b cubic
+    open_top cooling dissipation turbulence turbulence_scale time false))
 
 (defn smoke_solve_step_with_storage :context value
   [(v : {:nx int :ny int :nz int :origin vec3 :size vec3 :velocity (array vec3)

@@ -19,11 +19,22 @@ fn netwerk_view(name: &str, zoom: f64) {
 
 fn view(name: &str, sketch: Option<&str>, zoom: f64) {
     if !common::gpu() { return; }
+    let start = std::time::Instant::now();
+    let note = |step: &str| {
+        if let Some(path) = std::env::var_os("RAYS_ATLAS_TRACE") {
+            use std::io::Write;
+            let mut out = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+            writeln!(out, "{name} {step}: {:?}", start.elapsed()).unwrap();
+        }
+    };
+    note("started");
     let (_, lowered) = match sketch { Some(sketch) => atlas::fixture_of(sketch, zoom), None => atlas::fixture(zoom) };
+    note("lowered");
     let ws = wg::create(None);
     wg::qualification(&ws);
     let prepared = drawing::prepare(&drawing::PrepareOptions { gpu: Some(wg::config(&ws, true)), states: lowered.states.clone(), ..Default::default() },
                                     &lowered.evaluated.plan, &atlas::result(&lowered, "picture")).unwrap();
+    note("prepared");
     let state = e::create_state();
     let size = (960, 640);
     let c = canvas::create(size.0, size.1).unwrap();
@@ -36,11 +47,19 @@ fn view(name: &str, sketch: Option<&str>, zoom: f64) {
             canvas::render(None, &c, &scene).unwrap();
         });
         wg::frame(&ws, None);
+        note(&format!("frame {k}"));
     };
     for k in 1..=8 { frame(k); }
     let before = wg::image_stats(&ws).0;
     for k in 9..=12 { frame(k); }
     let after = wg::image_stats(&ws).0;
+    let path = format!("{}/../../fixtures/source_atlas/{name}.png", env!("CARGO_MANIFEST_DIR"));
+    if std::env::var("RAYS_UPDATE_FIXTURES").as_deref() == Ok("1") { canvas::save_png(&c, &path).unwrap(); }
+    let actual = canvas::pixels(&c).unwrap();
+    note("pixels captured");
+    canvas::destroy(&c).unwrap();
+    wg::close(&ws);
+    note("workspace closed");
     // the Source Atlas sheet reads each of its 96 label slots' owner on the host, twice (a word
     // each): the owners array itself stays on the device; no other sketch reads a word
     let labels = if sketch.is_none() { 4 * 96 * 2 * 4 } else { 0 };
@@ -49,17 +68,12 @@ fn view(name: &str, sketch: Option<&str>, zoom: f64) {
     assert_eq!(after.buffer_creations, before.buffer_creations, "{name}: warm GPU buffer allocation");
     // a still camera: every resident region (the slot owners, the corners, their fused siblings) is held
     assert_eq!(after.resident_dispatches, before.resident_dispatches, "{name}: a still camera dispatched a region");
-    let path = format!("{}/../../fixtures/source_atlas/{name}.png", env!("CARGO_MANIFEST_DIR"));
-    if std::env::var("RAYS_UPDATE_FIXTURES").as_deref() == Ok("1") { canvas::save_png(&c, &path).unwrap(); }
     let golden = image::load(&path).unwrap();
     assert_eq!(image::dimensions(&golden), size);
     let expected = image::pixels(&golden).unwrap();
-    let actual = canvas::pixels(&c).unwrap();
     let changed = actual.iter().zip(expected.chunks_exact(4)).filter(|(a, b)| (a.r - b[0] as i64).abs().max((a.g - b[1] as i64).abs()).max((a.b - b[2] as i64).abs()) > 4).count();
     assert!(changed * 1000 < actual.len() * 5, "{name}: {changed} pixels differ by more than 4/255 (limit 0.5%)");
     image::destroy(&golden).unwrap();
-    canvas::destroy(&c).unwrap();
-    wg::close(&ws);
 }
 
 // A mark attribute that calls a local function whose captures follow a state (a camera) is still

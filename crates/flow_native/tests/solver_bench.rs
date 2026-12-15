@@ -33,7 +33,7 @@ fn native() -> (host::T, ogpu::Queue, gpu::Config) {
 
 fn root(source: &str, name: &str, gpu: gpu::Config) -> node::T {
     let forms = syntax::parse(source).unwrap();
-    let options = lower::Options { gpu, ..Default::default() };
+    let options = lower::Options { gpu, record: false, defer: true, ..Default::default() };
     let workspace = ok(lower::workspace(None, vec![], options, &forms));
     let graph = workspace.graphs.iter().find(|g| g.name == name).unwrap();
     lisp_sop::root(&workspace, graph).unwrap()
@@ -346,6 +346,7 @@ fn solver_source(solver: &str, [nx, ny, nz]: [i64; 3], sweeps: i64, tier_b: bool
 }
 
 fn check_solver(source: &str, factories: &[sop::edit_graph::Factory]) -> flow_check::workspace::Workspace {
+    let started = Instant::now();
     let forms = syntax::parse(source).unwrap();
     // Load the authored solvers and their volume primitives without unrelated SOP definitions.
     let solver = if source.contains("sop/ink_solve") {
@@ -362,19 +363,58 @@ fn check_solver(source: &str, factories: &[sop::edit_graph::Factory]) -> flow_ch
         include_str!("../../flow_sop/solvers/fluid.rays"),
         solver[0], solver[1],
     ].join("\n");
-    let library = syntax::parse(&library).unwrap();
+    let library = solver_dependencies(&forms, syntax::parse(&library).unwrap());
     let catalog = ok(flow_sop::catalog::of_factories(flow_sop::manifest::VERSION, &[], None, factories));
     let (checked, diagnostics) = flow_sop::catalog::check_workspace(flow_sop::operators::all(), false, Some(&library), &catalog, &forms);
+    sample_line(&format!("checked solver in {:?}", started.elapsed()));
     checked.unwrap_or_else(|| panic!("{diagnostics:?}"))
 }
 
+fn solver_dependencies(roots: &[syntax::Syntax], library: Vec<syntax::Syntax>) -> Vec<syntax::Syntax> {
+    use std::collections::{HashMap, HashSet};
+    use syntax::{Node, Syntax};
+
+    fn names(form: &Syntax, visit: &mut impl FnMut(&str)) {
+        match form.node {
+            Node::Sym(name) => visit(form.name(name)),
+            Node::Quote(_, body) => names(&form.child(body), visit),
+            _ => {
+                for &child in form.children() {
+                    names(&form.child(child), visit);
+                }
+            }
+        }
+    }
+
+    let declarations: HashMap<_, _> = library.iter().enumerate().map(|(index, form)| {
+        let name = form.child(form.children()[1]);
+        let Node::Sym(name) = name.node else { panic!("solver declaration name") };
+        (form.name(name), index)
+    }).collect();
+    let mut used = HashSet::new();
+    let mut pending = roots.to_vec();
+    while let Some(form) = pending.pop() {
+        names(&form, &mut |name| {
+            if let Some(&index) = declarations.get(name) {
+                if used.insert(index) {
+                    pending.push(library[index].clone());
+                }
+            }
+        });
+    }
+    library.into_iter().enumerate().filter_map(|(i, form)| used.contains(&i).then_some(form)).collect()
+}
+
 fn lower_solver(checked: &flow_check::workspace::Workspace, factories: Vec<sop::edit_graph::Factory>, gpu: gpu::Config) -> node::T {
+    let started = Instant::now();
     let options = lower::Options { gpu, record: false, defer: true, ..Default::default() };
     let workspace = ok(lower::of_checked(Some(factories), options, checked));
+    sample_line(&format!("lowered solver in {:?}", started.elapsed()));
     lisp_sop::root(&workspace, &workspace.graphs[0]).unwrap()
 }
 
 fn sparse_solver_case(solver: &str, halo: bool, all_active: bool) {
+    let started = Instant::now();
     use context::dependencies::{self as deps, Fact};
     let (host, _, config) = native();
     let smoke = solver == "smoke";
@@ -427,16 +467,21 @@ fn sparse_solver_case(solver: &str, halo: bool, all_active: bool) {
     let checked = check_solver(&source, &factories);
     let options = lower::Options { gpu: config, record: false, defer: true, ..Default::default() };
     let workspace = ok(lower::of_checked(Some(factories), options, &checked));
+    sample_line(&format!("sparse replay lowered in {:?}", started.elapsed()));
     let graph = &workspace.graphs[0];
+    sample_line("sparse graph selected");
     let port = flow_sop::port::Port { node: graph.root.unwrap(), path: "sparse_threshold".into() };
     let parameter = ok(flow_sop::network::parameter(&graph.network, &port));
+    sample_line(&format!("sparse field {} default {:?} current {:?}", parameter.fields[0].label, parameter.fields[0].default, parameter.fields[0].current));
     assert_eq!(parameter.fields[0].label, "Sparse threshold");
     assert_eq!(parameter.fields[0].default, param::Value::Float(-1.0));
     assert_eq!(parameter.fields[0].current, param::Value::Float(threshold));
     let root = lisp_sop::root(&workspace, graph).unwrap();
+    sample_line(&format!("sparse root ready at {:?}", started.elapsed()));
     let frames = if all_active { 2 } else { 3 };
     let mut sparse_session = session::create(8, 32 << 20).unwrap();
     let sparse: Vec<_> = (0..frames).map(|frame| {
+        sample_line(&format!("sparse replay starting frame {frame} at {:?}", started.elapsed()));
         let before = host::sparse_volume_dispatches(&host);
         let got = payload::volume(&cook(&mut sparse_session, &root, frame).payload).unwrap();
         if frame > 0 {
@@ -524,11 +569,13 @@ fn sparse_plume_bench(sparse: bool) {
         :sweeps 1 :dt 0.1 :buoyancy 0.1 {sparse_arg})))");
     let checked = check_solver(&source, &factories);
     let root = lower_solver(&checked, factories, config);
+    sample_line("plume root ready");
     let mut session = session::create(8, 2 << 30).unwrap();
     let mut gpu_samples = Vec::new();
     let mut wall_samples = Vec::new();
     // Frame zero starts the solver, and frame one first compiles the sparse variants.
     for frame in 0..12 {
+        sample_line(&format!("plume starting frame {frame}"));
         let start = Instant::now();
         let before = ogpu::gpu_timing(&queue);
         let sparse_before = host::sparse_volume_dispatches(&host);
@@ -610,7 +657,7 @@ fn ink_limited_parity() {
             ":dye (array/vec3 n [k (* k 0.5) 0.0])",
             ":dye (exact (grid_map s (fn [(p : vec3)] [(* k p.x) (* k p.y) (* k p.z)])))",
         );
-    solver_parity_source_shared("ink_limited", true, &source);
+    solver_parity_source("ink_limited", true, &source);
 }
 
 fn ink_limited_transport_native_parity() {
@@ -669,7 +716,7 @@ impl gpu::Backend for ParityBackend {
     }
 }
 
-fn solver_parity_source_shared(solver: &str, tier_b: bool, source: &str) {
+fn solver_parity_source(solver: &str, tier_b: bool, source: &str) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (host, _, mut config) = native();
     let backend = Arc::new(ParityBackend { native: config.backend.take().unwrap(), enabled: AtomicBool::new(false) });
@@ -692,31 +739,6 @@ fn solver_parity_source_shared(solver: &str, tier_b: bool, source: &str) {
         volume::materialise(&got).unwrap();
         frames.push((frame, want, got, host::stats(&host).resident_dispatches > before));
     }
-    session::close(&mut device_session);
-    host::close(&host);
-    assert_parity(solver, tier_b, frames);
-}
-
-fn solver_parity_source(solver: &str, tier_b: bool, source: &str) {
-    let (host, _, config) = native();
-    let cpu = root(source, "simulation", gpu::default());
-    let device = root(source, "simulation", config);
-    let mut cpu_session = session::create(8, 8 << 20).unwrap();
-    let mut device_session = session::create(8, 8 << 20).unwrap();
-    // Cook and materialise first, then close the device before asserting: a mismatch must not
-    // unwind through live GPU Drop (that hung cargo-t to the 60 s run cap).
-    let mut frames = Vec::with_capacity(2);
-    for frame in 0..2 {
-        let before = host::stats(&host);
-        let want = payload::volume(&cook(&mut cpu_session, &cpu, frame).payload).unwrap();
-        let got = payload::volume(&cook(&mut device_session, &device, frame).payload).unwrap();
-        // Materialise while the host still holds device storage; asserts run after close.
-        volume::materialise(&want).unwrap();
-        volume::materialise(&got).unwrap();
-        let dispatches = host::stats(&host).resident_dispatches > before.resident_dispatches;
-        frames.push((frame, want, got, dispatches));
-    }
-    session::close(&mut cpu_session);
     session::close(&mut device_session);
     host::close(&host);
     assert_parity(solver, tier_b, frames);
@@ -805,12 +827,36 @@ fn workload(solver: &str, resolution: [i64; 3], tier_b: bool) {
     if !enabled() { return; }
     let [nx, ny, nz] = resolution;
     let (host, queue, config) = native();
-    let source = solver_source(solver, resolution, 40, tier_b);
     sample_line(&format!("{solver} {nx}x{ny}x{nz} tier {}, building workload", if tier_b { "B" } else { "A" }));
-    let root = root(&source, "simulation", config);
+    use flow_syntax::{ty::Ty, value::Value};
+    let scope = host::resident_exact(&host);
+    let resident = scope.executor();
+    let cells = ok(volume::cell_count(resolution)) as i64;
+    let solid = solver_fixture::constant_grid(resident.as_ref(), cells, Ty::Float, Value::Float(0.0));
+    let fixture = |name, k: f64| {
+        let grid = |ty, value| solver_fixture::constant_grid(resident.as_ref(), cells, ty, value);
+        let scalar = grid(Ty::Float, Value::Float(k));
+        solver_fixture::volume_factory(name, resolution, [1.0; 3], vec![
+            ("velocity".into(), grid(Ty::Vec3, Value::Vec3(0.0, k * 0.1, 0.0))),
+            ("density".into(), scalar.clone()),
+            ("temperature".into(), scalar),
+            ("dye".into(), grid(Ty::Vec3, Value::Vec3(k, k * 0.5, 0.0))),
+            ("solid".into(), solid.clone()),
+        ])
+    };
+    let mut factories = lisp_sop::factories();
+    factories.push(fixture("bench_seed", 1.0));
+    factories.push(fixture("bench_source", 0.5));
+    resident.close();
+    drop(scope);
+    let source = format!(r#"(workspace solver_bench
+        (graph simulation :context sop
+            (sop/{solver}_solve (sop/bench_seed) (sop/bench_source)
+              :dt 0.04 :sweeps 40 :tier_b {tier_b})))"#);
+    let checked = check_solver(&source, &factories);
+    let root = lower_solver(&checked, factories, config);
     sample_line("workload ready");
-    // Both constant source volumes stay cached: at 256^3 each is 9 f64 grids (1.2 GB), and a smaller
-    // budget evicts them, so every step would rebuild them on the CPU.
+    // Both constant source volumes stay cached across steps.
     // RAYS_BENCH_SESSION_BYTES replays another session budget (the editor's is 256 MiB).
     let budget = std::env::var("RAYS_BENCH_SESSION_BYTES").ok().and_then(|b| b.parse().ok()).unwrap_or(4i64 << 30);
     let mut session = session::create(8, budget).unwrap();

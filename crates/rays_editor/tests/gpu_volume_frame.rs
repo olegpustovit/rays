@@ -50,7 +50,7 @@ fn rig(n: i64, sweeps: i64) -> Rig {
     let host = host::create(&|| 0.0, &lease);
     let config = gpu::Config { backend: Some(Arc::from(host::backend(&host))), fast: true, policy: gpu::Policy::Qualification, ..gpu::default() };
     let forms = syntax::parse(&source(n, sweeps)).unwrap();
-    let workspace = ok(lower::workspace(None, vec![], lower::Options { gpu: config, ..Default::default() }, &forms));
+    let workspace = ok(lower::workspace(None, vec![], lower::Options { gpu: config, record: false, defer: true, ..Default::default() }, &forms));
     let graph = workspace.graphs.iter().find(|g| g.name == "simulation").unwrap();
     let root = lisp_sop::root(&workspace, graph).unwrap();
     Rig { host, queue: renderer::renderer::gpu_queue(&lease), root, session: session::create(8, 2 << 30).unwrap() }

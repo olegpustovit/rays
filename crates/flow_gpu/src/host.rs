@@ -913,8 +913,12 @@ impl Scope {
 
     // committed per level without waiting, so the device runs a level while the host encodes the
     // next; at most two in flight (the queue admits three)
+    #[track_caller]
     fn flush(&self) -> Result<(), Diagnostic> {
         let Some((c, encoder)) = self.s.borrow_mut().pending.take() else { return Ok(()) };
+        if std::env::var_os("RAYS_TRACE_SOLVER_SUBMITS").is_some() {
+            eprintln!("scope {} flush at {}", self.id, std::panic::Location::caller());
+        }
         let pending_adopted = std::mem::take(&mut self.s.borrow_mut().pending_adopted);
         let _ = b::end_compute(&encoder);
         if let Err(d) = admit(&self.t) {
@@ -2314,9 +2318,13 @@ impl Scope {
 
     /// the encoded work completed, no count cut and no status raised: what the host reads rests on
     /// every count before it, so a cut is checked before the statuses a cut array may raise
+    #[track_caller]
     fn settle_inner(&self) -> Result<(), Diagnostic> {
         if self.s.borrow().settled {
             return Ok(());
+        }
+        if self.s.borrow().pending.is_some() && std::env::var_os("RAYS_TRACE_SOLVER_SUBMITS").is_some() {
+            eprintln!("scope {} settle at {}", self.id, std::panic::Location::caller());
         }
         self.flush()?;
         let table: Vec<Rc<Placeholder>> = self.s.borrow().table.clone();
