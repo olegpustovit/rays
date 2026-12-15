@@ -1,0 +1,38 @@
+# Offline final renders
+
+An offline final render cooks the selected camera and scene through the requested timeline state once. The existing editor preview and ordinary render defaults retain their current settings. The offline render keeps the cooked scene resident and owns its film, sampling, and output lifetime.
+
+## Sketch settings
+
+Use a typed final-render preset on the existing settings graph. The selected preset supplies output dimensions, sampling limits, resource budgets, firefly controls, outputs and view transform. Output resolution and camera default to the scene when the preset omits them. Add each field when its engine stage lands. The graph card and inspector use the same schema and normal property edits so a UI change round-trips through Lisp. An explicit CLI override applies only to the current job. Secrets and machine paths stay out of presets.
+
+## Resolution and resource scheduling
+
+Use integer windows of one full film. Pixel centers, camera jitter, lens samples, seed, shutter, and vignette all use full-film coordinates. A window has local, bounded GPU indices and shares the cooked scene and acceleration structures with the other windows. Assemble completed windows in a disk-backed film and write full-width scanlines. Apply full-film effects after assembly. Require bit-exact linear crop results against an untiled render on each backend, including depth of field.
+
+Size each submission from observed device time, with substantial headroom below Windows' two-second limit. Start with a conservative bounded sample and pixel count, reduce the work after an expensive dispatch, and raise it slowly after sustained headroom. Keep the controls native so headless jobs do not depend on environment variables. Reserve memory for the scene, acceleration build, film and output. Shrink the film window when the GPU budget is tight. Pause and checkpoint before proceeding if host memory falls below admission. Return an explicit resource error when a fixed scene allocation cannot fit. Never discard work to satisfy a budget. A scheduler regression uses a simulated slow GPU to check every submitted work estimate against the configured budget.
+
+The first resolution stage uses the existing Lisp scene width and height. The headless scene render automatically starts buckets above the single-film limit. The \`--tile-size WIDTHxHEIGHT\` override also allows exercising buckets at small sizes. Each bucket writes resolved rows into the staging film. The standalone \`material/film\` bloom and grain effects require whole-film processing and are reported as unavailable for bucket output until the full-film grader lands.
+
+## Sampling and recovery
+
+Track sample count and luminance variance with a stable online estimator. A fixed mode retains absolute per-pixel sample indices so bucket order and resume preserve results. An adaptive mode assesses the standard error after a minimum sample count. Report both linear luminance standard error and relative error after the active view transform. Use a display-space floor in the relative denominator so near-black folds get a stable threshold. Stop at the enabled sample, noise, or time limit and record which condition fired. Persist scene and render identities, tile bounds, sample indices, estimator state, and completed film data with an atomic commit. Resume validates those identities before accepting any data.
+
+Firefly control is opt-in. Expose a scene-linear sample luminance limit and an indirect-only mode. Scale RGB together and document the energy bias. Keep camera-visible emission separate. Measure those controls independently from light selection and glossy path regularization. A shared probability model for light selection, next-event estimation, and BSDF-hit MIS must agree in both directions. Compare White Gold tele at 1440p by time to equal independent-half error and compare the old and new firefly counts on all eight heroes.
+
+## Files and entry point
+
+Write linear OpenEXR beauty and selected albedo, normal, depth and alpha channels. Support half and float storage. Add per-light layers after the core channels are verified. Preserve scene-linear data alongside the graded image. The built-in display path applies exposure, a filmic shoulder, saturation, bloom and clarity, with bloom and clarity specified as fractions of film width. Publish final files atomically and retain recoverable film data if publication fails. Prefer existing codecs and a small standards-based writer within the existing dependency rules.
+
+Expose headless final rendering through rays render --final with sketch settings, camera selection, progress, ETA, and explicit completion. The acceptance run produces all eight Show2 8K stills at the 4096-spp quality target, with no external render or post-processing scripts.
+
+## Merge order
+
+1. Full-film projection and built-in bucket rendering, with an exact crop regression.
+2. Measured GPU scheduling and host and device memory admission.
+3. Fixed and adaptive sampling, progress and restart-safe checkpointing.
+4. Sample limits, light sampling and glossy-path controls.
+5. Native linear and display outputs, AOVs and full-film grading.
+6. Final entry point and Show2 acceptance.
+
+Each stage branches from current origin/dev after the preceding interface lands and hands its SHA to the Metal merge lane. Every stage includes a focused regression under the existing caps. Compare native results with the approved 1440p stills before promoting the first 8K run.
