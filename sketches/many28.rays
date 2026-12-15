@@ -1,0 +1,195 @@
+(workspace ink_puff46
+
+  ; Heavy ink: dye is poured from above into still water. No slit sheets and no imposed flow.
+  ; Each source is a vertically stretched Gaussian-like blob that emits for 24 frames. Centres,
+  ; radii and start frames are fixed constants, so the jitter is deterministic.
+  ; 28 small puffs, radii half the earlier ones, mixed 20 to 45 frame lengths, starts by frame 65.
+  ; Wide spread in x and z, tilts up to 25 degrees, dye 0.7 to 1x. Source-local inlets only.
+  (defn release :context value [(p : vec3) (frame : float) (center : vec3) (radii : vec3) (start : float) (dur : float)]
+    (let* [q (- p center)
+           local [(/ q.x radii.x) (/ q.y radii.y) (/ q.z radii.z)]
+           on (if (and (>= frame start) (< frame (+ start dur))) 1.0 0.0)
+           ramp (min 1.0 (max 0.0 (/ (- frame start) 8.0)))
+           w (max 0.0 (- 1.0 (dot local local)))]
+      (* (* on ramp) (* w w))))
+
+  (defn still_water :context sop [(res : vec3) (origin : vec3) (size : vec3) (flow : bool)]
+    (let* [s (volume_shape res origin size)]
+      (if flow
+        (sop/volume_pack (assoc s :velocity (exact (grid_map s (fn [(p : vec3)] (* p 0.0))))))
+        (sop/volume_pack (assoc s :dye (exact (grid_map s (fn [(p : vec3)] (* p 0.0)))))))))
+
+  (defn ink_source :context sop [(res : vec3) (origin : vec3) (size : vec3) (flow : bool)]
+    (let* [s (volume_shape res origin size)
+           frame (float (frame/index))
+           dye (fn [(p : vec3)]
+                 (let* [d0 (* 0.583 (release p frame [0.397 0.283 -0.213] [0.036 0.042 0.034] 47.0 37.0))
+                        d1 (* 0.888 (release p frame [0.251 0.320 -0.057] [0.049 0.054 0.047] 26.0 37.0))
+                        d2 (* 0.948 (release p frame [-0.355 0.285 0.205] [0.042 0.054 0.041] 49.0 37.0))
+                        d3 (* 0.862 (release p frame [0.351 0.306 0.114] [0.036 0.039 0.034] 56.0 32.0))
+                        d4 (* 0.642 (release p frame [-0.416 0.274 0.288] [0.047 0.052 0.045] 55.0 20.0))
+                        d5 (* 0.849 (release p frame [-0.258 0.265 -0.331] [0.055 0.069 0.052] 21.0 23.0))
+                        d6 (* 1.119 (release p frame [0.276 0.307 0.295] [0.028 0.034 0.027] 54.0 42.0))
+                        d7 (* 0.970 (release p frame [0.344 0.299 0.248] [0.038 0.041 0.037] 16.0 21.0))
+                        d8 (* 1.006 (release p frame [-0.336 0.276 0.203] [0.045 0.059 0.043] 62.0 21.0))
+                        d9 (* 0.705 (release p frame [-0.280 0.265 0.048] [0.049 0.057 0.047] 59.0 27.0))
+                        d10 (* 0.891 (release p frame [0.145 0.287 0.093] [0.031 0.040 0.030] 28.0 42.0))
+                        d11 (* 0.799 (release p frame [-0.265 0.307 -0.132] [0.017 0.021 0.017] 64.0 33.0))
+                        d12 (* 0.987 (release p frame [-0.366 0.291 0.318] [0.041 0.053 0.039] 2.0 36.0))
+                        d13 (* 0.979 (release p frame [0.355 0.328 -0.324] [0.053 0.059 0.050] 43.0 21.0))
+                        d14 (* 1.146 (release p frame [0.026 0.339 0.139] [0.043 0.047 0.041] 32.0 42.0))
+                        d15 (* 0.920 (release p frame [0.256 0.293 0.262] [0.019 0.020 0.018] 17.0 32.0))
+                        d16 (* 0.796 (release p frame [0.238 0.275 0.257] [0.048 0.054 0.045] 25.0 40.0))
+                        d17 (* 0.740 (release p frame [-0.303 0.317 0.022] [0.033 0.038 0.031] 44.0 29.0))
+                        d18 (* 0.636 (release p frame [-0.086 0.328 -0.095] [0.028 0.030 0.026] 48.0 30.0))
+                        d19 (* 0.631 (release p frame [-0.263 0.281 0.105] [0.048 0.053 0.046] 39.0 39.0))
+                        d20 (* 0.933 (release p frame [0.402 0.279 -0.126] [0.026 0.029 0.025] 4.0 28.0))
+                        d21 (* 0.655 (release p frame [0.024 0.269 0.246] [0.043 0.047 0.041] 24.0 34.0))
+                        d22 (* 0.991 (release p frame [0.111 0.311 0.134] [0.049 0.055 0.047] 37.0 45.0))
+                        d23 (* 0.870 (release p frame [-0.181 0.286 -0.172] [0.026 0.032 0.025] 25.0 27.0))
+                        d24 (* 0.815 (release p frame [-0.393 0.304 0.006] [0.047 0.057 0.045] 18.0 33.0))
+                        d25 (* 0.638 (release p frame [-0.345 0.284 -0.208] [0.020 0.026 0.019] 42.0 23.0))
+                        d26 (* 0.632 (release p frame [0.172 0.336 -0.357] [0.054 0.059 0.051] 60.0 33.0))
+                        d27 (* 0.680 (release p frame [0.105 0.306 -0.043] [0.019 0.024 0.018] 6.0 27.0))
+                        total (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ d0 d1) d2) d3) d4) d5) d6) d7) d8) d9) d10) d11) d12) d13) d14) d15) d16) d17) d18) d19) d20) d21) d22) d23) d24) d25) d26) d27)]
+                   (* (* 40.0 total) [0.15 0.55 0.95])))
+           inlet (fn [(p : vec3)]
+                   (let* [w0 (* 0.71 (release p frame [0.397 0.283 -0.213] [0.036 0.042 0.034] 47.0 37.0))
+                          w1 (* 1.01 (release p frame [0.251 0.320 -0.057] [0.049 0.054 0.047] 26.0 37.0))
+                          w2 (* 1.19 (release p frame [-0.355 0.285 0.205] [0.042 0.054 0.041] 49.0 37.0))
+                          w3 (* 0.91 (release p frame [0.351 0.306 0.114] [0.036 0.039 0.034] 56.0 32.0))
+                          w4 (* 0.76 (release p frame [-0.416 0.274 0.288] [0.047 0.052 0.045] 55.0 20.0))
+                          w5 (* 0.87 (release p frame [-0.258 0.265 -0.331] [0.055 0.069 0.052] 21.0 23.0))
+                          w6 (* 1.14 (release p frame [0.276 0.307 0.295] [0.028 0.034 0.027] 54.0 42.0))
+                          w7 (* 1.29 (release p frame [0.344 0.299 0.248] [0.038 0.041 0.037] 16.0 21.0))
+                          w8 (* 1.20 (release p frame [-0.336 0.276 0.203] [0.045 0.059 0.043] 62.0 21.0))
+                          w9 (* 0.81 (release p frame [-0.280 0.265 0.048] [0.049 0.057 0.047] 59.0 27.0))
+                          w10 (* 1.06 (release p frame [0.145 0.287 0.093] [0.031 0.040 0.030] 28.0 42.0))
+                          w11 (* 0.82 (release p frame [-0.265 0.307 -0.132] [0.017 0.021 0.017] 64.0 33.0))
+                          w12 (* 1.06 (release p frame [-0.366 0.291 0.318] [0.041 0.053 0.039] 2.0 36.0))
+                          w13 (* 1.13 (release p frame [0.355 0.328 -0.324] [0.053 0.059 0.050] 43.0 21.0))
+                          w14 (* 1.18 (release p frame [0.026 0.339 0.139] [0.043 0.047 0.041] 32.0 42.0))
+                          w15 (* 0.97 (release p frame [0.256 0.293 0.262] [0.019 0.020 0.018] 17.0 32.0))
+                          w16 (* 1.01 (release p frame [0.238 0.275 0.257] [0.048 0.054 0.045] 25.0 40.0))
+                          w17 (* 1.02 (release p frame [-0.303 0.317 0.022] [0.033 0.038 0.031] 44.0 29.0))
+                          w18 (* 0.70 (release p frame [-0.086 0.328 -0.095] [0.028 0.030 0.026] 48.0 30.0))
+                          w19 (* 0.73 (release p frame [-0.263 0.281 0.105] [0.048 0.053 0.046] 39.0 39.0))
+                          w20 (* 1.10 (release p frame [0.402 0.279 -0.126] [0.026 0.029 0.025] 4.0 28.0))
+                          w21 (* 0.83 (release p frame [0.024 0.269 0.246] [0.043 0.047 0.041] 24.0 34.0))
+                          w22 (* 1.18 (release p frame [0.111 0.311 0.134] [0.049 0.055 0.047] 37.0 45.0))
+                          w23 (* 0.90 (release p frame [-0.181 0.286 -0.172] [0.026 0.032 0.025] 25.0 27.0))
+                          w24 (* 1.08 (release p frame [-0.393 0.304 0.006] [0.047 0.057 0.045] 18.0 33.0))
+                          w25 (* 0.76 (release p frame [-0.345 0.284 -0.208] [0.020 0.026 0.019] 42.0 23.0))
+                          w26 (* 0.74 (release p frame [0.172 0.336 -0.357] [0.054 0.059 0.051] 60.0 33.0))
+                          w27 (* 0.71 (release p frame [0.105 0.306 -0.043] [0.019 0.024 0.018] 6.0 27.0))]
+                     (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (* w0 [0.339 -1.000 0.106]) (* w1 [-0.108 -1.000 0.120])) (* w2 [0.369 -1.000 -0.059])) (* w3 [0.144 -1.000 -0.077])) (* w4 [0.328 -1.000 -0.230])) (* w5 [0.066 -1.000 0.052])) (* w6 [0.017 -1.000 0.026])) (* w7 [0.311 -1.000 0.174])) (* w8 [-0.003 -1.000 -0.131])) (* w9 [-0.335 -1.000 -0.028])) (* w10 [-0.273 -1.000 0.109])) (* w11 [0.014 -1.000 0.111])) (* w12 [-0.208 -1.000 -0.189])) (* w13 [-0.151 -1.000 0.124])) (* w14 [-0.097 -1.000 -0.048])) (* w15 [-0.057 -1.000 -0.027])) (* w16 [-0.223 -1.000 -0.091])) (* w17 [-0.120 -1.000 -0.046])) (* w18 [-0.015 -1.000 0.030])) (* w19 [0.148 -1.000 0.008])) (* w20 [0.222 -1.000 0.110])) (* w21 [0.023 -1.000 -0.055])) (* w22 [-0.178 -1.000 0.139])) (* w23 [-0.156 -1.000 -0.188])) (* w24 [0.058 -1.000 0.032])) (* w25 [-0.044 -1.000 -0.042])) (* w26 [-0.365 -1.000 0.232])) (* w27 [0.194 -1.000 -0.169]))))]
+     (if flow (sop/volume_pack (assoc s :velocity (exact (grid_map s (fn [(p : vec3)] (* 10.0 (inlet p)))))))
+       (sop/volume_pack (assoc s :dye (exact (grid_map s dye)))))))
+
+  ; The fine dye grid has twice as many cells per axis as the velocity grid.
+  (graph ink :context sop [(nx : float 308.0) (ny : float 616.0) (nz : float 308.0) (weight : float 1.0) (sweeps : int 8) (dt : float 0.022) (viscosity : float 0.0006)]
+    (let* [res [nx ny nz]
+           coarse (* 0.5 res)
+           origin [-0.45 -1.4 -0.45]
+           size [0.9 1.8 0.9]]
+      (sop/ink_solve_refined (still_water coarse origin size true)
+                            (still_water res origin size false)
+                            (ink_source coarse origin size true)
+                            (ink_source res origin size false)
+                            :dt dt
+                            :weight weight
+                            :viscosity viscosity
+                            :sweeps sweeps
+                            :confinement 0.0
+                            :detail_strength 0.0
+                            :detail_scale 7.0
+                            :detail_seed 1
+                            :tier_b true
+                            :dye_advection "maccormack")))
+
+  (graph scene :context scene
+    (let* [extinction_gain 7.0
+           tank (scene/volume (ref ink)
+                              :name "ink"
+                              :absorption (* extinction_gain [3.13 1.28 0.095])
+                              :scattering [65.8 65.8 65.8]
+                              :phase 0.23
+                              :density_scale 10.0
+                              :density_floor 0.60
+                              :density_gamma 0.7
+                              :interpolation "Cubic"
+                              :prefilter 1
+                              :scatter_octaves 3
+                              :light_resolution 128
+                              :steps 160
+                              :light_steps 96)
+           camera (scene/camera :name "main"
+                                :eye [0.65 -0.35 2.32]
+                                :target [0.0 -0.22 0.0]
+                                :fov 0.30
+                                :focus_distance 2.42
+                                :aperture 0.0)
+           portrait (scene/camera :name "portrait"
+                                  :eye [0.65 -0.35 2.32]
+                                  :target [0.0 -0.60 0.0]
+                                  :fov 0.46
+                                  :focus_distance 2.42
+                                  :aperture 0.0)
+           key (scene/light :name "key"
+                            :shape "Directional"
+                            :translate [-1.43 0.83 1.35]
+                            :target [0.0 -0.66 0.0]
+                            :color "#b3d5ff"
+                            :intensity 0.52
+                            :width 1.0
+                            :height 1.65)
+           fill (scene/light :name "fill" :shape "Directional" :translate [2.25 -0.2 1.45]
+                            :target [0.0 -0.64 0.0] :color "#8eb6ed"
+                            :intensity 0.19 :width 1.8 :height 1.6)
+           sky (scene/world (ref world) :name "studio"
+                            :background "Color" :background_color [0.006 0.012 0.023])]
+      (scene/root (scene/merge tank camera portrait key fill sky)
+                  :camera camera
+                  :film (ref grade)
+                  :renderer "Path traced"
+                  :bounces 8
+                  :width 1920
+                  :height 1080
+                  :max_spp 1024)))
+
+  (graph world :context world
+    (world/gradient :name "studio"
+                    :zenith [0.008 0.022 0.046]
+                    :horizon [0.008 0.022 0.046]
+                    :nadir [0.008 0.022 0.046]
+                    :sharpness 1))
+
+  (graph grade :context material
+    (material/film :saturation 0.87))
+
+  (graph settings :context settings
+    (settings/config :title "Ink heavy" :width 1920 :height 1080)))
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

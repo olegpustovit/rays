@@ -47,12 +47,13 @@ def build(cfg):
     nx, ny, nz = cfg["res"]
     t = _rep(t, "(nx : float 418.0) (ny : float 494.0) (nz : float 188.0)",
              "(nx : float %d.0) (ny : float %d.0) (nz : float %d.0)" % (nx, ny, nz))
-    t = _rep(t, "(dt : float 0.00275)", "(dt : float 0.022)")
+    sub = cfg.get("sub", 1)  # sim sub-steps per output frame (frame/index counts sub-states)
+    t = _rep(t, "(dt : float 0.00275)", "(dt : float %.6f)" % (0.022 / sub))
     t = _rep(t, "(weight : float 1.0)", "(weight : float %.3f)" % cfg.get("weight", 1.0))
     t = _rep(t, "(viscosity : float 0.0006)", "(viscosity : float %.5f)" % cfg.get("visc", 0.0006))
     imp = cfg.get("imp", False)
-    R = cfg.get("R", 1.0 if imp else 8.0)
-    T = cfg.get("T", 1.5 if imp else 10.0)
+    R = cfg.get("R", 1.0 if imp else 8.0) * cfg.get("sub", 1)
+    T = cfg.get("T", 1.5 if imp else 10.0) * cfg.get("sub", 1)
     t = _rep(t, "(/ (- frame start) 64.0)", "(/ (- frame start) %.2f)" % R)
     t = _rep(t, "(/ (- (+ start dur) frame) 80.0)", "(/ (- (+ start dur) frame) %.2f)" % T)
     pat = re.compile(r"(release p frame \[[^\]]*\] \[[^\]]*\]) ([\d.]+) ([\d.]+)\)")
@@ -63,11 +64,17 @@ def build(cfg):
         idx = k[0] % 32
         k[0] += 1
         s_sub = float(m.group(2))
-        if smode == "frames10":
+        if cfg.get("tstart") is not None:
+            start = cfg["tstart"] * s_sub / 2601.6  # releases spread over frames 0-tstart
+        elif smode == "frames10":
             start = 10.0 * s_sub / 2601.6  # releases spread over frames 0-10
         else:
             start = s_sub / 8.0 * cfg.get("start_scale", 0.25)
         dur = (3 + ((idx * 5) % 6)) if imp else float(m.group(3)) / 8.0
+        dur = dur * cfg.get("sub", 1)
+        start = start * cfg.get("sub", 1)
+        if cfg.get("keep") is not None and idx not in cfg["keep"]:
+            dur = 0.0  # puff removed from this variant
         return "%s %.3f %.1f)" % (m.group(1), start, float(dur))
 
     t = pat.sub(sub, t)
@@ -122,10 +129,16 @@ def build(cfg):
         if amp > 0:
             t = _rep(t, "(still_water coarse origin size true)", "(ambient_flow coarse origin size %.4f)" % amp)
             t = _rep(t, "  (graph ink :context sop", AMB_DEFS + "  (graph ink :context sop")
+    if "domain" in cfg:
+        ox, oy, oz, sx, sy, sz = cfg["domain"]
+        t = _rep(t, "origin [-0.85 -1.4 -0.38]", "origin [%.3f %.3f %.3f]" % (ox, oy, oz))
+        t = _rep(t, "size [1.7 2.0 0.76]", "size [%.3f %.3f %.3f]" % (sx, sy, sz))
     tgt = cfg.get("target", [0.0, -0.74, 0.0])
     fov = cfg.get("fov", 0.46)
     t = _rep(t, ":target [0.0 -0.74 0.0]", ":target [%.3f %.3f %.3f]" % tuple(tgt), count=2)
     t = _rep(t, ":fov 0.46", ":fov %.3f" % fov, count=2)
+    if "scat" in cfg:
+        t = _rep(t, ":scattering [65.8 65.8 65.8]", ":scattering [%.2f %.2f %.2f]" % ((cfg["scat"],) * 3))
     if "absorb" in cfg:
         t = _rep(t, "[3.13 1.28 0.095]", cfg["absorb"])
     if "lights" in cfg:
