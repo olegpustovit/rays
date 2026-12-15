@@ -222,6 +222,7 @@ pub struct PathTracer {
     sphere_pack: Option<(b::Library, b::Pipeline)>,
     wavefront: Option<crate::wavefront::Scratch>,
     wavefront_mode: WavefrontMode,
+    offline_transport: OfflineTransport,
     film_tile: Option<FilmTile>,
     offline_noise: Option<OfflineNoiseFilm>,
     /// device mesh updates refit in place
@@ -602,6 +603,33 @@ pub fn light_bytes(world_lights: &[rays::world::Light], lights: &[Light]) -> Vec
     builder
 }
 
+/// Rect-light power, mixed with uniform selection so dim sources retain a nonzero chance.
+fn pack_light_distribution(lights: &mut [u8]) {
+    const UNIFORM: f64 = 0.125;
+    let count = lights.len() / 64;
+    let powers: Vec<_> = lights.chunks_exact(64).map(|light| {
+        let read = |offset| f32::from_le_bytes(light[offset..offset + 4].try_into().unwrap()) as f64;
+        let luminance = 0.2126 * read(48) + 0.7152 * read(52) + 0.0722 * read(56);
+        let sides = if read(12) == 1. { 1. } else { 2. };
+        (luminance * read(60) * sides).max(0.)
+    }).collect();
+    let sum: f64 = powers.iter().sum();
+    let mut cumulative = 0.;
+    let mut previous = 0f32;
+    for (i, (light, power)) in lights.chunks_exact_mut(64).zip(powers).enumerate() {
+        let uniform = 1. / count as f64;
+        cumulative += if sum > 0. && sum.is_finite() {
+            UNIFORM * uniform + (1. - UNIFORM) * (power / sum)
+        } else {
+            uniform
+        };
+        let edge = if i + 1 == count { 1. } else { cumulative as f32 };
+        light[28..32].copy_from_slice(&(edge - previous).to_le_bytes());
+        light[44..48].copy_from_slice(&edge.to_le_bytes());
+        previous = edge;
+    }
+}
+
 /// The baked World as two float32 buffers: the camera then the lighting map, and the CDF marginal then its
 /// conditional rows (see pathtrace.rays).
 pub fn float32_bytes(parts: &[&[f64]]) -> Vec<u8> {
@@ -666,6 +694,25 @@ impl Default for Grade {
     }
 }
 
+/// Transport options for offline rendering. Both luminance limits bias reflected samples.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OfflineTransport {
+    pub sample_limit: f32,
+    pub indirect_limit: f32,
+    pub secondary_roughness: f32,
+    pub power_weighted_lights: bool,
+}
+
+impl OfflineTransport {
+    pub fn enabled(self) -> bool {
+        self.sample_limits() || self.secondary_roughness > 0. || self.power_weighted_lights
+    }
+
+    fn sample_limits(self) -> bool {
+        self.sample_limit > 0. || self.indirect_limit > 0.
+    }
+}
+
 /// The optional arguments of `create`.
 #[derive(Clone, Debug, Default)]
 pub struct CreateOptions {
@@ -673,6 +720,7 @@ pub struct CreateOptions {
     pub bounces: Option<i64>,
     pub exposure: Option<f64>,
     pub grade: Grade,
+    pub offline_transport: OfflineTransport,
     /// the number of probe rays per camera-visible shading point for round-corner materials (default 4);
     /// secondary bounces use a quarter
     pub round_samples: Option<i64>,
@@ -722,7 +770,11 @@ fn create_tracer(o: &CreateOptions, width: i64, height: i64, scene_: &Scene) -> 
             upload_mesh(&device, &queue, &stand_in)?
         };
         let panels = shared(&device, "pathtracer-panels", &panel_bytes(&scene_.environment.panels))?;
-        let lights = shared(&device, "pathtracer-lights", &light_bytes(&[], &scene_.lights))?;
+        let mut lights = light_bytes(&[], &scene_.lights);
+        if o.offline_transport.power_weighted_lights {
+            pack_light_distribution(&mut lights);
+        }
+        let lights = shared(&device, "pathtracer-lights", &lights)?;
         let world_buffer = shared(&device, "pathtracer-world", &[0u8; 16])?;
         let cdf_buffer = shared(&device, "pathtracer-cdf", &[0u8; 16])?;
         let cell = frame_data::buffer(Memory::Shared, vec![BufferUsage::Storage], &device, "pathtracer-count", 24)?;
@@ -746,6 +798,7 @@ fn create_tracer(o: &CreateOptions, width: i64, height: i64, scene_: &Scene) -> 
             film_tile: None,
             offline_noise: None,
             wavefront_mode: WavefrontMode::from_override(std::env::var("RAYS_PT_WAVEFRONT").ok().as_deref()),
+            offline_transport: o.offline_transport,
             refits: 0,
             from_accum: false,
             gpu: gpu_mesh_,
@@ -1604,6 +1657,9 @@ fn lisp_facts(t: &PathTracer) -> lisp_kernel::Facts {
         film_tile: t.film_tile.is_some(),
         noise: t.offline_noise.is_some(),
         adaptive: t.offline_noise.as_ref().is_some_and(|film| film.allocation.is_some()),
+        importance: t.offline_transport.power_weighted_lights,
+        sample_limits: t.offline_transport.sample_limits(),
+        regularization: t.offline_transport.secondary_roughness > 0.,
         spp: t.spp,
         bounces: t.bounces,
         round_samples: t.round_samples,
@@ -1756,6 +1812,15 @@ fn lisp_words(t: &PathTracer, camera: &Camera, fov: f64, lo: i64, hi: i64) -> Ve
             ("noisemin", vec![allocation.min_spp.max(2) as f64]),
             ("noisetarget", vec![allocation.relative_error as f64]),
         ]);
+    }
+    if t.offline_transport.sample_limits() {
+        result.extend([
+            ("samplelimit", vec![t.offline_transport.sample_limit as f64]),
+            ("indirectlimit", vec![t.offline_transport.indirect_limit as f64]),
+        ]);
+    }
+    if t.offline_transport.secondary_roughness > 0. {
+        result.push(("secondaryroughness", vec![t.offline_transport.secondary_roughness as f64]));
     }
     if let Some(tile) = t.film_tile {
         result.extend([
@@ -2046,7 +2111,7 @@ pub fn render(t: &mut PathTracer, camera: &Camera) -> Result<(), String> {
         && !t.gpu.shape.spheres
         && t.gpu.shape.curve_method == flow_shader::trace::Curves::TriangleInstances
         && ogpu_core::impl_::backend().as_deref() == Ok("vulkan");
-    let wavefront = !fused_native_strands && t.wavefront_mode.selects(t.gpu.shape.curves, volume)
+    let wavefront = !fused_native_strands && !t.offline_transport.enabled() && t.wavefront_mode.selects(t.gpu.shape.curves, volume)
         && size <= 65_535 * 256
         && t.gpu.tables.id_count <= 1 << 24
         && t.gpu.tables.sphere_count < 1 << 24
@@ -2299,7 +2364,10 @@ fn rebuild_lights(t: &mut PathTracer) -> Result<(), String> {
         Some(baked) => baked.lights.clone(),
         None => vec![],
     };
-    let bytes = light_bytes(&world_lights, &t.scene_lights);
+    let mut bytes = light_bytes(&world_lights, &t.scene_lights);
+    if t.offline_transport.power_weighted_lights {
+        pack_light_distribution(&mut bytes);
+    }
     swap_buffer(t, "pathtracer-lights", &bytes, SlotOf::Lights)?;
     t.light_count = (t.scene_lights.len() + world_lights.len()) as i64;
     Ok(())

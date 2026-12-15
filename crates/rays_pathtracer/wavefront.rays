@@ -15,7 +15,7 @@
   (wf-rng (array/nth path (int/add (int/mul slot 6) 5))))
 (defn wf-unpack :context value [(p : {:p0 vec4 :p1 vec4 :p2 vec4 :p3 vec4 :p4 vec4 :p5 vec4})]
   {:o (xyz p.p0) :d (xyz p.p1) :thr (xyz p.p2) :rad (xyz p.p3) :ind (xyz p.p4)
-   :rng (wf-rng p.p5) :cov p.p3.w :last-pdf p.p2.w :b (int p.p1.w) :alive (> p.p5.z 0.)$phase-read})
+   :visible [0. 0. 0.] :diffuse-path false :rng (wf-rng p.p5) :cov p.p3.w :last-pdf p.p2.w :b (int p.p1.w) :alive (> p.p5.z 0.)$phase-read})
 (defn wf-pack :context value [(st : $state) (time : float)]
   {:p0 [st.o.x st.o.y st.o.z time] :p1 [st.d.x st.d.y st.d.z (float st.b)]
    :p2 [st.thr.x st.thr.y st.thr.z st.last-pdf] :p3 [st.rad.x st.rad.y st.rad.z st.cov]
@@ -26,7 +26,7 @@
   (let* [rng (if (int/eq sample 0) (pixel-seed (film-pixel pixel u.width u.film-w u.film-x u.film-y) u.frame) (wf-read-rng path slot))
          cam (sample-ray u rng (int/mod pixel u.width) (int/div pixel u.width))$hero-draw]
     (wf-pack {:rng $hero-rng :o cam.o :d cam.d :thr [1. 1. 1.] :rad [0. 0. 0.] :ind [0. 0. 0.]
-              :cov 0. :last-pdf 0. :b 0 :alive true$phase-init} cam.time)))
+              :visible [0. 0. 0.] :diffuse-path false :cov 0. :last-pdf 0. :b 0 :alive true$phase-init} cam.time)))
 
 ; The primary query's tmin is strictly positive and trace.rays returns t=0 for misses.
 (defn wf-extend :context value [(path : (array vec4)) (slot : int)]

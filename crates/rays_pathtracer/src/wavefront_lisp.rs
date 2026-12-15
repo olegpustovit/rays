@@ -165,8 +165,9 @@ fn append_surface_connections(
     }
     let (before, after) = split_once(&bounce, "             lit (+ (+ nee.e wnee.e) snee.e)")?;
     let (_, after) = split_once(after, "             ; dome panels:")?;
-    let (panel, sample) = split_once(after, "             rad3 (+ rad2 pnee.e)\n")?;
-    bounce = format!("{before}             ; dome panels:{panel}{sample}");
+    let (panel, remainder) = split_once(after, "             rad3 (+ rad2 pnee.e)\n")?;
+    let (_, sample) = split_once(remainder, "             ; BSDF sample")?;
+    bounce = format!("{before}             ; dome panels:{panel}             ; BSDF sample{sample}");
 
     let disabled = (0..8).map(|i| format!(" :s{i} {zero}")).collect::<String>();
     writeln!(
@@ -188,7 +189,7 @@ fn append_surface_connections(
         .unwrap();
     }
     let (before, continuation) = split_once(&wrapped, "        {:rng (if (and ok roulette)")?;
-    let (fields, closes) = split_once(continuation, " :rad rad3 :ind ind2 :cov cov}")?;
+    let (fields, closes) = split_once(continuation, " :rad final-rad :ind final-ind :diffuse-path (or st.diffuse-path (>= s3.v ps)) :cov cov}")?;
     let mut packets = String::new();
     for (i, (name, ..)) in JOBS.iter().enumerate() {
         write!(
@@ -204,7 +205,7 @@ fn append_surface_connections(
         "(defn wf-shadow-row :context value [(v : vec3) (w : float)] [v.x v.y v.z w])"
     )
     .unwrap();
-    writeln!(source, "(defn wf-bounce-proposals :context value [{signature} (hit : {HIT})]\n  (let* [{preamble}{before}        {{:st {{:rng (if (and ok roulette){fields} :rad rad1 :ind ind1 :cov cov}} :here to-rad{packets}}}{closes}").unwrap();
+    writeln!(source, "(defn wf-bounce-proposals :context value [{signature} (hit : {HIT})]\n  (let* [{preamble}{before}        {{:st {{:rng (if (and ok roulette){fields} :rad rad1 :ind ind1 :diffuse-path false :cov cov}} :here to-rad{packets}}}{closes}").unwrap();
     let packet_fields = (0..8).map(|i| format!(" :s{i} q.s{i}")).collect::<String>();
     writeln!(source, "(defn wf-propose :context value [(path : (array vec4)) (h0 : (array vec4)) (h1 : (array vec4)) (u : {uniform}) (lights : {tables} (slot : int) (lane : int)]
       (let* [raw (wf-read path slot) q (wf-bounce-proposals (wf-unpack raw) raw.p0.w u lights mats ids inst nrm cols uvs texels pan wmap cdf (wf-read-hit h0 h1 lane)) p (wf-pack q.st raw.p0.w)]

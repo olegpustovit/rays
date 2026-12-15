@@ -193,4 +193,92 @@ fn mirror() {
     println!("pathtracer World: reflected rect and teardown checked");
 }
 
-pub const CASES: &[(&str, fn())] = &[("furnace_mis", furnace_mis), ("backgrounds", backgrounds), ("mirror", mirror)];
+fn offline_sample_limits_preserve_camera_emission_and_quiet_surface_energy() {
+    if !common::gpu() {
+        return;
+    }
+    let camera = camera(0.55);
+    let background = w::rgb(0.12, 0.24, 0.48);
+    let baked = world(w::Background::Color(background), (0., 1.), vec![gradient(w::rgb(0., 0., 0.))]);
+    let area = |strength| p::rect_light(strength, (6., 6.), v3(0., 0., 0.), v3(0., 0., 8.));
+    let input = scene(p::material(Some(0.85), None, None, None, rgb(0.7, 0.5, 0.3)), vec![area(90.)]);
+    let bounds = p::OfflineTransport {
+        sample_limit: 0.2,
+        indirect_limit: 0.1,
+        secondary_roughness: 0.25,
+        ..Default::default()
+    };
+    let mut regular = get(p::create(&p::CreateOptions::default(), 16, 16, &input));
+    let mut limited = get(p::create(&p::CreateOptions { offline_transport: bounds, ..Default::default() }, 16, 16, &input));
+    let film = |tracer: &mut p::PathTracer| {
+        get(p::enable_checkpoints(tracer));
+        p::reset(tracer);
+        let mut scheduler = p::OfflineScheduler::new(std::time::Duration::from_millis(60));
+        for _ in 0..8 {
+            get(p::render_offline(tracer, &camera, &mut scheduler));
+        }
+        get(p::checkpoint(tracer)).chunks_exact(16).map(|p| {
+            let word = |offset| f32::from_le_bytes(p[offset..offset+4].try_into().unwrap()) / 8.;
+            [word(0), word(4), word(8)]
+        }).collect::<Vec<_>>()
+    };
+    for tracer in [&mut regular, &mut limited] {
+        get(p::set_world(tracer, Some(&baked)));
+    }
+    let baseline = film(&mut regular);
+    let clamped = film(&mut limited);
+    let luminance = |p: &[f32; 3]| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+    let peak = |pixels: &[[f32; 3]]| pixels.iter().map(luminance).fold(0., f32::max);
+    assert!(peak(&baseline) > 2., "fixture peak {}", peak(&baseline));
+    assert!(peak(&clamped) <= luminance(&[0.12, 0.24, 0.48]).max(0.2) + 1e-5, "limited peak {}", peak(&clamped));
+    assert_eq!(baseline[0], clamped[0]);
+    assert!(clamped[0][2] > 0.45, "primary background must bypass the limit");
+    for tracer in [&mut regular, &mut limited] {
+        get(p::set_lights(tracer, &[area(0.02)]));
+    }
+    let baseline = film(&mut regular);
+    let clamped = film(&mut limited);
+    assert!(baseline.iter().any(|p| p[0] > 0.001 && p[0] < 0.08), "quiet lit surface missing");
+    let delta = baseline.iter().zip(clamped).map(|(a, b)| (luminance(a) - luminance(&b)).abs()).fold(0., f32::max);
+    assert!(delta < 1e-5, "a quiet reflected sample shifted by {delta}");
+    p::destroy(&mut regular);
+    p::destroy(&mut limited);
+}
+
+fn offline_power_sampling_preserves_rect_lighting_energy() {
+    if !common::gpu() {
+        return;
+    }
+    let camera = camera(0.28);
+    let black = environment_world(vec![gradient(w::rgb(0., 0., 0.))]);
+    let input = scene(p::material(Some(0.27), None, None, None, rgb(0.8, 0.8, 0.8)), vec![
+        p::rect_light(0.3, (6., 6.), v3(0., 0., 0.), v3(-3., 1., 7.5)),
+        p::rect_light(12., (2., 2.), v3(0., 0., 0.), v3(2., 1., 5.5)),
+    ]);
+    let mean = |power_weighted_lights| {
+        let options = p::CreateOptions {
+            spp: Some(64),
+            offline_transport: p::OfflineTransport { power_weighted_lights, ..Default::default() },
+            ..Default::default()
+        };
+        let mut tracer = get(p::create(&options, 16, 16, &input));
+        get(p::set_world(&mut tracer, Some(&black)));
+        get(p::enable_checkpoints(&mut tracer));
+        p::reset(&mut tracer);
+        pt::frames(&mut tracer, &camera, 4);
+        let film = get(p::checkpoint(&mut tracer));
+        let out = film.chunks_exact(16).map(|p| f32::from_le_bytes(p[..4].try_into().unwrap())).sum::<f32>()
+            / (256. * 16. * 16.);
+        p::destroy(&mut tracer);
+        out
+    };
+    let uniform = mean(false);
+    let power = mean(true);
+    assert!(uniform > 0.1 && (uniform - power).abs() < 0.025 * uniform, "uniform {uniform} vs power {power}");
+    println!("rectangle lighting mean, uniform {uniform} vs power {power}");
+}
+
+pub const CASES: &[(&str, fn())] = &[("furnace_mis", furnace_mis), ("backgrounds", backgrounds), ("mirror", mirror),
+    ("offline_sample_limits", offline_sample_limits_preserve_camera_emission_and_quiet_surface_energy),
+    ("offline_power_sampling", offline_power_sampling_preserves_rect_lighting_energy),
+];

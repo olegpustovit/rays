@@ -708,6 +708,12 @@ pub mod workspace {
                 }
             }
             let offline_settings = lowering::document_window(&core.doc)?;
+            let offline_transport = trace::OfflineTransport {
+                sample_limit: offline_settings.offline_sample_clamp as f32,
+                indirect_limit: offline_settings.offline_indirect_clamp as f32,
+                secondary_roughness: offline_settings.offline_secondary_roughness as f32,
+                power_weighted_lights: offline_settings.offline_power_weighted_lights,
+            };
             let adaptive = offline_settings.offline_noise_percent > 0.;
             let pixel_allocation = adaptive && offline_settings.offline_pixel_allocation;
             let allocation = pixel_allocation.then_some(trace::OfflineAllocation {
@@ -721,7 +727,8 @@ pub mod workspace {
             };
             let scheduled = !raster && (tile_size.is_some() || offline_settings.offline_gpu_ms > 0
                 || offline_settings.offline_host_mib > 0 || offline_settings.offline_vram_mib > 0
-                || adaptive || offline_settings.offline_time_seconds > 0 || native_cadence.is_some());
+                || adaptive || offline_settings.offline_time_seconds > 0 || native_cadence.is_some()
+                || offline_transport.enabled());
             let budget_ms = if offline_settings.offline_gpu_ms > 0 { offline_settings.offline_gpu_ms } else { 60 };
             let mut scheduler = scheduled.then(|| trace::OfflineScheduler::new(std::time::Duration::from_millis(budget_ms as u64)));
             let mut host_reserve = scheduled.then(|| crate::offline_resources::HostReserve::new(offline_settings.offline_host_mib));
@@ -862,6 +869,7 @@ pub mod workspace {
                 spp: batch, bounces: Some(core.doc.root.bounces),
                 exposure: Some(2f64.powf(core.doc.root.film.exposure)),
                 grade: crate::film_grade::tracer_grade(core.doc.root.film),
+                offline_transport,
                 round_samples: Some(core.doc.root.round_samples),
                 profile: Some(profile_passes), ..Default::default()
             };

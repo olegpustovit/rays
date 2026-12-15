@@ -131,6 +131,8 @@ pub fn table_types(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
 
 fn inputs(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
     uniforms().into_iter().chain(table_types(f))
+        .chain(f.sample_limits.then_some([("samplelimit", Ty::Float), ("indirectlimit", Ty::Float)]).into_iter().flatten())
+        .chain(f.regularization.then_some(("secondaryroughness", Ty::Float)))
         .chain(f.film_tile.then_some([("filmw", Ty::Int), ("filmh", Ty::Int), ("filmx", Ty::Int), ("filmy", Ty::Int)]).into_iter().flatten())
         .chain(f.noise.then_some(("probestep", Ty::Int)))
         .chain(f.adaptive.then_some([("noisemin", Ty::Int), ("noisetarget", Ty::Float)]).into_iter().flatten())
@@ -198,6 +200,9 @@ pub struct Facts {
     pub film_tile: bool,
     pub noise: bool,
     pub adaptive: bool,
+    pub importance: bool,
+    pub sample_limits: bool,
+    pub regularization: bool,
     pub spp: i64,
     pub bounces: i64,
     pub round_samples: i64,
@@ -289,8 +294,12 @@ fn text_set(f: &Facts, preview_set: bool, wave: bool) -> Result<String, String> 
         ("width", "height", "0", "0")
     };
     let uniforms = |preview: bool, (metallic, emissive, round)| {
+        let sample_limits = f.sample_limits && !preview && !wave;
+        let transport = if sample_limits { ("samplelimit", "indirectlimit") } else { ("0.", "0.") };
+        let regularization = if f.regularization && !preview && !wave { "secondaryroughness" } else { "0." };
+        let importance = f.importance && !preview && !wave;
         format!(
-            "{{:eye eye :lens {} :fwd fwd :rgt rgt :up up :tan-half tanhalf :aspect aspect :focus focus :width width :height height :film-w {film_w} :film-h {film_h} :film-x {film_x} :film-y {film_y} :spp {} :bounces {} :frame frame :sky sky :ground ground :panels {} :lights {} :world {} :background {} :map-w {} :map-h {} :bg bg :sun-dir sundir :sun-cos suncos :sun-rad sunrad :sun-pdf {} :round-samples {} :preview {} :bsdf-only {} :instanced {} :colored {} :textured {} :lone {} :sphere-base spherebase :metallic {} :emissive {} :round {} :motion {} :inst-rows {} :strand-base strandbase{medium}}}",
+            "{{:eye eye :lens {} :fwd fwd :rgt rgt :up up :tan-half tanhalf :aspect aspect :focus focus :width width :height height :film-w {film_w} :film-h {film_h} :film-x {film_x} :film-y {film_y} :spp {} :bounces {} :frame frame :sky sky :ground ground :panels {} :lights {} :world {} :background {} :map-w {} :map-h {} :bg bg :sun-dir sundir :sun-cos suncos :sun-rad sunrad :sun-pdf {} :round-samples {} :preview {} :bsdf-only {} :instanced {} :colored {} :textured {} :lone {} :sphere-base spherebase :metallic {} :emissive {} :round {} :motion {} :inst-rows {} :strand-base strandbase :importance {importance} :sample-limit {} :indirect-limit {} :regularize {regularization} :limits {sample_limits}{medium}}}",
             if preview { "0." } else { "lens" },
             if preview { 1 } else { f.spp },
             if preview { 1 } else { f.bounces },
@@ -313,6 +322,8 @@ fn text_set(f: &Facts, preview_set: bool, wave: bool) -> Result<String, String> 
             round,
             f.motion,
             if f.motion { 7 } else { 4 },
+            transport.0,
+            transport.1,
         )
     };
     let u = |preview| uniforms(preview, (metallic, emissive, round));
@@ -582,6 +593,9 @@ fn check_sketch_here() -> Result<(), String> {
         film_tile: false,
         noise: false,
         adaptive: false,
+        importance: false,
+        sample_limits: false,
+        regularization: false,
         spp: 1,
         bounces: 5,
         round_samples: 4,
