@@ -502,7 +502,7 @@ fn offline_transport_projects_and_edits_sketch_settings() {
     let defaults = kinds::window_default();
     assert_eq!((defaults.offline_sample_clamp, defaults.offline_indirect_clamp, defaults.offline_secondary_roughness), (0., 0., 0.));
     assert!(!defaults.offline_power_weighted_lights);
-    assert!(!defaults.offline_scale_aware_origins);
+    assert!(defaults.offline_scale_aware_origins);
     let base = of_text(&catalog, None, "(workspace render
         (graph settings :context settings
           (settings/config :offline_light_sampling \"power\" :offline_indirect_clamp 1.5 :offline_secondary_roughness 0.2)))");
@@ -517,14 +517,14 @@ fn offline_transport_projects_and_edits_sketch_settings() {
     }).unwrap();
     let edited = doc::edit(&catalog, &edited, &Op::SetArg {
         node: card.path.clone(), key: ArgKey::Kw("offline_ray_origins".to_owned()), sub: vec![],
-        value: s::make(s::Draft::Str(b"scale-aware".to_vec())),
+        value: s::make(s::Draft::Str(b"fixed".to_vec())),
     }).unwrap();
     let text = doc::to_text(&edited).unwrap();
     assert!(text.contains(":offline_sample_clamp 4.5"));
-    assert!(text.contains(":offline_ray_origins \"scale-aware\""));
+    assert!(text.contains(":offline_ray_origins \"fixed\""));
     let reloaded = of_text(&catalog, None, &text);
     let config = crate::lowering::window(&reloaded).unwrap();
     assert_eq!((config.offline_sample_clamp, config.offline_indirect_clamp, config.offline_secondary_roughness), (4.5, 1.5, 0.2));
     assert!(config.offline_power_weighted_lights);
-    assert!(config.offline_scale_aware_origins);
+    assert!(!config.offline_scale_aware_origins);
 }

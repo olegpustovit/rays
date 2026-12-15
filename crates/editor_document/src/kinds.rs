@@ -107,7 +107,7 @@ pub fn window_schema() -> Arc<Schema> {
             fl("offline_indirect_clamp", "Offline indirect sample luminance limit", "", 0., 0., 64., Some(0.), None),
             fl("offline_secondary_roughness", "Offline secondary roughness floor", "", 0., 0., 1., Some(0.), Some(1.)),
             chc("offline_light_sampling", "Offline rectangle light sampling", &["uniform", "power"], "uniform"),
-            chc("offline_ray_origins", "Offline secondary and shadow ray origins", &["legacy", "scale-aware"], "legacy"),
+            chc("offline_ray_origins", "Offline secondary and shadow ray origins", &["scale-aware", "fixed"], "scale-aware"),
             int("offline_gpu_ms", "Offline GPU budget", "ms", 0, 0, 500, Some(0), Some(500)),
             int("offline_host_mib", "Offline host reserve", "MiB", 0, 0, 32768, Some(0), None),
             int("offline_vram_mib", "Offline device ceiling", "MiB", 0, 0, 32768, Some(0), None),

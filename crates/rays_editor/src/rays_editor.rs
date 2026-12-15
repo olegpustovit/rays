@@ -729,7 +729,7 @@ pub mod workspace {
             let scheduled = !raster && (tile_size.is_some() || offline_settings.offline_gpu_ms > 0
                 || offline_settings.offline_host_mib > 0 || offline_settings.offline_vram_mib > 0
                 || adaptive || offline_settings.offline_time_seconds > 0 || native_cadence.is_some()
-                || offline_transport.enabled());
+                || offline_transport.sampling_controls_enabled());
             let budget_ms = if offline_settings.offline_gpu_ms > 0 { offline_settings.offline_gpu_ms } else { 60 };
             let mut scheduler = scheduled.then(|| trace::OfflineScheduler::new(std::time::Duration::from_millis(budget_ms as u64)));
             let mut host_reserve = scheduled.then(|| crate::offline_resources::HostReserve::new(offline_settings.offline_host_mib));
