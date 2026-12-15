@@ -279,7 +279,120 @@ fn offline_power_sampling_preserves_rect_lighting_energy() {
     println!("rectangle lighting mean, uniform {uniform} vs power {power}");
 }
 
+/// Double precision quadrature of the fixture's direct lighting, with the source sphere excluded.
+fn bead_shadow_reference() -> f64 {
+    let v = v3;
+    let eye = v(0., 0., 3.2);
+    let lamp = v(2.1, 0.5, 1.6);
+    let normal = vec3::normalize(lamp);
+    let right = vec3::normalize(vec3::cross(v(0., 1., 0.), normal));
+    let up = vec3::cross(normal, right);
+    let blockers = [-1., 0., 1.].map(|i| v(0.47, 0.37 * i, 0.29));
+    let dot = vec3::dot;
+    let hit = |o, d, center, radius| {
+        let q = vec3::sub(o, center);
+        let b = dot(q, d);
+        let delta: f64 = b * b - dot(q, q) + radius * radius;
+        if delta >= 0. { -b - delta.sqrt() } else { -1. }
+    };
+    let mut total = 0.;
+    let view = (0.28f64 * 0.5).tan();
+    let pi = std::f64::consts::PI;
+    let a2 = 0.8f64.powi(4);
+    for y in 0..96 {
+        for x in 0..96 {
+            let nx = view * ((x as f64 + 0.5) / 48. - 1.);
+            let ny = view * (1. - (y as f64 + 0.5) / 48.);
+            let ray = vec3::normalize(v(nx, ny, -1.));
+            let t = hit(eye, ray, vec3::zero(), 0.42);
+            if t <= 0. || blockers.iter().any(|c| (0.0..t).contains(&hit(eye, ray, *c, 0.19))) {
+                continue;
+            }
+            let point = vec3::add(eye, vec3::scale(ray, t));
+            let n = vec3::normalize(point);
+            let outgoing = vec3::scale(ray, -1.);
+            let nov = dot(n, outgoing).max(0.0001);
+            for ly in 0..6 {
+                for lx in 0..6 {
+                    let light = vec3::add(lamp, vec3::add(
+                        vec3::scale(right, 0.18 * ((lx as f64 + 0.5) / 6. - 0.5)),
+                        vec3::scale(up, 0.12 * ((ly as f64 + 0.5) / 6. - 0.5)),
+                    ));
+                    let to_light = vec3::sub(light, point);
+                    let dist2 = dot(to_light, to_light);
+                    let d = vec3::scale(to_light, dist2.sqrt().recip());
+                    let nol = dot(n, d);
+                    if nol <= 0. || blockers.iter().any(|c| (0.0..dist2.sqrt()).contains(&hit(point, d, *c, 0.19))) {
+                        continue;
+                    }
+                    let h = vec3::normalize(vec3::add(d, outgoing));
+                    let fr = 0.04 + 0.96 * (1. - dot(outgoing, h).max(0.0001)).powi(5);
+                    let density = a2 / (pi * (1. + (a2 - 1.) * dot(n, h).max(0.).powi(2)).powi(2));
+                    let smith = 0.5 / (nol * (a2 + (1. - a2) * nov * nov).sqrt()
+                        + nov * (a2 + (1. - a2) * nol * nol).sqrt());
+                    let brdf = 0.75 * (1. - fr) / pi + fr * density * smith;
+                    total += 192. * 0.18 * 0.12 * brdf * nol * dot(normal, d).abs() / dist2;
+                }
+            }
+        }
+    }
+    total / (96. * 96. * 6. * 6.)
+}
+
+fn offline_scale_aware_origins_preserve_submillimetre_shadows() {
+    if !common::gpu() {
+        return;
+    }
+    const SAMPLES: i64 = 128;
+    let black = environment_world(vec![gradient(w::rgb(0., 0., 0.))]);
+    let render = |scale: f64, scale_aware_origins, blockers| {
+        let v = |x, y, z| v3(scale * x, scale * y, scale * z);
+        let diffuse = p::material(Some(0.8), None, None, None, rgb(0.75, 0.75, 0.75));
+        let dark = p::material(Some(0.8), None, None, None, rgb(0., 0., 0.));
+        let mut scene = scene(diffuse.clone(), vec![p::rect_light(
+            192., (0.18 * scale, 0.12 * scale), v(0., 0., 0.), v(2.1, 0.5, 1.6),
+        )]);
+        scene.spheres[0].radius = 0.42 * scale;
+        if blockers {
+            for i in -1..=1 {
+                scene.spheres.push(p::Sphere {
+                    center: v(0.47, 0.37 * f64::from(i), 0.29),
+                    radius: 0.19 * scale,
+                    sphere_material: dark.clone(),
+                });
+            }
+        }
+        let camera = rays::camera::perspective(Some(0.28), None, None, v(0., 0., 3.2), v(0., 0., 0.)).unwrap();
+        let options = p::CreateOptions {
+            spp: Some(32),
+            bounces: Some(2),
+            offline_transport: p::OfflineTransport { scale_aware_origins, ..Default::default() },
+            ..Default::default()
+        };
+        let mut tracer = get(p::create(&options, 16, 16, &scene));
+        get(p::set_world(&mut tracer, Some(&black)));
+        get(p::enable_checkpoints(&mut tracer));
+        p::reset(&mut tracer);
+        pt::frames(&mut tracer, &camera, SAMPLES / 32);
+        let film = get(p::checkpoint(&mut tracer));
+        let mean = film.chunks_exact(16).map(|p| f32::from_le_bytes(p[..4].try_into().unwrap()) as f64)
+            .sum::<f64>() / (16. * 16. * SAMPLES as f64);
+        p::destroy(&mut tracer);
+        mean
+    };
+    let reference = bead_shadow_reference();
+    let tiny = render(0.001, true, true);
+    let unoccluded = render(0.001, true, false);
+    let old = render(0.001, false, true);
+    println!("mean reference {reference:.6}, tiny {tiny:.6}, no blockers {unoccluded:.6}, legacy {old:.6}");
+    assert!(reference > 0.015, "a dark render could hide self intersections");
+    assert!((tiny - reference).abs() < 0.02 * reference, "moving the scale changed the shadowed mean");
+    assert!(tiny < 0.8 * unoccluded, "the beads must block the light");
+    assert!((old - reference).abs() > 0.10 * reference, "the fixture must expose the fixed-offset error");
+}
+
 pub const CASES: &[(&str, fn())] = &[("furnace_mis", furnace_mis), ("backgrounds", backgrounds), ("mirror", mirror),
     ("offline_sample_limits", offline_sample_limits_preserve_camera_emission_and_quiet_surface_energy),
     ("offline_power_sampling", offline_power_sampling_preserves_rect_lighting_energy),
+    ("offline_scale_aware_origins", offline_scale_aware_origins_preserve_submillimetre_shadows),
 ];

@@ -713,6 +713,7 @@ pub mod workspace {
                 indirect_limit: offline_settings.offline_indirect_clamp as f32,
                 secondary_roughness: offline_settings.offline_secondary_roughness as f32,
                 power_weighted_lights: offline_settings.offline_power_weighted_lights,
+                scale_aware_origins: offline_settings.offline_scale_aware_origins,
             };
             let adaptive = offline_settings.offline_noise_percent > 0.;
             let pixel_allocation = adaptive && offline_settings.offline_pixel_allocation;

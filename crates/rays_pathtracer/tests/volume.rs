@@ -513,6 +513,7 @@ fn facts() -> lisp_kernel::Facts {
         importance: false,
         sample_limits: false,
         regularization: false,
+        robust_rays: false,
         spp: 1,
         bounces: 5,
         round_samples: 4,

@@ -6,7 +6,7 @@ const HIT: &str = "{:t float :prim int :u float :v float :normal vec3 :hit bool 
 const FLIGHT: &str = "{:hit bool :t float :rng int :tr vec3 :light vec3}";
 const CROSSED: &str = "{:near float :seen vec3 :e vec3}";
 const JOBS: [(&str, &str, &str, &str); 4] = [
-    ("nee", "ls.wi", "(- ls.dist 0.002)", "sr"),
+    ("nee", "ls.wi", "(shadow-limit ls.dist u.robust-rays)", "sr"),
     ("wnee", "sw.d", "1000000000000.", "sr"),
     ("snee", "swi", "1000000000000.", "sr"),
     ("pnee", "wp", "1000000000000.", "sp"),
@@ -34,7 +34,7 @@ pub fn stage_source(base: &str, with_volume: bool) -> Result<String, String> {
         .strip_prefix(if with_volume { "(prev : " } else { "(st : " })
         .ok_or("wavefront source and volume specialization disagree")?;
     let (preamble, after_trace) =
-        split_once(body, "hit (scene/trace 1 o d 0.0001 1000000000000. time)\n")?;
+        split_once(body, "hit (scene/trace 1 o d minimum 1000000000000. time)\n")?;
     let (common, volume) = split_once(STAGES, "\n;@volume\n")?;
     let mut source = String::from(base);
     source.push('\n');
@@ -51,7 +51,7 @@ pub fn stage_source(base: &str, with_volume: bool) -> Result<String, String> {
     } else {
         (String::new(), after_trace)
     };
-    writeln!(source, "(defn wf-bounce :context value [{signature} (hit : {HIT}){extra_params}]\n  (let* [{preamble}{shade}").unwrap();
+    writeln!(source, "(defn wf-bounce :context value [{signature} (hit : {HIT}){extra_params}]\n  (let* [{preamble}{}{shade}", if with_volume { "source-sphere [0. 0. 0. 0.] " } else { "" }).unwrap();
 
     let (phase_pack, phase_read, phase_init, hero_pack, hero_draw, hero_rng) = if with_volume {
         (
@@ -147,7 +147,7 @@ fn append_surface_connections(
     let mut bounce = shade.to_owned();
     for (name, dir, limit, query) in JOBS {
         let trace =
-            format!("{query} (if ready (scene/trace 1 lift {dir} 0. {limit} time) (no-hit))");
+            format!("{query} (if ready (scene/trace 1 lift {dir} (sphere-exit-min lift {dir} source-sphere exterior) {limit} time) (no-hit))");
         let condition = format!(":e (if (and ready (not {query}.hit))");
         let marker = format!("             {name} (if ");
         let (prefix, rest) = split_once(&bounce, &marker)?;

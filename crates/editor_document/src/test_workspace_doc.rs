@@ -502,22 +502,29 @@ fn offline_transport_projects_and_edits_sketch_settings() {
     let defaults = kinds::window_default();
     assert_eq!((defaults.offline_sample_clamp, defaults.offline_indirect_clamp, defaults.offline_secondary_roughness), (0., 0., 0.));
     assert!(!defaults.offline_power_weighted_lights);
+    assert!(!defaults.offline_scale_aware_origins);
     let base = of_text(&catalog, None, "(workspace render
         (graph settings :context settings
           (settings/config :offline_light_sampling \"power\" :offline_indirect_clamp 1.5 :offline_secondary_roughness 0.2)))");
     let scope = flow_graph::projection::of_graph(&catalog, &base.checked, "settings").unwrap();
     let card = scope.nodes.iter().find(|node| node.head == "settings/config").unwrap();
-    for field in ["offline_sample_clamp", "offline_indirect_clamp", "offline_secondary_roughness", "offline_light_sampling"] {
+    for field in ["offline_sample_clamp", "offline_indirect_clamp", "offline_secondary_roughness", "offline_light_sampling", "offline_ray_origins"] {
         assert!(card.rows.iter().any(|row| row.key == ArgKey::Kw(field.to_owned())));
     }
     let edited = doc::edit(&catalog, &base, &Op::SetArg {
         node: card.path.clone(), key: ArgKey::Kw("offline_sample_clamp".to_owned()), sub: vec![],
         value: s::make(s::Draft::Num("4.5".to_owned())),
     }).unwrap();
+    let edited = doc::edit(&catalog, &edited, &Op::SetArg {
+        node: card.path.clone(), key: ArgKey::Kw("offline_ray_origins".to_owned()), sub: vec![],
+        value: s::make(s::Draft::Str(b"scale-aware".to_vec())),
+    }).unwrap();
     let text = doc::to_text(&edited).unwrap();
     assert!(text.contains(":offline_sample_clamp 4.5"));
+    assert!(text.contains(":offline_ray_origins \"scale-aware\""));
     let reloaded = of_text(&catalog, None, &text);
     let config = crate::lowering::window(&reloaded).unwrap();
     assert_eq!((config.offline_sample_clamp, config.offline_indirect_clamp, config.offline_secondary_roughness), (4.5, 1.5, 0.2));
     assert!(config.offline_power_weighted_lights);
+    assert!(config.offline_scale_aware_origins);
 }

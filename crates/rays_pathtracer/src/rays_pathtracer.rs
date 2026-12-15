@@ -701,11 +701,12 @@ pub struct OfflineTransport {
     pub indirect_limit: f32,
     pub secondary_roughness: f32,
     pub power_weighted_lights: bool,
+    pub scale_aware_origins: bool,
 }
 
 impl OfflineTransport {
     pub fn enabled(self) -> bool {
-        self.sample_limits() || self.secondary_roughness > 0. || self.power_weighted_lights
+        self.sample_limits() || self.secondary_roughness > 0. || self.power_weighted_lights || self.scale_aware_origins
     }
 
     fn sample_limits(self) -> bool {
@@ -1660,6 +1661,7 @@ fn lisp_facts(t: &PathTracer) -> lisp_kernel::Facts {
         importance: t.offline_transport.power_weighted_lights,
         sample_limits: t.offline_transport.sample_limits(),
         regularization: t.offline_transport.secondary_roughness > 0.,
+        robust_rays: t.offline_transport.scale_aware_origins,
         spp: t.spp,
         bounces: t.bounces,
         round_samples: t.round_samples,

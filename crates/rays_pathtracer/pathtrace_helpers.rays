@@ -37,8 +37,40 @@
          f (fresnel f0 voh)]
     (+ (/ (* diffuse (- [1. 1. 1.] f)) 3.14159265358979)
        (* f (* (d-ggx noh a2) (v-smith nov nol a2))))))
+; Wächter–Binder origin offset. Compute the float binade without an integer reinterpretation.
+; A reconstructed sphere surface needs fewer ULPs than an interpolated triangle hit.
+(defn offset-coordinate :context value [(p : float) (n : float) (sphere : bool)]
+  (let* [near (if sphere 0.0000019073486328125 0.0000152587890625)
+         scale (if sphere 32. 256.)
+         magnitude (max (abs p) 0.03125)
+         power (ldexp 1. (floor (* (log magnitude) 1.4426950408889634)))
+         binade (cond (> power magnitude) (* 0.5 power)
+                      (<= (* 2. power) magnitude) (* 2. power)
+                      :else power)
+         ulp (ldexp binade -23.)]
+    (+ p (if (< (abs p) 0.03125) (* near n) (* ulp (float (int (* scale n))))))))
+(defn ray-origin :context value [(p : vec3) (normal : vec3) (outward-normal : vec3) (sphere : vec4) (robust : bool)]
+  (if robust
+    (let* [analytic (> sphere.w 0.)
+           at (if analytic (+ [sphere.x sphere.y sphere.z] (* outward-normal sphere.w)) p)]
+      [(offset-coordinate at.x normal.x analytic)
+       (offset-coordinate at.y normal.y analytic)
+       (offset-coordinate at.z normal.z analytic)])
+    (+ p (* normal 0.001))))
+; After an exterior hit, begin beyond the emitting sphere's far root if rounding left it in
+; front of the ray. A true interior reflection is allowed to meet the opposite side.
+(defn sphere-exit-min :context value [(o : vec3) (d : vec3) (sphere : vec4) (exterior : bool)]
+  (if (and exterior (> sphere.w 0.))
+    (let* [oc (- o [sphere.x sphere.y sphere.z])
+           dn (normalize d) b (dot oc dn) q (- oc (* dn b))
+           disc (- (* sphere.w sphere.w) (dot q q))
+           far (- (sqrt (max disc 0.)) b)]
+      (if (and (>= disc 0.) (> far 0.)) (+ far (ldexp sphere.w -20.)) 0.))
+    0.))
+(defn shadow-limit :context value [(distance : float) (robust : bool)]
+  (if robust (* distance 0.99999988079071045) (- distance 0.002)))
 ; distance to a rectangle light along a ray (-1 for a miss) and the emitter-side cosine
-(defn rect-hit :context value [(lo : vec3) (lu : vec3) (lv : vec3) (one-sided : float) (o : vec3) (d : vec3) (tmax : float)]
+(defn rect-hit :context value [(lo : vec3) (lu : vec3) (lv : vec3) (one-sided : float) (o : vec3) (d : vec3) (tmin : float) (tmax : float)]
   (let* [n (cross lu lv) dn (dot d n) nn (dot n n)
          dist (/ (dot (- lo o) n) dn)
          p (- (+ o (* d dist)) lo)
@@ -46,7 +78,7 @@
          c (/ (- 0. dn) (sqrt nn))
          cosl (if (> one-sided 0.5) c (abs c))
          ok (and (and (>= (abs dn) 0.000000000001) (> nn 0.))
-                 (and (and (> dist 0.0001) (< dist tmax))
+                 (and (and (> dist tmin) (< dist tmax))
                       (and (and (>= a 0.) (<= a 1.)) (and (and (>= b 0.) (<= b 1.)) (> cosl 0.0001)))))]
     {:t (if ok dist -1.) :cos cosl}))
 (defn world-uv :context value [(d : vec3)]
@@ -90,10 +122,10 @@
       {:l lg :h hg}
       {:l ld :h (normalize (+ ld v))})))
 ; A point on a rectangle light seen from hitp: direction, distance and the emitter-side cosine.
-(defn light-sample :context value [(lo : vec3) (lu : vec3) (lv : vec3) (one-sided : float) (hitp : vec3) (ru : float) (rv : float)]
+(defn light-sample :context value [(lo : vec3) (lu : vec3) (lv : vec3) (one-sided : float) (hitp : vec3) (ru : float) (rv : float) (robust : bool)]
   (let* [lp (+ lo (+ (* lu ru) (* lv rv)))
          ln (normalize (cross lu lv))
          wi (- lp hitp)
-         dist2 (max (dot wi wi) 0.00000001) dist (sqrt dist2)
+         dist2 (max (dot wi wi) (if robust 1e-20 1e-8)) dist (sqrt dist2)
          w (/ wi dist) cl (dot ln w)]
     {:wi w :dist dist :dist2 dist2 :cosl (if (> one-sided 0.5) (- 0. cl) (abs cl))}))
