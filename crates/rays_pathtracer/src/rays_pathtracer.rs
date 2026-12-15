@@ -873,6 +873,7 @@ pub fn enable_checkpoints(t: &mut PathTracer) -> Result<(), String> {
     if samples(t) != 0 {
         return Err("enable checkpoints before accumulating samples".into());
     }
+    restore_film(t)?;
     let shared = frame_data::storage(&t.device, "pathtracer-checkpoint-accum", t.width * t.height * 16)?;
     let film = t.film.as_mut().expect("offline tracer film");
     b::destroy_buffer(&film.accum).map_err(gpu_err)?;
@@ -937,13 +938,21 @@ fn publish(t: &mut PathTracer, p: &Pending) -> Result<(), String> {
     if p.stale || !p.last {
         return Ok(());
     }
-    let output = live_film(t).outputs[p.slot].clone();
+    publish_image(t, p.slot)?;
+    if !p.preview {
+        t.completed += 1;
+    }
+    Ok(())
+}
+
+fn publish_image(t: &mut PathTracer, slot: usize) -> Result<(), String> {
+    let output = live_film(t).outputs[slot].clone();
     if t.shared_film {
         // at the film's own size: after a resize the image still holds the previous picture's
         let shown = output.clone();
         runtime_resources::image::replace_gpu_source(&t.resource, t.width, t.height, Rc::new(move || Some(shown.clone())))
             .map_err(|e| resources_err(&e))?;
-        t.published = Some(p.slot);
+        t.published = Some(slot);
         // the image has left a released film's output
         if let Some(shown) = t.shown.take() {
             let _ = b::destroy_texture(&shown);
@@ -951,9 +960,6 @@ fn publish(t: &mut PathTracer, p: &Pending) -> Result<(), String> {
     } else {
         let rgba = b::read_texture(&output, t.width * 4).map_err(gpu_err)?;
         runtime_resources::image::replace(&t.resource, t.width, t.height, &rgba).map_err(|e| resources_err(&e))?;
-    }
-    if !p.preview {
-        t.completed += 1;
     }
     Ok(())
 }
@@ -1397,6 +1403,14 @@ pub fn resize(t: &mut PathTracer, width: i64, height: i64) -> Result<(), String>
     }
 }
 
+/// The allocator's own live bytes and the device's recommended working set.
+pub fn device_memory(t: &PathTracer) -> (i64, i64) {
+    (b::allocated_size(&t.device), b::recommended_working_set(&t.device))
+}
+
+/// Storage, index buffers, and three RGBA8 output textures per film pixel.
+pub const OFFLINE_FILM_BYTES_PER_PIXEL: i64 = 120;
+
 /// Start a different window of the offline film while keeping the installed scene and kernels.
 pub fn set_film_tile(t: &mut PathTracer, width: i64, height: i64, tile: FilmTile) -> Result<(), String> {
     if !tile.contains(width, height) {
@@ -1779,7 +1793,13 @@ pub(crate) fn encode_profiled(queue: &Queue, commands: &Commands, name: &str, pr
 /// The Lisp kernels' frame (pathtrace.rays): a preview traces its primary hits, then one centre sample
 /// reprojected onto the history, then the 3x3 resolve; an accumulation band adds its pixels' samples to the
 /// film (the first band of frame zero also records the primary hits), and the last band resolves it.
-fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, camera: &Camera, fov: f64, row_offset: i64, rows: i64, last: bool, slot: usize, previous: usize, next: usize, strand_stats: bool) -> Result<(), String> {
+#[derive(Clone)]
+enum OfflinePass {
+    Trace(std::ops::Range<i64>),
+    Resolve(std::ops::Range<i64>),
+}
+
+fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, camera: &Camera, fov: f64, row_offset: i64, rows: i64, last: bool, slot: usize, previous: usize, next: usize, strand_stats: bool, offline: Option<OfflinePass>) -> Result<(), String> {
     let tables = &t.gpu.tables;
     let scene_ = flow_gpu::run::Scene {
         accel: t.gpu.structure.clone(),
@@ -1808,14 +1828,25 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
         let mut resident: Vec<Accel> = t.gpu.primitive.iter().cloned().collect();
         resident.extend(t.gpu.scene_blas.iter().cloned());
         let stats = (name == lisp_kernel::STRAND_STATS_KERNEL).then(|| lisp_kernel::strand_stats_buffer(&t.device, n)).transpose()?;
-        let result = encode_profiled(&t.queue, commands, name, t.profile || strand_stats, |commands| lisp_kernel::dispatch(
+        let pixels = if traced { &f.pixels } else { &f.linear };
+        let sliced = offline.as_ref().map(|pass| {
+            let range = match pass { OfflinePass::Trace(range) | OfflinePass::Resolve(range) => range };
+            let count = range.end - range.start;
+            Ok::<_, String>((count,
+                b::storage_range(pixels, range.start * 4, count * 4).map_err(gpu_err)?,
+                b::storage_range(&f.linear, range.start * 4, count * 4).map_err(gpu_err)?,
+                b::storage_range(into, range.start * 16, count * 16).map_err(gpu_err)?))
+        }).transpose()?;
+        let (count, pixels, slots, into) = sliced.as_ref().map_or((n, pixels, &f.linear, into),
+            |(count, pixels, slots, into)| (*count, pixels, slots, into));
+        let result = encode_profiled(&t.queue, commands, name, offline.is_none() && (t.profile || strand_stats), |commands| lisp_kernel::dispatch(
             kernels,
             &t.lease,
             &t.flow_pipelines,
             commands,
-            n,
-            if traced { &f.pixels } else { &f.linear },
-            Some(&f.linear),
+            count,
+            pixels,
+            Some(slots),
             &t.cell,
             into,
             if traced { Some(scene_.clone()) } else { None },
@@ -1835,6 +1866,12 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
             result
         }
     };
+    if let Some(pass) = &offline {
+        return match pass {
+            OfflinePass::Trace(_) => run(true, &history, "trace", &f.accum),
+            OfflinePass::Resolve(_) => run(false, &history, "resolve", &f.resolved),
+        };
+    }
     if t.moving {
         run(true, &history, "preview-geometry", &geo)?;
         run(true, &history, "preview", &f.history_color[next])?;
@@ -1953,7 +1990,7 @@ pub fn render(t: &mut PathTracer, camera: &Camera) -> Result<(), String> {
         let rows = 1.max(rows_per_band.min(t.height - row_offset));
         let last = index == bands - 1;
         let commands = b::begin_commands(&t.queue).map_err(gpu_err)?;
-        let encoded = encode_lisp(t, &kernels, &commands, camera, fov, row_offset, rows, last, slot, previous, next, strand_stats).and_then(|()| b::commit(&commands).map_err(gpu_err));
+        let encoded = encode_lisp(t, &kernels, &commands, camera, fov, row_offset, rows, last, slot, previous, next, strand_stats, None).and_then(|()| b::commit(&commands).map_err(gpu_err));
         match encoded {
             Err(e) => {
                 let _ = b::abandon(&commands);
@@ -1977,6 +2014,83 @@ pub fn render(t: &mut PathTracer, camera: &Camera) -> Result<(), String> {
         t.frame += 1;
     }
     Ok(())
+}
+
+/// Measured submission limits for one offline job. Interactive tracing does not use this scheduler.
+pub struct OfflineScheduler {
+    trace: crate::submission_budget::Budget,
+    resolve: crate::submission_budget::Budget,
+}
+
+impl OfflineScheduler {
+    pub fn new(target: std::time::Duration) -> Self {
+        Self { trace: crate::submission_budget::Budget::new(target), resolve: crate::submission_budget::Budget::new(target) }
+    }
+
+    pub fn trace_timing(&self) -> (u64, std::time::Duration) {
+        (self.trace.submissions, self.trace.max_observed)
+    }
+}
+
+fn offline_submit(t: &PathTracer, encode: impl FnOnce(&Commands) -> Result<(), String>)
+    -> Result<std::time::Duration, String>
+{
+    let started = std::time::Instant::now();
+    let commands = b::begin_commands(&t.queue).map_err(gpu_err)?;
+    let receipt = match encode(&commands).and_then(|()| b::commit(&commands).map_err(gpu_err)) {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            let _ = b::abandon(&commands);
+            return Err(error);
+        }
+    };
+    wait(&t.queue, receipt)?;
+    Ok(b::gpu_duration(&t.queue, receipt)
+        .map_or_else(|| started.elapsed(), std::time::Duration::from_secs_f64))
+}
+
+/// Add one sample per pixel without resolving or publishing a preview image.
+pub fn render_offline(t: &mut PathTracer, camera: &Camera, scheduler: &mut OfflineScheduler) -> Result<(), String> {
+    if t.spp != 1 {
+        return Err("Offline sampling requires a one-sample tracer.".into());
+    }
+    let fov = camera_fov(camera)?;
+    flush(t)?;
+    restore_film(t)?;
+    if t.camera.as_ref() != Some(camera) {
+        reset_samples(t);
+    }
+    t.camera = Some(camera.clone());
+    t.scene_edited = false;
+    t.moving = false;
+    let facts = lisp_facts(t);
+    let kernels = lisp_kernels(t, &facts)?;
+    let pixels = t.width * t.height;
+    scheduler.trace.run(pixels, |range| offline_submit(t, |commands| {
+        encode_lisp(t, &kernels, commands, camera, fov, 0, t.height, false, 0, 0, 0, false,
+            Some(OfflinePass::Trace(range)))
+    }))?;
+    t.completed += 1;
+    t.frame += 1;
+    t.from_accum = true;
+    Ok(())
+}
+
+/// Resolve the completed accumulation in bounded dispatches and publish a single image.
+pub fn finish_offline(t: &mut PathTracer, camera: &Camera, scheduler: &mut OfflineScheduler) -> Result<(), String> {
+    let fov = camera_fov(camera)?;
+    let facts = lisp_facts(t);
+    let kernels = lisp_kernels(t, &facts)?;
+    let pixels = t.width * t.height;
+    t.frame -= 1; // Resolve uses the sample count of the frame just accumulated.
+    let result = scheduler.resolve.run(pixels, |range| offline_submit(t, |commands| {
+        encode_lisp(t, &kernels, commands, camera, fov, 0, t.height, false, 0, 0, 0, false,
+            Some(OfflinePass::Resolve(range)))
+    }));
+    t.frame += 1;
+    result?;
+    offline_submit(t, |commands| encode_rgba(t, commands, 0))?;
+    publish_image(t, 0)
 }
 
 /// Synchronously builds and swaps scene geometry, then restarts accumulation.

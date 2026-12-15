@@ -73,6 +73,9 @@ pub struct Window {
     pub fps: i64,
     pub seed: i64,
     pub fast: bool,
+    pub offline_gpu_ms: i64,
+    pub offline_host_mib: i64,
+    pub offline_vram_mib: i64,
 }
 
 pub fn window_schema() -> Arc<Schema> {
@@ -90,6 +93,9 @@ pub fn window_schema() -> Arc<Schema> {
             int("seed", "Seed (on restart)", "", 1, 0, 9999, Some(0), None),
             // fast: what only reaches the screen may run on the GPU in float32 and int32
             chc("precision", "Precision (live)", &["fast", "exact"], "fast"),
+            int("offline_gpu_ms", "Offline GPU budget", "ms", 0, 0, 500, Some(0), Some(500)),
+            int("offline_host_mib", "Offline host reserve", "MiB", 0, 0, 32768, Some(0), None),
+            int("offline_vram_mib", "Offline device ceiling", "MiB", 0, 0, 32768, Some(0), None),
         ])
     })
     .clone()
@@ -102,7 +108,13 @@ pub fn window_of_values(values: &[Value]) -> Window {
         Value::Text(t) => String::from_utf8_lossy(t).into_owned(),
         _ => String::new(),
     };
-    Window { title, width: r.i("width"), height: r.i("height"), fps: r.i("fps"), seed: r.i("seed"), fast: r.c("precision") == "fast" }
+    Window {
+        title, width: r.i("width"), height: r.i("height"), fps: r.i("fps"), seed: r.i("seed"),
+        fast: r.c("precision") == "fast",
+        offline_gpu_ms: r.i("offline_gpu_ms"),
+        offline_host_mib: r.i("offline_host_mib"),
+        offline_vram_mib: r.i("offline_vram_mib"),
+    }
 }
 
 pub fn window_default() -> Window {

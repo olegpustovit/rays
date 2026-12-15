@@ -276,7 +276,7 @@ fn part_contexts() {
         "World layers, bottom first"
     );
     let window = lowering::window(&bloom).unwrap();
-    assert_eq!(window, kinds::Window { title: "Bloom study".to_owned(), width: 1400, height: 800, fps: 60, seed: 42, fast: true }, "settings graph: window title, size, fps (a macro call) and seed");
+    assert_eq!(window, kinds::Window { title: "Bloom study".to_owned(), width: 1400, height: 800, fps: 60, seed: 42, fast: true, ..kinds::window_default() }, "settings graph: window title, size, fps (a macro call) and seed");
     let tree = lowering::window(&of_text(&catalog, None, &case("tree"))).unwrap();
     assert!(tree.title == "Rays" && tree.fps == 60 && tree.fast, "no settings graph: defaults, fast precision");
     let exact = of_text(&catalog, None, "(workspace e (graph g :context value 1.0) (graph s :context settings (settings/config :precision \"exact\")))");
@@ -464,4 +464,24 @@ fn text_edit_keeps_the_ops_arc_so_an_unchanged_graph_is_not_reprojected() {
     let edited = doc::of_text(&TextOptions { ops: Some(d.checked.ops.clone()), ..Default::default() }, &catalog(), &text).unwrap();
     assert!(Arc::ptr_eq(&d.checked.ops, &edited.checked.ops));
     assert!(flow_graph::projection::same_graph(&d.checked, &edited.checked, "g"));
+}
+
+#[test]
+fn offline_budget_projects_and_edits_sketch_settings() {
+    let catalog = catalog();
+    let base = of_text(&catalog, None, "(workspace render
+        (graph settings :context settings
+          (settings/config :offline_gpu_ms 60 :offline_host_mib 5120 :offline_vram_mib 10500)))");
+    let scope = flow_graph::projection::of_graph(&catalog, &base.checked, "settings").unwrap();
+    let card = scope.nodes.iter().find(|node| node.head == "settings/config").unwrap();
+    for field in ["offline_gpu_ms", "offline_host_mib", "offline_vram_mib"] {
+        assert!(card.rows.iter().any(|row| row.key == ArgKey::Kw(field.to_owned())));
+    }
+    let edited = doc::edit(&catalog, &base, &Op::SetArg {
+        node: card.path.clone(), key: ArgKey::Kw("offline_gpu_ms".to_owned()), sub: vec![],
+        value: s::make(s::Draft::Num("80".to_owned())),
+    }).unwrap();
+    let config = crate::lowering::window(&edited).unwrap();
+    assert_eq!((config.offline_gpu_ms, config.offline_host_mib, config.offline_vram_mib), (80, 5120, 10500));
+    assert!(doc::to_text(&edited).unwrap().contains(":offline_gpu_ms 80"));
 }

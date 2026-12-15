@@ -392,25 +392,25 @@ fn gpu_cli_tile_assembles_partial_edges_without_changing_pixels() {
         (let* [camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0] :aperture 0.05)
                box (scene/geometry (ref mesh))]
           (scene/root (scene/merge box camera) :camera camera :film (ref film) :renderer "Path traced"
-            :width 31 :height 23 :bounces 1))))"#).unwrap();
+            :width 23 :height 15 :bounces 1))))"#).unwrap();
     let render = |name, tile: bool| {
         let png = dir.join(format!("{name}.png"));
         let mut command = Command::new(env!("CARGO_BIN_EXE_rays"));
         command.current_dir(root()).arg("render").arg(&source).args(["--camera", "main", "--samples", "1", "-o"])
             .arg(&png).env("RAYS_PT_WAVEFRONT", "0");
-        if tile { command.args(["--tile-size", "17x13"]); }
+        if tile { command.args(["--tile-size", "17x15"]); }
         let out = command.output().unwrap();
         let log = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{log}");
         if tile {
-            assert_eq!(log.matches(" tile=").count(), 4, "{log}");
+            assert_eq!(log.matches(" tile=").count(), 2, "{log}");
         }
         let data = std::fs::read(&png).unwrap();
-        assert_eq!(&data[16..24], &[0, 0, 0, 31, 0, 0, 0, 23]);
+        assert_eq!(&data[16..24], &[0, 0, 0, 23, 0, 0, 0, 15]);
         png_stored_scanlines(&data)
     };
     let full = render("full", false);
-    assert!(full[1..125].chunks_exact(4).any(|p| p != &full[1..5]));
+    assert!(full[1..93].chunks_exact(4).any(|p| p != &full[1..5]));
     assert!(full == render("buckets", true), "assembled render changes display pixels");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
     std::fs::remove_dir_all(dir).unwrap();

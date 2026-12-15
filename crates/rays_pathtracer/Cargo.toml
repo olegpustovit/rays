@@ -47,5 +47,8 @@ harness = false
 name = "volume"
 harness = false
 
+[[test]]
+name = "offline_budget"
+
 [lints]
 workspace = true

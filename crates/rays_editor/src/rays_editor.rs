@@ -707,7 +707,15 @@ pub mod workspace {
                     return Err(fail("Invalid tile size or full-film extent.".into()));
                 }
             }
-            let initial_extent = tile_size.map_or((width, height), |(w,h)| (w.min(width), h.min(height)));
+            let offline_settings = super::workspace_window(doc)?;
+            let scheduled = !raster && (tile_size.is_some() || offline_settings.offline_gpu_ms > 0
+                || offline_settings.offline_host_mib > 0 || offline_settings.offline_vram_mib > 0);
+            let budget_ms = if offline_settings.offline_gpu_ms > 0 { offline_settings.offline_gpu_ms } else { 60 };
+            let mut scheduler = scheduled.then(|| trace::OfflineScheduler::new(std::time::Duration::from_millis(budget_ms as u64)));
+            let mut host_reserve = scheduled.then(|| crate::offline_resources::HostReserve::new(offline_settings.offline_host_mib));
+            let tile_size = tile_size.or_else(|| scheduled.then_some((width, height)));
+            // Install the scene before reserving a full bucket so the device limit includes the resident BVH.
+            let initial_extent = if scheduled { (1, 1) } else { (width, height) };
             editor.extra.renderer = crate::editor_renderer::empty();
             editor.offline = true;
             // A seek does not step carried state, so cook every frame from 0 (a stateful solver steps once
@@ -730,7 +738,11 @@ pub mod workspace {
                 Err(std::env::VarError::NotPresent) => None,
                 _ => return Err(fail("RAYS_RENDER_CHECKPOINT_EVERY requires one path-traced still and a positive sample count.".into())),
             };
-            let batch = (1..=max_batch).rev().find(|n| samples % n == 0 && checkpoint_every.is_none_or(|step| step % n == 0));
+            let batch = if scheduled {
+                Some(1)
+            } else {
+                (1..=max_batch).rev().find(|n| samples % n == 0 && checkpoint_every.is_none_or(|step| step % n == 0))
+            };
             let checkpoints = checkpoint_every.filter(|_| tile_size.is_none()).map(|interval| {
                 let source = workspace_doc::to_text(doc)?;
                 let wavefront = std::env::var_os("RAYS_PT_WAVEFRONT");
@@ -743,6 +755,9 @@ pub mod workspace {
             let mut tracer_slot: Option<trace::PathTracer> = None;
             let rendered = (|| -> Result<(), Diagnostic> {
             for frame in 0..first + frames {
+            if let Some(reserve) = &mut host_reserve {
+                reserve.admit(0).map_err(fail)?;
+            }
             let volume_before = profile_volumes.then(|| {
                 (workspace_gpu::image_stats(&editor.host.borrow().gpu).0.payload_readback_bytes,
                  sop::volume::materialisations())
@@ -859,6 +874,15 @@ pub mod workspace {
                 trace::set_lights(tracer, &scene_input.lights)?;
                 trace::set_world(tracer, walk::world(scene).as_ref())?;
                 if let Some((tile_width, tile_height)) = tile_size {
+                    let scheduler = scheduler.as_mut().expect("offline tile scheduler");
+                    let reserve = host_reserve.as_mut().expect("offline host memory");
+                    let (allocated, recommended) = trace::device_memory(tracer);
+                    let (live_w, live_h) = trace::size(tracer);
+                    let film_bytes = live_w * live_h * trace::OFFLINE_FILM_BYTES_PER_PIXEL;
+                    let resident = allocated.saturating_sub(film_bytes).max(0);
+                    let (tile_width, tile_height) = crate::offline_resources::tile_extent(
+                        tile_width.min(width), tile_height.min(height), resident, recommended, offline_settings.offline_vram_mib,
+                    )?;
                     let mut film = crate::offline_film::Rows::new(path, width, height)?;
                     let started = std::time::Instant::now();
                     let checkpoint_source = checkpoint_every.map(|_| {
@@ -869,6 +893,7 @@ pub mod workspace {
                             let w = tile_width.min(width - x);
                             let h = tile_height.min(height - y);
                             let tile = trace::FilmTile { full_width: width, full_height: height, x, y };
+                            reserve.admit((w * h * 20) as u64)?;
                             trace::set_film_tile(tracer, w, h, tile)?;
                             let saved = checkpoint_every.zip(checkpoint_source.as_ref()).map(|(interval, source)| {
                                 let wavefront = std::env::var_os("RAYS_PT_WAVEFRONT");
@@ -877,12 +902,15 @@ pub mod workspace {
                                     (source, &doc.import_sources, camera_id, w, h, samples, frame, batch, wavefront, density_texture, tile))
                                     .map_err(|e| format!("prepare render checkpoint: {e}"))
                             }).transpose()?;
-                            trace_offline_samples(tracer, &camera, samples, saved.as_ref())?;
+                            trace_offline_samples(tracer, &camera, samples, saved.as_ref(), Some((scheduler, reserve)))?;
+                            trace::finish_offline(tracer, &camera, scheduler)?;
                             film.put(x, y, w, &rays::image::pixels(&trace::image(tracer))?)?;
                             eprintln!("render frame={frame} tile={x},{y},{w},{h} samples={samples}");
                         }
                     }
                     film.save_png(path)?;
+                    let (submissions, peak) = scheduler.trace_timing();
+                    eprintln!("offline trace submissions={submissions} peak_gpu_ms={:.3}", peak.as_secs_f64() * 1000.);
                     if profiling.is_some() {
                         eprintln!("render frame={frame} samples={samples} trace_wall_ms={:.3}", started.elapsed().as_secs_f64() * 1000.);
                     }
@@ -893,7 +921,7 @@ pub mod workspace {
                 }
                 trace::reset(tracer);
                 let started = std::time::Instant::now();
-                trace_offline_samples(tracer, &camera, samples, checkpoints.as_ref())?;
+                trace_offline_samples(tracer, &camera, samples, checkpoints.as_ref(), None)?;
                 if profiling.is_some() {
                     eprintln!("render frame={frame} samples={samples} trace_wall_ms={:.3}", started.elapsed().as_secs_f64() * 1000.);
                 }
@@ -950,6 +978,7 @@ pub mod workspace {
     fn trace_offline_samples(
         tracer: &mut rays_pathtracer::rays_pathtracer::PathTracer, camera: &rays::camera::Camera,
         samples: i64, checkpoints: Option<&crate::render_checkpoint::Checkpoints>,
+        mut scheduled: Option<(&mut rays_pathtracer::rays_pathtracer::OfflineScheduler, &mut crate::offline_resources::HostReserve)>,
     ) -> Result<(), String> {
         use rays_pathtracer::rays_pathtracer as trace;
         if let Some(checkpoints) = checkpoints {
@@ -962,8 +991,13 @@ pub mod workspace {
         let report = std::env::var_os("RAYS_RENDER_PROGRESS").is_some();
         let mut progress = -1;
         while trace::samples(tracer) < samples {
-            trace::render(tracer, camera)?;
-            trace::flush(tracer)?;
+            if let Some((scheduler, reserve)) = scheduled.as_mut() {
+                reserve.admit(0)?;
+                trace::render_offline(tracer, camera, scheduler)?;
+            } else {
+                trace::render(tracer, camera)?;
+                trace::flush(tracer)?;
+            }
             let count = trace::samples(tracer);
             if let Some(checkpoints) = checkpoints {
                 if count < samples && count % checkpoints.interval == 0 {

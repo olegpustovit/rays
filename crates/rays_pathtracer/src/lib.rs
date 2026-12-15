@@ -15,3 +15,5 @@ mod volume_prepare;
 mod wavefront;
 mod wavefront_lisp;
 mod wavefront_scatter;
+
+mod submission_budget;
