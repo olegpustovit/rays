@@ -26,6 +26,9 @@
        (* (- 1. ps) (/ nol 3.14159265358979)))))
 (defn power-weight :context value [(a : float) (b : float)]
   (let* [r (/ b a)] (/ 1. (+ 1. (* r r)))))
+; At the depth limit there is no competing continuation estimator.
+(defn nee-power-weight :context value [(light : float) (bsdf : float) (competes : bool)]
+  (if competes (power-weight light bsdf) 1.))
 (defn basis :context value [(n : vec3)]
   (let* [s (if (>= n.z 0.) 1. -1.) a (/ -1. (+ s n.z)) c (* (* n.x n.y) a)]
     {:tan [(+ 1. (* (* (* s n.x) n.x) a)) (* s c) (- 0. (* s n.x))]

@@ -40,7 +40,9 @@
 ; Accumulate the frame-local sum in sample order. Finish adds the previous film once, at frame end.
 (defn wf-accumulate :context value [(path : (array vec4)) (film : (array vec4)) (u : $uniform) (sample : int) (slot : int)]
   (let* [p (wf-read path slot)
-         rad (if (> u.world 0) (+ (xyz p.p3) (firefly (xyz p.p4))) (firefly (xyz p.p3)))
+         rad (cond u.offline (+ (xyz p.p3) (xyz p.p4))
+                   (> u.world 0) (+ (xyz p.p3) (firefly (xyz p.p4)))
+                   :else (firefly (xyz p.p3)))
          prior (if (int/eq sample 0) [0. 0. 0. 0.] (array/nth film slot))]
     (+ prior [rad.x rad.y rad.z p.p3.w])))
 (defn wf-finish :context value [(film : (array vec4)) (accum : (array vec4)) (u : $uniform)

@@ -871,6 +871,7 @@ pub mod workspace {
                 exposure: Some(2f64.powf(core.doc.root.film.exposure)),
                 grade: crate::film_grade::tracer_grade(core.doc.root.film),
                 offline_transport,
+                offline: true,
                 round_samples: Some(core.doc.root.round_samples),
                 profile: Some(profile_passes), ..Default::default()
             };

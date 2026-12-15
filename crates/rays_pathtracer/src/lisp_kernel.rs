@@ -204,6 +204,7 @@ pub struct Facts {
     pub sample_limits: bool,
     pub regularization: bool,
     pub robust_rays: bool,
+    pub offline: bool,
     pub spp: i64,
     pub bounces: i64,
     pub round_samples: i64,
@@ -300,10 +301,11 @@ fn text_set(f: &Facts, preview_set: bool, wave: bool) -> Result<String, String> 
         let regularization = if f.regularization && !preview && !wave { "secondaryroughness" } else { "0." };
         let importance = f.importance && !preview && !wave;
         let robust = f.robust_rays && !preview && !wave;
+        let offline = f.offline && !preview;
         let plain_spheres = f.spheres && robust;
         let cloud_spheres = f.curves == Some(Curves::Spheres) && robust;
         format!(
-            "{{:eye eye :lens {} :fwd fwd :rgt rgt :up up :tan-half tanhalf :aspect aspect :focus focus :width width :height height :film-w {film_w} :film-h {film_h} :film-x {film_x} :film-y {film_y} :spp {} :bounces {} :frame frame :sky sky :ground ground :panels {} :lights {} :world {} :background {} :map-w {} :map-h {} :bg bg :sun-dir sundir :sun-cos suncos :sun-rad sunrad :sun-pdf {} :round-samples {} :preview {} :bsdf-only {} :instanced {} :colored {} :textured {} :lone {} :sphere-base spherebase :metallic {} :emissive {} :round {} :motion {} :inst-rows {} :strand-base strandbase :importance {importance} :sample-limit {} :indirect-limit {} :regularize {regularization} :limits {sample_limits} :robust-rays {robust} :plain-spheres {plain_spheres} :cloud-spheres {cloud_spheres}{medium}}}",
+            "{{:eye eye :lens {} :fwd fwd :rgt rgt :up up :tan-half tanhalf :aspect aspect :focus focus :width width :height height :film-w {film_w} :film-h {film_h} :film-x {film_x} :film-y {film_y} :spp {} :bounces {} :frame frame :sky sky :ground ground :panels {} :lights {} :world {} :background {} :map-w {} :map-h {} :bg bg :sun-dir sundir :sun-cos suncos :sun-rad sunrad :sun-pdf {} :round-samples {} :preview {} :bsdf-only {} :instanced {} :colored {} :textured {} :lone {} :sphere-base spherebase :metallic {} :emissive {} :round {} :motion {} :inst-rows {} :strand-base strandbase :importance {importance} :sample-limit {} :indirect-limit {} :regularize {regularization} :limits {sample_limits} :offline {offline} :robust-rays {robust} :plain-spheres {plain_spheres} :cloud-spheres {cloud_spheres}{medium}}}",
             if preview { "0." } else { "lens" },
             if preview { 1 } else { f.spp },
             if preview { 1 } else { f.bounces },
@@ -601,6 +603,7 @@ fn check_sketch_here() -> Result<(), String> {
         sample_limits: false,
         regularization: false,
         robust_rays: false,
+        offline: false,
         spp: 1,
         bounces: 5,
         round_samples: 4,

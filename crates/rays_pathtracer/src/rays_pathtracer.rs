@@ -223,6 +223,7 @@ pub struct PathTracer {
     wavefront: Option<crate::wavefront::Scratch>,
     wavefront_mode: WavefrontMode,
     offline_transport: OfflineTransport,
+    offline: bool,
     film_tile: Option<FilmTile>,
     offline_noise: Option<OfflineNoiseFilm>,
     /// device mesh updates refit in place
@@ -722,6 +723,8 @@ pub struct CreateOptions {
     pub exposure: Option<f64>,
     pub grade: Grade,
     pub offline_transport: OfflineTransport,
+    /// Use only authored clamps for final accumulation.
+    pub offline: bool,
     /// the number of probe rays per camera-visible shading point for round-corner materials (default 4);
     /// secondary bounces use a quarter
     pub round_samples: Option<i64>,
@@ -800,6 +803,7 @@ fn create_tracer(o: &CreateOptions, width: i64, height: i64, scene_: &Scene) -> 
             offline_noise: None,
             wavefront_mode: WavefrontMode::from_override(std::env::var("RAYS_PT_WAVEFRONT").ok().as_deref()),
             offline_transport: o.offline_transport,
+            offline: o.offline,
             refits: 0,
             from_accum: false,
             gpu: gpu_mesh_,
@@ -1662,6 +1666,7 @@ fn lisp_facts(t: &PathTracer) -> lisp_kernel::Facts {
         sample_limits: t.offline_transport.sample_limits(),
         regularization: t.offline_transport.secondary_roughness > 0.,
         robust_rays: t.offline_transport.scale_aware_origins,
+        offline: t.offline,
         spp: t.spp,
         bounces: t.bounces,
         round_samples: t.round_samples,
@@ -2222,6 +2227,7 @@ pub fn render_offline(t: &mut PathTracer, camera: &Camera, scheduler: &mut Offli
     t.camera = Some(camera.clone());
     t.scene_edited = false;
     t.moving = false;
+    t.offline = true;
     let facts = lisp_facts(t);
     let kernels = lisp_kernels(t, &facts)?;
     let pixels = t.width * t.height;

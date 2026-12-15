@@ -391,8 +391,88 @@ fn offline_scale_aware_origins_preserve_submillimetre_shadows() {
     assert!((old - reference).abs() > 0.10 * reference, "the fixture must expose the fixed-offset error");
 }
 
+fn depth_limited_nee_keeps_the_complete_direct_estimate() {
+    if !common::gpu() {
+        return;
+    }
+    let camera = camera(0.26);
+    let dark = environment_world(vec![gradient(w::rgb(0., 0., 0.))]);
+    let input = scene(p::material(Some(0.22), Some(0.4), None, None, rgb(0.8, 0.8, 0.8)), vec![
+        p::rect_light(0.5, (4., 4.), v3(0., 0., 0.), v3(-3., 1., 7.5)),
+        p::rect_light(36., (2., 2.), v3(0., 0., 0.), v3(0.4, 0.6, 8.)),
+    ]);
+    let mean = |power_weighted_lights| {
+        let options = p::CreateOptions {
+            bounces: Some(1),
+            spp: Some(64),
+            offline: true,
+            offline_transport: p::OfflineTransport {
+                power_weighted_lights, scale_aware_origins: true, ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut tracer = get(p::create(&options, 16, 16, &input));
+        get(p::set_world(&mut tracer, Some(&dark)));
+        get(p::enable_checkpoints(&mut tracer));
+        p::reset(&mut tracer);
+        pt::frames(&mut tracer, &camera, 4);
+        let film = get(p::checkpoint(&mut tracer));
+        let out = film.chunks_exact(16).map(|p| f32::from_le_bytes(p[..4].try_into().unwrap())).sum::<f32>()
+            / (256. * 16. * 16.);
+        p::destroy(&mut tracer);
+        out
+    };
+    // The convex sphere's direct light converged to 0.33226 with two bounces at 256 spp.
+    // That path includes both MIS strategies, whereas this regression traces only NEE.
+    let reference = 0.33226;
+    let uniform = mean(false);
+    let power = mean(true);
+    println!("mean direct reference {reference:.5}, last-bounce uniform {uniform:.5}, power {power:.5}");
+    assert!(reference > 0.2, "the fixture needs a bright direct reflection");
+    assert!((uniform - reference).abs() < 0.03 * reference, "uniform last-bounce NEE lost energy");
+    assert!((power - reference).abs() < 0.03 * reference, "power-weighted last-bounce NEE lost energy");
+    assert!((uniform - power).abs() < 0.025 * reference, "the light PMF changed the one-bounce mean");
+}
+
+fn offline_zero_clamp_keeps_bright_indirect_energy() {
+    if !common::gpu() {
+        return;
+    }
+    let camera = rays::camera::perspective(Some(0.26), None, None, v3(0., 0.4, 1.7), v3(0., 0., 0.)).unwrap();
+    let matte = p::material(Some(1.), None, None, None, rgb(0.95, 0.95, 0.95));
+    let input = p::Scene {
+        objects: [0., 0.8].map(|y| (common::meshes::box_mesh(v3(0., y, 0.), v3(2.4, 0.01, 2.4)), matte.clone())).to_vec(),
+        spheres: vec![], strands: vec![], environment: black_dome(), lights: vec![],
+    };
+    let mean = |tracer: &mut p::PathTracer, level| {
+        let black = w::Background::Color(w::rgb(0., 0., 0.));
+        let environment = world(black, (0., 1.), vec![gradient(w::rgb(level, level, level))]);
+        get(p::set_world(tracer, Some(&environment)));
+        get(p::enable_checkpoints(tracer));
+        p::reset(tracer);
+        pt::frames(tracer, &camera, 4);
+        get(p::checkpoint(tracer)).chunks_exact(16)
+            .map(|p| f32::from_le_bytes(p[..4].try_into().unwrap())).sum::<f32>() / (64. * 12. * 12.)
+    };
+    let options = p::CreateOptions { spp: Some(16), bounces: Some(5), bsdf_only: Some(true), ..Default::default() };
+    let options_offline = p::CreateOptions { offline: true, ..options.clone() };
+    let mut offline = get(p::create(&options_offline, 12, 12, &input));
+    let mut interactive = get(p::create(&options, 12, 12, &input));
+    let reference = 32. * mean(&mut offline, 1.);
+    let bright = mean(&mut offline, 32.);
+    let implicit_limit = mean(&mut interactive, 32.);
+    println!("bright indirect: linear reference {reference:.5}, zero clamp {bright:.5}, legacy cap {implicit_limit:.5}");
+    assert!(reference > 5., "the fixture must deliver enough indirect light to hit the old cap");
+    assert!((bright - reference).abs() < 0.0001 * reference, "a zero clamp changed linear light scaling");
+    assert!(implicit_limit < 0.9 * reference, "the fixture must expose the legacy indirect limiter");
+    p::destroy(&mut offline);
+    p::destroy(&mut interactive);
+}
+
 pub const CASES: &[(&str, fn())] = &[("furnace_mis", furnace_mis), ("backgrounds", backgrounds), ("mirror", mirror),
     ("offline_sample_limits", offline_sample_limits_preserve_camera_emission_and_quiet_surface_energy),
     ("offline_power_sampling", offline_power_sampling_preserves_rect_lighting_energy),
     ("offline_scale_aware_origins", offline_scale_aware_origins_preserve_submillimetre_shadows),
+    ("offline_final_bounce_mis", depth_limited_nee_keeps_the_complete_direct_estimate),
+    ("offline_zero_clamp", offline_zero_clamp_keeps_bright_indirect_energy),
 ];
