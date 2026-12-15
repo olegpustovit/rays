@@ -391,44 +391,44 @@ fn offline_scale_aware_origins_preserve_submillimetre_shadows() {
     assert!((old - reference).abs() > 0.10 * reference, "the fixture must expose the fixed-offset error");
 }
 
-fn depth_limited_nee_keeps_the_complete_direct_estimate() {
-    if !common::gpu() {
-        return;
-    }
+fn terminal_nee_mean(offline: bool, power_weighted_lights: bool) -> f32 {
     let camera = camera(0.26);
     let dark = environment_world(vec![gradient(w::rgb(0., 0., 0.))]);
     let input = scene(p::material(Some(0.22), Some(0.4), None, None, rgb(0.8, 0.8, 0.8)), vec![
         p::rect_light(0.5, (4., 4.), v3(0., 0., 0.), v3(-3., 1., 7.5)),
         p::rect_light(36., (2., 2.), v3(0., 0., 0.), v3(0.4, 0.6, 8.)),
     ]);
-    let mean = |offline, power_weighted_lights| {
-        let options = p::CreateOptions {
-            bounces: Some(1),
-            spp: Some(64),
-            offline,
-            offline_transport: p::OfflineTransport {
-                power_weighted_lights, scale_aware_origins: true, ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut tracer = get(p::create(&options, 16, 16, &input));
-        get(p::set_world(&mut tracer, Some(&dark)));
-        get(p::enable_checkpoints(&mut tracer));
-        p::reset(&mut tracer);
-        pt::frames(&mut tracer, &camera, 4);
-        let film = get(p::checkpoint(&mut tracer));
-        let out = film.chunks_exact(16).map(|p| f32::from_le_bytes(p[..4].try_into().unwrap())).sum::<f32>()
-            / (256. * 16. * 16.);
-        p::destroy(&mut tracer);
-        out
+    let options = p::CreateOptions {
+        bounces: Some(1),
+        spp: Some(64),
+        offline,
+        offline_transport: p::OfflineTransport {
+            power_weighted_lights, scale_aware_origins: true, ..Default::default()
+        },
+        ..Default::default()
     };
+    let mut tracer = get(p::create(&options, 16, 16, &input));
+    get(p::set_world(&mut tracer, Some(&dark)));
+    get(p::enable_checkpoints(&mut tracer));
+    p::reset(&mut tracer);
+    pt::frames(&mut tracer, &camera, 4);
+    let film = get(p::checkpoint(&mut tracer));
+    let mean = film.chunks_exact(16).map(|p| f32::from_le_bytes(p[..4].try_into().unwrap())).sum::<f32>()
+        / (256. * 16. * 16.);
+    p::destroy(&mut tracer);
+    mean
+}
+
+fn depth_limited_nee_keeps_the_complete_direct_estimate() {
+    if !common::gpu() {
+        return;
+    }
     // The convex sphere's direct light converged to 0.33226 with two bounces at 256 spp.
     // That path includes both MIS strategies, whereas this regression traces only NEE.
     let reference = 0.33226;
-    let uniform = mean(true, false);
-    let power = mean(true, true);
-    let interactive = mean(false, false);
-    println!("mean direct reference {reference:.5}, last-bounce uniform {uniform:.5}, power {power:.5}, interactive {interactive:.5}");
+    let uniform = terminal_nee_mean(true, false);
+    let power = terminal_nee_mean(true, true);
+    println!("mean direct reference {reference:.5}, last-bounce uniform {uniform:.5}, power {power:.5}");
     // The percentage caps are deterministic regression tripwires. The Vulkan log from four
     // paired 64-spp blocks gave linear delta SEs of 0.0037750 (uniform vs complete), 0.0042916
     // (power vs complete) and 0.0078760 (power vs uniform). All observed gaps were within one SE.
@@ -437,7 +437,17 @@ fn depth_limited_nee_keeps_the_complete_direct_estimate() {
     assert!((uniform - reference).abs() < 0.03 * reference, "uniform last-bounce NEE lost energy");
     assert!((power - reference).abs() < 0.03 * reference, "power-weighted last-bounce NEE lost energy");
     assert!((uniform - power).abs() < 0.025 * reference, "the light PMF changed the one-bounce mean");
-    assert!(interactive < uniform, "interactive last-bounce NEE must keep its legacy MIS weight");
+}
+
+fn interactive_terminal_light_matches_offline() {
+    if !common::gpu() {
+        return;
+    }
+    let uniform = terminal_nee_mean(true, false);
+    let interactive = terminal_nee_mean(false, false);
+    println!("mean terminal light, offline {uniform:.6}, interactive {interactive:.6}");
+    // Both paths use the same camera, origins and draws. The indirect cap has no input at depth one.
+    assert!((interactive - uniform).abs() < 0.00001 * 0.33226, "interactive and offline terminal light differ");
 }
 
 fn offline_zero_clamp_keeps_bright_indirect_energy() {
@@ -480,5 +490,6 @@ pub const CASES: &[(&str, fn())] = &[("furnace_mis", furnace_mis), ("backgrounds
     ("offline_power_sampling", offline_power_sampling_preserves_rect_lighting_energy),
     ("offline_scale_aware_origins", offline_scale_aware_origins_preserve_submillimetre_shadows),
     ("offline_final_bounce_mis", depth_limited_nee_keeps_the_complete_direct_estimate),
+    ("interactive_terminal_bounce_mis", interactive_terminal_light_matches_offline),
     ("offline_zero_clamp", offline_zero_clamp_keeps_bright_indirect_energy),
 ];
