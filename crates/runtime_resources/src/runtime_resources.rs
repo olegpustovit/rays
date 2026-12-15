@@ -758,8 +758,45 @@ pub fn save_jpeg(path: &str, width: u32, height: u32, pixels: Vec<u8>, quality: 
     let width = i32::try_from(width).map_err(|error| error.to_string())?;
     let height = i32::try_from(height).map_err(|error| error.to_string())?;
     let image = std::cell::RefCell::new(sdl3::Rgba { width, height, pixels });
-    write_atomic(path, &|temporary| sdl3::image::save_jpeg(temporary, &mut image.borrow_mut(), quality)
-        .map_err(|error| error.to_string()))
+    write_atomic(path, &|temporary| {
+        sdl3::image::save_jpeg(temporary, &mut image.borrow_mut(), quality).map_err(|error| error.to_string())?;
+        check_jpeg(temporary).map_err(|error| format!("Incomplete {width}x{height} JPEG: {error}"))
+    })
+}
+
+fn check_jpeg(path: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path)?;
+    let mut marker = [0; 2];
+    file.read_exact(&mut marker)?;
+    if marker != [0xff, 0xd8] {
+        return Err(Error::new(ErrorKind::InvalidData, "missing JPEG start marker"));
+    }
+    file.seek(SeekFrom::End(-2))?;
+    file.read_exact(&mut marker)?;
+    if marker != [0xff, 0xd9] {
+        return Err(Error::new(ErrorKind::InvalidData, "missing JPEG end marker"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod jpeg_tests {
+    #[test]
+    fn incomplete_jpeg_does_not_replace_a_published_file() {
+        let output = std::env::temp_dir().join(format!("rays-jpeg-atomic-{}.jpg", std::process::id()));
+        std::fs::write(&output, b"prior image").unwrap();
+        for bytes in [&[][..], &[0xff, 0xd8, 0xff][..]] {
+            let result = super::write_atomic(output.to_str().unwrap(), &|temporary| {
+                std::fs::write(temporary, bytes).map_err(|error| error.to_string())?;
+                super::check_jpeg(temporary).map_err(|error| error.to_string())
+            });
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&output).unwrap(), b"prior image");
+        }
+        std::fs::remove_file(output).unwrap();
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
