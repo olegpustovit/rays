@@ -1220,6 +1220,21 @@ D E_UNKNOWN_KIND: Unknown operator “grid_count”.
 D E_UNKNOWN_KIND: Unknown operator “sop/volume_grid”.
 D E_UNKNOWN_KIND: Unknown operator “sop/mesh”. Did you mean sop/remesh?
 NONE
+FILE heavy_ink_particle_show2_ember.rays
+D E_ONE_WORKSPACE: A file holds one workspace form.
+NONE
+FILE heavy_ink_particle_show2_hero_lib.rays
+D E_ONE_WORKSPACE: A file holds one workspace form.
+NONE
+FILE heavy_ink_particle_show2_ultraviolet.rays
+D E_ONE_WORKSPACE: A file holds one workspace form.
+NONE
+FILE heavy_ink_particle_show2_verdigris.rays
+D E_ONE_WORKSPACE: A file holds one workspace form.
+NONE
+FILE heavy_ink_particle_show2_white_gold.rays
+D E_ONE_WORKSPACE: A file holds one workspace form.
+NONE
 FILE heavy_ink_puff46.rays
 D E_UNKNOWN_KIND: Unknown operator “volume_shape”.
 D E_UNKNOWN_KIND: Unknown operator “sop/volume_pack”.
