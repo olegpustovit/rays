@@ -469,17 +469,23 @@ fn text_edit_keeps_the_ops_arc_so_an_unchanged_graph_is_not_reprojected() {
 #[test]
 fn offline_budget_projects_and_edits_sketch_settings() {
     let catalog = catalog();
+    assert!(!kinds::window_default().offline_pixel_allocation);
     let base = of_text(&catalog, None, "(workspace render
         (graph settings :context settings
           (settings/config :offline_gpu_ms 60 :offline_host_mib 5120 :offline_vram_mib 10500 :offline_noise_percent 0.5)))");
     let scope = flow_graph::projection::of_graph(&catalog, &base.checked, "settings").unwrap();
     let card = scope.nodes.iter().find(|node| node.head == "settings/config").unwrap();
-    for field in ["offline_gpu_ms", "offline_host_mib", "offline_vram_mib", "offline_noise_percent", "offline_min_spp", "offline_time_seconds", "offline_checkpoint_spp"] {
+    assert!(!crate::lowering::window(&base).unwrap().offline_pixel_allocation);
+    for field in ["offline_gpu_ms", "offline_host_mib", "offline_vram_mib", "offline_noise_percent", "offline_min_spp", "offline_time_seconds", "offline_checkpoint_spp", "offline_allocation"] {
         assert!(card.rows.iter().any(|row| row.key == ArgKey::Kw(field.to_owned())));
     }
     let edited = doc::edit(&catalog, &base, &Op::SetArg {
         node: card.path.clone(), key: ArgKey::Kw("offline_gpu_ms".to_owned()), sub: vec![],
         value: s::make(s::Draft::Num("80".to_owned())),
+    }).unwrap();
+    let edited = doc::edit(&catalog, &edited, &Op::SetArg {
+        node: card.path.clone(), key: ArgKey::Kw("offline_allocation".to_owned()), sub: vec![],
+        value: s::make(s::Draft::Str(b"pixel".to_vec())),
     }).unwrap();
     let text = doc::to_text(&edited).unwrap();
     assert!(text.contains(":offline_gpu_ms 80"));
@@ -487,4 +493,5 @@ fn offline_budget_projects_and_edits_sketch_settings() {
     let config = crate::lowering::window(&reloaded).unwrap();
     assert_eq!((config.offline_gpu_ms, config.offline_host_mib, config.offline_vram_mib), (80, 5120, 10500));
     assert_eq!(config.offline_noise_percent, 0.5);
+    assert!(config.offline_pixel_allocation);
 }

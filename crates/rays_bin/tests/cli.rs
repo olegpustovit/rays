@@ -433,7 +433,7 @@ fn gpu_cli_offline_noise_stops_at_the_authored_minimum() {
       (graph mesh :context sop (sop/box))
       (graph lighting :context world (world/gradient))
       (graph settings :context settings
-        (settings/config :offline_host_mib 1 :offline_min_spp 4 :offline_noise_percent 0.1 :offline_checkpoint_spp 2))
+        (settings/config :offline_host_mib 1 :offline_min_spp 4 :offline_noise_percent 0.1 :offline_checkpoint_spp 2 :offline_allocation "uniform"))
       (graph scene :context scene
         (let* [camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0])
                box (scene/geometry (ref mesh) :translate [100.0 0.0 0.0])
@@ -448,6 +448,38 @@ fn gpu_cli_offline_noise_stops_at_the_authored_minimum() {
     assert!(log.contains("offline noise samples=4 linear_se=0.000000 relative_display_se=0.000000"), "{log}");
     assert!(log.contains("samples=4 stop=noise"), "{log}");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "completed checkpoints were left behind");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+const OFFLINE_ALLOCATION_SKETCH: &str = r#"(workspace allocation
+      (graph mesh :context sop (sop/box))
+      (graph lighting :context world (world/gradient))
+      (graph settings :context settings
+        (settings/config :offline_host_mib 1 :offline_min_spp 4 :offline_noise_percent 0.001 :offline_checkpoint_spp CHECKPOINT_SPP :offline_allocation "pixel"))
+      (graph scene :context scene
+        (let* [camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0])
+               box (scene/geometry (ref mesh))
+               key (scene/light :name "key" :shape "Area" :translate [1.5 1.5 3.0]
+                      :width 0.2 :height 0.12 :intensity 20.0)
+               world (scene/world (ref lighting) :background "Color" :background_color [0.001 0.001 0.001])]
+          (scene/root (scene/merge world box key camera) :camera camera :renderer "Path traced"
+            :width 24 :height 20 :bounces 1))))"#;
+
+#[test]
+fn gpu_cli_offline_allocation_freezes_only_converged_pixels() {
+    let dir = std::env::temp_dir().join(format!("rays-cli-allocation-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("allocation.rays");
+    std::fs::write(&source, OFFLINE_ALLOCATION_SKETCH.replace("CHECKPOINT_SPP", "0")).unwrap();
+    let png = dir.join("allocation.png");
+    let out = Command::new(env!("CARGO_BIN_EXE_rays")).current_dir(root()).arg("render").arg(&source)
+        .args(["--camera", "main", "--samples", "24", "-o"]).arg(&png).output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    let measurement = log.lines().find(|line| line.starts_with("offline allocation samples=16 ")).unwrap_or_else(|| panic!("{log}"));
+    let frozen: usize = measurement.split_once(" frozen=").unwrap().1.split_whitespace().next().unwrap().parse().unwrap();
+    assert!(frozen > 0 && frozen < 24 * 20, "{log}");
+    assert!(log.contains("samples=24 stop=samples"), "{log}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -479,24 +511,16 @@ fn gpu_cli_offline_resume_recovers_noise_and_pixels_after_corruption() {
     let dir = std::env::temp_dir().join(format!("rays-cli-offline-resume-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let source = dir.join("resume.rays");
-    std::fs::write(&source, r#"(workspace resume
-      (graph mesh :context sop (sop/box))
-      (graph settings :context settings
-        (settings/config :offline_host_mib 1 :offline_min_spp 4 :offline_noise_percent 0.1 :offline_checkpoint_spp 2))
-      (graph scene :context scene
-        (let* [camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0])
-               box (scene/geometry (ref mesh))
-               key (scene/light :name "key" :translate [2.0 3.0 2.0])]
-          (scene/root (scene/merge box camera key) :camera camera :renderer "Path traced"
-            :width 16 :height 16 :bounces 1))))"#).unwrap();
+    std::fs::write(&source, OFFLINE_ALLOCATION_SKETCH.replace("CHECKPOINT_SPP", "8")).unwrap();
     let render = |name| {
-        rays(&["render", source.to_str().unwrap(), "--camera", "main", "--samples", "4", "-o", name])
+        rays(&["render", source.to_str().unwrap(), "--camera", "main", "--samples", "24", "-o", name])
     };
     let baseline = dir.join("baseline.png");
     let uninterrupted = render(baseline.to_str().unwrap());
     let uninterrupted_log = String::from_utf8_lossy(&uninterrupted.stderr);
     assert!(uninterrupted.status.success(), "{uninterrupted_log}");
-    let noise = uninterrupted_log.lines().find(|line| line.starts_with("offline noise samples=4 ")).expect("noise probe");
+    let noise = uninterrupted_log.lines().find(|line| line.starts_with("offline noise samples=24 ")).expect("noise probe");
+    let allocation = uninterrupted_log.lines().find(|line| line.starts_with("offline allocation samples=24 ")).expect("allocation probe");
     assert!(!noise.contains("relative_display_se=0.000000"), "{noise}");
 
     // Block the final rename so the interrupted job retains both committed checkpoints.
@@ -505,12 +529,21 @@ fn gpu_cli_offline_resume_recovers_noise_and_pixels_after_corruption() {
     let interrupted = render(resumed.to_str().unwrap());
     let interrupted_log = String::from_utf8_lossy(&interrupted.stderr);
     assert!(!interrupted.status.success(), "{interrupted_log}");
-    assert!(interrupted_log.contains("offline checkpoint samples=4 stop=samples"), "{interrupted_log}");
-    let complete = std::fs::read_dir(&dir).unwrap().map(Result::unwrap).find(|entry| {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        name.starts_with("resumed.png.") && name.ends_with(".4.complete.film")
-    }).expect("completed checkpoint").path();
+    assert!(interrupted_log.contains("offline checkpoint samples=24 stop=samples"), "{interrupted_log}");
+    let checkpoint = |suffix: &str| {
+        std::fs::read_dir(&dir).unwrap().map(Result::unwrap).find(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("resumed.png.") && name.ends_with(suffix)
+        }).expect("adaptive checkpoint").path()
+    };
+    let prior = std::fs::read(checkpoint(".16.film")).unwrap();
+    const PIXELS: usize = 24 * 20;
+    assert_eq!(prior.len(), 41 + PIXELS * 36);
+    let frozen = prior[41 + PIXELS * 32..].chunks_exact(4)
+        .filter(|bytes| f32::from_le_bytes((*bytes).try_into().unwrap()) > 0.).count();
+    assert!(frozen > 0 && frozen < PIXELS, "{frozen} pixels frozen at the checkpoint");
+    let complete = checkpoint(".24.complete.film");
     let mut bytes = std::fs::read(&complete).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(complete, bytes).unwrap();
@@ -519,8 +552,9 @@ fn gpu_cli_offline_resume_recovers_noise_and_pixels_after_corruption() {
     let out = render(resumed.to_str().unwrap());
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{log}");
-    assert!(log.contains("offline checkpoint ignored") && log.contains("offline resumed samples=2 stop=in_progress"), "{log}");
+    assert!(log.contains("offline checkpoint ignored") && log.contains("offline resumed samples=16 stop=in_progress"), "{log}");
     assert!(log.lines().any(|line| line == noise), "{log}");
+    assert!(log.lines().any(|line| line == allocation), "{log}");
     assert_eq!(std::fs::read(&resumed).unwrap(), std::fs::read(&baseline).unwrap());
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
     std::fs::remove_dir_all(dir).unwrap();

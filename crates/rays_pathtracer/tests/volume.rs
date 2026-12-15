@@ -509,6 +509,7 @@ fn facts() -> lisp_kernel::Facts {
     lisp_kernel::Facts {
         film_tile: false,
         noise: false,
+        adaptive: false,
         spp: 1,
         bounces: 5,
         round_samples: 4,
