@@ -49,7 +49,7 @@ pub(super) fn placed(session: &mut sop::session::T, node: &sop::node::T) -> g::T
 }
 pub(super) fn picture(owner: &gpu::WorkspaceGpu, geometry: &g::T) -> scene3::Scene3 {
     let surface = rdk_rays::surface::of_geometry(None, geometry).unwrap();
-    let display = |g: &g::T| gpu::display(owner, g).map(|(key, count, indices, color, keep)| (key, count, indices, color, std::rc::Rc::from(keep)));
+    let display = |g: &g::T| gpu::display(owner, g).map(|(key, count, indices, color, radii, keep)| (key, count, indices, color, radii, std::rc::Rc::from(keep)));
     rdk_rays::surface::scene3(None, Some(&display), &surface).unwrap()
 }
 pub(super) fn frame(camera: &rays::camera::Camera, picture: scene3::Scene3) -> scene::Scene {
@@ -75,7 +75,7 @@ fn run(owner: &gpu::WorkspaceGpu, config: &ir_gpu::Config, workspace: &editor_do
     assert_eq!(before.payload_readback_bytes, publication.payload_readback_bytes);
     let surface = rdk_rays::surface::of_geometry(None, &geometry).unwrap();
     assert_eq!(gpu::image_stats(owner).0.payload_readback_bytes, before.payload_readback_bytes);
-    let display = |g: &g::T| gpu::display(owner, g).map(|(key, count, indices, color, keep)| (key, count, indices, color, std::rc::Rc::from(keep)));
+    let display = |g: &g::T| gpu::display(owner, g).map(|(key, count, indices, color, radii, keep)| (key, count, indices, color, radii, std::rc::Rc::from(keep)));
     let picture = rdk_rays::surface::scene3(None, Some(&display), &surface).unwrap();
     assert_eq!(gpu::display_refusal(owner), None);
     let mesh = scene3::walk::drawings(&picture)[0].mesh.clone();

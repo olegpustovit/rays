@@ -30,7 +30,7 @@ fn animated_device_surfaces_share_unchanged_topology() {
         let positions=packed::float3::deferred(holder(),None,None,3,Arc::new(||panic!("device preview read positions back"))).unwrap();
         let geometry=geometry::create(positions,topo.clone(),None,None,None).unwrap();
         let surface=surface::of_geometry(None,&geometry).unwrap();
-        let device=|_:&geometry::T|Some((format!("animated-{frame}"),false,None,0,Rc::new(||{}) as Rc<dyn Fn()>));
+        let device=|_:&geometry::T|Some((format!("animated-{frame}"),false,None,0,None,Rc::new(||{}) as Rc<dyn Fn()>));
         let scene=surface::scene3_result(None,Some(&device),&surface).unwrap();
         let drawing=rays::scene3::walk::drawings(&scene).remove(0);
         assert!(Arc::ptr_eq(&rays::mesh::view::unread(&drawing.mesh).indices,&corners),"a new position stream copied the topology");
