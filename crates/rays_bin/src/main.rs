@@ -2,6 +2,9 @@
 use rays_bin::{check, check_json, documentation, fmt, web, EMPTY};
 use rays_editor::rays_editor::{measure, workspace};
 
+#[cfg(windows)]
+mod windows_runtime;
+
 fn die(m: &str) -> ! {
     eprintln!("{m}");
     std::process::exit(1)
@@ -249,6 +252,10 @@ fn run(args: Vec<String>) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if let Err(error) = windows_runtime::configure() {
+        die(&format!("rays: incompatible Windows runtime: {error}"));
+    }
     if let Err(error) = runtime::configure_native_process() {
         die(&format!("rays: {error}"));
     }

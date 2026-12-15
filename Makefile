@@ -41,7 +41,7 @@ ifeq ($(OS),Darwin)
 	ln -sfn '$(APPDIR)/Rays.app/Contents/MacOS/rays' $(PREFIX)/bin/rays
 else ifdef WINDOWS
 	install target/release/rays.exe target/release/pxui.dll $(PREFIX)/bin
-	ldd target/release/rays.exe | awk '/\/(ucrt64|mingw64|clang64)\//{print $$3}' | xargs -I{} install {} $(PREFIX)/bin
+	set -e; while IFS= read -r dll; do install "target/release/$$dll" "$(PREFIX)/bin"; done < target/release/rays-runtime-dlls.txt
 else
 	install -d $(PREFIX)/lib
 	install target/release/rays $(PREFIX)/bin/rays

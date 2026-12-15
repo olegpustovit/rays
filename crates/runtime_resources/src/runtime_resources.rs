@@ -760,11 +760,11 @@ pub fn save_jpeg(path: &str, width: u32, height: u32, pixels: Vec<u8>, quality: 
     let image = std::cell::RefCell::new(sdl3::Rgba { width, height, pixels });
     write_atomic(path, &|temporary| {
         sdl3::image::save_jpeg(temporary, &mut image.borrow_mut(), quality).map_err(|error| error.to_string())?;
-        check_jpeg(temporary).map_err(|error| format!("Incomplete {width}x{height} JPEG: {error}"))
+        check_jpeg(temporary, quality).map_err(|error| format!("Cannot publish {width}x{height} JPEG: {error}"))
     })
 }
 
-fn check_jpeg(path: &str) -> std::io::Result<()> {
+fn check_jpeg(path: &str, quality: i32) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Read, Seek, SeekFrom};
 
     let mut file = std::fs::File::open(path)?;
@@ -772,6 +772,15 @@ fn check_jpeg(path: &str) -> std::io::Result<()> {
     file.read_exact(&mut marker)?;
     if marker != [0xff, 0xd8] {
         return Err(Error::new(ErrorKind::InvalidData, "missing JPEG start marker"));
+    }
+    // SDL_image's tinyjpeg fallback identifies itself in a comment immediately
+    // after JFIF. It collapses the requested quality into three levels.
+    const FALLBACK: &[u8] = b"Created by Tiny JPEG Encoder";
+    let mut prefix = [0; 64];
+    let length = file.read(&mut prefix)?;
+    if prefix[..length].windows(FALLBACK.len()).any(|window| window == FALLBACK) {
+        return Err(Error::new(ErrorKind::Unsupported,
+            format!("SDL_image used tinyjpeg instead of the requested JPEG quality {quality}. Install the matching libjpeg runtime.")));
     }
     file.seek(SeekFrom::End(-2))?;
     file.read_exact(&mut marker)?;
@@ -787,12 +796,16 @@ mod jpeg_tests {
     fn incomplete_jpeg_does_not_replace_a_published_file() {
         let output = std::env::temp_dir().join(format!("rays-jpeg-atomic-{}.jpg", std::process::id()));
         std::fs::write(&output, b"prior image").unwrap();
-        for bytes in [&[][..], &[0xff, 0xd8, 0xff][..]] {
+        let fallback = b"\xff\xd8\xff\xe0\0\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0\xff\xfe\0\x1eCreated by Tiny JPEG Encoder\xff\xd9";
+        for bytes in [&[][..], &[0xff, 0xd8, 0xff][..], &fallback[..]] {
             let result = super::write_atomic(output.to_str().unwrap(), &|temporary| {
                 std::fs::write(temporary, bytes).map_err(|error| error.to_string())?;
-                super::check_jpeg(temporary).map_err(|error| error.to_string())
+                super::check_jpeg(temporary, 95).map_err(|error| error.to_string())
             });
             assert!(result.is_err());
+            if bytes == fallback {
+                assert!(result.unwrap_err().contains("tinyjpeg instead of the requested JPEG quality 95"));
+            }
             assert_eq!(std::fs::read(&output).unwrap(), b"prior image");
         }
         std::fs::remove_file(output).unwrap();

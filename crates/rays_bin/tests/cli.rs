@@ -6,6 +6,32 @@ fn rays(args: &[&str]) -> Output {
 }
 fn stdout(out: &Output) -> String { String::from_utf8(out.stdout.clone()).unwrap() }
 
+#[cfg(windows)]
+#[test]
+fn cli_rejects_an_sdl_dependency_available_only_on_path() {
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_rays"));
+    let bin = exe.parent().unwrap();
+    let dir = bin.join(format!("runtime-import-test-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut names = vec!["rays.exe", "pxui.dll", "SDL3.dll", "SDL3_image.dll", "SDL3_mixer.dll"];
+    names.extend(["libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll"]
+        .into_iter().filter(|name| bin.join(name).is_file()));
+    // With MSYS2, exercise SDL's transitive iconv import. SDKs with built-in
+    // iconv can exercise the same restricted load with SDL itself missing.
+    if !bin.join("libiconv-2.dll").is_file() {
+        names.retain(|name| *name != "SDL3.dll");
+    }
+    for name in names {
+        std::fs::hard_link(bin.join(name), dir.join(name)).unwrap();
+    }
+    let out = Command::new(dir.join("rays.exe")).arg("--help").current_dir(&dir)
+        .env("PATH", bin).output().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    assert!(error.contains("incompatible Windows runtime") && error.contains("bundled SDL3.dll"), "{error}");
+}
+
 #[test]
 fn cli_help_errors_json_and_documentation() {
     let help = rays(&["--help"]);
@@ -401,9 +427,15 @@ fn gpu_cli_offline_publishes_native_linear_layers_and_graded_images() {
                key (scene/light :name "key" :shape "Area" :translate [1.0 1.0 3.0])]
           (scene/root (scene/merge box camera key) :camera camera :width 16 :height 12
             :renderer "Path traced" :bounces 1))))"#).unwrap();
-    let png = dir.join("final.png");
-    let out = Command::new(env!("CARGO_BIN_EXE_rays")).current_dir(root()).arg("render").arg(&source)
-        .args(["--camera", "main", "--samples", "2", "--tile-size", "13x9", "-o"]).arg(&png).output().unwrap();
+    let delivery = dir.join("finished-offline-films-with-full-precision-beauty-and-first-surface-geometry-passes");
+    std::fs::create_dir(&delivery).unwrap();
+    let png = delivery.join("final-é-結果.png");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rays"));
+    command.current_dir(root()).arg("render").arg(&source)
+        .args(["--camera", "main", "--samples", "2", "--tile-size", "13x9", "-o"]).arg(&png);
+    #[cfg(windows)]
+    command.env_remove("PATH");
+    let out = command.output().unwrap();
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{log}");
     assert_eq!(log.matches("offline aovs samples=16 ").count(), 4, "{log}");
@@ -414,6 +446,9 @@ fn gpu_cli_offline_publishes_native_linear_layers_and_graded_images() {
     assert!(rows.chunks_exact(1 + 16 * 8).any(|row| row[1..].chunks_exact(8).any(|pixel| pixel[0] > 4)));
     let jpeg = std::fs::read(png.with_extension("jpg")).unwrap();
     assert_eq!(&jpeg[..2], &[0xff, 0xd8]);
+    #[cfg(windows)]
+    assert!(jpeg.windows(12).any(|table| table == [0xff, 0xdb, 0, 0x43, 0, 2, 1, 1, 1, 1, 1, 2]),
+        "the bundled libjpeg must write the q95 luminance quantization table");
     let exr = std::fs::read(png.with_extension("exr")).unwrap();
     assert_eq!(u32::from_le_bytes(exr[..4].try_into().unwrap()), 20000630);
     let mut at = 8;
@@ -446,6 +481,7 @@ fn gpu_cli_offline_publishes_native_linear_layers_and_graded_images() {
         }
     }
     assert!(foreground > 0 && foreground < 16 * 12);
+    assert_eq!(std::fs::read_dir(&delivery).unwrap().count(), 3);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
