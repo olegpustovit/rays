@@ -322,6 +322,78 @@ fn png_rows() {
     canvas::destroy(&canvas).unwrap();
 }
 
+fn png16_rows() {
+    // At 8192 RGBA16 pixels, even a single PNG line spans two stored DEFLATE blocks.
+    let width = 8192usize;
+    let original: Vec<u8> = (0..width * 4).flat_map(|i| (1234u16.wrapping_add((i as u16).wrapping_mul(97))).to_be_bytes()).collect();
+    let path = std::env::temp_dir().join(format!("rays-png16-{}.png", std::process::id()));
+    runtime_resources::save_png16_rows(path.to_str().unwrap(), width as u32, 1, |row| {
+        row.copy_from_slice(&original);
+        Ok(())
+    }).unwrap();
+    let png = std::fs::read(&path).unwrap();
+    assert_eq!(&png[24..26], &[16, 6], "RGBA16 PNG header");
+    let row = png_scanlines(&png);
+    assert_eq!(row[0], 0);
+    assert_eq!(row[1..], original);
+    std::fs::remove_file(path).unwrap();
+}
+
+fn exr_scanline_channels() {
+    use runtime_resources::exr::{Channel, PixelType};
+    let path = std::env::temp_dir().join(format!("rays-exr-{}.exr", std::process::id()));
+    let channels = [
+        Channel { name: "Z", storage: PixelType::Float },
+        Channel { name: "R", storage: PixelType::Half },
+        Channel { name: "A", storage: PixelType::Half },
+    ];
+    let mut scanline = 0;
+    runtime_resources::exr::write_rows(path.to_str().unwrap(), 2, 2, &channels, |row| {
+        if scanline == 0 { row.copy_from_slice(&[0., -2., 1., 9.5, 1.5, 0.5]); }
+        else { row.copy_from_slice(&[1., 2f32.powi(-24), 1., 8., 1. + 2f32.powi(-11), 0.]); }
+        scanline += 1;
+        Ok(())
+    }).unwrap();
+    let file = std::fs::read(&path).unwrap();
+    assert_eq!(u32::from_le_bytes(file[..4].try_into().unwrap()), 20000630);
+    assert_eq!(u32::from_le_bytes(file[4..8].try_into().unwrap()), 2);
+    let mut cursor = 8;
+    let string = |start: usize| {
+        let n = file[start..].iter().position(|&b| b == 0).unwrap();
+        (&file[start..start + n], start + n + 1)
+    };
+    let mut channel_names = Vec::new();
+    loop {
+        let (name, next) = string(cursor);
+        if name.is_empty() { cursor = next; break; }
+        let (kind, at) = string(next);
+        let size = u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        if name == b"channels" {
+            assert_eq!(kind, b"chlist");
+            let mut channel = at + 4;
+            loop {
+                let (name, next) = string(channel);
+                if name.is_empty() { break; }
+                channel_names.push((name, file[next]));
+                channel = next + 16;
+            }
+        }
+        cursor = at + 4 + size;
+    }
+    assert_eq!(channel_names, vec![(&b"A"[..], 1), (&b"R"[..], 1), (&b"Z"[..], 2)]);
+    let offset = |y| u64::from_le_bytes(file[cursor + y*8..cursor + (y+1)*8].try_into().unwrap()) as usize;
+    for (y, expected) in [[0x3c00u16, 0x3800, 0xc000, 0x3e00], [0x3c00, 0, 1, 0x3c00]].into_iter().enumerate() {
+        let at = offset(y);
+        assert_eq!(u32::from_le_bytes(file[at..at+4].try_into().unwrap()), y as u32);
+        assert_eq!(u32::from_le_bytes(file[at+4..at+8].try_into().unwrap()), 16);
+        let halves = file[at+8..at+16].chunks_exact(2).map(|p| u16::from_le_bytes(p.try_into().unwrap())).collect::<Vec<_>>();
+        assert_eq!(halves, expected);
+        let z = f32::from_le_bytes(file[at+20..at+24].try_into().unwrap());
+        assert_eq!(z, if y == 0 { 9.5 } else { 8. });
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
 fn wav() -> Vec<u8> {
     let n = 800usize;
     let mut b = vec![0u8; 44 + n * 2];
@@ -385,6 +457,8 @@ pub const CASES: &[(&str, fn())] = &[
         ("image_and_canvas", image_and_canvas),
         ("capture_shares_storage_until_write", capture_shares_storage_until_write),
         ("png_rows", png_rows),
+        ("png16_rows", png16_rows),
+        ("exr_scanline_channels", exr_scanline_channels),
         ("audio", audio),
         ("assets", assets),
     ];

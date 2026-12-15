@@ -528,3 +528,25 @@ fn offline_transport_projects_and_edits_sketch_settings() {
     assert!(config.offline_power_weighted_lights);
     assert!(!config.offline_scale_aware_origins);
 }
+
+#[test]
+fn offline_output_projects_and_edits_sketch_settings() {
+    let catalog = catalog();
+    let base = of_text(&catalog, None, "(workspace render
+        (graph settings :context settings
+           (settings/config :offline_png_depth \"16-bit\" :offline_exr \"half\" :offline_jpeg_quality 95)))");
+    let scope = flow_graph::projection::of_graph(&catalog, &base.checked, "settings").unwrap();
+    let card = scope.nodes.iter().find(|node| node.head == "settings/config").unwrap();
+    for field in ["offline_png_depth", "offline_exr", "offline_jpeg_quality", "offline_aovs", "offline_view", "offline_clarity"] {
+        assert!(card.rows.iter().any(|row| row.key == ArgKey::Kw(field.to_owned())));
+    }
+    let edited = doc::edit(&catalog, &base, &Op::SetArg {
+        node: card.path.clone(), key: ArgKey::Kw("offline_view".into()), sub: vec![],
+        value: s::make(s::Draft::Str(b"deep".to_vec())),
+    }).unwrap();
+    let text = doc::to_text(&edited).unwrap();
+    let saved = of_text(&catalog, None, &text);
+    let config = crate::lowering::window(&saved).unwrap().offline_output;
+    assert!(config.deep_view && config.png16 && config.geometry_aovs);
+    assert_eq!((config.jpeg_quality, config.exr, config.clarity), (95, Some(kinds::OfflineExr::Half), 25.));
+}

@@ -120,7 +120,9 @@ fn placeholder_op(name: &str, ty: Ty) -> Op {
 }
 
 pub fn table_types(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
-    tables().into_iter().chain(f.noise.then(|| ("moments", array_of(Ty::Vec4))))
+    tables().into_iter().chain(f.aovs.then_some([
+        ("aovsurface", array_of(Ty::Vec4)), ("aovnormal", array_of(Ty::Vec4)),
+    ]).into_iter().flatten()).chain(f.noise.then(|| ("moments", array_of(Ty::Vec4))))
         .chain(f.adaptive.then(|| ("stopped", array_of(Ty::Float)))).chain(f.volume.then(|| [
         ("voldensity", array_of(Ty::Float)),
         ("volmajorants", array_of(Ty::Float)),
@@ -205,6 +207,7 @@ pub struct Facts {
     pub regularization: bool,
     pub robust_rays: bool,
     pub offline: bool,
+    pub aovs: bool,
     pub spp: i64,
     pub bounces: i64,
     pub round_samples: i64,
@@ -435,6 +438,13 @@ fn text_set(f: &Facts, preview_set: bool, wave: bool) -> Result<String, String> 
                        (film-pixel p width {film_w} {film_x} {film_y}) {film_w} {film_h})]
                [measured.x measured.y measured.z (if (> stopped-at 0.) (- 0. (+ 1. measured.w)) measured.w)])")));
     }
+    if f.aovs && !preview_set && !wave {
+        kernels.push(kernel("(pixel : int) (slot : int)", "trace-aovs",
+            "(let* [sample (primary-aovs u mats ids inst cols uvs texels pixel)]
+               (if (int/eq frame 0) sample
+                 {:surface (+ sample.surface (array/nth aovsurface slot))
+                  :normal (+ sample.normal (array/nth aovnormal slot))}))".to_owned()));
+    }
     let declarations: Vec<String> = inputs(f).chain(wave.then(wave_inputs).into_iter().flatten())
         .map(|(name, _)| format!("{name} (pt/{name})")).collect();
     let (source, library) = if with_volume { (VOLUME_TRACE_SOURCE, VOLUME_SOURCE) } else { (SOURCE, "") };
@@ -502,7 +512,7 @@ fn functions(f: &Facts, preview_set: bool, wave: bool, checked: &mut Option<w::W
     if std::env::var_os("RAYS_PT_TIME").is_some() {
         eprintln!("pt functions: parse {:.2}s check {:.2}s static {:.2}s", parsed.as_secs_f64(), (check_time - parsed).as_secs_f64(), (started.elapsed() - check_time).as_secs_f64());
     }
-    let names: Vec<_> = if preview_set { PREVIEWS.to_vec() } else if wave {
+    let mut names: Vec<_> = if preview_set { PREVIEWS.to_vec() } else if wave {
         WAVE_PASSES.into_iter().filter(|name| match *name {
             "wf-volume-pass" | "wf-shade-packed-flight-pass" => f.volume,
             "wf-propose-pass" | "wf-connect-pass" => !f.volume,
@@ -514,6 +524,9 @@ fn functions(f: &Facts, preview_set: bool, wave: bool, checked: &mut Option<w::W
     } else if f.noise {
         vec!["trace", "geometry", "resolve", "trace-noise", "noise-probe"]
     } else { vec!["trace", "geometry", "resolve"] };
+    if f.aovs && !preview_set && !wave {
+        names.push("trace-aovs");
+    }
     let mut found = Vec::new();
     for name in names {
         let path = vec!["g".to_string(), name.to_string()];
@@ -604,6 +617,7 @@ fn check_sketch_here() -> Result<(), String> {
         regularization: false,
         robust_rays: false,
         offline: false,
+        aovs: false,
         spp: 1,
         bounces: 5,
         round_samples: 4,
@@ -675,10 +689,11 @@ fn front(job: &mut FrontJob, name: &str) -> Result<FrontResult, String> {
     let check_done = started.elapsed();
     let bound = e::bind_captures(f, &*replace_sources(job.values.clone()));
     let compacted = matches!(name, "wf-extend-pass" | "wf-volume-pass" | "wf-shade-pass" | "wf-propose-pass" | "wf-classify-pass" | "wf-shade-packed-flight-pass");
-    let inputs = if matches!(name, "trace" | "trace-noise" | "trace-adaptive" | "wf-volume-pass" | "wf-shade-pass" | "wf-propose-pass" | "wf-classify-pass" | "wf-shade-packed-flight-pass") {
+    let inputs = if matches!(name, "trace" | "trace-noise" | "trace-adaptive" | "trace-aovs" | "wf-volume-pass" | "wf-shade-pass" | "wf-propose-pass" | "wf-classify-pass" | "wf-shade-packed-flight-pass") {
         vec![job.pixels.clone(), job.pixels.clone()]
     } else { vec![job.pixels.clone()] };
     let result = match name {
+        "trace-aovs" => Ty::Record(vec![("surface".into(), Ty::Vec4), ("normal".into(), Ty::Vec4)]),
         "trace-noise" => Ty::Record(vec![("film".into(), Ty::Vec4), ("moments".into(), Ty::Vec4)]),
         "trace-adaptive" => Ty::Record(vec![("film".into(), Ty::Vec4), ("moments".into(), Ty::Vec4), ("stopped".into(), Ty::Float)]),
         "wf-gen-pass" | "wf-shade-pass" | "wf-shade-simple-pass" | "wf-shade-special-pass" | "wf-shade-packed-flight-pass" => record_planes('p', 6),

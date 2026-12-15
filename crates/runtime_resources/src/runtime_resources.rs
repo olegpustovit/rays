@@ -678,17 +678,20 @@ mod png {
     }
 
     pub fn encode_rows(
-        mut out: impl std::io::Write, width: u32, height: u32,
+        mut out: impl std::io::Write, width: u32, height: u32, depth: u8,
         mut read: impl FnMut(&mut [u8]) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         let mut encoded = Vec::with_capacity(65555);
-        let mut row = vec![0; width as usize * 4 + 1];
+        let mut row = vec![0; width as usize * usize::from(depth / 2) + 1];
         let mut ihdr = Vec::new();
         add_u32(&mut ihdr, width);
         add_u32(&mut ihdr, height);
-        ihdr.extend_from_slice(b"\x08\x06\x00\x00\x00");
+        ihdr.extend_from_slice(&[depth, 6, 0, 0, 0]);
         out.write_all(b"\x89PNG\r\n\x1a\n")?;
         chunk(&mut encoded, "IHDR", &ihdr);
+        if depth == 16 {
+            chunk(&mut encoded, "sRGB", &[0]);
+        }
         chunk(&mut encoded, "IDAT", &[0x78, 0x01]);
         out.write_all(&encoded)?;
         let mut checksum = 1;
@@ -724,6 +727,19 @@ mod png {
 pub fn save_png_rows(
     path: &str, width: u32, height: u32, read: impl FnMut(&mut [u8]) -> std::io::Result<()>,
 ) -> Result<(), String> {
+    save_png_rows_depth(path, width, height, 8, read)
+}
+
+/// Save sequential RGBA16 rows. The caller supplies big-endian channel words.
+pub fn save_png16_rows(
+    path: &str, width: u32, height: u32, read: impl FnMut(&mut [u8]) -> std::io::Result<()>,
+) -> Result<(), String> {
+    save_png_rows_depth(path, width, height, 16, read)
+}
+
+fn save_png_rows_depth(
+    path: &str, width: u32, height: u32, depth: u8, read: impl FnMut(&mut [u8]) -> std::io::Result<()>,
+) -> Result<(), String> {
     use std::io::{BufWriter, Write};
     if width == 0 || height == 0 || width > 0x7fff_ffff || height > 0x7fff_ffff {
         return Err("Invalid PNG dimensions.".into());
@@ -732,9 +748,18 @@ pub fn save_png_rows(
     write_atomic(path, &|temporary| {
         let output = std::fs::File::create(temporary).map_err(|e| e.to_string())?;
         let mut output = BufWriter::new(output);
-        png::encode_rows(&mut output, width, height, |row| (read.borrow_mut())(row))
+        png::encode_rows(&mut output, width, height, depth, |row| (read.borrow_mut())(row))
             .and_then(|_| output.flush()).map_err(|e| e.to_string())
     })
+}
+
+/// Publish an RGBA8 film as a JPEG through SDL3_image's native encoder.
+pub fn save_jpeg(path: &str, width: u32, height: u32, pixels: Vec<u8>, quality: i32) -> Result<(), String> {
+    let width = i32::try_from(width).map_err(|error| error.to_string())?;
+    let height = i32::try_from(height).map_err(|error| error.to_string())?;
+    let image = std::cell::RefCell::new(sdl3::Rgba { width, height, pixels });
+    write_atomic(path, &|temporary| sdl3::image::save_jpeg(temporary, &mut image.borrow_mut(), quality)
+        .map_err(|error| error.to_string()))
 }
 
 // ---------------------------------------------------------------------------------------------

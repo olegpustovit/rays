@@ -169,6 +169,15 @@
 (defn normal-column :context value [(inst : (array vec3)) (row : int) (k : int) (motion : bool) (time : float)]
   (let* [a (array/nth inst (int/add row k))]
     (if motion (+ a (* (- (array/nth inst (int/add row (int/add k 3))) a) time)) a)))
+; The same material tint is used for shading and the linear albedo layer.
+(defn hit-tint :context value
+  [(prim : int) (a : float) (b : float) (bead : bool) (analytic : bool) (colored : bool) (cols : (array vec3)) (base : int)]
+  (cond bead (array/nth cols (int/add prim (int/mul (int a) 16777216)))
+        (and colored (not analytic))
+        (+ (* (array/nth cols base) (- (- 1. a) b))
+           (+ (* (array/nth cols (int/add base 1)) a)
+              (* (array/nth cols (int/add base 2)) b)))
+        :else [1. 1. 1.]))
 (defn trace-source-sphere :context value [(robust : bool) (plain : bool) (cloud : bool) (prim : int) (instance : int) (u : float)]
   (cond (and (and robust cloud) (int/eq instance -3))
         (let* [id (int/add prim (int/mul (int u) 16777216))]
@@ -396,12 +405,7 @@
              ns (if (<= (dot bevel.n v) 0.) ng bevel.n)
              mat (material-at mats mid)
              ; Barycentric vertex colour tints triangle albedo.
-             tint (cond bead (array/nth cols (int/add hit.prim (int/mul (int hit.u) 16777216)))
-                        (and u.colored (not analytic))
-                        (+ (* (array/nth cols base) (- (- 1. hit.u) hit.v))
-                           (+ (* (array/nth cols (int/add base 1)) hit.u)
-                              (* (array/nth cols (int/add base 2)) hit.v)))
-                        :else [1. 1. 1.])
+             tint (hit-tint hit.prim hit.u hit.v bead analytic u.colored cols base)
              tex (if (and u.textured (not analytic)) (image-at texels uvs mid base hit.u hit.v) [1. 1. 1.])
              albedo (* (* mat.albedo tint) tex)
              cov (if (and use-map at-eye) (+ st.cov 1.) st.cov)
@@ -623,6 +627,30 @@
          zero [0. 0. 0.]
          n (if (< (dot hit.normal (- zero r.d)) 0.) (- zero hit.normal) hit.normal)]
     (if hit.hit [n.x n.y n.z hit.t] [0. 0. 0. 0.])))
+;@base
+(defn primary-aovs :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :film-w int :film-h int :film-x int :film-y int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :importance bool :sample-limit float :indirect-limit float :regularize float :limits bool :offline bool :robust-rays bool :plain-spheres bool :cloud-spheres bool}) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pixel : int)]
+;@volume
+(defn primary-aovs :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :film-w int :film-h int :film-x int :film-y int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :importance bool :sample-limit float :indirect-limit float :regularize float :limits bool :offline bool :robust-rays bool :plain-spheres bool :cloud-spheres bool :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering vec3 :spectral bool :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :dye {:active bool :absorb (array float) :majorants (array float)} :flow {:active bool :offsets (array float) :size vec3 :frequency float :phase float :strength float} :look {:hardware bool :cubic bool :remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pixel : int)]
+;@both
+  (let* [ray (sample-ray u (pixel-seed (film-pixel pixel u.width u.film-w u.film-x u.film-y) u.frame)
+                       (int/mod pixel u.width) (int/div pixel u.width))
+         hit (scene/trace 1 ray.o ray.d (if u.robust-rays 0. 0.0001) 1000000000000. ray.time)]
+    (if hit.hit
+      (let* [sphere (int/lt hit.prim 0) strand (int/eq hit.instance -2) bead (int/eq hit.instance -3)
+             analytic (or bead (or sphere strand))
+             row (int/mul (max hit.instance 0) u.inst-rows) ib (array/nth inst row)
+             tri (if analytic 0 (if u.instanced (int/add hit.prim (int ib.x)) hit.prim))
+             mid (cond bead 0
+                       sphere (int/sub (int/sub u.sphere-base 2) hit.prim)
+                       strand (array/nth ids (int/add u.strand-base hit.prim))
+                       :else (if (and u.instanced (>= ib.y 0.)) (int ib.y) (array/nth ids (if u.lone 0 tri))))
+             base (int/mul tri 3)
+             tint (hit-tint hit.prim hit.u hit.v bead analytic u.colored cols base)
+             tex (if (and u.textured (not analytic)) (image-at texels uvs mid base hit.u hit.v) [1. 1. 1.])
+             mat (material-at mats mid) albedo (* (* mat.albedo tint) tex)
+             n (if (> (dot hit.normal ray.d) 0.) (* hit.normal -1.) hit.normal)]
+        {:surface [albedo.x albedo.y albedo.z hit.t] :normal [n.x n.y n.z 1.]})
+      {:surface [0. 0. 0. 0.] :normal [0. 0. 0. 0.]})))
 ; The films hold pixel p at [order[p]]: a kernel's threads run over the pixels in 16 x 16 tiles, for coherent rays.
 ; One accumulation frame of a band of pixels [lo, hi): this frame's samples (w: their count, or the covered ones
 ; for a transparent background) plus the film so far, at its [slot]; frame zero starts the film. Other pixels

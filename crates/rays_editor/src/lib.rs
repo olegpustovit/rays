@@ -39,6 +39,7 @@ pub mod rays_editor;
 pub mod editor_renderer;
 mod render_checkpoint;
 mod offline_film;
+mod offline_display;
 mod offline_resources;
 pub mod schedule;
 pub mod selection;

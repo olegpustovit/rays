@@ -15,6 +15,7 @@ rays = { path = "../rays" }
 rays_math = { path = "../rays_math" }
 input = { path = "../../pxui/crates/open/input" }
 runtime = { path = "../runtime" }
+runtime_resources = { path = "../runtime_resources" }
 sdl3 = { path = "../../pxui/crates/open/sdl3" }
 rdk_rays = { path = "../rdk_rays" }
 rays_pathtracer = { path = "../rays_pathtracer" }
@@ -44,7 +45,6 @@ flow_shader = { path = "../flow_shader" }
 rdk_ops = { path = "../rdk_ops" }
 ogpu_core = { path = "../../pxui/crates/open/ogpu_core" }
 renderer = { path = "../renderer" }
-runtime_resources = { path = "../runtime_resources" }
 mem_sys = { path = "../../pxui/crates/open/mem_sys", features = ["counting", "trace"] }
 scene_command = { path = "../scene_command" }
 

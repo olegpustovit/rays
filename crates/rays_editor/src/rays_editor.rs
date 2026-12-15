@@ -715,6 +715,10 @@ pub mod workspace {
                 power_weighted_lights: offline_settings.offline_power_weighted_lights,
                 scale_aware_origins: offline_settings.offline_scale_aware_origins,
             };
+            let output = offline_settings.offline_output;
+            let native_display = output.png16 || output.deep_view || output.jpeg_quality > 0
+                || crate::film_grade::enabled(core.doc.root.film);
+            let native_output = output.png16 || output.deep_view || output.jpeg_quality > 0 || output.exr.is_some();
             let adaptive = offline_settings.offline_noise_percent > 0.;
             let pixel_allocation = adaptive && offline_settings.offline_pixel_allocation;
             let allocation = pixel_allocation.then_some(trace::OfflineAllocation {
@@ -729,7 +733,7 @@ pub mod workspace {
             let scheduled = !raster && (tile_size.is_some() || offline_settings.offline_gpu_ms > 0
                 || offline_settings.offline_host_mib > 0 || offline_settings.offline_vram_mib > 0
                 || adaptive || offline_settings.offline_time_seconds > 0 || native_cadence.is_some()
-                || offline_transport.sampling_controls_enabled());
+                || offline_transport.sampling_controls_enabled() || native_output);
             let budget_ms = if offline_settings.offline_gpu_ms > 0 { offline_settings.offline_gpu_ms } else { 60 };
             let mut scheduler = scheduled.then(|| trace::OfflineScheduler::new(std::time::Duration::from_millis(budget_ms as u64)));
             let mut host_reserve = scheduled.then(|| crate::offline_resources::HostReserve::new(offline_settings.offline_host_mib));
@@ -863,9 +867,6 @@ pub mod workspace {
                     eprintln!("render frame={frame} released_solver_scratch_bytes={released}");
                 }
             }
-            if tile_size.is_some() && crate::film_grade::enabled(core.doc.root.film) {
-                return Err(fail("Film bloom and grain must be applied after assembling render tiles.".into()));
-            }
             let options = trace::CreateOptions {
                 spp: batch, bounces: Some(core.doc.root.bounces),
                 exposure: Some(2f64.powf(core.doc.root.film.exposure)),
@@ -904,11 +905,17 @@ pub mod workspace {
                     let resident = allocated.saturating_sub(film_bytes).max(0);
                     let moment_bytes = if adaptive { trace::OFFLINE_MOMENT_BYTES_PER_PIXEL } else { 0 }
                         + if pixel_allocation { trace::OFFLINE_ALLOCATION_BYTES_PER_PIXEL } else { 0 };
+                    let export_aovs = output.exr.is_some() && output.geometry_aovs;
+                    let aov_bytes = if export_aovs { trace::OFFLINE_AOV_BYTES_PER_PIXEL } else { 0 };
+                    let display_bytes = if native_display { trace::OFFLINE_FLOAT_READBACK_BYTES_PER_PIXEL } else { 0 };
                     let (tile_width, tile_height) = crate::offline_resources::tile_extent(
                         tile_width.min(width), tile_height.min(height), resident, recommended, offline_settings.offline_vram_mib,
-                        trace::OFFLINE_FILM_BYTES_PER_PIXEL + moment_bytes,
+                        trace::OFFLINE_FILM_BYTES_PER_PIXEL + moment_bytes + aov_bytes.max(display_bytes),
                     )?;
-                    let mut film = crate::offline_film::Rows::new(path, width, height)?;
+                    let display_stride = if native_display { 16 } else { 4 };
+                    let mut film = crate::offline_film::Rows::with_stride(path, width, height, display_stride)?;
+                    let mut linear = output.exr.map(|_| crate::offline_film::Rows::with_stride(path, width, height, 16)).transpose()?;
+                    let mut aovs = export_aovs.then(|| crate::offline_film::Rows::with_stride(path, width, height, 28)).transpose()?;
                     let started = std::time::Instant::now();
                     let checkpoint_source = native_cadence.or(checkpoint_every).map(|_| {
                         workspace_doc::to_text(doc).map_err(|e| rays_diagnostic::to_string(&e))
@@ -920,7 +927,7 @@ pub mod workspace {
                             let h = tile_height.min(height - y);
                             let tile = trace::FilmTile { full_width: width, full_height: height, x, y };
                             let checkpoint_planes = 16 + moment_bytes;
-                            reserve.admit((w * h * (checkpoint_planes * 2 + 4)) as u64)?;
+                            reserve.admit((w * h * (checkpoint_planes * 2 + display_stride as i64 + aov_bytes)) as u64)?;
                             trace::set_film_tile(tracer, w, h, tile)?;
                             if adaptive {
                                 trace::enable_offline_noise(tracer, allocation)?;
@@ -945,16 +952,38 @@ pub mod workspace {
                                 max_spp: samples, min_spp: offline_settings.offline_min_spp.min(samples),
                                 noise_threshold: (offline_settings.offline_noise_percent / 100.) as f32,
                                 time_limit: limit, checkpoint_bytes: (w * h * checkpoint_planes) as usize,
+                                linear_output: linear.is_some(),
                             };
                             let stop = trace_final_tile(tracer, &camera, scheduler, reserve, &target, native.as_ref(), legacy.as_ref())?;
-                            trace::finish_offline(tracer, &camera, scheduler)?;
-                            film.put(x, y, w, &rays::image::pixels(&trace::image(tracer))?)?;
+                            if native_display {
+                                film.put(x, y, w, &trace::finish_offline_float(tracer, &camera, scheduler)?)?;
+                            } else {
+                                trace::finish_offline(tracer, &camera, scheduler)?;
+                                film.put(x, y, w, &rays::image::pixels(&trace::image(tracer))?)?;
+                            }
+                            if let Some(linear) = &mut linear {
+                                trace::offline_linear_rows(tracer, |row, pixels| linear.put(x, y + row as i64, w, pixels))?;
+                            }
+                            if let Some(aovs) = &mut aovs {
+                                trace::offline_aov_rows(tracer, &camera, |row, pixels| aovs.put(x, y + row as i64, w, pixels),
+                                    std::time::Duration::from_millis(budget_ms as u64))?;
+                            }
                             let count = trace::samples(tracer);
                             eprintln!("render frame={frame} tile={x},{y},{w},{h} samples={count} stop={}", stop.label());
                             completed_checkpoints.extend(native);
                         }
                     }
-                    film.save_png(path)?;
+                    if native_display {
+                        if output.jpeg_quality > 0 {
+                            reserve.admit((width * height * 8) as u64)?;
+                        }
+                        crate::offline_display::publish(path, film, core.doc.root.film, output)?;
+                    } else {
+                        film.save_png(path)?;
+                    }
+                    if let (Some(linear), Some(storage)) = (linear, output.exr) {
+                        crate::offline_display::publish_exr(path, linear, aovs, storage)?;
+                    }
                     for checkpoints in completed_checkpoints {
                         if let Err(error) = checkpoints.clean_offline() {
                             eprintln!("offline checkpoint cleanup: {error}");
@@ -1032,6 +1061,7 @@ pub mod workspace {
         noise_threshold: f32,
         time_limit: Option<std::time::Duration>,
         checkpoint_bytes: usize,
+        linear_output: bool,
     }
 
     fn trace_final_tile(
@@ -1059,6 +1089,7 @@ pub mod workspace {
                 return Ok(Stop::Samples);
             }
         }
+        if goal.linear_output && native.is_none() { trace::enable_checkpoints(tracer)?; }
         let started = std::time::Instant::now();
         loop {
             reserve.admit(0)?;

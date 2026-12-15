@@ -34,13 +34,8 @@ pub fn apply(source: &Image, film: Film, into: Option<&Image>) -> Result<Image, 
         }
     }
     if film.grain > 0. {
-        let amplitude = (film.grain * 255.).round() as i16;
         for (i, pixel) in rgba.chunks_exact_mut(4).enumerate() {
-            // Fixed grain per pixel, stable across exports and progressive preview frames.
-            let mut noise = (i as u32).wrapping_add(0x9e37_79b9);
-            noise = (noise ^ (noise >> 16)).wrapping_mul(0x85eb_ca6b);
-            noise = (noise ^ (noise >> 13)).wrapping_mul(0xc2b2_ae35);
-            let delta = ((noise ^ (noise >> 16)) % u32::from((2 * amplitude + 1) as u16)) as i16 - amplitude;
+            let delta = grain_delta(i, film.grain);
             for channel in &mut pixel[..3] {
                 *channel = (i16::from(*channel) + delta).clamp(0, 255) as u8;
             }
@@ -49,7 +44,16 @@ pub fn apply(source: &Image, film: Film, into: Option<&Image>) -> Result<Image, 
     image::upload_rgba(into, width, height, &rgba)
 }
 
-fn blur(input: &[[f32; 3]], output: &mut [[f32; 3]], length: usize, lines: usize, along: usize, between: usize, radius: usize) {
+pub(super) fn grain_delta(i: usize, strength: f64) -> i16 {
+    // Fixed grain per film pixel, stable across exports and progressive frames.
+    let amplitude = (strength * 255.).round() as i16;
+    let mut noise = (i as u32).wrapping_add(0x9e37_79b9);
+    noise = (noise ^ (noise >> 16)).wrapping_mul(0x85eb_ca6b);
+    noise = (noise ^ (noise >> 13)).wrapping_mul(0xc2b2_ae35);
+    ((noise ^ (noise >> 16)) % u32::from((2 * amplitude + 1) as u16)) as i16 - amplitude
+}
+
+pub(super) fn blur(input: &[[f32; 3]], output: &mut [[f32; 3]], length: usize, lines: usize, along: usize, between: usize, radius: usize) {
     let span = (2 * radius + 1) as f32;
     for line in 0..lines {
         let base = line * between;

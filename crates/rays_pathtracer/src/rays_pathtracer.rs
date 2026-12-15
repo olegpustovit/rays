@@ -1471,6 +1471,8 @@ pub fn device_memory(t: &PathTracer) -> (i64, i64) {
 /// Storage, index buffers, and three RGBA8 output textures per film pixel.
 pub const OFFLINE_FILM_BYTES_PER_PIXEL: i64 = 120;
 
+pub const OFFLINE_AOV_BYTES_PER_PIXEL: i64 = 32;
+pub const OFFLINE_FLOAT_READBACK_BYTES_PER_PIXEL: i64 = 16;
 pub const OFFLINE_MOMENT_BYTES_PER_PIXEL: i64 = 16;
 pub const OFFLINE_ALLOCATION_BYTES_PER_PIXEL: i64 = 4;
 const NOISE_PROBES: i64 = 4096;
@@ -1667,6 +1669,7 @@ fn lisp_facts(t: &PathTracer) -> lisp_kernel::Facts {
         regularization: t.offline_transport.secondary_roughness > 0.,
         robust_rays: t.offline_transport.scale_aware_origins,
         offline: t.offline,
+        aovs: false,
         spp: t.spp,
         bounces: t.bounces,
         round_samples: t.round_samples,
@@ -1958,13 +1961,19 @@ pub(crate) fn encode_profiled(queue: &Queue, commands: &Commands, name: &str, pr
 /// The Lisp kernels' frame (pathtrace.rays): a preview traces its primary hits, then one centre sample
 /// reprojected onto the history, then the 3x3 resolve; an accumulation band adds its pixels' samples to the
 /// film (the first band of frame zero also records the primary hits), and the last band resolves it.
-#[derive(Clone)]
-enum OfflinePass {
-    Trace(std::ops::Range<i64>),
-    Resolve(std::ops::Range<i64>),
+struct AovFilm {
+    surface: Buffer,
+    normal: Buffer,
 }
 
-fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, camera: &Camera, fov: f64, row_offset: i64, rows: i64, last: bool, slot: usize, previous: usize, next: usize, strand_stats: bool, offline: Option<OfflinePass>) -> Result<(), String> {
+#[derive(Clone)]
+enum OfflinePass<'a> {
+    Aovs(std::ops::Range<i64>, &'a AovFilm),
+    Trace(std::ops::Range<i64>),
+    Resolve(std::ops::Range<i64>, Option<&'a Buffer>),
+}
+
+fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, camera: &Camera, fov: f64, row_offset: i64, rows: i64, last: bool, slot: usize, previous: usize, next: usize, strand_stats: bool, offline: Option<OfflinePass<'_>>) -> Result<(), String> {
     let tables = &t.gpu.tables;
     let scene_ = flow_gpu::run::Scene {
         accel: t.gpu.structure.clone(),
@@ -1989,13 +1998,17 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
     let words = |name: &str| word_lookup(&values, name);
     let sampled_density = t.volume.as_ref().and_then(|volume| volume.sampled_density.as_ref());
     let run = |traced: bool, pcol: &Buffer, name: &str, into: &Buffer| {
-        let table = |name: &str| lisp_table(t, tables, &geo, &pgeo, pcol, name);
+        let table = |name: &str| match (&offline, name) {
+            (Some(OfflinePass::Aovs(_, film)), "aovsurface") => (film.surface.clone(), n),
+            (Some(OfflinePass::Aovs(_, film)), "aovnormal") => (film.normal.clone(), n),
+            _ => lisp_table(t, tables, &geo, &pgeo, pcol, name),
+        };
         let mut resident: Vec<Accel> = t.gpu.primitive.iter().cloned().collect();
         resident.extend(t.gpu.scene_blas.iter().cloned());
         let stats = (name == lisp_kernel::STRAND_STATS_KERNEL).then(|| lisp_kernel::strand_stats_buffer(&t.device, n)).transpose()?;
         let pixels = if traced { &f.pixels } else { &f.linear };
         let sliced = offline.as_ref().map(|pass| {
-            let range = match pass { OfflinePass::Trace(range) | OfflinePass::Resolve(range) => range };
+            let range = match pass { OfflinePass::Aovs(range, _) | OfflinePass::Trace(range) | OfflinePass::Resolve(range, _) => range };
             let count = range.end - range.start;
             Ok::<_, String>((count,
                 b::storage_range(pixels, range.start * 4, count * 4).map_err(gpu_err)?,
@@ -2005,6 +2018,9 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
         let (count, pixels, slots, into) = sliced.as_ref().map_or((n, pixels, &f.linear, into),
             |(count, pixels, slots, into)| (*count, pixels, slots, into));
         let mut outputs = vec![into.clone()];
+        if let Some(OfflinePass::Aovs(range, film)) = &offline {
+            outputs.push(b::storage_range(&film.normal, range.start * 16, count * 16).map_err(gpu_err)?);
+        }
         if let (Some(noise), Some(OfflinePass::Trace(range))) = (&t.offline_noise, &offline) {
             outputs.push(b::storage_range(&noise.moments, range.start * 16, count * 16).map_err(gpu_err)?);
             if let Some((_, mask)) = &noise.allocation {
@@ -2026,13 +2042,14 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
     };
     if let Some(pass) = &offline {
         return match pass {
+            OfflinePass::Aovs(_, film) => run(true, &history, "trace-aovs", &film.surface),
             OfflinePass::Trace(_) => run(true, &history,
                 match t.offline_noise.as_ref() {
                     Some(noise) if noise.allocation.is_some() => "trace-adaptive",
                     Some(_) => "trace-noise",
                     None => "trace",
                 }, &f.accum),
-            OfflinePass::Resolve(_) => run(false, &history, "resolve", &f.resolved),
+            OfflinePass::Resolve(_, output) => run(false, &history, "resolve", output.unwrap_or(&f.resolved)),
         };
     }
     if t.moving {
@@ -2303,8 +2320,7 @@ pub fn estimate_offline_noise(t: &mut PathTracer, camera: &Camera) -> Result<Off
     Ok(OfflineNoise { linear_se: p95(&mut linear), relative_display_se: p95(&mut display), frozen_probes: frozen, probes: count })
 }
 
-/// Resolve the completed accumulation in bounded dispatches and publish a single image.
-pub fn finish_offline(t: &mut PathTracer, camera: &Camera, scheduler: &mut OfflineScheduler) -> Result<(), String> {
+fn resolve_offline(t: &mut PathTracer, camera: &Camera, scheduler: &mut OfflineScheduler, output: Option<&Buffer>) -> Result<(), String> {
     let fov = camera_fov(camera)?;
     let facts = lisp_facts(t);
     let kernels = lisp_kernels(t, &facts)?;
@@ -2312,12 +2328,127 @@ pub fn finish_offline(t: &mut PathTracer, camera: &Camera, scheduler: &mut Offli
     t.frame -= 1; // Resolve uses the sample count of the frame just accumulated.
     let result = scheduler.resolve.run(pixels, |range| offline_submit(t, |commands| {
         encode_lisp(t, &kernels, commands, camera, fov, 0, t.height, false, 0, 0, 0, false,
-            Some(OfflinePass::Resolve(range)))
+            Some(OfflinePass::Resolve(range, output)))
     }));
     t.frame += 1;
-    result?;
+    result
+}
+
+/// Resolve the completed accumulation in bounded dispatches and publish the viewport image.
+pub fn finish_offline(t: &mut PathTracer, camera: &Camera, scheduler: &mut OfflineScheduler) -> Result<(), String> {
+    resolve_offline(t, camera, scheduler, None)?;
     offline_submit(t, |commands| encode_rgba(t, commands, 0))?;
     publish_image(t, 0)
+}
+
+/// Resolve a final bucket to row-major RGBA float pixels, before output bit-depth quantisation.
+pub fn finish_offline_float(t: &mut PathTracer, camera: &Camera, scheduler: &mut OfflineScheduler) -> Result<Vec<u8>, String> {
+    let bytes = t.width * t.height * OFFLINE_FLOAT_READBACK_BYTES_PER_PIXEL;
+    let shared = frame_data::storage(&t.device, "offline-display-readback", bytes)?;
+    let result = resolve_offline(t, camera, scheduler, Some(&shared))
+        .and_then(|()| b::read_buffer(&shared, 0, bytes).map_err(gpu_err));
+    let _ = b::destroy_buffer(&shared);
+    result
+}
+
+fn film_slot(width: usize, height: usize, x: usize, y: usize) -> usize {
+    // Match frame_data: 16x16 tiles, each divided into 8x4 groups, with partial edges.
+    let tx = x / 16 * 16;
+    let ty = y / 16 * 16;
+    let tw = (width - tx).min(16);
+    let th = (height - ty).min(16);
+    let gx = (x - tx) / 8 * 8;
+    let gy = (y - ty) / 4 * 4;
+    let gw = (tw - gx).min(8);
+    let gh = (th - gy).min(4);
+    ty * width + tx * th + gy * tw + gx * gh + (y - ty - gy) * gw + x - tx - gx
+}
+
+/// Read one bucket in spatial order, keeping the EXR color premultiplied by camera coverage.
+pub fn offline_linear_rows(
+    t: &mut PathTracer, mut put: impl FnMut(usize, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let count = samples(t);
+    if count <= 0 {
+        return Err("Offline beauty is empty.".into());
+    }
+    let bytes = checkpoint(t)?;
+    let frozen = t.offline_noise.as_ref().and_then(|n| n.allocation.as_ref()).map(|(_, mask)|
+        b::read_buffer(mask, 0, t.width * t.height * 4).map_err(gpu_err)
+    ).transpose()?;
+    let float_at = |data: &[u8], at| f32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    let (width, height) = (t.width as usize, t.height as usize);
+    let mut row = vec![0; width * 16];
+    for y in 0..height {
+        for x in 0..width {
+            let slot = film_slot(width, height, x, y);
+            let per_pixel = frozen.as_ref().map_or(0., |mask| float_at(mask, slot * 4));
+            let per_pixel = if per_pixel > 0. { per_pixel } else { count as f32 };
+            for c in 0..4 {
+                let value = float_at(&bytes, slot * 16 + c * 4) / per_pixel;
+                let output = 16 * x + 4 * c;
+                row[output..output + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        put(y, &row)?;
+    }
+    Ok(())
+}
+
+/// First-surface AOVs in scene units. Each row has albedo RGB, depth, then the world normal XYZ.
+/// A separate deterministic 16-sample primary pass keeps geometry layers independent of a beauty stop.
+pub fn offline_aov_rows(
+    t: &mut PathTracer, camera: &Camera, mut put: impl FnMut(usize, &[u8]) -> Result<(), String>,
+    gpu_budget: std::time::Duration,
+) -> Result<(), String> {
+    let count = t.width * t.height;
+    let surface = frame_data::storage(&t.device, "offline-albedo-depth", count * 16)?;
+    let normal = frame_data::storage(&t.device, "offline-normal-coverage", count * 16).map_err(|error| {
+        let _ = b::destroy_buffer(&surface);
+        error
+    })?;
+    let film = AovFilm { surface, normal };
+    let frame = t.frame;
+    let result = (|| {
+        let mut facts = lisp_facts(t);
+        facts.aovs = true;
+        let kernels = lisp_kernels(t, &facts)?;
+        let fov = camera_fov(camera)?;
+        let mut budget = crate::submission_budget::Budget::new(gpu_budget);
+        for sample in 0..16 {
+            t.frame = sample;
+            budget.run(count, |range| offline_submit(t, |commands| {
+                encode_lisp(t, &kernels, commands, camera, fov, 0, t.height, false, 0, 0, 0, false,
+                    Some(OfflinePass::Aovs(range, &film)))
+            }))?;
+        }
+        let surface = b::read_buffer(&film.surface, 0, count * 16).map_err(gpu_err)?;
+        let normal = b::read_buffer(&film.normal, 0, count * 16).map_err(gpu_err)?;
+        let float_at = |data: &[u8], at| f32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        let (width, height) = (t.width as usize, t.height as usize);
+        let mut row = vec![0; width * 28];
+        for y in 0..height {
+            for x in 0..width {
+                let slot = 16 * film_slot(width, height, x, y);
+                let covered = float_at(&normal, slot + 12).max(1.);
+                let n = [0, 4, 8].map(|at| float_at(&normal, slot + at));
+                let length = n.iter().map(|value| value * value).sum::<f32>().sqrt().max(1e-10);
+                let values = [0, 4, 8, 12].map(|at| float_at(&surface, slot + at) / covered);
+                for (i, value) in values.into_iter().chain(n.map(|value| value / length)).enumerate() {
+                    let output = 28 * x + 4 * i;
+                    row[output..output + 4].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            put(y, &row)?;
+        }
+        eprintln!("offline aovs samples=16 submissions={} peak_gpu_ms={:.3}",
+            budget.submissions, budget.max_observed.as_secs_f64() * 1000.);
+        Ok(())
+    })();
+    t.frame = frame;
+    let _ = b::destroy_buffer(&film.surface);
+    let _ = b::destroy_buffer(&film.normal);
+    result
 }
 
 /// Synchronously builds and swaps scene geometry, then restarts accumulation.

@@ -386,6 +386,70 @@ fn png_stored_scanlines(data: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn gpu_cli_offline_publishes_native_linear_layers_and_graded_images() {
+    let dir = std::env::temp_dir().join(format!("rays-cli-native-outputs-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let source = dir.join("outputs.rays");
+    std::fs::write(&source, r#"(workspace outputs
+      (graph settings :context settings
+        (settings/config :offline_host_mib 1 :offline_png_depth "16-bit" :offline_jpeg_quality 95
+          :offline_view "deep" :offline_exr "float" :offline_aovs "geometry"))
+      (graph mesh :context sop (sop/box))
+      (graph scene :context scene
+        (let* [camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0])
+               box (scene/geometry (ref mesh))
+               key (scene/light :name "key" :shape "Area" :translate [1.0 1.0 3.0])]
+          (scene/root (scene/merge box camera key) :camera camera :width 16 :height 12
+            :renderer "Path traced" :bounces 1))))"#).unwrap();
+    let png = dir.join("final.png");
+    let out = Command::new(env!("CARGO_BIN_EXE_rays")).current_dir(root()).arg("render").arg(&source)
+        .args(["--camera", "main", "--samples", "2", "--tile-size", "13x9", "-o"]).arg(&png).output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    assert_eq!(log.matches("offline aovs samples=16 ").count(), 4, "{log}");
+    let display = std::fs::read(&png).unwrap();
+    assert_eq!(&display[24..26], &[16, 6], "final PNG must retain RGBA16");
+    let rows = png_stored_scanlines(&display);
+    assert_eq!(rows.len(), 12 * (1 + 16 * 8));
+    assert!(rows.chunks_exact(1 + 16 * 8).any(|row| row[1..].chunks_exact(8).any(|pixel| pixel[0] > 4)));
+    let jpeg = std::fs::read(png.with_extension("jpg")).unwrap();
+    assert_eq!(&jpeg[..2], &[0xff, 0xd8]);
+    let exr = std::fs::read(png.with_extension("exr")).unwrap();
+    assert_eq!(u32::from_le_bytes(exr[..4].try_into().unwrap()), 20000630);
+    let mut at = 8;
+    let end_string = |from: usize| from + exr[from..].iter().position(|&byte| byte == 0).unwrap();
+    let mut saw_layers = false;
+    while exr[at] != 0 {
+        let name_end = end_string(at);
+        let size_at = end_string(name_end + 1) + 1;
+        let size = u32::from_le_bytes(exr[size_at..size_at+4].try_into().unwrap()) as usize;
+        let next = size_at + 4 + size;
+        if &exr[at..name_end] == b"channels" {
+            let bytes = &exr[size_at+4..next];
+            assert!(bytes.windows(9).any(|name| name == b"albedo.R\0"));
+            assert!(bytes.windows(9).any(|name| name == b"normal.Z\0"));
+            saw_layers = true;
+        }
+        at = next;
+    }
+    assert!(saw_layers);
+    let mut foreground = 0;
+    for y in 0..12 {
+        let offset = at + 1 + y * 8;
+        let row = u64::from_le_bytes(exr[offset..offset+8].try_into().unwrap()) as usize;
+        // A, B, G, R, Z, then the named layers.
+        let depth = row + 8 + 4 * 16 * 4;
+        for value in exr[depth..depth+16*4].chunks_exact(4) {
+            let z = f32::from_le_bytes(value.try_into().unwrap());
+            assert!(z.is_finite() && (0.0..5.0).contains(&z));
+            foreground += usize::from(z > 0.);
+        }
+    }
+    assert!(foreground > 0 && foreground < 16 * 12);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn gpu_cli_tile_assembles_partial_edges_without_changing_pixels() {
     let dir = std::env::temp_dir().join(format!("rays-cli-buckets-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

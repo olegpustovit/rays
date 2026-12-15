@@ -34,6 +34,12 @@ The transport stage exposes `offline_sample_clamp` for reflected sample luminanc
 
 Write linear OpenEXR beauty and selected albedo, normal, depth and alpha channels. Support half and float storage. Add per-light layers after the core channels are verified. Preserve scene-linear data alongside the graded image. The built-in display path applies exposure, a filmic shoulder, saturation, bloom and clarity, with bloom and clarity specified as fractions of film width. Publish final files atomically and retain recoverable film data if publication fails. Prefer existing codecs and a small standards-based writer within the existing dependency rules.
 
+The settings graph exposes `offline_exr` (`none`, `half`, or `float`), `offline_aovs` (`geometry` or `beauty`), `offline_png_depth` (`8-bit` or `16-bit`), `offline_jpeg_quality` (zero disables JPEG), `offline_view` (`scene` or `deep`), and `offline_clarity` (25 percent by default). The output PNG, EXR and JPEG share a filename stem. The native Deep look starts from the scene's display transform. It uses a 0.45 EV lift, a filmic shoulder and full-frame bloom and clarity radii of 1% and 0.8% of film width. JPEG composites partial coverage against black. PNG retains display alpha.
+
+PNG, EXR and the neighborhood grade process scanlines from disk-backed storage. ponytail: the existing SDL codec accepts a full RGBA8 surface for JPEG. Host admission reserves the surface and codec workspace before encoding. Switch to a scanline JPEG encoder if this allocation prevents the target 16K jobs from publishing.
+
+Linear EXR beauty uses the scene's Rec.709 primaries and premultiplied alpha. Geometry layers measure the first camera-visible surface, using 16 deterministic samples with the same full-film projection and lens as beauty. Layers store the material albedo including point color, world-space unit normals and camera-ray distance in scene units. Misses have zero geometry values. Depth stays float for either color storage choice. Volume scattering and light proxies are excluded from these geometry layers.
+
 Expose headless final rendering through rays render --final with sketch settings, camera selection, progress, ETA, and explicit completion. The acceptance run produces all eight Show2 8K stills at the 4096-spp quality target, with no external render or post-processing scripts.
 
 ## Merge order

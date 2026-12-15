@@ -64,6 +64,22 @@ pub fn world_kinds() -> Vec<(String, g::Kind)> {
     layers::kinds().into_iter().map(|k| (format!("world/{}", k.key), k)).collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfflineExr {
+    Half,
+    Float,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OfflineOutput {
+    pub png16: bool,
+    pub jpeg_quality: i64,
+    pub exr: Option<OfflineExr>,
+    pub geometry_aovs: bool,
+    pub deep_view: bool,
+    pub clarity: f64,
+}
+
 /// Workspace settings: what the host needs to open the window.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Window {
@@ -78,6 +94,7 @@ pub struct Window {
     pub offline_secondary_roughness: f64,
     pub offline_power_weighted_lights: bool,
     pub offline_scale_aware_origins: bool,
+    pub offline_output: OfflineOutput,
     pub offline_gpu_ms: i64,
     pub offline_host_mib: i64,
     pub offline_vram_mib: i64,
@@ -108,6 +125,12 @@ pub fn window_schema() -> Arc<Schema> {
             fl("offline_secondary_roughness", "Offline secondary roughness floor", "", 0., 0., 1., Some(0.), Some(1.)),
             chc("offline_light_sampling", "Offline rectangle light sampling", &["uniform", "power"], "uniform"),
             chc("offline_ray_origins", "Offline secondary and shadow ray origins", &["scale-aware", "fixed"], "scale-aware"),
+            chc("offline_png_depth", "Offline PNG precision", &["8-bit", "16-bit"], "8-bit"),
+            int("offline_jpeg_quality", "Offline JPEG quality", "", 0, 0, 100, Some(0), Some(100)),
+            chc("offline_exr", "Offline linear OpenEXR", &["none", "half", "float"], "none"),
+            chc("offline_aovs", "Offline OpenEXR layers", &["geometry", "beauty"], "geometry"),
+            chc("offline_view", "Offline view look", &["scene", "deep"], "scene"),
+            fl("offline_clarity", "Offline Deep clarity (%)", "", 25., 0., 100., Some(0.), Some(100.)),
             int("offline_gpu_ms", "Offline GPU budget", "ms", 0, 0, 500, Some(0), Some(500)),
             int("offline_host_mib", "Offline host reserve", "MiB", 0, 0, 32768, Some(0), None),
             int("offline_vram_mib", "Offline device ceiling", "MiB", 0, 0, 32768, Some(0), None),
@@ -136,6 +159,18 @@ pub fn window_of_values(values: &[Value]) -> Window {
         offline_secondary_roughness: r.f("offline_secondary_roughness"),
         offline_power_weighted_lights: r.c("offline_light_sampling") == "power",
         offline_scale_aware_origins: r.c("offline_ray_origins") == "scale-aware",
+        offline_output: OfflineOutput {
+            png16: r.c("offline_png_depth") == "16-bit",
+            jpeg_quality: r.i("offline_jpeg_quality"),
+            exr: match r.c("offline_exr") {
+                "half" => Some(OfflineExr::Half),
+                "float" => Some(OfflineExr::Float),
+                _ => None,
+            },
+            geometry_aovs: r.c("offline_aovs") == "geometry",
+            deep_view: r.c("offline_view") == "deep",
+            clarity: r.f("offline_clarity"),
+        },
         offline_gpu_ms: r.i("offline_gpu_ms"),
         offline_host_mib: r.i("offline_host_mib"),
         offline_vram_mib: r.i("offline_vram_mib"),
