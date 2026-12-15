@@ -499,9 +499,12 @@ fn offline_budget_projects_and_edits_sketch_settings() {
 #[test]
 fn offline_transport_projects_and_edits_sketch_settings() {
     let catalog = catalog();
+    let defaults = kinds::window_default();
+    assert_eq!((defaults.offline_sample_clamp, defaults.offline_indirect_clamp, defaults.offline_secondary_roughness), (0., 0., 0.));
+    assert!(!defaults.offline_power_weighted_lights);
     let base = of_text(&catalog, None, "(workspace render
         (graph settings :context settings
-          (settings/config :offline_light_sampling \"power\" :offline_secondary_roughness 0.2)))");
+          (settings/config :offline_light_sampling \"power\" :offline_indirect_clamp 1.5 :offline_secondary_roughness 0.2)))");
     let scope = flow_graph::projection::of_graph(&catalog, &base.checked, "settings").unwrap();
     let card = scope.nodes.iter().find(|node| node.head == "settings/config").unwrap();
     for field in ["offline_sample_clamp", "offline_indirect_clamp", "offline_secondary_roughness", "offline_light_sampling"] {
@@ -515,6 +518,6 @@ fn offline_transport_projects_and_edits_sketch_settings() {
     assert!(text.contains(":offline_sample_clamp 4.5"));
     let reloaded = of_text(&catalog, None, &text);
     let config = crate::lowering::window(&reloaded).unwrap();
-    assert_eq!((config.offline_sample_clamp, config.offline_indirect_clamp, config.offline_secondary_roughness), (4.5, 0., 0.2));
+    assert_eq!((config.offline_sample_clamp, config.offline_indirect_clamp, config.offline_secondary_roughness), (4.5, 1.5, 0.2));
     assert!(config.offline_power_weighted_lights);
 }
