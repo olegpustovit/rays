@@ -278,7 +278,7 @@
                             (int/eq take 2) [0.85 -0.18 4.78]
                             :else [-0.92 0.06 4.73])
          tele (scene/camera :name "tele" :eye (ink2_camera_eye aim tele_offset u)
-                 :target aim :fov 0.205 :aperture 0.018)
+                 :target aim :fov 0.205 :aperture 0.006)
          medium (scene/camera :name "medium" :eye (ink2_camera_eye medium_aim [0.57 0.045 3.86] u)
                  :target medium_aim :fov (if (int/eq take 1) 0.54 0.58) :aperture 0.0)
          key (scene/light :name "Hard key" :shape "Area" :translate [1.75 1.10 1.98]
