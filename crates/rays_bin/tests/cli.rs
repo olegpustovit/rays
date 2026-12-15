@@ -452,6 +452,36 @@ fn gpu_cli_offline_noise_stops_at_the_authored_minimum() {
 }
 
 #[test]
+fn gpu_cli_offline_allocation_freezes_only_converged_pixels() {
+    let dir = std::env::temp_dir().join(format!("rays-cli-allocation-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("allocation.rays");
+    std::fs::write(&source, r#"(workspace allocation
+      (graph mesh :context sop (sop/box))
+      (graph lighting :context world (world/gradient))
+      (graph settings :context settings
+        (settings/config :offline_host_mib 1 :offline_min_spp 4 :offline_noise_percent 0.001))
+      (graph scene :context scene
+        (let* [camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0])
+               box (scene/geometry (ref mesh))
+               key (scene/light :name "key" :shape "Area" :translate [1.5 1.5 3.0]
+                      :width 0.2 :height 0.12 :intensity 20.0)
+               world (scene/world (ref lighting) :background "Color" :background_color [0.001 0.001 0.001])]
+          (scene/root (scene/merge world box key camera) :camera camera :renderer "Path traced"
+            :width 24 :height 20 :bounces 1))))"#).unwrap();
+    let png = dir.join("allocation.png");
+    let out = Command::new(env!("CARGO_BIN_EXE_rays")).current_dir(root()).arg("render").arg(&source)
+        .args(["--camera", "main", "--samples", "24", "-o"]).arg(&png).output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    let measurement = log.lines().find(|line| line.starts_with("offline allocation samples=16 ")).unwrap_or_else(|| panic!("{log}"));
+    let frozen: usize = measurement.split_once(" frozen=").unwrap().1.split_whitespace().next().unwrap().parse().unwrap();
+    assert!(frozen > 0 && frozen < 24 * 20, "{log}");
+    assert!(log.contains("samples=24 stop=samples"), "{log}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn gpu_cli_offline_sampling_stops_at_time_limit() {
     let dir = std::env::temp_dir().join(format!("rays-cli-time-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

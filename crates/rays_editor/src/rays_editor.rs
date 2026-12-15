@@ -709,6 +709,11 @@ pub mod workspace {
             }
             let offline_settings = lowering::document_window(&core.doc)?;
             let adaptive = offline_settings.offline_noise_percent > 0.;
+            let pixel_allocation = adaptive && offline_settings.offline_pixel_allocation;
+            let allocation = pixel_allocation.then_some(trace::OfflineAllocation {
+                min_spp: offline_settings.offline_min_spp,
+                relative_error: (offline_settings.offline_noise_percent / 100.) as f32,
+            });
             let native_cadence = if offline_settings.offline_checkpoint_spp > 0 {
                 Some(offline_settings.offline_checkpoint_spp)
             } else {
@@ -887,7 +892,8 @@ pub mod workspace {
                     let (live_w, live_h) = trace::size(tracer);
                     let film_bytes = live_w * live_h * trace::OFFLINE_FILM_BYTES_PER_PIXEL;
                     let resident = allocated.saturating_sub(film_bytes).max(0);
-                    let moment_bytes = if adaptive { trace::OFFLINE_MOMENT_BYTES_PER_PIXEL } else { 0 };
+                    let moment_bytes = if adaptive { trace::OFFLINE_MOMENT_BYTES_PER_PIXEL } else { 0 }
+                        + if pixel_allocation { trace::OFFLINE_ALLOCATION_BYTES_PER_PIXEL } else { 0 };
                     let (tile_width, tile_height) = crate::offline_resources::tile_extent(
                         tile_width.min(width), tile_height.min(height), resident, recommended, offline_settings.offline_vram_mib,
                         trace::OFFLINE_FILM_BYTES_PER_PIXEL + moment_bytes,
@@ -907,7 +913,7 @@ pub mod workspace {
                             reserve.admit((w * h * (checkpoint_planes * 2 + 4)) as u64)?;
                             trace::set_film_tile(tracer, w, h, tile)?;
                             if adaptive {
-                                trace::enable_offline_noise(tracer)?;
+                                trace::enable_offline_noise(tracer, allocation)?;
                             }
                             let camera_signature = format!("{camera:?}");
                             let checkpoints = |interval, source: &String| {
@@ -1055,6 +1061,7 @@ pub mod workspace {
                 let error = trace::estimate_offline_noise(tracer, camera)?;
                 eprintln!("offline noise samples={count} linear_se={:.6} relative_display_se={:.6}",
                     error.linear_se, error.relative_display_se);
+                eprintln!("offline allocation samples={count} frozen={} probes={}", error.frozen_probes, error.probes);
                 error.relative_display_se <= goal.noise_threshold
             } else {
                 false

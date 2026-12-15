@@ -223,7 +223,7 @@ pub struct PathTracer {
     wavefront: Option<crate::wavefront::Scratch>,
     wavefront_mode: WavefrontMode,
     film_tile: Option<FilmTile>,
-    offline_noise: Option<(Buffer, Buffer)>,
+    offline_noise: Option<OfflineNoiseFilm>,
     /// device mesh updates refit in place
     pub refits: i64,
     /// the last frame accumulated, so the film is a preview's history
@@ -1414,56 +1414,84 @@ pub fn device_memory(t: &PathTracer) -> (i64, i64) {
 pub const OFFLINE_FILM_BYTES_PER_PIXEL: i64 = 120;
 
 pub const OFFLINE_MOMENT_BYTES_PER_PIXEL: i64 = 16;
+pub const OFFLINE_ALLOCATION_BYTES_PER_PIXEL: i64 = 4;
 const NOISE_PROBES: i64 = 4096;
 
+struct OfflineNoiseFilm {
+    moments: Buffer,
+    probes: Buffer,
+    allocation: Option<(OfflineAllocation, Buffer)>,
+}
+
+/// Pixel allocation freezes a sample count after two successive error checks pass.
+#[derive(Clone, Copy)]
+pub struct OfflineAllocation {
+    pub min_spp: i64,
+    pub relative_error: f32,
+}
+
 fn drop_offline_noise(t: &mut PathTracer) {
-    if let Some((moments, probes)) = t.offline_noise.take() {
-        let _ = b::destroy_buffer(&moments);
-        let _ = b::destroy_buffer(&probes);
+    if let Some(film) = t.offline_noise.take() {
+        let _ = b::destroy_buffer(&film.moments);
+        let _ = b::destroy_buffer(&film.probes);
+        if let Some((_, allocation)) = film.allocation {
+            let _ = b::destroy_buffer(&allocation);
+        }
     }
 }
 
-/// Keep RGB and luminance second moments for adaptive offline sampling.
-pub fn enable_offline_noise(t: &mut PathTracer) -> Result<(), String> {
+/// Keep RGB and luminance second moments and an optional pixel stop mask on the device.
+pub fn enable_offline_noise(t: &mut PathTracer, allocation: Option<OfflineAllocation>) -> Result<(), String> {
     if t.offline_noise.is_some() {
         return Ok(());
     }
-    let bytes = t.width * t.height * OFFLINE_MOMENT_BYTES_PER_PIXEL;
-    let moments = frame_data::storage(&t.device, "offline-sample-moments", bytes)?;
-    match frame_data::storage(&t.device, "offline-noise-probes", NOISE_PROBES * 16) {
-        Ok(probes) => {
-            t.offline_noise = Some((moments, probes));
-            Ok(())
-        }
-        Err(error) => {
-            let _ = b::destroy_buffer(&moments);
-            Err(error)
-        }
-    }
+    let pixels = t.width * t.height;
+    let moments = frame_data::storage(&t.device, "offline-sample-moments", pixels * OFFLINE_MOMENT_BYTES_PER_PIXEL)?;
+    let probes = frame_data::storage(&t.device, "offline-noise-probes", NOISE_PROBES * 16).map_err(|error| {
+        let _ = b::destroy_buffer(&moments);
+        error
+    })?;
+    let allocation = allocation.map(|settings| {
+        frame_data::storage(&t.device, "offline-pixel-allocation", pixels * OFFLINE_ALLOCATION_BYTES_PER_PIXEL)
+            .map(|buffer| (settings, buffer))
+    }).transpose().map_err(|error| {
+        let _ = b::destroy_buffer(&moments);
+        let _ = b::destroy_buffer(&probes);
+        error
+    })?;
+    t.offline_noise = Some(OfflineNoiseFilm { moments, probes, allocation });
+    Ok(())
 }
 
-/// Append the sample moments, when enabled, to the native RGBA accumulation.
+/// Append optional second moments and stop counts to the native RGBA accumulation.
 pub fn offline_checkpoint(t: &mut PathTracer) -> Result<Vec<u8>, String> {
     let mut film = checkpoint(t)?;
-    if let Some((moments, _)) = &t.offline_noise {
-        film.extend_from_slice(&b::read_buffer(moments, 0, t.width * t.height * 16).map_err(gpu_err)?);
+    if let Some(noise) = &t.offline_noise {
+        film.extend_from_slice(&b::read_buffer(&noise.moments, 0, t.width * t.height * 16).map_err(gpu_err)?);
+        if let Some((_, mask)) = &noise.allocation {
+            film.extend_from_slice(&b::read_buffer(mask, 0, t.width * t.height * 4).map_err(gpu_err)?);
+        }
     }
     Ok(film)
 }
 
 pub fn restore_offline_checkpoint(t: &mut PathTracer, camera: &Camera, samples: i64, data: &[u8]) -> Result<(), String> {
-    let bytes = (t.width * t.height * 16) as usize;
-    let has_moments = t.offline_noise.is_some();
-    if data.len() != bytes * (1 + usize::from(has_moments)) {
+    let pixels = (t.width * t.height) as usize;
+    let accum = pixels * 16;
+    let moments = accum * usize::from(t.offline_noise.is_some());
+    let mask = pixels * 4 * usize::from(t.offline_noise.as_ref().is_some_and(|film| film.allocation.is_some()));
+    if data.len() != accum + moments + mask {
         return Err("Offline checkpoint planes do not match the film.".into());
     }
-    restore_checkpoint(t, camera, samples, &data[..bytes])?;
-    if let Some((moments, _)) = &t.offline_noise {
-        b::write_buffer(moments, 0, &data[bytes..]).map_err(gpu_err)?;
+    restore_checkpoint(t, camera, samples, &data[..accum])?;
+    if let Some(noise) = &t.offline_noise {
+        b::write_buffer(&noise.moments, 0, &data[accum..accum + moments]).map_err(gpu_err)?;
+        if let Some((_, mask)) = &noise.allocation {
+            b::write_buffer(mask, 0, &data[accum + moments..]).map_err(gpu_err)?;
+        }
     }
     Ok(())
 }
-
 
 /// Start a different window of the offline film while keeping the installed scene and kernels.
 pub fn set_film_tile(t: &mut PathTracer, width: i64, height: i64, tile: FilmTile) -> Result<(), String> {
@@ -1575,6 +1603,7 @@ fn lisp_facts(t: &PathTracer) -> lisp_kernel::Facts {
     lisp_kernel::Facts {
         film_tile: t.film_tile.is_some(),
         noise: t.offline_noise.is_some(),
+        adaptive: t.offline_noise.as_ref().is_some_and(|film| film.allocation.is_some()),
         spp: t.spp,
         bounces: t.bounces,
         round_samples: t.round_samples,
@@ -1722,6 +1751,12 @@ fn lisp_words(t: &PathTracer, camera: &Camera, fov: f64, lo: i64, hi: i64) -> Ve
         ("width", vec![t.width as f64]),
         ("height", vec![t.height as f64]),
     ];
+    if let Some((allocation, _)) = t.offline_noise.as_ref().and_then(|film| film.allocation.as_ref()) {
+        result.extend([
+            ("noisemin", vec![allocation.min_spp.max(2) as f64]),
+            ("noisetarget", vec![allocation.relative_error as f64]),
+        ]);
+    }
     if let Some(tile) = t.film_tile {
         result.extend([
             ("filmw", vec![tile.full_width as f64]),
@@ -1813,7 +1848,8 @@ fn lisp_table(t: &PathTracer, tables: &crate::mesh_build::Tables, geo: &Buffer, 
             (table.clone(), count(table, 4))
         }
         "accum" => (live_film(t).accum.clone(), n),
-        "moments" => (t.offline_noise.as_ref().expect("offline noise film").0.clone(), n),
+        "moments" => (t.offline_noise.as_ref().expect("offline noise film").moments.clone(), n),
+        "stopped" => (t.offline_noise.as_ref().and_then(|film| film.allocation.as_ref()).expect("allocation mask").1.clone(), n),
         "geo" => (geo.clone(), n),
         "pgeo" => (pgeo.clone(), n),
         "order" => (live_film(t).order.clone(), n),
@@ -1897,8 +1933,11 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
         let (count, pixels, slots, into) = sliced.as_ref().map_or((n, pixels, &f.linear, into),
             |(count, pixels, slots, into)| (*count, pixels, slots, into));
         let mut outputs = vec![into.clone()];
-        if let (Some((moments, _)), Some(OfflinePass::Trace(range))) = (&t.offline_noise, &offline) {
-            outputs.push(b::storage_range(moments, range.start * 16, count * 16).map_err(gpu_err)?);
+        if let (Some(noise), Some(OfflinePass::Trace(range))) = (&t.offline_noise, &offline) {
+            outputs.push(b::storage_range(&noise.moments, range.start * 16, count * 16).map_err(gpu_err)?);
+            if let Some((_, mask)) = &noise.allocation {
+                outputs.push(b::storage_range(mask, range.start * 4, count * 4).map_err(gpu_err)?);
+            }
         }
         let result = encode_profiled(&t.queue, commands, name, offline.is_none() && (t.profile || strand_stats), |commands| lisp_kernel::dispatch_pass(
             kernels, &t.lease, &t.flow_pipelines, commands, count, pixels, Some(slots), &t.cell, &outputs,
@@ -1916,7 +1955,11 @@ fn encode_lisp(t: &PathTracer, kernels: &lisp_kernel::T, commands: &Commands, ca
     if let Some(pass) = &offline {
         return match pass {
             OfflinePass::Trace(_) => run(true, &history,
-                if t.offline_noise.is_some() { "trace-noise" } else { "trace" }, &f.accum),
+                match t.offline_noise.as_ref() {
+                    Some(noise) if noise.allocation.is_some() => "trace-adaptive",
+                    Some(_) => "trace-noise",
+                    None => "trace",
+                }, &f.accum),
             OfflinePass::Resolve(_) => run(false, &history, "resolve", &f.resolved),
         };
     }
@@ -2129,6 +2172,8 @@ pub fn render_offline(t: &mut PathTracer, camera: &Camera, scheduler: &mut Offli
 pub struct OfflineNoise {
     pub linear_se: f32,
     pub relative_display_se: f32,
+    pub frozen_probes: i64,
+    pub probes: i64,
 }
 
 pub fn estimate_offline_noise(t: &mut PathTracer, camera: &Camera) -> Result<OfflineNoise, String> {
@@ -2137,7 +2182,7 @@ pub fn estimate_offline_noise(t: &mut PathTracer, camera: &Camera) -> Result<Off
     }
     let facts = lisp_facts(t);
     let kernels = lisp_kernels(t, &facts)?;
-    let (_, probes) = t.offline_noise.as_ref().ok_or("Offline noise is disabled.")?;
+    let probes = &t.offline_noise.as_ref().ok_or("Offline noise is disabled.")?.probes;
     let pixels = t.width * t.height;
     let count = NOISE_PROBES.min(pixels);
     let values = lisp_words(t, camera, camera_fov(camera)?, 0, pixels);
@@ -2156,12 +2201,20 @@ pub fn estimate_offline_noise(t: &mut PathTracer, camera: &Camera) -> Result<Off
     let bytes = b::read_buffer(probes, 0, count * 16).map_err(gpu_err)?;
     let mut linear = Vec::new();
     let mut display = Vec::new();
+    let mut frozen = 0;
     for probe in bytes.chunks_exact(16) {
         let word = |n: usize| f32::from_le_bytes(probe[n * 4..n * 4 + 4].try_into().unwrap());
         if (0..4).any(|n| !word(n).is_finite()) {
             return Err("Offline noise estimate is not finite.".into());
         }
-        if word(3) >= 0.01 || word(2) >= 0.002 {
+        let center = word(3);
+        let luminance = if center < 0. {
+            frozen += 1;
+            -center - 1.
+        } else {
+            center
+        };
+        if luminance >= 0.01 || word(2) >= 0.002 {
             linear.push(word(0));
             display.push(word(1));
         }
@@ -2173,7 +2226,7 @@ pub fn estimate_offline_noise(t: &mut PathTracer, camera: &Camera) -> Result<Off
         let index = (values.len() - 1) * 95 / 100;
         *values.select_nth_unstable_by(index, f32::total_cmp).1
     }
-    Ok(OfflineNoise { linear_se: p95(&mut linear), relative_display_se: p95(&mut display) })
+    Ok(OfflineNoise { linear_se: p95(&mut linear), relative_display_se: p95(&mut display), frozen_probes: frozen, probes: count })
 }
 
 /// Resolve the completed accumulation in bounded dispatches and publish a single image.

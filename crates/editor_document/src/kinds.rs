@@ -80,6 +80,7 @@ pub struct Window {
     pub offline_min_spp: i64,
     pub offline_time_seconds: i64,
     pub offline_checkpoint_spp: i64,
+    pub offline_pixel_allocation: bool,
 }
 
 pub fn window_schema() -> Arc<Schema> {
@@ -104,6 +105,7 @@ pub fn window_schema() -> Arc<Schema> {
             int("offline_min_spp", "Offline minimum samples", "spp", 32, 1, 4096, Some(1), None),
             int("offline_time_seconds", "Offline sampling time", "s", 0, 0, 3600, Some(0), None),
             int("offline_checkpoint_spp", "Offline checkpoint cadence", "spp", 0, 0, 1024, Some(0), None),
+            chc("offline_allocation", "Offline allocation", &["pixel", "uniform"], "pixel"),
         ])
     })
     .clone()
@@ -126,6 +128,7 @@ pub fn window_of_values(values: &[Value]) -> Window {
         offline_min_spp: r.i("offline_min_spp"),
         offline_time_seconds: r.i("offline_time_seconds"),
         offline_checkpoint_spp: r.i("offline_checkpoint_spp"),
+        offline_pixel_allocation: r.c("offline_allocation") == "pixel",
     }
 }
 
