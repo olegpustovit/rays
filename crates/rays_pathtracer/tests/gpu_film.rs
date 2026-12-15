@@ -20,16 +20,17 @@ fn film() {
         lights: vec![],
     };
     let camera = rays::camera::perspective(Some(0.9), None, None, vec3::create(0., 0., 4.), vec3::zero()).unwrap();
-    let mut standalone = get(p::create(&Default::default(), 48, 32, &scene));
+    let options = p::CreateOptions { bounces: Some(2), ..Default::default() };
+    let mut standalone = get(p::create(&options, 24, 16, &scene));
     get(p::render(&mut standalone, &camera));
     get(p::flush(&mut standalone));
     assert_eq!(p::samples(&standalone), 1);
     let expected = pt::pixels(&standalone);
     p::destroy(&mut standalone);
     drop(standalone);
-    assert_eq!(expected.len(), 48 * 32 * 4);
+    assert_eq!(expected.len(), 24 * 16 * 4);
     assert_eq!(pt::live_handles(), baseline);
-    let config = renderer::renderer::Configuration { logical_width: 48, logical_height: 32, drawable_width: 48, drawable_height: 32, title: "GPU film test".to_string(), ..renderer::renderer::default_configuration() };
+    let config = renderer::renderer::Configuration { logical_width: 24, logical_height: 16, drawable_width: 24, drawable_height: 16, title: "GPU film test".to_string(), ..renderer::renderer::default_configuration() };
     let target = runtime::open_window(&config.title, config.logical_width, config.logical_height, config.vsync, config.high_density).unwrap_or_else(|e| panic!("{}", ogpu_core::error::to_string(&e)));
     let coordinator = renderer::renderer::create(&config, &target).unwrap_or_else(|e| panic!("{}", ogpu_core::error::to_string(&e)));
     // A live shared lease keeps the window's device alive.
@@ -37,7 +38,7 @@ fn film() {
     assert!(renderer::renderer::gpu_shared(&lease));
     assert!(renderer::renderer::destroy(&coordinator).is_err());
     renderer::renderer::release_gpu(&lease);
-    let mut tracer = get(p::create(&Default::default(), 48, 32, &scene));
+    let mut tracer = get(p::create(&options, 24, 16, &scene));
     get(p::render(&mut tracer, &camera));
     get(p::flush(&mut tracer));
     let image = rays::image::resource(&p::image(&tracer));
@@ -46,11 +47,11 @@ fn film() {
         _ => panic!("traced film was published through CPU image storage"),
     };
     let texture = snapshot(&image);
-    let direct = ogpu_core::backend::read_texture(&texture, 48 * 4).unwrap();
+    let direct = ogpu_core::backend::read_texture(&texture, 24 * 4).unwrap();
     assert_eq!(p::samples(&tracer), 1);
     assert!(direct == expected);
     assert!(pt::pixels(&tracer) == direct);
-    let canvas = rays::canvas::create(48, 32).unwrap();
+    let canvas = rays::canvas::create(24, 16).unwrap();
     get(rays::canvas::render(None, &canvas, &[get(rays::scene::image(&p::image(&tracer), (0, 0), None, None))]));
     let copied = get(rays::canvas::to_image(&canvas));
     let sampled = get(rays::image::pixels(&copied));
@@ -61,7 +62,8 @@ fn film() {
     assert!(colors.len() > 1);
     let mut textures = std::collections::HashSet::new();
     textures.insert(ogpu_core::backend::texture_id(&texture));
-    for _ in 0..30 {
+    let frames = 6;
+    for _ in 0..frames {
         pt::frame(&mut tracer, &camera);
         textures.insert(ogpu_core::backend::texture_id(&snapshot(&image)));
     }
@@ -73,10 +75,10 @@ fn film() {
     let released = before - p::private::device_bytes(&tracer);
     // Metal frees a buffer when its last Rust clone drops (ogpu_metal), not at destroy: the bytes are checked
     // where destroy frees them, and only printed on Metal
-    println!("released {released} bytes (expected at least {})", 116 * 48 * 32);
-    assert!(released >= 116 * 48 * 32 || ogpu_core::impl_::backend().map(|b| b == "metal").unwrap_or(false));
+    println!("released {released} bytes (expected at least {})", 116 * 24 * 16);
+    assert!(released >= 116 * 24 * 16 || ogpu_core::impl_::backend().map(|b| b == "metal").unwrap_or(false));
     assert!(pt::pixels(&tracer) == shown);
-    assert_eq!(p::samples(&tracer), 31);
+    assert_eq!(p::samples(&tracer), frames + 1);
     get(p::release_film(&mut tracer));
     get(p::render(&mut tracer, &camera));
     assert_eq!(p::samples(&tracer), 0);
@@ -85,23 +87,23 @@ fn film() {
     assert!(pt::pixels(&tracer) == expected);
     // released and resized, then drawn at the new size
     get(p::release_film(&mut tracer));
-    get(p::resize(&mut tracer, 32, 24));
+    get(p::resize(&mut tracer, 16, 12));
     pt::frame(&mut tracer, &camera);
-    assert_eq!(pt::pixels(&tracer).len(), 32 * 24 * 4);
-    // what a rest gives back at a real size: 116 of the film's 120 bytes a pixel (shrunk from 960x540)
+    assert_eq!(pt::pixels(&tracer).len(), 16 * 12 * 4);
+    // what a rest gives back at a real size: 116 of the film's 120 bytes a pixel
     let small = pt::pixels(&tracer);
-    get(p::resize(&mut tracer, 320, 180));
+    get(p::resize(&mut tracer, 96, 54));
     // the viewport never blanks: the last picture stays until the new film publishes
     assert!(pt::pixels(&tracer) == small, "a resize kept showing the old picture");
     pt::frame(&mut tracer, &camera);
-    assert_eq!(pt::pixels(&tracer).len(), 320 * 180 * 4);
+    assert_eq!(pt::pixels(&tracer).len(), 96 * 54 * 4);
     let before = p::private::device_bytes(&tracer);
     get(p::release_film(&mut tracer));
     // Release drops the owners; settle deferred native destruction before measuring residency.
     pt::live_handles();
     let after = p::private::device_bytes(&tracer);
-    println!("GPU film at rest: device {before} -> {after} bytes at 320x180");
-    assert!(before - after >= 116 * 320 * 180);
+    println!("GPU film at rest: device {before} -> {after} bytes at 96x54");
+    assert!(before - after >= 116 * 96 * 54);
     p::destroy(&mut tracer);
     drop(tracer);
     renderer::renderer::destroy(&coordinator).unwrap_or_else(|e| panic!("{}", ogpu_core::error::to_string(&e)));

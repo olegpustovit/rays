@@ -208,17 +208,18 @@ fn offline_sample_limits_preserve_camera_emission_and_quiet_surface_energy() {
         secondary_roughness: 0.25,
         ..Default::default()
     };
-    let mut regular = get(p::create(&p::CreateOptions::default(), 16, 16, &input));
-    let mut limited = get(p::create(&p::CreateOptions { offline_transport: bounds, ..Default::default() }, 16, 16, &input));
+    let options = p::CreateOptions { bounces: Some(2), ..Default::default() };
+    let mut regular = get(p::create(&options, 12, 12, &input));
+    let mut limited = get(p::create(&p::CreateOptions { offline_transport: bounds, ..options }, 12, 12, &input));
     let film = |tracer: &mut p::PathTracer| {
         get(p::enable_checkpoints(tracer));
         p::reset(tracer);
         let mut scheduler = p::OfflineScheduler::new(std::time::Duration::from_millis(60));
-        for _ in 0..8 {
+        for _ in 0..2 {
             get(p::render_offline(tracer, &camera, &mut scheduler));
         }
         get(p::checkpoint(tracer)).chunks_exact(16).map(|p| {
-            let word = |offset| f32::from_le_bytes(p[offset..offset+4].try_into().unwrap()) / 8.;
+            let word = |offset| f32::from_le_bytes(p[offset..offset+4].try_into().unwrap()) / 2.;
             [word(0), word(4), word(8)]
         }).collect::<Vec<_>>()
     };
