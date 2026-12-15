@@ -706,8 +706,8 @@ pub struct OfflineTransport {
 }
 
 impl OfflineTransport {
-    pub fn sampling_controls_enabled(self) -> bool {
-        self.sample_limits() || self.secondary_roughness > 0. || self.power_weighted_lights
+    pub fn radiance_controls_enabled(self) -> bool {
+        self.sample_limits() || self.secondary_roughness > 0.
     }
 
     fn sample_limits(self) -> bool {
@@ -2135,8 +2135,9 @@ pub fn render(t: &mut PathTracer, camera: &Camera) -> Result<(), String> {
         && !t.gpu.shape.spheres
         && t.gpu.shape.curve_method == flow_shader::trace::Curves::TriangleInstances
         && ogpu_core::impl_::backend().as_deref() == Ok("vulkan");
-    let wavefront = !fused_native_strands && !t.offline_transport.sampling_controls_enabled()
-        && !t.offline_transport.scale_aware_origins && t.wavefront_mode.selects(t.gpu.shape.curves, volume)
+    let wavefront = !fused_native_strands && !t.offline_transport.radiance_controls_enabled()
+        && !t.offline_transport.power_weighted_lights && !t.offline_transport.scale_aware_origins
+        && t.wavefront_mode.selects(t.gpu.shape.curves, volume)
         && size <= 65_535 * 256
         && t.gpu.tables.id_count <= 1 << 24
         && t.gpu.tables.sphere_count < 1 << 24
