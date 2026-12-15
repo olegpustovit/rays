@@ -437,7 +437,8 @@ fn depth_limited_nee_keeps_the_complete_direct_estimate() {
     assert!((uniform - reference).abs() < 0.03 * reference, "uniform last-bounce NEE lost energy");
     assert!((power - reference).abs() < 0.03 * reference, "power-weighted last-bounce NEE lost energy");
     assert!((uniform - power).abs() < 0.025 * reference, "the light PMF changed the one-bounce mean");
-    assert!(interactive < uniform, "interactive last-bounce NEE must keep its legacy MIS weight");
+    // Both paths use the same camera, origins and draws. The indirect cap has no input at depth one.
+    assert!((interactive - uniform).abs() < 0.00001 * reference, "interactive and offline terminal light differ");
 }
 
 fn offline_zero_clamp_keeps_bright_indirect_energy() {
