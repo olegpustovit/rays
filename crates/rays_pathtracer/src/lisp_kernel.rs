@@ -373,13 +373,16 @@ fn text_set(f: &Facts, preview_set: bool, wave: bool) -> Result<String, String> 
         ]
     };
     if f.noise && !preview_set && !wave {
+        // Update the centered second moment using the fresh sample and the previous mean.
         kernels.push(kernel("(pixel : int) (slot : int)", "trace-noise", format!(
-            "(let* [total (accumulate-pixel u lo hi {clear} {args} accum slot pixel)
+            "(let* [sample (trace-pixel u {args} pixel)
+                    rgb sample.sum fresh [rgb.x rgb.y rgb.z (if {clear} sample.cov 1.)]
                     initial (int/eq frame 0) old (array/nth accum slot)
-                    rgb (if initial (xyz total) (- (xyz total) (xyz old)))
-                    sq (* rgb rgb) y (dot rgb [0.2126 0.7152 0.0722])
-                    added [sq.x sq.y sq.z (* y y)]
-                    second (if initial added (+ (array/nth moments slot) added))]
+                    total (if initial fresh (+ fresh old))
+                    n (float frame) delta (- rgb (/ (xyz old) (max 1. n)))
+                    sq (* delta delta) y (dot delta [0.2126 0.7152 0.0722])
+                    added (* [sq.x sq.y sq.z (* y y)] (/ n (+ n 1.)))
+                    second (if initial [0. 0. 0. 0.] (+ (array/nth moments slot) added))]
                {{:film total :moments second}})")));
         kernels.push(kernel(default, "noise-probe", format!(
             "(let* [p (int/add (int/mul pixel probestep) (int/div probestep 2))

@@ -582,10 +582,10 @@
   (let* [weights [0.2126 0.7152 0.0722]
          rgb [total.x total.y total.z]
          mean (/ rgb samples)
-         variance (/ (- [second.x second.y second.z] (* rgb mean)) (* samples (max 1. (- samples 1.))))
+         divisor (* samples (max 1. (- samples 1.)))
+         variance (/ [second.x second.y second.z] divisor)
          se [(sqrt (max 0. variance.x)) (sqrt (max 0. variance.y)) (sqrt (max 0. variance.z))]
-         y (dot rgb weights)
-         linear (sqrt (max 0. (/ (- second.w (/ (* y y) samples)) (* samples (max 1. (- samples 1.))))))
+         linear (sqrt (max 0. (/ second.w divisor)))
          low (- mean se) high (+ mean se)
          a (resolve-accum [low.x low.y low.z 1.] exposure false 1. grade contrast saturation vignette tint pixel width height)
          b (resolve-accum [high.x high.y high.z 1.] exposure false 1. grade contrast saturation vignette tint pixel width height)

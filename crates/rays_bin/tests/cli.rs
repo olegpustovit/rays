@@ -475,6 +475,58 @@ fn gpu_cli_offline_sampling_stops_at_time_limit() {
 }
 
 #[test]
+fn gpu_cli_offline_resume_recovers_noise_and_pixels_after_corruption() {
+    let dir = std::env::temp_dir().join(format!("rays-cli-offline-resume-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let source = dir.join("resume.rays");
+    std::fs::write(&source, r#"(workspace resume
+      (graph mesh :context sop (sop/box))
+      (graph settings :context settings
+        (settings/config :offline_host_mib 1 :offline_min_spp 4 :offline_noise_percent 0.1 :offline_checkpoint_spp 2))
+      (graph scene :context scene
+        (let* [camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0])
+               box (scene/geometry (ref mesh))
+               key (scene/light :name "key" :translate [2.0 3.0 2.0])]
+          (scene/root (scene/merge box camera key) :camera camera :renderer "Path traced"
+            :width 16 :height 16 :bounces 1))))"#).unwrap();
+    let render = |name| {
+        rays(&["render", source.to_str().unwrap(), "--camera", "main", "--samples", "4", "-o", name])
+    };
+    let baseline = dir.join("baseline.png");
+    let uninterrupted = render(baseline.to_str().unwrap());
+    let uninterrupted_log = String::from_utf8_lossy(&uninterrupted.stderr);
+    assert!(uninterrupted.status.success(), "{uninterrupted_log}");
+    let noise = uninterrupted_log.lines().find(|line| line.starts_with("offline noise samples=4 ")).expect("noise probe");
+    assert!(!noise.contains("relative_display_se=0.000000"), "{noise}");
+
+    // Block the final rename so the interrupted job retains both committed checkpoints.
+    let resumed = dir.join("resumed.png");
+    std::fs::create_dir(&resumed).unwrap();
+    let interrupted = render(resumed.to_str().unwrap());
+    let interrupted_log = String::from_utf8_lossy(&interrupted.stderr);
+    assert!(!interrupted.status.success(), "{interrupted_log}");
+    assert!(interrupted_log.contains("offline checkpoint samples=4 stop=samples"), "{interrupted_log}");
+    let complete = std::fs::read_dir(&dir).unwrap().map(Result::unwrap).find(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("resumed.png.") && name.ends_with(".4.complete.film")
+    }).expect("completed checkpoint").path();
+    let mut bytes = std::fs::read(&complete).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(complete, bytes).unwrap();
+    std::fs::remove_dir(&resumed).unwrap();
+
+    let out = render(resumed.to_str().unwrap());
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    assert!(log.contains("offline checkpoint ignored") && log.contains("offline resumed samples=2 stop=in_progress"), "{log}");
+    assert!(log.lines().any(|line| line == noise), "{log}");
+    assert_eq!(std::fs::read(&resumed).unwrap(), std::fs::read(&baseline).unwrap());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn gpu_cli_render_scene_sequence_raster_and_traced() {
     // --frames writes numbered PNGs from one cook session; --raster uses the viewport renderer.
     let dir = std::env::temp_dir().join(format!("rays-cli-seq-{}", std::process::id()));
