@@ -169,27 +169,3 @@
 
   (graph settings :context settings
     (settings/config :title "Ink heavy" :width 1920 :height 1080)))
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
