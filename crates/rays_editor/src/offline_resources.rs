@@ -54,7 +54,7 @@ impl HostReserve {
 }
 
 pub(crate) fn tile_extent(
-    mut width: i64, mut height: i64, resident: i64, recommended: i64, requested_mib: i64,
+    mut width: i64, mut height: i64, resident: i64, recommended: i64, requested_mib: i64, bytes: i64,
 ) -> Result<(i64, i64), String> {
     let requested = requested_mib.saturating_mul(MIB as i64);
     let ceiling = match (recommended > 0, requested > 0) {
@@ -63,7 +63,6 @@ pub(crate) fn tile_extent(
         (false, true) => requested,
         _ => return Ok((width, height)),
     };
-    let bytes = rays_pathtracer::rays_pathtracer::OFFLINE_FILM_BYTES_PER_PIXEL;
     let available = ceiling.saturating_sub(resident).saturating_sub(64 * MIB as i64);
     if available < bytes {
         return Err(format!("Offline scene needs {resident} device bytes before its film; the device ceiling is {ceiling}."));
@@ -159,9 +158,9 @@ mod tests {
     #[test]
     fn offline_film_shrinks_or_refuses_fixed_scene() {
         let reserved = 800 * MIB as i64;
-        let (w, h) = tile_extent(3840, 2160, reserved, 1024 * MIB as i64, 0).unwrap();
+        let (w, h) = tile_extent(3840, 2160, reserved, 1024 * MIB as i64, 0, 120).unwrap();
         assert!(w < 3840 || h < 2160);
         assert!(w * h * 120 + reserved + 64 * MIB as i64 <= 1024 * MIB as i64);
-        assert!(tile_extent(3840, 2160, reserved, 1024 * MIB as i64, 800).is_err());
+        assert!(tile_extent(3840, 2160, reserved, 1024 * MIB as i64, 800, 120).is_err());
     }
 }

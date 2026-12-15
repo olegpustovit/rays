@@ -574,6 +574,25 @@
          d (if (int/eq grade 0) [(aces-gamma r) (aces-gamma g) (aces-gamma b)]
              (film-grade [r g b] grade contrast saturation vignette tint i width height))]
     [d.x d.y d.z (if transparent (min 1. (max 0. (/ p.w count))) 1.)]))
+; Propagate the linear standard error through the active display transform at the current mean.
+(defn display-noise :context value
+  [(total : vec4) (second : vec4) (samples : float) (exposure : float)
+   (grade : int) (contrast : float) (saturation : float) (vignette : float) (tint : vec3)
+   (pixel : int) (width : int) (height : int)]
+  (let* [weights [0.2126 0.7152 0.0722]
+         rgb [total.x total.y total.z]
+         mean (/ rgb samples)
+         variance (/ (- [second.x second.y second.z] (* rgb mean)) (* samples (max 1. (- samples 1.))))
+         se [(sqrt (max 0. variance.x)) (sqrt (max 0. variance.y)) (sqrt (max 0. variance.z))]
+         y (dot rgb weights)
+         linear (sqrt (max 0. (/ (- second.w (/ (* y y) samples)) (* samples (max 1. (- samples 1.))))))
+         low (- mean se) high (+ mean se)
+         a (resolve-accum [low.x low.y low.z 1.] exposure false 1. grade contrast saturation vignette tint pixel width height)
+         b (resolve-accum [high.x high.y high.z 1.] exposure false 1. grade contrast saturation vignette tint pixel width height)
+         c (resolve-accum [mean.x mean.y mean.z 1.] exposure false 1. grade contrast saturation vignette tint pixel width height)
+         center (dot [c.x c.y c.z] weights)
+         err (* 0.5 (dot [(abs (- b.x a.x)) (abs (- b.y a.y)) (abs (- b.z a.z))] weights))]
+    [linear (/ err (max center 0.02)) err center]))
 ; A preview frame: one centre sample of direct light, blended with the last frame where this pixel's hit lands
 ; on the previous camera's film at a matching depth and normal; w is the history length, capped at twelve.
 ; [geo] is this frame's primary-geo, [pgeo] and [pcol] the previous frame's, or the accumulation film (its

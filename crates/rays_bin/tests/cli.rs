@@ -425,6 +425,56 @@ fn gpu_cli_tile_assembles_partial_edges_without_changing_pixels() {
 }
 
 #[test]
+fn gpu_cli_offline_noise_stops_at_the_authored_minimum() {
+    let dir = std::env::temp_dir().join(format!("rays-cli-noise-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("noise.rays");
+    std::fs::write(&source, r#"(workspace noise
+      (graph mesh :context sop (sop/box))
+      (graph lighting :context world (world/gradient))
+      (graph settings :context settings
+        (settings/config :offline_host_mib 1 :offline_min_spp 4 :offline_noise_percent 0.1 :offline_checkpoint_spp 2))
+      (graph scene :context scene
+        (let* [camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0])
+               box (scene/geometry (ref mesh) :translate [100.0 0.0 0.0])
+               world (scene/world (ref lighting) :background "Color" :background_color [0.2 0.2 0.2])]
+          (scene/root (scene/merge world box camera) :camera camera :renderer "Path traced"
+            :width 16 :height 16 :bounces 1))))"#).unwrap();
+    let png = dir.join("noise.png");
+    let out = Command::new(env!("CARGO_BIN_EXE_rays")).current_dir(root()).arg("render").arg(&source)
+        .args(["--camera", "main", "--samples", "16", "-o"]).arg(&png).output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    assert!(log.contains("offline noise samples=4 linear_se=0.000000 relative_display_se=0.000000"), "{log}");
+    assert!(log.contains("samples=4 stop=noise"), "{log}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "completed checkpoints were left behind");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn gpu_cli_offline_sampling_stops_at_time_limit() {
+    let dir = std::env::temp_dir().join(format!("rays-cli-time-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("time.rays");
+    std::fs::write(&source, r#"(workspace timed
+      (graph mesh :context sop (sop/box))
+      (graph settings :context settings (settings/config :offline_host_mib 1 :offline_time_seconds 1))
+      (graph scene :context scene
+        (let* [camera (scene/camera :name "main")
+               box (scene/geometry (ref mesh))]
+          (scene/root (scene/merge box camera) :camera camera :renderer "Path traced"
+            :width 16 :height 16 :bounces 1))))"#).unwrap();
+    let png = dir.join("time.png");
+    let out = Command::new(env!("CARGO_BIN_EXE_rays")).current_dir(root()).arg("render").arg(&source)
+        .args(["--camera", "main", "--samples", "100000", "-o"]).arg(&png).output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    assert!(log.contains("stop=time") && !log.contains("samples=100000 stop="), "{log}");
+    assert!(png.is_file());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn gpu_cli_render_scene_sequence_raster_and_traced() {
     // --frames writes numbered PNGs from one cook session; --raster uses the viewport renderer.
     let dir = std::env::temp_dir().join(format!("rays-cli-seq-{}", std::process::id()));

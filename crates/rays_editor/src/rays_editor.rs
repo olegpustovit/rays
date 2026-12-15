@@ -708,8 +708,15 @@ pub mod workspace {
                 }
             }
             let offline_settings = lowering::document_window(&core.doc)?;
+            let adaptive = offline_settings.offline_noise_percent > 0.;
+            let native_cadence = if offline_settings.offline_checkpoint_spp > 0 {
+                Some(offline_settings.offline_checkpoint_spp)
+            } else {
+                oversized.then_some(128)
+            };
             let scheduled = !raster && (tile_size.is_some() || offline_settings.offline_gpu_ms > 0
-                || offline_settings.offline_host_mib > 0 || offline_settings.offline_vram_mib > 0);
+                || offline_settings.offline_host_mib > 0 || offline_settings.offline_vram_mib > 0
+                || adaptive || offline_settings.offline_time_seconds > 0 || native_cadence.is_some());
             let budget_ms = if offline_settings.offline_gpu_ms > 0 { offline_settings.offline_gpu_ms } else { 60 };
             let mut scheduler = scheduled.then(|| trace::OfflineScheduler::new(std::time::Duration::from_millis(budget_ms as u64)));
             let mut host_reserve = scheduled.then(|| crate::offline_resources::HostReserve::new(offline_settings.offline_host_mib));
@@ -880,35 +887,63 @@ pub mod workspace {
                     let (live_w, live_h) = trace::size(tracer);
                     let film_bytes = live_w * live_h * trace::OFFLINE_FILM_BYTES_PER_PIXEL;
                     let resident = allocated.saturating_sub(film_bytes).max(0);
+                    let moment_bytes = if adaptive { trace::OFFLINE_MOMENT_BYTES_PER_PIXEL } else { 0 };
                     let (tile_width, tile_height) = crate::offline_resources::tile_extent(
                         tile_width.min(width), tile_height.min(height), resident, recommended, offline_settings.offline_vram_mib,
+                        trace::OFFLINE_FILM_BYTES_PER_PIXEL + moment_bytes,
                     )?;
                     let mut film = crate::offline_film::Rows::new(path, width, height)?;
                     let started = std::time::Instant::now();
-                    let checkpoint_source = checkpoint_every.map(|_| {
+                    let checkpoint_source = native_cadence.or(checkpoint_every).map(|_| {
                         workspace_doc::to_text(doc).map_err(|e| rays_diagnostic::to_string(&e))
                     }).transpose()?;
+                    let mut completed_checkpoints = Vec::new();
                     for y in (0..height).step_by(tile_height as usize) {
                         for x in (0..width).step_by(tile_width as usize) {
                             let w = tile_width.min(width - x);
                             let h = tile_height.min(height - y);
                             let tile = trace::FilmTile { full_width: width, full_height: height, x, y };
-                            reserve.admit((w * h * 20) as u64)?;
+                            let checkpoint_planes = 16 + moment_bytes;
+                            reserve.admit((w * h * (checkpoint_planes * 2 + 4)) as u64)?;
                             trace::set_film_tile(tracer, w, h, tile)?;
-                            let saved = checkpoint_every.zip(checkpoint_source.as_ref()).map(|(interval, source)| {
+                            if adaptive {
+                                trace::enable_offline_noise(tracer)?;
+                            }
+                            let camera_signature = format!("{camera:?}");
+                            let checkpoints = |interval, source: &String| {
                                 let wavefront = std::env::var_os("RAYS_PT_WAVEFRONT");
                                 let density_texture = std::env::var_os("RAYS_PT_VOLUME_TEXTURE");
                                 crate::render_checkpoint::Checkpoints::new(std::path::Path::new(path), interval,
-                                    (source, &doc.import_sources, camera_id, w, h, samples, frame, batch, wavefront, density_texture, tile))
+                                    (source, &doc.import_sources, &camera_signature, w, h, samples, frame, batch, wavefront, density_texture, tile))
                                     .map_err(|e| format!("prepare render checkpoint: {e}"))
-                            }).transpose()?;
-                            trace_offline_samples(tracer, &camera, samples, saved.as_ref(), Some((scheduler, reserve)))?;
+                            };
+                            let native = native_cadence.zip(checkpoint_source.as_ref())
+                                .map(|(interval, source)| checkpoints(interval, source)).transpose()?;
+                            let legacy = checkpoint_every.zip(checkpoint_source.as_ref())
+                                .map(|(interval, source)| checkpoints(interval, source)).transpose()?;
+                            let limit = (offline_settings.offline_time_seconds > 0).then(|| {
+                                let fraction = w as f64 * h as f64 / (width as f64 * height as f64);
+                                std::time::Duration::from_secs_f64(offline_settings.offline_time_seconds as f64 * fraction)
+                            });
+                            let target = TileSampling {
+                                max_spp: samples, min_spp: offline_settings.offline_min_spp.min(samples),
+                                noise_threshold: (offline_settings.offline_noise_percent / 100.) as f32,
+                                time_limit: limit, checkpoint_bytes: (w * h * checkpoint_planes) as usize,
+                            };
+                            let stop = trace_final_tile(tracer, &camera, scheduler, reserve, &target, native.as_ref(), legacy.as_ref())?;
                             trace::finish_offline(tracer, &camera, scheduler)?;
                             film.put(x, y, w, &rays::image::pixels(&trace::image(tracer))?)?;
-                            eprintln!("render frame={frame} tile={x},{y},{w},{h} samples={samples}");
+                            let count = trace::samples(tracer);
+                            eprintln!("render frame={frame} tile={x},{y},{w},{h} samples={count} stop={}", stop.label());
+                            completed_checkpoints.extend(native);
                         }
                     }
                     film.save_png(path)?;
+                    for checkpoints in completed_checkpoints {
+                        if let Err(error) = checkpoints.clean_offline() {
+                            eprintln!("offline checkpoint cleanup: {error}");
+                        }
+                    }
                     let (submissions, peak) = scheduler.trace_timing();
                     eprintln!("offline trace submissions={submissions} peak_gpu_ms={:.3}", peak.as_secs_f64() * 1000.);
                     if profiling.is_some() {
@@ -973,6 +1008,74 @@ pub mod workspace {
         })();
         editor_loop::close(&editor);
         result
+    }
+
+    struct TileSampling {
+        max_spp: i64,
+        min_spp: i64,
+        noise_threshold: f32,
+        time_limit: Option<std::time::Duration>,
+        checkpoint_bytes: usize,
+    }
+
+    fn trace_final_tile(
+        tracer: &mut rays_pathtracer::rays_pathtracer::PathTracer, camera: &rays::camera::Camera,
+        scheduler: &mut rays_pathtracer::rays_pathtracer::OfflineScheduler, reserve: &mut crate::offline_resources::HostReserve,
+        goal: &TileSampling, native: Option<&crate::render_checkpoint::Checkpoints>, legacy: Option<&crate::render_checkpoint::Checkpoints>,
+    ) -> Result<crate::render_checkpoint::Stop, String> {
+        use crate::render_checkpoint::{OfflineSnapshot, Stop};
+        use rays_pathtracer::rays_pathtracer as trace;
+        let mut previous = std::time::Duration::ZERO;
+        if let Some(saved) = native {
+            trace::enable_checkpoints(tracer)?;
+            if let Some(snapshot) = saved.latest_offline(goal.max_spp, goal.checkpoint_bytes).map_err(|e| e.to_string())? {
+                trace::restore_offline_checkpoint(tracer, camera, snapshot.samples, &snapshot.data)?;
+                previous = snapshot.elapsed;
+                eprintln!("offline resumed samples={} stop={}", snapshot.samples, snapshot.stop.label());
+                if snapshot.stop != Stop::InProgress {
+                    return Ok(snapshot.stop);
+                }
+            }
+        } else if let Some(saved) = legacy {
+            // The old checkpoints omit adaptive moments. They still serve fixed-sample diagnostics.
+            if goal.noise_threshold == 0. && goal.time_limit.is_none() {
+                trace_offline_samples(tracer, camera, goal.max_spp, Some(saved), Some((scheduler, reserve)))?;
+                return Ok(Stop::Samples);
+            }
+        }
+        let started = std::time::Instant::now();
+        loop {
+            reserve.admit(0)?;
+            trace::render_offline(tracer, camera, scheduler)?;
+            let count = trace::samples(tracer);
+            let elapsed = previous + started.elapsed();
+            let probe = goal.noise_threshold > 0. && count >= 2 && count >= goal.min_spp
+                && (count == goal.min_spp || count % 8 == 0 || count == goal.max_spp);
+            let converged = if probe {
+                let error = trace::estimate_offline_noise(tracer, camera)?;
+                eprintln!("offline noise samples={count} linear_se={:.6} relative_display_se={:.6}",
+                    error.linear_se, error.relative_display_se);
+                error.relative_display_se <= goal.noise_threshold
+            } else {
+                false
+            };
+            let stop = if count >= goal.max_spp { Stop::Samples }
+                else if converged { Stop::Noise }
+                else if goal.time_limit.is_some_and(|budget| elapsed >= budget) { Stop::Time }
+                else { Stop::InProgress };
+            if let Some(saved) = native {
+                if stop != Stop::InProgress || count % saved.interval == 0 {
+                    reserve.admit(goal.checkpoint_bytes as u64)?;
+                    let data = trace::offline_checkpoint(tracer)?;
+                    saved.save_offline(&OfflineSnapshot { samples: count, elapsed, stop, data })
+                        .map_err(|e| format!("save offline checkpoint: {e}"))?;
+                    eprintln!("offline checkpoint samples={count} stop={}", stop.label());
+                }
+            }
+            if stop != Stop::InProgress {
+                return Ok(stop);
+            }
+        }
     }
 
     fn trace_offline_samples(

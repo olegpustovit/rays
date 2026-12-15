@@ -5,7 +5,7 @@
 //! These plug into the catalog as `flow_sop_catalog::catalog::Descriptor`s passed as `extra` to
 //! `flow_sop_catalog::catalog::of_factories` (see `catalog` below); a manifest generator that wants them in
 //! `flow_manifest.sexp` appends `descriptors()` to the factory descriptors.
-use crate::kind_graph::{self as g, chc, int, kind_fields, schema_of};
+use crate::kind_graph::{self as g, chc, fl, int, kind_fields, schema_of};
 use crate::layers;
 use crate::objects;
 use flow_check::catalog::Catalog;
@@ -76,6 +76,10 @@ pub struct Window {
     pub offline_gpu_ms: i64,
     pub offline_host_mib: i64,
     pub offline_vram_mib: i64,
+    pub offline_noise_percent: f64,
+    pub offline_min_spp: i64,
+    pub offline_time_seconds: i64,
+    pub offline_checkpoint_spp: i64,
 }
 
 pub fn window_schema() -> Arc<Schema> {
@@ -96,6 +100,10 @@ pub fn window_schema() -> Arc<Schema> {
             int("offline_gpu_ms", "Offline GPU budget", "ms", 0, 0, 500, Some(0), Some(500)),
             int("offline_host_mib", "Offline host reserve", "MiB", 0, 0, 32768, Some(0), None),
             int("offline_vram_mib", "Offline device ceiling", "MiB", 0, 0, 32768, Some(0), None),
+            fl("offline_noise_percent", "Offline relative display error (%)", "", 0., 0., 10., Some(0.), Some(100.)),
+            int("offline_min_spp", "Offline minimum samples", "spp", 32, 1, 4096, Some(1), None),
+            int("offline_time_seconds", "Offline sampling time", "s", 0, 0, 3600, Some(0), None),
+            int("offline_checkpoint_spp", "Offline checkpoint cadence", "spp", 0, 0, 1024, Some(0), None),
         ])
     })
     .clone()
@@ -114,6 +122,10 @@ pub fn window_of_values(values: &[Value]) -> Window {
         offline_gpu_ms: r.i("offline_gpu_ms"),
         offline_host_mib: r.i("offline_host_mib"),
         offline_vram_mib: r.i("offline_vram_mib"),
+        offline_noise_percent: r.f("offline_noise_percent"),
+        offline_min_spp: r.i("offline_min_spp"),
+        offline_time_seconds: r.i("offline_time_seconds"),
+        offline_checkpoint_spp: r.i("offline_checkpoint_spp"),
     }
 }
 

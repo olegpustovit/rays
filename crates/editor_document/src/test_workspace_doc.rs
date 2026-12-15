@@ -471,10 +471,10 @@ fn offline_budget_projects_and_edits_sketch_settings() {
     let catalog = catalog();
     let base = of_text(&catalog, None, "(workspace render
         (graph settings :context settings
-          (settings/config :offline_gpu_ms 60 :offline_host_mib 5120 :offline_vram_mib 10500)))");
+          (settings/config :offline_gpu_ms 60 :offline_host_mib 5120 :offline_vram_mib 10500 :offline_noise_percent 0.5)))");
     let scope = flow_graph::projection::of_graph(&catalog, &base.checked, "settings").unwrap();
     let card = scope.nodes.iter().find(|node| node.head == "settings/config").unwrap();
-    for field in ["offline_gpu_ms", "offline_host_mib", "offline_vram_mib"] {
+    for field in ["offline_gpu_ms", "offline_host_mib", "offline_vram_mib", "offline_noise_percent", "offline_min_spp", "offline_time_seconds", "offline_checkpoint_spp"] {
         assert!(card.rows.iter().any(|row| row.key == ArgKey::Kw(field.to_owned())));
     }
     let edited = doc::edit(&catalog, &base, &Op::SetArg {
@@ -486,4 +486,5 @@ fn offline_budget_projects_and_edits_sketch_settings() {
     let reloaded = of_text(&catalog, None, &text);
     let config = crate::lowering::window(&reloaded).unwrap();
     assert_eq!((config.offline_gpu_ms, config.offline_host_mib, config.offline_vram_mib), (80, 5120, 10500));
+    assert_eq!(config.offline_noise_percent, 0.5);
 }

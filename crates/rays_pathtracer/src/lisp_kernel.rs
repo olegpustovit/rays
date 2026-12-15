@@ -120,7 +120,7 @@ fn placeholder_op(name: &str, ty: Ty) -> Op {
 }
 
 pub fn table_types(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
-    tables().into_iter().chain(f.volume.then(|| [
+    tables().into_iter().chain(f.noise.then(|| ("moments", array_of(Ty::Vec4)))).chain(f.volume.then(|| [
         ("voldensity", array_of(Ty::Float)),
         ("volmajorants", array_of(Ty::Float)),
     ]).into_iter().flatten()).chain((f.volume && f.volume_emission).then(|| ("voltemperature", array_of(Ty::Float))))
@@ -131,6 +131,7 @@ pub fn table_types(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
 fn inputs(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
     uniforms().into_iter().chain(table_types(f))
         .chain(f.film_tile.then_some([("filmw", Ty::Int), ("filmh", Ty::Int), ("filmx", Ty::Int), ("filmy", Ty::Int)]).into_iter().flatten())
+        .chain(f.noise.then_some(("probestep", Ty::Int)))
         .chain(f.volume.then(|| [
         ("volres", Ty::Vec3),
         ("volorigin", Ty::Vec3),
@@ -193,6 +194,7 @@ pub fn width(ty: &Ty) -> i64 {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Facts {
     pub film_tile: bool,
+    pub noise: bool,
     pub spp: i64,
     pub bounces: i64,
     pub round_samples: i64,
@@ -324,7 +326,7 @@ fn text_set(f: &Facts, preview_set: bool, wave: bool) -> Result<String, String> 
         )
     };
     let default = "(pixel : int)";
-    let kernels: Vec<String> = if preview_set {
+    let mut kernels: Vec<String> = if preview_set {
         vec![
             kernel(default, "preview", format!("(preview-pixel v pc {clear} {args} geo pgeo pcol order pixel)")),
             kernel(default, "preview-geometry", "(primary-geo v pixel)".to_string()),
@@ -370,6 +372,21 @@ fn text_set(f: &Facts, preview_set: bool, wave: bool) -> Result<String, String> 
             kernel(default, "resolve", format!("(resolve-accum (array/nth accum (array/nth order pixel)) exposure {clear} count grade contrast saturation vignette tint (film-pixel pixel width {film_w} {film_x} {film_y}) {film_w} {film_h})")),
         ]
     };
+    if f.noise && !preview_set && !wave {
+        kernels.push(kernel("(pixel : int) (slot : int)", "trace-noise", format!(
+            "(let* [total (accumulate-pixel u lo hi {clear} {args} accum slot pixel)
+                    initial (int/eq frame 0) old (array/nth accum slot)
+                    rgb (if initial (xyz total) (- (xyz total) (xyz old)))
+                    sq (* rgb rgb) y (dot rgb [0.2126 0.7152 0.0722])
+                    added [sq.x sq.y sq.z (* y y)]
+                    second (if initial added (+ (array/nth moments slot) added))]
+               {{:film total :moments second}})")));
+        kernels.push(kernel(default, "noise-probe", format!(
+            "(let* [p (int/add (int/mul pixel probestep) (int/div probestep 2))
+                    slot (array/nth order p)]
+               (display-noise (array/nth accum slot) (array/nth moments slot) count exposure grade contrast saturation vignette tint
+                 (film-pixel p width {film_w} {film_x} {film_y}) {film_w} {film_h}))")));
+    }
     let declarations: Vec<String> = inputs(f).chain(wave.then(wave_inputs).into_iter().flatten())
         .map(|(name, _)| format!("{name} (pt/{name})")).collect();
     let (source, library) = if with_volume { (VOLUME_TRACE_SOURCE, VOLUME_SOURCE) } else { (SOURCE, "") };
@@ -444,6 +461,8 @@ fn functions(f: &Facts, preview_set: bool, wave: bool, checked: &mut Option<w::W
             "wf-classify-pass" | "wf-shade-simple-pass" | "wf-shade-special-pass" | "wf-propose-simple-pass" | "wf-propose-special-pass" => class_queues(f),
             _ => true,
         }).collect()
+    } else if f.noise {
+        vec!["trace", "geometry", "resolve", "trace-noise", "noise-probe"]
     } else { vec!["trace", "geometry", "resolve"] };
     let mut found = Vec::new();
     for name in names {
@@ -528,6 +547,7 @@ pub fn check_sketch() -> Result<(), String> {
 fn check_sketch_here() -> Result<(), String> {
     let f = Facts {
         film_tile: false,
+        noise: false,
         spp: 1,
         bounces: 5,
         round_samples: 4,
@@ -599,10 +619,11 @@ fn front(job: &mut FrontJob, name: &str) -> Result<FrontResult, String> {
     let check_done = started.elapsed();
     let bound = e::bind_captures(f, &*replace_sources(job.values.clone()));
     let compacted = matches!(name, "wf-extend-pass" | "wf-volume-pass" | "wf-shade-pass" | "wf-propose-pass" | "wf-classify-pass" | "wf-shade-packed-flight-pass");
-    let inputs = if matches!(name, "trace" | "wf-volume-pass" | "wf-shade-pass" | "wf-propose-pass" | "wf-classify-pass" | "wf-shade-packed-flight-pass") {
+    let inputs = if matches!(name, "trace" | "trace-noise" | "wf-volume-pass" | "wf-shade-pass" | "wf-propose-pass" | "wf-classify-pass" | "wf-shade-packed-flight-pass") {
         vec![job.pixels.clone(), job.pixels.clone()]
     } else { vec![job.pixels.clone()] };
     let result = match name {
+        "trace-noise" => Ty::Record(vec![("film".into(), Ty::Vec4), ("moments".into(), Ty::Vec4)]),
         "wf-gen-pass" | "wf-shade-pass" | "wf-shade-simple-pass" | "wf-shade-special-pass" | "wf-shade-packed-flight-pass" => record_planes('p', 6),
         "wf-propose-pass" | "wf-propose-simple-pass" | "wf-propose-special-pass" => {
             let Ty::Record(mut paths) = record_planes('p', 6) else { unreachable!() };

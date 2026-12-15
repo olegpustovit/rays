@@ -508,6 +508,7 @@ fn validate_spirv(kernel: &emit::Kernel, name: &str, target: &str) {
 fn facts() -> lisp_kernel::Facts {
     lisp_kernel::Facts {
         film_tile: false,
+        noise: false,
         spp: 1,
         bounces: 5,
         round_samples: 4,
