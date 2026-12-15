@@ -429,6 +429,10 @@ fn depth_limited_nee_keeps_the_complete_direct_estimate() {
     let power = mean(true, true);
     let interactive = mean(false, false);
     println!("mean direct reference {reference:.5}, last-bounce uniform {uniform:.5}, power {power:.5}, interactive {interactive:.5}");
+    // The percentage caps are deterministic regression tripwires. The Vulkan log from four
+    // paired 64-spp blocks gave linear delta SEs of 0.0037750 (uniform vs complete), 0.0042916
+    // (power vs complete) and 0.0078760 (power vs uniform). All observed gaps were within one SE.
+    // Four SEs would exceed the caps for every pair.
     assert!(reference > 0.2, "the fixture needs a bright direct reflection");
     assert!((uniform - reference).abs() < 0.03 * reference, "uniform last-bounce NEE lost energy");
     assert!((power - reference).abs() < 0.03 * reference, "power-weighted last-bounce NEE lost energy");
