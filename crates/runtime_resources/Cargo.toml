@@ -5,9 +5,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[lib]
-test = false
-
 [dependencies]
 sdl3 = { path = "../../pxui/crates/open/sdl3", features = ["image", "mixer"] }
 ogpu_core = { path = "../../pxui/crates/open/ogpu_core" }
