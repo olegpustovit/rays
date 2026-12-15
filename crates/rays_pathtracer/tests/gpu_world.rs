@@ -401,11 +401,11 @@ fn depth_limited_nee_keeps_the_complete_direct_estimate() {
         p::rect_light(0.5, (4., 4.), v3(0., 0., 0.), v3(-3., 1., 7.5)),
         p::rect_light(36., (2., 2.), v3(0., 0., 0.), v3(0.4, 0.6, 8.)),
     ]);
-    let mean = |power_weighted_lights| {
+    let mean = |offline, power_weighted_lights| {
         let options = p::CreateOptions {
             bounces: Some(1),
             spp: Some(64),
-            offline: true,
+            offline,
             offline_transport: p::OfflineTransport {
                 power_weighted_lights, scale_aware_origins: true, ..Default::default()
             },
@@ -425,13 +425,15 @@ fn depth_limited_nee_keeps_the_complete_direct_estimate() {
     // The convex sphere's direct light converged to 0.33226 with two bounces at 256 spp.
     // That path includes both MIS strategies, whereas this regression traces only NEE.
     let reference = 0.33226;
-    let uniform = mean(false);
-    let power = mean(true);
-    println!("mean direct reference {reference:.5}, last-bounce uniform {uniform:.5}, power {power:.5}");
+    let uniform = mean(true, false);
+    let power = mean(true, true);
+    let interactive = mean(false, false);
+    println!("mean direct reference {reference:.5}, last-bounce uniform {uniform:.5}, power {power:.5}, interactive {interactive:.5}");
     assert!(reference > 0.2, "the fixture needs a bright direct reflection");
     assert!((uniform - reference).abs() < 0.03 * reference, "uniform last-bounce NEE lost energy");
     assert!((power - reference).abs() < 0.03 * reference, "power-weighted last-bounce NEE lost energy");
     assert!((uniform - power).abs() < 0.025 * reference, "the light PMF changed the one-bounce mean");
+    assert!(interactive < uniform, "interactive last-bounce NEE must keep its legacy MIS weight");
 }
 
 fn offline_zero_clamp_keeps_bright_indirect_energy() {

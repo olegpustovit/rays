@@ -281,7 +281,7 @@
          direct (or legacy-dome (int/eq st.b 1))
          rad0 (if direct (+ st.rad crossed.e) st.rad) ind0 (if direct st.ind (+ st.ind crossed.e))
          next-b (int/add st.b 1)
-         continuation (int/lt next-b u.bounces)]
+         nee-competes (or (not u.offline) (int/lt next-b u.bounces))]
     (if (and (and use-map at-eye) (< crossed.near tmax))
 ;@base
       {:rng st.rng :o o :d d :thr st.thr :rad (if u.limits rad0 (+ rad0 crossed.seen))
@@ -298,7 +298,7 @@
                           pdf-p (medium-look-pdf m.g m.look (dot d lsm.wi))]
                      {:rng shade.rng
                       :e (if shade.seen
-                           (* (* (* st.thr shade.tr) lsel.rad) (* pdf-p (/ (nee-power-weight pdf-l pdf-p continuation) pdf-l)))
+                           (* (* (* st.thr shade.tr) lsel.rad) (* pdf-p (/ (nee-power-weight pdf-l pdf-p nee-competes) pdf-l)))
                            zero)})
                    {:rng st.rng :e zero})
              r1 (draw nee.rng) r2 (draw r1.next) wi (medium-look-sample d m.g m.look r1.v r2.v)
@@ -439,7 +439,7 @@
                      {:rng n3d.next
                       :e (if (and ready (not sr.hit))
                            (* (* (* (* st.thr l.rad) (eval-brdf ns v ls.wi diffuse f0 a2)) cos-s)
-                              (/ (nee-power-weight pdf-l (bsdf-pdf ns v ls.wi a2 ps) continuation) pdf-l))
+                              (/ (nee-power-weight pdf-l (bsdf-pdf ns v ls.wi a2 ps) nee-competes) pdf-l))
                            zero)})
                    {:rng bevel.rng :e zero})
 ;@volume
@@ -449,7 +449,7 @@
                      {:rng bevel.rng
                       :e (if (and shade.seen (> cos-s 0.))
                            (* (* (* (* shade.tr (* st.thr lsel.rad)) (eval-brdf ns v lsm.wi diffuse f0 a2)) cos-s)
-                              (/ (nee-power-weight pdf-l (bsdf-pdf ns v lsm.wi a2 ps) continuation) pdf-l))
+                              (/ (nee-power-weight pdf-l (bsdf-pdf ns v lsm.wi a2 ps) nee-competes) pdf-l))
                            zero)})
                    {:rng bevel.rng :e zero})
 ;@both
@@ -474,7 +474,7 @@
                             (* (* (* (* mt.tr (* st.thr (world-lookup wmap (int/mul u.map-w u.map-h) u.map-w u.map-h sw.d)))
 ;@both
                                      (eval-brdf ns v sw.d diffuse f0 a2)) cos-w)
-                               (/ (nee-power-weight sw.pdf (bsdf-pdf ns v sw.d a2 ps) continuation) sw.pdf))
+                               (/ (nee-power-weight sw.pdf (bsdf-pdf ns v sw.d a2 ps) nee-competes) sw.pdf))
                             zero)})
                     {:rng nee.rng :e zero})
              snee (if (and (and use-map (not u.bsdf-only)) (> u.sun-pdf 0.))
@@ -498,7 +498,7 @@
 ;@volume
                             (* (* (* (* mt.tr (* st.thr u.sun-rad)) (eval-brdf ns v swi diffuse f0 a2)) scos)
 ;@both
-                               (/ (nee-power-weight u.sun-pdf (bsdf-pdf ns v swi a2 ps) continuation) u.sun-pdf))
+                               (/ (nee-power-weight u.sun-pdf (bsdf-pdf ns v swi a2 ps) nee-competes) u.sun-pdf))
                             zero)})
                     {:rng wnee.rng :e zero})
              lit (+ (+ nee.e wnee.e) snee.e)
@@ -523,7 +523,7 @@
 ;@volume
                             (* (* (* (* mt.tr (* st.thr (environment u.sky u.ground pan u.panels wp))) (eval-brdf ns v wp diffuse f0 a2)) cos-p)
 ;@both
-                               (/ (if continuation (/ pl (+ pl (bsdf-pdf ns v wp a2 ps))) 1.) pl))
+                               (/ (if nee-competes (/ pl (+ pl (bsdf-pdf ns v wp a2 ps))) 1.) pl))
                             zero)})
                     {:rng snee.rng :e zero})
              rad3 (+ rad2 pnee.e)
