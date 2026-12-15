@@ -87,6 +87,30 @@ impl Rows {
             _ => Err("Offline film data is not RGBA8 or RGBA16.".into()),
         }
     }
+
+    /// Publish an exact pixel crop of the graded or otherwise resolved PNG.
+    pub fn save_proof_crop(&mut self, output: &str, [x, y, width, height]: [i64; 4]) -> Result<(), String> {
+        let path = Path::new(output);
+        let stem = path.file_stem().and_then(|stem| stem.to_str()).ok_or("PNG needs a file name.")?;
+        let crop = path.with_file_name(format!("{stem}-crop.png"));
+        let crop = crop.to_str().ok_or("Invalid proof crop path.")?;
+        let stride = self.stride;
+        let mut row = vec![0; self.width as usize * stride];
+        let start = x as usize * stride;
+        let end = start + width as usize * stride;
+        let mut y = y as usize;
+        let read = |into: &mut [u8]| {
+            self.read_row(y, &mut row)?;
+            into.copy_from_slice(&row[start..end]);
+            y += 1;
+            Ok(())
+        };
+        match stride {
+            4 => rays::image::save_png_rows(crop, width as u32, height as u32, read),
+            8 => runtime_resources::save_png16_rows(crop, width as u32, height as u32, read),
+            _ => Err("Offline film data is not RGBA8 or RGBA16.".into()),
+        }
+    }
 }
 
 impl Drop for Rows {

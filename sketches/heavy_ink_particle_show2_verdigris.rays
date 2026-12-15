@@ -1,0 +1,17 @@
+; Verdigris final still, with the original tele and medium cameras.
+^:allow-warnings
+(workspace heavy_ink_particle_show2
+  (defn ink2_take :context value [] 0)
+  (defn ink2_draw_first :context value [] 1000)
+
+  (graph settings :context settings
+    (settings/config
+      :offline_width 7680 :offline_height 4320 :offline_max_spp 4096 :offline_frame 1000
+      :offline_allocation "uniform" :offline_noise_percent 0.0 :offline_time_seconds 0
+      :offline_light_sampling "power" :offline_secondary_roughness 0.30
+      :offline_ray_origins "scale-aware" :offline_sample_clamp 0.0 :offline_indirect_clamp 0.0
+      :offline_gpu_ms 60 :offline_host_mib 5120 :offline_vram_mib 10500 :offline_checkpoint_spp 128
+      :offline_png_depth "16-bit" :offline_jpeg_quality 95 :offline_exr "float"
+      :offline_aovs "geometry" :offline_view "deep" :offline_clarity 25.0
+      :title "Turbulent ink particles: Verdigris" :width 1920 :height 1080)))
+(import "heavy_ink_particle_show2_hero_lib.rays")

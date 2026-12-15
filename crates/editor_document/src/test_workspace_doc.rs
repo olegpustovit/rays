@@ -530,6 +530,29 @@ fn offline_transport_projects_and_edits_sketch_settings() {
 }
 
 #[test]
+fn final_film_projects_and_reloads_output_limits() {
+    let catalog = catalog();
+    let base = of_text(&catalog, None, "(workspace finish
+        (graph settings :context settings
+           (settings/config :offline_width 7680 :offline_height 4320 :offline_max_spp 4096 :offline_frame 1088)))");
+    let scope = flow_graph::projection::of_graph(&catalog, &base.checked, "settings").unwrap();
+    let card = scope.nodes.iter().find(|node| node.head == "settings/config").unwrap();
+    for field in ["offline_width", "offline_height", "offline_max_spp", "offline_frame"] {
+        assert!(card.rows.iter().any(|row| row.key == ArgKey::Kw(field.to_owned())));
+    }
+    let edited = doc::edit(&catalog, &base, &Op::SetArg {
+        node: card.path.clone(), key: ArgKey::Kw("offline_width".to_owned()), sub: vec![],
+        value: s::make(s::Draft::Num("16384".to_owned())),
+    }).unwrap();
+    let serialized = doc::to_text(&edited).unwrap();
+    let reloaded = of_text(&catalog, None, &serialized);
+    let final_film = crate::lowering::window(&reloaded).unwrap();
+    assert_eq!((final_film.offline_width, final_film.offline_height, final_film.offline_max_spp), (16384, 4320, 4096));
+    assert_eq!(final_film.offline_frame, 1088);
+    assert_eq!((final_film.width, final_film.height), (1280, 800));
+}
+
+#[test]
 fn offline_output_projects_and_edits_sketch_settings() {
     let catalog = catalog();
     let base = of_text(&catalog, None, "(workspace render

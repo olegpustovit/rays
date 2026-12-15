@@ -450,6 +450,44 @@ fn gpu_cli_offline_publishes_native_linear_layers_and_graded_images() {
 }
 
 #[test]
+fn gpu_cli_final_uses_the_sketch_and_native_completion() {
+    let dir = std::env::temp_dir().join(format!("rays-cli-final-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let source = dir.join("final.rays");
+    std::fs::write(&source, r#"(workspace final_test
+      (graph settings :context settings
+        (settings/config :offline_host_mib 1 :offline_checkpoint_spp 1 :offline_width 13 :offline_height 9 :offline_max_spp 3 :offline_frame 2))
+      (graph mesh :context sop (sop/box))
+      (graph scene :context scene
+        (let* [camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0])
+               box (scene/geometry (ref mesh))]
+          (scene/root (scene/merge box camera) :camera camera :width 12 :height 8
+            :renderer "Path traced" :bounces 1 :max_spp 2))))"#).unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_rays")).current_dir(&dir)
+        .args(["render", "--final"]).arg(&source).args(["--proof-crop", "3,2,7,5"]).env_remove("RAYS_RENDER_MAX_BATCH")
+        .env_remove("RAYS_RENDER_CHECKPOINT_EVERY").output().unwrap();
+    let log = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{log}");
+    assert!(log.contains("final cook frame=2 frames=1 film=13x9 max_spp=3"), "{log}");
+    assert!(log.contains("eta_max_spp_seconds="), "{log}");
+    assert!(log.contains("offline checkpoint samples=1 stop=in_progress"), "{log}");
+    assert!(log.contains("render frame=2 tile=0,0,13,9 samples=3 stop=samples"), "{log}");
+    assert!(log.contains("final complete frame=2 film=13x9"), "{log}");
+    let png = std::fs::read(dir.join("final.png")).unwrap();
+    assert_eq!(&png[16..24], &[0, 0, 0, 13, 0, 0, 0, 9]);
+    let crop = std::fs::read(dir.join("final-crop.png")).unwrap();
+    assert_eq!(&crop[16..24], &[0, 0, 0, 7, 0, 0, 0, 5]);
+    let filled = png_stored_scanlines(&png);
+    let cropped = png_stored_scanlines(&crop);
+    for (y, row) in cropped.chunks_exact(1 + 7 * 4).enumerate() {
+        let start = (y + 2) * (1 + 13 * 4) + 1 + 3 * 4;
+        assert_eq!(&row[1..], &filled[start..start + 7 * 4]);
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "checkpoints must be removed after successful output");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn gpu_cli_tile_assembles_partial_edges_without_changing_pixels() {
     let dir = std::env::temp_dir().join(format!("rays-cli-buckets-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

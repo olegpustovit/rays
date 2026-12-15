@@ -42,6 +42,12 @@ Linear EXR beauty uses the scene's Rec.709 primaries and premultiplied alpha. Ge
 
 Expose headless final rendering through rays render --final with sketch settings, camera selection, progress, ETA, and explicit completion. The acceptance run produces all eight Show2 8K stills at the 4096-spp quality target, with no external render or post-processing scripts.
 
+Run `rays render --final sketch.rays --camera main -o hero.png`. The settings graph can set `offline_width`, `offline_height` and `offline_max_spp` for final mode. Zero uses the corresponding scene-root value. `offline_frame` starts preroll for a specific timeline frame and defaults to frame zero. The same graph supplies resource limits, sampling, transport and output preferences. The selected camera, frame, film dimensions and max samples can be set for a single job through existing CLI flags. Final mode uses measured scheduling and native checkpoints even for a single bucket. It reports preroll, scene preparation, trace progress, publication and completion. Sampling ETA estimates work up to the sample ceiling and can end sooner under a noise or time limit. After a successful publish, Rays removes the checkpoints for that frame.
+
+For inspection, add `--proof-crop X,Y,W,H` with a rectangle in full-film output pixels. Rays writes `hero-crop.png` with the exact graded pixels and PNG precision of the selected rectangle.
+
+The White Gold, Ultraviolet, Verdigris and Ember sketches in `sketches/heavy_ink_particle_show2_*.rays` author the approved still frames, with two cameras named `tele` and `medium`. Their final settings use 7680×4320, fixed 4096 spp, scale-aware origins, power light sampling and a secondary roughness floor of 0.30. Both luminance limits are zero. The Vulkan comparisons at 4096 spp found mean changes of −0.64% for Ultraviolet medium and −0.74% for White Gold tele, and 39% and 76% fewer rare peaks compared with power without the roughness floor. Their shared hero library preserves the original simulation, camera poses and lights.
+
 ## Merge order
 
 1. Full-film projection and built-in bucket rendering, with an exact crop regression.

@@ -642,10 +642,23 @@ pub mod workspace {
     }
 
     pub fn render_scene_frames_with_tiles(camera: Option<&str>, size: Option<(i64, i64)>, width: Option<i64>, samples: Option<i64>, frame: i64, frames: i64, raster: bool, tile_size: Option<(i64, i64)>, path: &str, doc: &workspace_doc::T) -> Result<(), Diagnostic> {
+        render_scene_job(camera, size, width, samples, Some(frame), frames, raster, tile_size, path, doc, None)
+    }
+
+    /// Run the native final renderer even when the full frame fits in one bucket.
+    pub fn render_final_scene(camera: Option<&str>, size: Option<(i64, i64)>, width: Option<i64>, samples: Option<i64>, frame: Option<i64>, frames: i64, tile_size: Option<(i64, i64)>, proof_crop: Option<[i64; 4]>, path: &str, doc: &workspace_doc::T) -> Result<(), Diagnostic> {
+        render_scene_job(camera, size, width, samples, frame, frames, false, tile_size, path, doc, Some(FinalRender { proof_crop }))
+    }
+
+    struct FinalRender { proof_crop: Option<[i64; 4]> }
+
+    fn render_scene_job(camera: Option<&str>, size: Option<(i64, i64)>, width: Option<i64>, samples: Option<i64>, frame: Option<i64>, frames: i64, raster: bool, tile_size: Option<(i64, i64)>, path: &str, doc: &workspace_doc::T, final_options: Option<FinalRender>) -> Result<(), Diagnostic> {
         use editor_document::{kind_graph as kg, objects};
         use rays::scene3::walk;
         use rays_pathtracer::rays_pathtracer as trace;
 
+        let final_render = final_options.is_some();
+        let proof_crop = final_options.and_then(|options| options.proof_crop);
         let fail = |message: String| rays_diagnostic::error("E_RENDER_SCENE".into(), message, None, None, None, Vec::new(), Vec::new());
         let export = if let Some(graph) = workspace_doc::camera_take_graph(doc) {
             use flow_syntax::{arena::{Draft, SyntaxBuilder}, ty::Ty};
@@ -681,19 +694,34 @@ pub mod workspace {
             let core = Rc::make_mut(&mut editor.core);
             core.timeline = crate::timeline::seek(&core.timeline, 0).0;
             let root = &core.doc.root;
+            let offline_settings = lowering::document_window(&core.doc)?;
+            let frame = frame.unwrap_or(offline_settings.offline_frame);
             if frames <= 0 || frame.checked_add(frames).is_none() {
                 return Err(fail("Frame count must be positive.".into()));
             }
+            let authored_extent = (
+                if final_render && offline_settings.offline_width > 0 { offline_settings.offline_width } else { root.width },
+                if final_render && offline_settings.offline_height > 0 { offline_settings.offline_height } else { root.height },
+            );
             let (width, height) = if let Some(width) = width {
-                let height = width.checked_mul(root.height).and_then(|n| n.checked_add(root.width / 2))
-                    .map(|n| (n / root.width).max(1)).ok_or_else(|| fail("Render width is out of range.".into()))?;
+                let (authored_width, authored_height) = authored_extent;
+                let height = width.checked_mul(authored_height).and_then(|n| n.checked_add(authored_width / 2))
+                    .map(|n| (n / authored_width).max(1)).ok_or_else(|| fail("Render width is out of range.".into()))?;
                 (width, height)
             } else {
-                size.unwrap_or((root.width, root.height))
+                size.unwrap_or(authored_extent)
             };
-            let samples = samples.unwrap_or(root.max_spp);
+            let samples = samples.unwrap_or(if final_render && offline_settings.offline_max_spp > 0 {
+                offline_settings.offline_max_spp
+            } else {
+                root.max_spp
+            });
             if frame < 0 || width <= 0 || height <= 0 || samples <= 0 {
                 return Err(fail("Frame must be nonnegative. Dimensions and sample count must be positive.".into()));
+            }
+            if let Some([x, y, w, h]) = proof_crop {
+                let proof = trace::FilmTile { full_width: width, full_height: height, x, y };
+                if !proof.contains(w, h) { return Err(fail("Proof crop must fit the rendered film.".into())); }
             }
             let oversized = width.checked_mul(height).is_none_or(|pixels| pixels > 1 << 24);
             let tile_size = tile_size.or_else(|| (!raster && oversized).then_some((3840, 2160)));
@@ -707,7 +735,6 @@ pub mod workspace {
                     return Err(fail("Invalid tile size or full-film extent.".into()));
                 }
             }
-            let offline_settings = lowering::document_window(&core.doc)?;
             let offline_transport = trace::OfflineTransport {
                 sample_limit: offline_settings.offline_sample_clamp as f32,
                 indirect_limit: offline_settings.offline_indirect_clamp as f32,
@@ -728,9 +755,9 @@ pub mod workspace {
             let native_cadence = if offline_settings.offline_checkpoint_spp > 0 {
                 Some(offline_settings.offline_checkpoint_spp)
             } else {
-                oversized.then_some(128)
+                (final_render || oversized).then_some(128)
             };
-            let scheduled = !raster && (tile_size.is_some() || offline_settings.offline_gpu_ms > 0
+            let scheduled = !raster && (final_render || tile_size.is_some() || offline_settings.offline_gpu_ms > 0
                 || offline_settings.offline_host_mib > 0 || offline_settings.offline_vram_mib > 0
                 || adaptive || offline_settings.offline_time_seconds > 0 || native_cadence.is_some()
                 || offline_transport.sampling_controls_enabled() || native_output);
@@ -747,19 +774,25 @@ pub mod workspace {
             // ponytail: frames before the first output are cooked even for stateless scenes; skip them when the
             // cook reports no carried state, if long seeks on static scenes become slow.
             let first = frame;
+            let job_started = std::time::Instant::now();
+            let mut last_cook_report = job_started;
+            let mut cook_ms_total = 0.;
+            if final_render {
+                eprintln!("final cook frame={first} frames={frames} film={width}x{height} max_spp={samples}");
+            }
             let profiling = std::env::var_os("RAYS_RENDER_PROFILE");
             let profile_passes = profiling.as_deref() == Some(std::ffi::OsStr::new("passes"));
             let profile_volumes = !raster && profiling.as_deref() == Some(std::ffi::OsStr::new("volumes"));
-            let max_batch = match std::env::var("RAYS_RENDER_MAX_BATCH") {
-                Ok(value) => value.parse::<i64>().ok().filter(|n| (1..=8).contains(n))
+            let max_batch = match (!final_render).then(|| std::env::var("RAYS_RENDER_MAX_BATCH")) {
+                Some(Ok(value)) => value.parse::<i64>().ok().filter(|n| (1..=8).contains(n))
                     .ok_or_else(|| fail("RAYS_RENDER_MAX_BATCH must be an integer from 1 to 8.".into()))?,
-                Err(std::env::VarError::NotPresent) => 8,
-                Err(std::env::VarError::NotUnicode(_)) => return Err(fail("RAYS_RENDER_MAX_BATCH must be an integer from 1 to 8.".into())),
+                Some(Err(std::env::VarError::NotUnicode(_))) => return Err(fail("RAYS_RENDER_MAX_BATCH must be an integer from 1 to 8.".into())),
+                _ => 8,
             };
-            let checkpoint_every = match std::env::var("RAYS_RENDER_CHECKPOINT_EVERY") {
-                Ok(value) if !raster && frames == 1 => Some(value.parse::<i64>().ok().filter(|n| *n > 0)
+            let checkpoint_every = match (!final_render).then(|| std::env::var("RAYS_RENDER_CHECKPOINT_EVERY")) {
+                Some(Ok(value)) if !raster && frames == 1 => Some(value.parse::<i64>().ok().filter(|n| *n > 0)
                     .ok_or_else(|| fail("RAYS_RENDER_CHECKPOINT_EVERY must be a positive sample count.".into()))?),
-                Err(std::env::VarError::NotPresent) => None,
+                None | Some(Err(std::env::VarError::NotPresent)) => None,
                 _ => return Err(fail("RAYS_RENDER_CHECKPOINT_EVERY requires one path-traced still and a positive sample count.".into())),
             };
             let batch = if scheduled {
@@ -792,7 +825,7 @@ pub mod workspace {
             }
             let live = input::Frame { dt: 1. / 60., frame, tick: frame, size: (width, height), ..input::at_time(frame as f64 / 60.) };
             let at = rays::frame::Frame { input: live, pixel_scale: (1., 1.), fps: 60., mouse_delta: (0., 0.) };
-            let cook_started = ((!raster && profiling.is_some()) || profile_passes).then(std::time::Instant::now);
+            let cook_started = (final_render || (!raster && profiling.is_some()) || profile_passes).then(std::time::Instant::now);
             editor_loop::update(&mut editor, &at);
             let cook_ms = cook_started.map_or(0., |start| start.elapsed().as_secs_f64() * 1000.);
             let core = &editor.core;
@@ -802,7 +835,15 @@ pub mod workspace {
             if !raster && profiling.is_some() {
                 eprintln!("render frame={frame} cook_wall_ms={cook_ms:.3}");
             }
-            if frame < first { continue; }
+            cook_ms_total += cook_ms;
+            if frame < first {
+                if final_render && last_cook_report.elapsed().as_secs() >= 5 {
+                    last_cook_report = std::time::Instant::now();
+                    let eta = cook_ms_total / 1000. * (first - frame) as f64 / (frame + 1) as f64;
+                    eprintln!("final preroll frame={frame} target={first} estimated_seconds={eta:.1}");
+                }
+                continue;
+            }
             let path = &sequence_path(path, frame, frames);
             let authored = editor.resolved.as_ref().map_or(&core.doc.scene, |(_, _, scene, _)| scene);
             let camera_id = match camera {
@@ -883,6 +924,7 @@ pub mod workspace {
             };
             // One tracer serves the sequence: creating it compiles its kernels, so each written frame
             // only installs its geometry, lights, World and medium and restarts accumulation.
+            let setup_started = std::time::Instant::now();
             if tracer_slot.is_none() {
                 tracer_slot = Some(trace::create(&options, initial_extent.0, initial_extent.1, &scene_input).map_err(fail)?);
                 RENDER_TARGETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -896,6 +938,11 @@ pub mod workspace {
                 trace::replace_mesh(tracer, &mesh)?;
                 trace::set_lights(tracer, &scene_input.lights)?;
                 trace::set_world(tracer, walk::world(scene).as_ref())?;
+                if final_render {
+                    eprintln!("final scene_ready frame={frame} cook_wall_ms={cook_ms_total:.3} setup_wall_ms={:.3}",
+                        setup_started.elapsed().as_secs_f64() * 1000.);
+                    cook_ms_total = 0.;
+                }
                 if let Some((tile_width, tile_height)) = tile_size {
                     let scheduler = scheduler.as_mut().expect("offline tile scheduler");
                     let reserve = host_reserve.as_mut().expect("offline host memory");
@@ -921,6 +968,7 @@ pub mod workspace {
                         workspace_doc::to_text(doc).map_err(|e| rays_diagnostic::to_string(&e))
                     }).transpose()?;
                     let mut completed_checkpoints = Vec::new();
+                    let mut progress = final_render.then(|| FinalProgress::new(frame, width * height, samples));
                     for y in (0..height).step_by(tile_height as usize) {
                         for x in (0..width).step_by(tile_width as usize) {
                             let w = tile_width.min(width - x);
@@ -954,7 +1002,10 @@ pub mod workspace {
                                 time_limit: limit, checkpoint_bytes: (w * h * checkpoint_planes) as usize,
                                 linear_output: linear.is_some(),
                             };
-                            let stop = trace_final_tile(tracer, &camera, scheduler, reserve, &target, native.as_ref(), legacy.as_ref())?;
+                            let stop = trace_final_tile(tracer, &camera, scheduler, reserve, &target, native.as_ref(), legacy.as_ref(),
+                                |count, resumed| {
+                                    if let Some(progress) = &mut progress { progress.sample(w * h, count, resumed); }
+                                })?;
                             if native_display {
                                 film.put(x, y, w, &trace::finish_offline_float(tracer, &camera, scheduler)?)?;
                             } else {
@@ -970,16 +1021,19 @@ pub mod workspace {
                             }
                             let count = trace::samples(tracer);
                             eprintln!("render frame={frame} tile={x},{y},{w},{h} samples={count} stop={}", stop.label());
+                            if let Some(progress) = &mut progress { progress.finished_pixels += w * h; }
                             completed_checkpoints.extend(native);
                         }
                     }
+                    if final_render { eprintln!("final publishing frame={frame} path={path}"); }
                     if native_display {
                         if output.jpeg_quality > 0 {
                             reserve.admit((width * height * 8) as u64)?;
                         }
-                        crate::offline_display::publish(path, film, core.doc.root.film, output)?;
+                        crate::offline_display::publish(path, film, core.doc.root.film, output, proof_crop)?;
                     } else {
                         film.save_png(path)?;
+                        if let Some(crop) = proof_crop { film.save_proof_crop(path, crop)?; }
                     }
                     if let (Some(linear), Some(storage)) = (linear, output.exr) {
                         crate::offline_display::publish_exr(path, linear, aovs, storage)?;
@@ -993,6 +1047,10 @@ pub mod workspace {
                     eprintln!("offline trace submissions={submissions} peak_gpu_ms={:.3}", peak.as_secs_f64() * 1000.);
                     if profiling.is_some() {
                         eprintln!("render frame={frame} samples={samples} trace_wall_ms={:.3}", started.elapsed().as_secs_f64() * 1000.);
+                    }
+                    if final_render {
+                        eprintln!("final complete frame={frame} film={width}x{height} job_wall_ms={:.3} path={path}",
+                            job_started.elapsed().as_secs_f64() * 1000.);
                     }
                     if volume.is_some() && frame + 1 < first + frames {
                         trace::set_scene_volume(tracer, None)?;
@@ -1064,10 +1122,45 @@ pub mod workspace {
         linear_output: bool,
     }
 
+    struct FinalProgress {
+        frame: i64,
+        film_pixels: i64,
+        max_spp: i64,
+        finished_pixels: i64,
+        traced: f64,
+        started: std::time::Instant,
+        last: Option<std::time::Instant>,
+    }
+
+    impl FinalProgress {
+        fn new(frame: i64, film_pixels: i64, max_spp: i64) -> Self {
+            Self { frame, film_pixels, max_spp, finished_pixels: 0, traced: 0.,
+                started: std::time::Instant::now(), last: None }
+        }
+
+        fn sample(&mut self, bucket_pixels: i64, count: i64, resumed: bool) {
+            if !resumed { self.traced += bucket_pixels as f64; }
+            if self.last.is_some_and(|last| last.elapsed().as_secs() < 5) { return; }
+            self.last = Some(std::time::Instant::now());
+            let max_spp = self.max_spp as f64;
+            let total = self.film_pixels as f64 * max_spp;
+            let done = self.finished_pixels as f64 * max_spp + bucket_pixels as f64 * count as f64;
+            let frame = self.frame;
+            let percent = 100. * done / total;
+            if self.traced > 0. {
+                let eta = self.started.elapsed().as_secs_f64() * (total - done) / self.traced;
+                eprintln!("final progress frame={frame} percent={percent:.2} bucket_spp={count} eta_max_spp_seconds={eta:.1}");
+            } else {
+                eprintln!("final progress frame={frame} percent={percent:.2} bucket_spp={count} resumed={resumed}");
+            }
+        }
+    }
+
     fn trace_final_tile(
         tracer: &mut rays_pathtracer::rays_pathtracer::PathTracer, camera: &rays::camera::Camera,
         scheduler: &mut rays_pathtracer::rays_pathtracer::OfflineScheduler, reserve: &mut crate::offline_resources::HostReserve,
         goal: &TileSampling, native: Option<&crate::render_checkpoint::Checkpoints>, legacy: Option<&crate::render_checkpoint::Checkpoints>,
+        mut progress: impl FnMut(i64, bool),
     ) -> Result<crate::render_checkpoint::Stop, String> {
         use crate::render_checkpoint::{OfflineSnapshot, Stop};
         use rays_pathtracer::rays_pathtracer as trace;
@@ -1077,6 +1170,7 @@ pub mod workspace {
             if let Some(snapshot) = saved.latest_offline(goal.max_spp, goal.checkpoint_bytes).map_err(|e| e.to_string())? {
                 trace::restore_offline_checkpoint(tracer, camera, snapshot.samples, &snapshot.data)?;
                 previous = snapshot.elapsed;
+                progress(snapshot.samples, true);
                 eprintln!("offline resumed samples={} stop={}", snapshot.samples, snapshot.stop.label());
                 if snapshot.stop != Stop::InProgress {
                     return Ok(snapshot.stop);
@@ -1095,6 +1189,7 @@ pub mod workspace {
             reserve.admit(0)?;
             trace::render_offline(tracer, camera, scheduler)?;
             let count = trace::samples(tracer);
+            progress(count, false);
             let elapsed = previous + started.elapsed();
             let probe = goal.noise_threshold > 0. && count >= 2 && count >= goal.min_spp
                 && (count == goal.min_spp || count % 8 == 0 || count == goal.max_spp);

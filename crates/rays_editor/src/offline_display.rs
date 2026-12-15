@@ -189,7 +189,7 @@ fn scene_effects(path: &str, mut input: FloatRows<4>, film: Film) -> Result<Floa
 }
 
 /// Save the requested display precision after all full-frame effects.
-pub(crate) fn publish(path: &str, display: Rows, film: Film, settings: OfflineOutput) -> Result<(), String> {
+pub(crate) fn publish(path: &str, display: Rows, film: Film, settings: OfflineOutput, proof_crop: Option<[i64; 4]>) -> Result<(), String> {
     let (width, height) = display.size();
     let display = scene_effects(path, FloatRows::from(display), film)?;
     let mut display = if settings.deep_view { deep(path, display, settings.clarity as f32 * 0.01)? } else { display };
@@ -238,6 +238,7 @@ pub(crate) fn publish(path: &str, display: Rows, film: Film, settings: OfflineOu
     } else {
         output.save_png(path)?;
     }
+    if let Some(crop) = proof_crop { output.save_proof_crop(path, crop)?; }
     if settings.jpeg_quality > 0 {
         let path = std::path::Path::new(path).with_extension("jpg");
         runtime_resources::save_jpeg(&path.to_string_lossy(), width as u32, height as u32, jpeg, settings.jpeg_quality as i32)?;
