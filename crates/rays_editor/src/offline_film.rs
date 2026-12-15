@@ -26,8 +26,17 @@ impl Rows {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let id = FILM_ID.fetch_add(1, Ordering::Relaxed);
         let path = parent.join(format!(".rays-film-{}-{id}.rgba", std::process::id()));
-        let file = OpenOptions::new().create_new(true).read(true).write(true).open(&path)
-            .map_err(|e| format!("Create offline film {}: {e}", path.display()))?;
+        let mut options = OpenOptions::new();
+        options.create_new(true).read(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+            options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+        }
+        let file = options.open(&path).map_err(|e| format!("Create offline film {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        std::fs::remove_file(&path).map_err(|e| format!("Unlink offline film {}: {e}", path.display()))?;
         Ok(Self { path, file: Some(file), width, height })
     }
 
