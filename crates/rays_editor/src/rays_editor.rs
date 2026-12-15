@@ -707,7 +707,7 @@ pub mod workspace {
                     return Err(fail("Invalid tile size or full-film extent.".into()));
                 }
             }
-            let offline_settings = super::workspace_window(doc)?;
+            let offline_settings = lowering::document_window(&core.doc)?;
             let scheduled = !raster && (tile_size.is_some() || offline_settings.offline_gpu_ms > 0
                 || offline_settings.offline_host_mib > 0 || offline_settings.offline_vram_mib > 0);
             let budget_ms = if offline_settings.offline_gpu_ms > 0 { offline_settings.offline_gpu_ms } else { 60 };

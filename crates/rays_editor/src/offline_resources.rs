@@ -12,7 +12,7 @@ pub(crate) struct HostReserve {
 impl HostReserve {
     pub fn new(mib: i64) -> Self {
         let bytes = if mib > 0 {
-            mib as u64 * MIB
+            (mib as u64).saturating_mul(MIB)
         } else if cfg!(windows) {
             WINDOWS_RESERVE
         } else {
@@ -22,6 +22,10 @@ impl HostReserve {
     }
 
     pub fn admit(&mut self, extra: u64) -> Result<(), String> {
+        self.admit_with(extra, available, Duration::from_secs(30))
+    }
+
+    fn admit_with(&mut self, extra: u64, available: impl Fn() -> Option<u64>, timeout: Duration) -> Result<(), String> {
         if extra == 0 && Instant::now() < self.next_check {
             return Ok(());
         }
@@ -41,7 +45,7 @@ impl HostReserve {
                 eprintln!("offline waiting for host memory available={free} required={required}");
                 waiting = true;
             }
-            if started.elapsed() >= Duration::from_secs(30) {
+            if started.elapsed() >= timeout {
                 return Err(format!("Offline render requires {required} bytes of available host memory; {free} bytes were available."));
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -140,6 +144,17 @@ fn available() -> Option<u64> { None }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_host_reserve_counts_tile_bytes() {
+        let mut reserve = HostReserve::new(1);
+        let extra = 4096;
+        let required = MIB + extra;
+        let error = reserve.admit_with(extra, || Some(required - 1), Duration::ZERO).unwrap_err();
+        assert!(error.contains(&format!("requires {required} bytes")), "{error}");
+        reserve.admit_with(extra, || Some(required), Duration::ZERO).unwrap();
+        assert_eq!(HostReserve::new(i64::MAX).bytes, u64::MAX);
+    }
 
     #[test]
     fn offline_film_shrinks_or_refuses_fixed_scene() {

@@ -317,14 +317,17 @@ fn gpu_cli_tile_matches_full_film_with_depth_of_field() {
     let dir = std::env::temp_dir().join(format!("rays-cli-tile-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let source = dir.join("tile.rays");
-    std::fs::write(&source, r#"(workspace tile
+    let sketch = r#"(workspace tile
+      (graph settings :context settings (settings/config :offline_host_mib HOST_RESERVE))
       (graph mesh :context sop (sop/box))
       (graph scene :context scene
         (let* [camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0] :aperture 0.05)
                box (scene/geometry (ref mesh))
                key (scene/light :name "key" :translate [2.0 3.0 2.0])]
-          (scene/root (scene/merge box camera key) :camera camera :renderer "Path traced" :bounces 1))))"#).unwrap();
+          (scene/root (scene/merge box camera key) :camera camera :renderer "Path traced" :bounces 1))))"#;
     let render = |name, tiled| {
+        // Keep the untiled reference on the ordinary path and admit the tiny tile on loaded hosts.
+        std::fs::write(&source, sketch.replace("HOST_RESERVE", if tiled { "1" } else { "0" })).unwrap();
         let png = dir.join(format!("{name}.png"));
         let mut command = Command::new(env!("CARGO_BIN_EXE_rays"));
         command.current_dir(root()).arg("render").arg(&source)
@@ -333,7 +336,9 @@ fn gpu_cli_tile_matches_full_film_with_depth_of_field() {
             .env("RAYS_PT_WAVEFRONT", "0");
         if tiled { command.args(["--tile-size", "16x16"]); }
         let out = command.output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        assert_eq!(log.contains("offline trace submissions="), tiled, "{log}");
         std::fs::read_dir(&dir).unwrap().map(Result::unwrap).filter_map(|entry| {
             let file = entry.file_name();
             let file = file.to_string_lossy();
@@ -385,25 +390,28 @@ fn gpu_cli_tile_assembles_partial_edges_without_changing_pixels() {
     let dir = std::env::temp_dir().join(format!("rays-cli-buckets-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let source = dir.join("buckets.rays");
-    std::fs::write(&source, r#"(workspace buckets
+    let sketch = r#"(workspace buckets
+      (graph settings :context settings (settings/config :offline_host_mib HOST_RESERVE))
       (graph mesh :context sop (sop/box))
       (graph film :context material (material/film :vignette 0.3))
       (graph scene :context scene
         (let* [camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0] :aperture 0.05)
                box (scene/geometry (ref mesh))]
           (scene/root (scene/merge box camera) :camera camera :film (ref film) :renderer "Path traced"
-            :width 23 :height 15 :bounces 1))))"#).unwrap();
+            :width 23 :height 15 :bounces 1))))"#;
     let render = |name, tile: bool| {
+        std::fs::write(&source, sketch.replace("HOST_RESERVE", if tile { "1" } else { "0" })).unwrap();
         let png = dir.join(format!("{name}.png"));
         let mut command = Command::new(env!("CARGO_BIN_EXE_rays"));
         command.current_dir(root()).arg("render").arg(&source).args(["--camera", "main", "--samples", "1", "-o"])
             .arg(&png).env("RAYS_PT_WAVEFRONT", "0");
-        if tile { command.args(["--tile-size", "17x15"]); }
+        if tile { command.args(["--tile-size", "17x11"]); }
         let out = command.output().unwrap();
         let log = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{log}");
+        assert_eq!(log.contains("offline trace submissions="), tile, "{log}");
         if tile {
-            assert_eq!(log.matches(" tile=").count(), 2, "{log}");
+            assert_eq!(log.matches(" tile=").count(), 4, "{log}");
         }
         let data = std::fs::read(&png).unwrap();
         assert_eq!(&data[16..24], &[0, 0, 0, 23, 0, 0, 0, 15]);

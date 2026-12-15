@@ -481,7 +481,9 @@ fn offline_budget_projects_and_edits_sketch_settings() {
         node: card.path.clone(), key: ArgKey::Kw("offline_gpu_ms".to_owned()), sub: vec![],
         value: s::make(s::Draft::Num("80".to_owned())),
     }).unwrap();
-    let config = crate::lowering::window(&edited).unwrap();
+    let text = doc::to_text(&edited).unwrap();
+    assert!(text.contains(":offline_gpu_ms 80"));
+    let reloaded = of_text(&catalog, None, &text);
+    let config = crate::lowering::window(&reloaded).unwrap();
     assert_eq!((config.offline_gpu_ms, config.offline_host_mib, config.offline_vram_mib), (80, 5120, 10500));
-    assert!(doc::to_text(&edited).unwrap().contains(":offline_gpu_ms 80"));
 }
