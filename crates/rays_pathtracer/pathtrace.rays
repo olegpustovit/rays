@@ -608,12 +608,12 @@
 ; The film sample of one pixel for one frame: the sum of spp radiance samples (the caller adds the accumulated
 ; frames and divides by the sample count) and, for a transparent World background, the covered samples.
 ;@base
-(defn trace-pixel :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :film-w int :film-h int :film-x int :film-y int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :importance bool :sample-limit float :indirect-limit float :regularize float :limits bool :offline bool :robust-rays bool :plain-spheres bool :cloud-spheres bool}) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float)) (pixel : int)]
+(defn trace-pixel :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :film-w int :film-h int :film-x int :film-y int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :importance bool :sample-limit float :indirect-limit float :regularize float :limits bool :offline bool :robust-rays bool :plain-spheres bool :cloud-spheres bool}) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float)) (pixel : int) (sample-frame : int)]
 ;@volume
-(defn trace-pixel :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :film-w int :film-h int :film-x int :film-y int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :importance bool :sample-limit float :indirect-limit float :regularize float :limits bool :offline bool :robust-rays bool :plain-spheres bool :cloud-spheres bool :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering vec3 :spectral bool :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :dye {:active bool :absorb (array float) :majorants (array float)} :flow {:active bool :offsets (array float) :size vec3 :frequency float :phase float :strength float} :look {:hardware bool :cubic bool :remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float)) (pixel : int)]
+(defn trace-pixel :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :film-w int :film-h int :film-x int :film-y int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :importance bool :sample-limit float :indirect-limit float :regularize float :limits bool :offline bool :robust-rays bool :plain-spheres bool :cloud-spheres bool :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering vec3 :spectral bool :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :dye {:active bool :absorb (array float) :majorants (array float)} :flow {:active bool :offsets (array float) :size vec3 :frequency float :phase float :strength float} :look {:hardware bool :cubic bool :remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float)) (pixel : int) (sample-frame : int)]
 ;@both
   (let* [gx (int/mod pixel u.width) gy (int/div pixel u.width)]
-    (fold [acc {:rng (pixel-seed (film-pixel pixel u.width u.film-w u.film-x u.film-y) u.frame) :sum [0. 0. 0.] :cov 0.}] [s (range u.spp)]
+    (fold [acc {:rng (pixel-seed (film-pixel pixel u.width u.film-w u.film-x u.film-y) sample-frame) :sum [0. 0. 0.] :cov 0.}] [s (range u.spp)]
       (sample-step acc u lights mats ids inst nrm cols uvs texels pan wmap cdf gx gy))))
 ; The first sample's camera hit: its geometric normal facing the ray and its distance (zero for a miss), the
 ; history the preview reprojects onto and resolves across.
@@ -662,7 +662,7 @@
 ;@both
   (let* [a (array/nth accum slot)]
     (if (and (int/ge pixel lo) (int/lt pixel hi))
-      (let* [s (trace-pixel u lights mats ids inst nrm cols uvs texels pan wmap cdf pixel)
+      (let* [s (trace-pixel u lights mats ids inst nrm cols uvs texels pan wmap cdf pixel u.frame)
              fresh [s.sum.x s.sum.y s.sum.z (if transparent s.cov (float u.spp))]]
         (if (int/eq u.frame 0) fresh (+ fresh a)))
       a)))
@@ -695,6 +695,20 @@
          center (dot [c.x c.y c.z] weights)
          err (* 0.5 (dot [(abs (- b.x a.x)) (abs (- b.y a.y)) (abs (- b.z a.z))] weights))]
     [linear (/ err (max center 0.02)) err center]))
+; Compare independent pilot means as well as centered variance. Neither pilot contributes to beauty.
+(defn pilot-noise :context value
+  [(a : vec4) (b : vec4) (second : vec4) (exposure : float)
+   (grade : int) (contrast : float) (saturation : float) (vignette : float) (tint : vec3)
+   (pixel : int) (width : int) (height : int)]
+  (let* [weights [0.2126 0.7152 0.0722]
+         combined (+ a b)
+         estimate (display-noise combined second combined.w exposure grade contrast saturation vignette tint pixel width height)
+         ad (resolve-accum a exposure false a.w grade contrast saturation vignette tint pixel width height)
+         bd (resolve-accum b exposure false b.w grade contrast saturation vignette tint pixel width height)
+         display-half (* 0.5 (dot [(abs (- ad.x bd.x)) (abs (- ad.y bd.y)) (abs (- ad.z bd.z))] weights))
+         linear-half (* 0.5 (abs (dot (- (/ (xyz a) (max a.w 1.)) (/ (xyz b) (max b.w 1.))) weights)))
+         error (max estimate.z display-half)]
+    [(max estimate.x linear-half) (/ error (max estimate.w 0.02)) error estimate.w]))
 ; A preview frame: one centre sample of direct light, blended with the last frame where this pixel's hit lands
 ; on the previous camera's film at a matching depth and normal; w is the history length, capped at twelve.
 ; [geo] is this frame's primary-geo, [pgeo] and [pcol] the previous frame's, or the accumulation film (its
@@ -704,7 +718,7 @@
 ;@volume
 (defn preview-pixel :context value [(u : {:eye vec3 :lens float :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :focus float :width int :height int :film-w int :film-h int :film-x int :film-y int :spp int :bounces int :frame int :sky vec3 :ground vec3 :panels int :lights int :world int :background int :map-w int :map-h int :bg vec3 :sun-dir vec3 :sun-cos float :sun-rad vec3 :sun-pdf float :round-samples int :preview bool :bsdf-only bool :instanced bool :colored bool :textured bool :lone bool :sphere-base int :metallic bool :emissive bool :round bool :motion bool :inst-rows int :strand-base int :importance bool :sample-limit float :indirect-limit float :regularize float :limits bool :offline bool :robust-rays bool :plain-spheres bool :cloud-spheres bool :medium {:shape {:nx int :ny int :nz int :origin vec3 :size vec3} :density (array float) :majorants (array float) :absorption vec3 :scattering vec3 :spectral bool :g float :emits bool :temperature (array float) :emission vec3 :threshold float :emit-direct bool :dye {:active bool :absorb (array float) :majorants (array float)} :flow {:active bool :offsets (array float) :size vec3 :frequency float :phase float :strength float} :look {:hardware bool :cubic bool :remap bool :floor float :gamma float :blackbody bool :kelvin float :dual bool :g2 float :mix float}}}) (pc : {:eye vec3 :fwd vec3 :rgt vec3 :up vec3 :tan-half float :aspect float :valid int :from-accum int}) (transparent : bool) (lights : (array vec4)) (mats : (array vec4)) (ids : (array int)) (inst : (array vec3)) (nrm : (array vec3)) (cols : (array vec3)) (uvs : (array vec2)) (texels : (array float)) (pan : (array vec4)) (wmap : (array vec3)) (cdf : (array float)) (geo : (array vec4)) (pgeo : (array vec4)) (pcol : (array vec4)) (order : (array int)) (pixel : int)]
 ;@both
-  (let* [s (trace-pixel u lights mats ids inst nrm cols uvs texels pan wmap cdf pixel)
+  (let* [s (trace-pixel u lights mats ids inst nrm cols uvs texels pan wmap cdf pixel u.frame)
          lin (/ s.sum (max (if transparent s.cov 1.) 1.))
          g (array/nth geo (array/nth order pixel))
          r (sample-ray u 0 (int/mod pixel u.width) (int/div pixel u.width))

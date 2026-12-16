@@ -748,9 +748,17 @@ pub mod workspace {
             let native_output = output.png16 || output.deep_view || output.jpeg_quality > 0 || output.exr.is_some();
             let adaptive = offline_settings.offline_noise_percent > 0.;
             let pixel_allocation = adaptive && offline_settings.offline_pixel_allocation;
+            let noise_threshold = offline_settings.offline_noise_percent / 100.;
+            // A tighter target needs a longer pilot. The normalized Bernoulli variance bound is 1/4.
+            // Two independent pilot halves and the centered-moment check still have to agree.
+            let min_spp = if pixel_allocation {
+                let pilot_floor = (0.25 / (noise_threshold * noise_threshold)).ceil() as i64;
+                offline_settings.offline_min_spp.max(pilot_floor).max(4)
+            } else {
+                offline_settings.offline_min_spp
+            }.min(samples);
             let allocation = pixel_allocation.then_some(trace::OfflineAllocation {
-                min_spp: offline_settings.offline_min_spp,
-                relative_error: (offline_settings.offline_noise_percent / 100.) as f32,
+                min_spp, relative_error: noise_threshold as f32,
             });
             let native_cadence = if offline_settings.offline_checkpoint_spp > 0 {
                 Some(offline_settings.offline_checkpoint_spp)
@@ -997,8 +1005,8 @@ pub mod workspace {
                                 std::time::Duration::from_secs_f64(offline_settings.offline_time_seconds as f64 * fraction)
                             });
                             let target = TileSampling {
-                                max_spp: samples, min_spp: offline_settings.offline_min_spp.min(samples),
-                                noise_threshold: (offline_settings.offline_noise_percent / 100.) as f32,
+                                max_spp: samples, min_spp,
+                                noise_threshold: noise_threshold as f32,
                                 time_limit: limit, checkpoint_bytes: (w * h * checkpoint_planes) as usize,
                                 linear_output: linear.is_some(),
                             };

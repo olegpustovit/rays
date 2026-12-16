@@ -123,7 +123,11 @@ pub fn table_types(f: &Facts) -> impl Iterator<Item = (&'static str, Ty)> {
     tables().into_iter().chain(f.aovs.then_some([
         ("aovsurface", array_of(Ty::Vec4)), ("aovnormal", array_of(Ty::Vec4)),
     ]).into_iter().flatten()).chain(f.noise.then(|| ("moments", array_of(Ty::Vec4))))
-        .chain(f.adaptive.then(|| ("stopped", array_of(Ty::Float)))).chain(f.volume.then(|| [
+        .chain(f.adaptive.then_some([
+            ("stopped", array_of(Ty::Float)),
+            ("piloteven", array_of(Ty::Vec4)),
+            ("pilotodd", array_of(Ty::Vec4)),
+        ]).into_iter().flatten()).chain(f.volume.then(|| [
         ("voldensity", array_of(Ty::Float)),
         ("volmajorants", array_of(Ty::Float)),
     ]).into_iter().flatten()).chain((f.volume && f.volume_emission).then(|| ("voltemperature", array_of(Ty::Float))))
@@ -400,42 +404,57 @@ fn text_set(f: &Facts, preview_set: bool, wave: bool) -> Result<String, String> 
         ]
     };
     if f.noise && !preview_set && !wave {
-        // Update the centered second moment using the fresh sample and the previous mean.
-        let moments = format!(
-            "[sample (trace-pixel u {args} pixel)
-              rgb sample.sum fresh [rgb.x rgb.y rgb.z (if {clear} sample.cov 1.)]
-              initial (int/eq frame 0) previous (array/nth accum slot)
-              total (if initial fresh (+ fresh previous))
-              n (float frame) delta (- rgb (/ (xyz previous) (max 1. n)))
-              sq (* delta delta) y (dot delta [0.2126 0.7152 0.0722])
-              added (* [sq.x sq.y sq.z (* y y)] (/ n (+ n 1.)))
-              second (if initial [0. 0. 0. 0.] (+ (array/nth moments slot) added))]");
+        let pixel_position = |p| format!("(film-pixel {p} width {film_w} {film_x} {film_y})");
+        let view = "exposure grade contrast saturation vignette tint";
+        // Centered moments use the incoming sample and the existing sum, never differenced sums.
+        let update = "[n (float frame) delta (- rgb (/ (xyz prior) (max 1. n)))
+                       sq (* delta delta) y (dot delta [0.2126 0.7152 0.0722])
+                       added (* [sq.x sq.y sq.z (* y y)] (/ n (+ n 1.)))
+                       second (if initial [0. 0. 0. 0.] (+ (array/nth moments slot) added))]";
+        let zero = "[0. 0. 0. 0.]";
         if f.adaptive {
-            kernels.push(kernel("(pixel : int) (slot : int)", "trace-adaptive", format!(
-                "(let* [old (if (int/eq frame 0) 0. (array/nth stopped slot))
+            let at = pixel_position("pixel");
+            kernels.push(kernel("(pixel : int) (slot : int)", "trace-pilot", format!(
+                "(let* [initial (int/eq frame 0) old (if initial 0. (array/nth stopped slot))
+                         a (if initial {zero} (array/nth piloteven slot))
+                         b (if initial {zero} (array/nth pilotodd slot))
                          boundary (and (>= frame noisemin) (int/eq (int/mod (int/sub frame noisemin) 8) 0))
                          passes (if (and boundary (<= old 0.))
-                                   (let* [error (display-noise (array/nth accum slot) (array/nth moments slot) (float frame)
-                                           exposure grade contrast saturation vignette tint
-                                           (film-pixel pixel width {film_w} {film_x} {film_y}) {film_w} {film_h})]
+                                   (let* [error (pilot-noise a b (array/nth moments slot) {view} {at} {film_w} {film_h})]
                                       (<= error.y noisetarget))
                                    false)
                          done (or (> old 0.) (and passes (< old 0.)))]
                    (if done
-                     {{:film (array/nth accum slot) :moments (array/nth moments slot) :stopped (if (> old 0.) old (float frame))}}
-                     (let* {moments}
-                       {{:film total :moments second :stopped (if boundary (if passes -1. 0.) old)}})))")));
+                     {{:moments (array/nth moments slot) :stopped (if (> old 0.) old (float frame)) :even a :odd b}}
+                     (let* [sample (trace-pixel u {args} pixel (int/add frame 1073741824))
+                             rgb sample.sum fresh [rgb.x rgb.y rgb.z 1.] prior (+ a b)
+                             even (int/eq (int/mod frame 2) 0)]
+                       (let* {update}
+                         {{:moments second :stopped (if boundary (if passes -1. 0.) old)
+                           :even (if even (+ a fresh) a) :odd (if even b (+ b fresh))}}))))")));
+            kernels.push(kernel("(pixel : int) (slot : int)", "trace-adaptive", format!(
+                "(if (> (array/nth stopped slot) 0.)
+                    (array/nth accum slot)
+                    (accumulate-pixel u lo hi {clear} {args} accum slot pixel))")));
         } else {
-            kernels.push(kernel("(pixel : int) (slot : int)", "trace-noise",
-                format!("(let* {moments} {{:film total :moments second}})")));
+            kernels.push(kernel("(pixel : int) (slot : int)", "trace-noise", format!(
+                "(let* [sample (trace-pixel u {args} pixel frame)
+                        rgb sample.sum fresh [rgb.x rgb.y rgb.z (if {clear} sample.cov 1.)]
+                        initial (int/eq frame 0) prior (array/nth accum slot)
+                        total (if initial fresh (+ fresh prior))]
+                   (let* {update} {{:film total :moments second}}))")));
         }
         let stopped = if f.adaptive { "(array/nth stopped slot)" } else { "0." };
+        let at = pixel_position("p");
+        let measure = if f.adaptive {
+            format!("(pilot-noise (array/nth piloteven slot) (array/nth pilotodd slot)
+                         (array/nth moments slot) {view} {at} {film_w} {film_h})")
+        } else {
+            format!("(display-noise (array/nth accum slot) (array/nth moments slot) count {view} {at} {film_w} {film_h})")
+        };
         kernels.push(kernel(default, "noise-probe", format!(
             "(let* [p (int/add (int/mul pixel probestep) (int/div probestep 2))
-                    slot (array/nth order p) stopped-at {stopped}
-                    measured (display-noise (array/nth accum slot) (array/nth moments slot)
-                       (if (> stopped-at 0.) stopped-at count) exposure grade contrast saturation vignette tint
-                       (film-pixel p width {film_w} {film_x} {film_y}) {film_w} {film_h})]
+                    slot (array/nth order p) stopped-at {stopped} measured {measure}]
                [measured.x measured.y measured.z (if (> stopped-at 0.) (- 0. (+ 1. measured.w)) measured.w)])")));
     }
     if f.aovs && !preview_set && !wave {
@@ -520,7 +539,7 @@ fn functions(f: &Facts, preview_set: bool, wave: bool, checked: &mut Option<w::W
             _ => true,
         }).collect()
     } else if f.adaptive {
-        vec!["trace", "geometry", "resolve", "trace-adaptive", "noise-probe"]
+        vec!["trace", "geometry", "resolve", "trace-adaptive", "trace-pilot", "noise-probe"]
     } else if f.noise {
         vec!["trace", "geometry", "resolve", "trace-noise", "noise-probe"]
     } else { vec!["trace", "geometry", "resolve"] };
@@ -689,13 +708,14 @@ fn front(job: &mut FrontJob, name: &str) -> Result<FrontResult, String> {
     let check_done = started.elapsed();
     let bound = e::bind_captures(f, &*replace_sources(job.values.clone()));
     let compacted = matches!(name, "wf-extend-pass" | "wf-volume-pass" | "wf-shade-pass" | "wf-propose-pass" | "wf-classify-pass" | "wf-shade-packed-flight-pass");
-    let inputs = if matches!(name, "trace" | "trace-noise" | "trace-adaptive" | "trace-aovs" | "wf-volume-pass" | "wf-shade-pass" | "wf-propose-pass" | "wf-classify-pass" | "wf-shade-packed-flight-pass") {
+    let inputs = if matches!(name, "trace" | "trace-noise" | "trace-adaptive" | "trace-aovs" | "trace-pilot" | "wf-volume-pass" | "wf-shade-pass" | "wf-propose-pass" | "wf-classify-pass" | "wf-shade-packed-flight-pass") {
         vec![job.pixels.clone(), job.pixels.clone()]
     } else { vec![job.pixels.clone()] };
     let result = match name {
         "trace-aovs" => Ty::Record(vec![("surface".into(), Ty::Vec4), ("normal".into(), Ty::Vec4)]),
         "trace-noise" => Ty::Record(vec![("film".into(), Ty::Vec4), ("moments".into(), Ty::Vec4)]),
-        "trace-adaptive" => Ty::Record(vec![("film".into(), Ty::Vec4), ("moments".into(), Ty::Vec4), ("stopped".into(), Ty::Float)]),
+        "trace-pilot" => Ty::Record(vec![("moments".into(), Ty::Vec4), ("stopped".into(), Ty::Float),
+            ("even".into(), Ty::Vec4), ("odd".into(), Ty::Vec4)]),
         "wf-gen-pass" | "wf-shade-pass" | "wf-shade-simple-pass" | "wf-shade-special-pass" | "wf-shade-packed-flight-pass" => record_planes('p', 6),
         "wf-propose-pass" | "wf-propose-simple-pass" | "wf-propose-special-pass" => {
             let Ty::Record(mut paths) = record_planes('p', 6) else { unreachable!() };

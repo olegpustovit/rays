@@ -485,6 +485,64 @@ fn offline_zero_clamp_keeps_bright_indirect_energy() {
     p::destroy(&mut interactive);
 }
 
+fn independent_pilots_keep_rare_emitter_energy() {
+    if !common::gpu() {
+        return;
+    }
+    const WIDTH: i64 = 64;
+    const HEIGHT: i64 = 48;
+    const PIXELS: usize = (WIDTH * HEIGHT) as usize;
+    let fov = 0.4f64;
+    let size = 12. * (fov * 0.5).tan() / HEIGHT as f64;
+    let bright = p::material(Some(1.), None, Some(rgb(4., 4., 4.)), None, rgb(0., 0., 0.));
+    // Most camera samples miss. One small emitter per pixel gives rare hits throughout the film.
+    let spheres = (0..HEIGHT).flat_map(|y| (0..WIDTH).map(move |x| (x, y))).map(|(x, y)| p::Sphere {
+        center: v3((x as f64 + 0.5 - WIDTH as f64 * 0.5) * size,
+                   (HEIGHT as f64 * 0.5 - y as f64 - 0.5) * size, 0.),
+        radius: 0.10 * size,
+        sphere_material: bright.clone(),
+    }).collect();
+    let scene = p::Scene { objects: vec![], strands: vec![], spheres, environment: black_dome(), lights: vec![] };
+    let baked = world(w::Background::Color(w::rgb(0., 0., 0.)), (0., 1.), vec![gradient(w::rgb(0., 0., 0.))]);
+    let camera = camera(fov);
+    let render = |allocation, samples| {
+        let options = p::CreateOptions { bounces: Some(1), ..Default::default() };
+        let mut tracer = get(p::create(&options, WIDTH, HEIGHT, &scene));
+        get(p::set_world(&mut tracer, Some(&baked)));
+        get(p::enable_checkpoints(&mut tracer));
+        if let Some(allocation) = allocation {
+            get(p::enable_offline_noise(&mut tracer, Some(allocation)));
+        }
+        let mut schedule = p::OfflineScheduler::new(std::time::Duration::from_millis(60));
+        for _ in 0..samples {
+            get(p::render_offline(&mut tracer, &camera, &mut schedule));
+        }
+        let film = get(p::offline_checkpoint(&mut tracer));
+        p::destroy(&mut tracer);
+        film
+    };
+    let uniform = render(None, 144);
+    let adaptive = render(Some(p::OfflineAllocation { min_spp: 6, relative_error: 0.21 }), 48);
+    let width = 16 * PIXELS;
+    let scalar = |film: &[u8], byte| f32::from_le_bytes(film[byte..byte+4].try_into().unwrap()) as f64;
+    let film_mean = |film: &[u8]| {
+        (0..PIXELS).map(|p| scalar(film, p*16) / scalar(film, p*16+12)).sum::<f64>() / PIXELS as f64
+    };
+    let uniform_mean = film_mean(&uniform);
+    let independent_mean = film_mean(&adaptive);
+    let pilots = &adaptive[2*width + 4*PIXELS..];
+    let reused_mean = (0..PIXELS).map(|p| {
+        (scalar(pilots, p*16) + scalar(pilots, width+p*16))
+            / (scalar(pilots, p*16+12) + scalar(pilots, width+p*16+12))
+    }).sum::<f64>() / PIXELS as f64;
+    let frozen = (0..PIXELS).filter(|p| scalar(&adaptive, 2*width+4*p) > 0.).count();
+    println!("mean uniform {uniform_mean:.5}, independent beauty {independent_mean:.5}, reused pilots {reused_mean:.5}, frozen {frozen}/{PIXELS}");
+    assert!((0.09..0.17).contains(&uniform_mean), "the rare emitter fixture has unexpected energy");
+    assert!(frozen > PIXELS / 2 && frozen < PIXELS, "the rare path fixture must exercise the mask");
+    assert!(reused_mean < 0.8 * uniform_mean, "the fixture did not expose early-stopping bias");
+    assert!((independent_mean - uniform_mean).abs() < 0.06 * uniform_mean, "stopping dimmed the independent beauty");
+}
+
 pub const CASES: &[(&str, fn())] = &[("furnace_mis", furnace_mis), ("backgrounds", backgrounds), ("mirror", mirror),
     ("offline_sample_limits", offline_sample_limits_preserve_camera_emission_and_quiet_surface_energy),
     ("offline_power_sampling", offline_power_sampling_preserves_rect_lighting_energy),
@@ -492,4 +550,6 @@ pub const CASES: &[(&str, fn())] = &[("furnace_mis", furnace_mis), ("backgrounds
     ("offline_final_bounce_mis", depth_limited_nee_keeps_the_complete_direct_estimate),
     ("interactive_terminal_bounce_mis", interactive_terminal_light_matches_offline),
     ("offline_zero_clamp", offline_zero_clamp_keeps_bright_indirect_energy),
+
+    ("independent_pilots", independent_pilots_keep_rare_emitter_energy),
 ];

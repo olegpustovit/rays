@@ -589,18 +589,26 @@ fn gpu_cli_offline_noise_stops_at_the_authored_minimum() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+// Small, bright emitters cover a fraction of each pixel. This gives the dark
+// pixels enough pilot agreement to freeze while rare hits keep others active.
 const OFFLINE_ALLOCATION_SKETCH: &str = r#"(workspace allocation
-      (graph mesh :context sop (sop/box))
+      (defn emitter-position :context value [(index : int)]
+        [(* 0.081084 (float (int/mod index 24))) (* 0.081084 (float (int/div index 24))) 0.0])
+      (graph mesh :context sop
+        (let* [centers (sop/mesh :points (exact (map emitter-position (array/range 480 :type int)))
+                         :vertex_points (array/int 0) :primitive_offsets (array/int 1) :kinds (array/int 0))
+               emitter (sop/box :size [0.0162 0.0162 0.002] :consolidate_points true)]
+          (sop/copy_to_points emitter centers)))
+      (graph luminous :context material
+        (material/standard :color [0.0 0.0 0.0] :emission [4.0 4.0 4.0] :roughness 1.0))
       (graph lighting :context world (world/gradient))
       (graph settings :context settings
-        (settings/config :offline_host_mib 1 :offline_min_spp 4 :offline_noise_percent 0.001 :offline_checkpoint_spp CHECKPOINT_SPP :offline_allocation "pixel"))
+        (settings/config :offline_host_mib 1 :offline_min_spp 4 :offline_noise_percent 21.0 :offline_checkpoint_spp CHECKPOINT_SPP :offline_allocation "pixel"))
       (graph scene :context scene
-        (let* [camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0])
-               box (scene/geometry (ref mesh))
-               key (scene/light :name "key" :shape "Area" :translate [1.5 1.5 3.0]
-                      :width 0.2 :height 0.12 :intensity 20.0)
+        (let* [camera (scene/camera :name "main" :eye [0.0 0.0 4.0] :target [0.0 0.0 0.0] :fov 0.4)
+               emitters (scene/geometry (ref mesh) :material (ref luminous) :translate [-0.932466 -0.770298 0.0])
                world (scene/world (ref lighting) :background "Color" :background_color [0.001 0.001 0.001])]
-          (scene/root (scene/merge world box key camera) :camera camera :renderer "Path traced"
+          (scene/root (scene/merge world emitters camera) :camera camera :renderer "Path traced"
             :width 24 :height 20 :bounces 1))))"#;
 
 #[test]
@@ -677,8 +685,8 @@ fn gpu_cli_offline_resume_recovers_noise_and_pixels_after_corruption() {
     };
     let prior = std::fs::read(checkpoint(".16.film")).unwrap();
     const PIXELS: usize = 24 * 20;
-    assert_eq!(prior.len(), 41 + PIXELS * 36);
-    let frozen = prior[41 + PIXELS * 32..].chunks_exact(4)
+    assert_eq!(prior.len(), 41 + PIXELS * 68);
+    let frozen = prior[41 + PIXELS * 32..41 + PIXELS * 36].chunks_exact(4)
         .filter(|bytes| f32::from_le_bytes((*bytes).try_into().unwrap()) > 0.).count();
     assert!(frozen > 0 && frozen < PIXELS, "{frozen} pixels frozen at the checkpoint");
     let complete = checkpoint(".24.complete.film");
